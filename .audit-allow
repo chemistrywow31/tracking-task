@@ -1,0 +1,14 @@
+# rule	path	sha256(match)[:16]	reason (synthetic or rule text; reviewed)
+email	fixtures/quota/agy-usage.txt	b4c9a289323b21a0	reserved example.com address in synthetic usage output
+uuid	fixtures/quota/codex-rollout.jsonl	db8055e0e0307d5a	all-zero synthetic session id
+user-path	scripts/audit-public	599004cf03377a84	the audit rule pattern itself
+user-path	scripts/audit-public	6455209e2ff35a24	the audit rule pattern itself
+user-path	src/tt/quota.py	b9f44d4003eb7eda	redaction regex for home paths
+user-path	src/tt/quota.py	25c05d9413fd8ca0	redaction docstring placeholder
+user-path	src/tt/quota.py	f196d470e2c09ec5	redaction docstring placeholder
+user-path	src/tt/quota.py	2e2c7e2641805e1c	redaction replacement placeholder
+term-id	tests/core/test_legacy_from_ccwatch.py	715b76eff32a73f3	synthetic terminal handle
+email	tests/core/test_quota.py	b4c9a289323b21a0	reserved example.com address in redaction test
+user-path	tests/core/test_quota.py	ffe27392eb3e6ac8	synthetic home path in redaction test
+user-path	tests/core/test_quota.py	2e2c7e2641805e1c	redaction replacement placeholder
+email	tests/ui/test_store.py	63161efe97d0eee0	reserved .test address in PII rejection test

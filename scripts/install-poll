@@ -1,0 +1,26 @@
+#!/usr/bin/python3 -IB
+"""Write the poll LaunchAgent plist (shadow or post mode). Does not load it."""
+import argparse
+import os
+from pathlib import Path
+import plistlib
+import sys
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO/'src'))
+from tt import paths  # noqa: E402
+
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument('mode', choices=('shadow', 'post'))
+a = p.parse_args()
+os.umask(0o077)
+label = paths.profile.get('poll_label', 'local.tracking-task.poll')
+config = plistlib.loads((REPO/'launchd/poll.plist.in').read_bytes())
+logs = paths.state/'logs'
+logs.mkdir(parents=True, exist_ok=True)
+config.update(Label=label, ProgramArguments=[str(REPO/'bin/event-source'), '--'+a.mode],
+              StandardOutPath=str(logs/'poll.out'), StandardErrorPath=str(logs/'poll.err'))
+target = Path.home()/'Library/LaunchAgents'/(label+'.plist')
+target.parent.mkdir(parents=True, exist_ok=True)
+with target.open('xb') as stream:
+    plistlib.dump(config, stream)

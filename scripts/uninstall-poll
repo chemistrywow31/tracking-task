@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stop and remove the poll LaunchAgent. The label comes from the local profile.
+set -eu
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+label=$(/usr/bin/python3 -IB -c "import sys; sys.path.insert(0, sys.argv[1]); from tt import paths; print(paths.profile.get('poll_label', 'local.tracking-task.poll'))" "$repo/src")
+domain="gui/$(id -u)"
+if launchctl print "$domain/$label" >/dev/null 2>&1; then
+    launchctl bootout "$domain/$label"
+fi
+rm -f "$HOME/Library/LaunchAgents/$label.plist"

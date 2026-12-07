@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stop and remove the UI LaunchAgent installed by scripts/install-ui.
+set -eu
+label=${TT_UI_LABEL:-local.tracking-task.ui}
+domain="gui/$(id -u)"
+dst="$HOME/Library/LaunchAgents/$label.plist"
+if launchctl print "$domain/$label" >/dev/null 2>&1; then
+  launchctl bootout "$domain/$label"
+fi
+if launchctl print "$domain/$label" >/dev/null 2>&1; then
+  echo "uninstall-ui: job still loaded" >&2; exit 1
+fi
+rm -f "$dst"

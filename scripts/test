@@ -1,0 +1,36 @@
+#!/bin/sh
+# Run both suites in a sandbox: temporary HOME, synthetic profile, no inherited tracker settings.
+# Usage: scripts/test [--core-python PY] [--ui-python PY] [--log-dir DIR]
+set -eu
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+core_py=/usr/bin/python3
+ui_py=python3
+log_dir=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --core-python) core_py=$2; shift 2 ;;
+    --ui-python) ui_py=$2; shift 2 ;;
+    --log-dir) log_dir=$2; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+sandbox=$(mktemp -d "${TMPDIR:-/tmp}/tt-test.XXXXXX")
+trap 'rm -rf "$sandbox"' EXIT
+umask 077
+mkdir -p "$sandbox/userhome/.config/tt"
+printf '{"pause_project": "review_gate"}\n' > "$sandbox/userhome/.config/tt/local.json"
+run() {
+  name=$1; py=$2; dir=$3
+  out="$sandbox/$name.log"
+  status=0
+  env -i HOME="$sandbox/userhome" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 TMPDIR="$sandbox" \
+      TT_TEST_SANDBOX=1 GG_TRACKING_QUOTA_SEARCH_DIRS= \
+      "$py" -B -m unittest discover -s "$repo/tests/$dir" -p 'test_*.py' -v >"$out" 2>&1 || status=$?
+  if [ -n "$log_dir" ]; then cp "$out" "$log_dir/$name.txt"; fi
+  grep -E '^(Ran [0-9]+ tests|OK|FAILED)' "$out" | sed "s/^/$name: /"
+  return $status
+}
+rc=0
+run core "$core_py" core || rc=1
+run ui "$ui_py" ui || rc=1
+exit $rc

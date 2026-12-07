@@ -1,0 +1,6 @@
+[project]
+name = "tracking-task"
+version = "0.1.0"
+description = "Local task tracker with a loopback web interface"
+requires-python = ">=3.9"
+dependencies = []

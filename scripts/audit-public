@@ -1,0 +1,223 @@
+#!/usr/bin/python3 -IB
+"""Offline publication audit for this repository.
+
+Scans the working tree (including ignored and untracked files), the index and
+every object reachable from any ref. Prints rule ids with relative file:line and
+never the matched text. Exit status 1 when an unallowed finding remains.
+
+Allowlist (.audit-allow, tab separated): rule, path, sha256(match)[:16], reason.
+Extra private terms may be supplied with --terms FILE kept outside the repo:
+one case-insensitive substring per line, or ``re:<regex>`` for a case-sensitive regex.
+In commit objects, the author/committer header fields that exactly equal the repository-local
+user.name and user.email (git config --local) are not scanned; message bodies, tags and blobs are.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+RULES = {
+    'private-key': re.compile(r'BEGIN [A-Z ]*PRIVATE KEY'),
+    'token': re.compile(r'(?:gh[pousr]_|github_pat_|sk-|xox[abpr]-|AKIA)[A-Za-z0-9_-]{12,}'),
+    'bearer': re.compile(r'(?i)\bauthorization\s*[:=]\s*(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}'),
+    'email': re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}'),
+    'phone': re.compile(r'(?:\+?886[- ]?|\b0)9(?:[- ]?\d){8}\b|\+\d{1,3}[- ]\d{2,4}[- ]\d{3,4}[- ]\d{3,4}'),
+    'user-path': re.compile(r'(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\s\'"]+'),
+    'term-id': re.compile(r'\bterm_[0-9a-f-]{12,}'),
+    'uuid': re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'),
+    'local-host': re.compile(r'\b[\w-]+\.(?:local|lan|internal|corp)\b'),
+    'private-ip': re.compile(r'\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b'),
+    'secret-assign': re.compile(r'(?i)\b(?:api[_-]?key|secret|token|passw(?:or)?d)\b\s*[:=]\s*[\'"][^\'"\s]{12,}[\'"]'),
+}
+BANNED_NAME = re.compile(r'(?i)(?:\.sqlite3?(?:-.*)?|\.db(?:-.*)?|\.env(?:\..*)?|\.key|\.pem|\.p12|\.bak.*|'
+                         r'webhook\.env|register-export.*|local\.json|model-catalog\.json|ui-instance\.json)$|'
+                         r'(?:^|/)\.env|(?:^|/)(?:exports|backups?|catalog-backup|logs|state)/')
+SKIP_DIRS = {'.git', '__pycache__'}
+SKIP_FILES = {'.DS_Store'}
+
+
+def load_terms(path):
+    terms = []
+    if path:
+        for line in Path(path).read_text().splitlines():
+            line = line.rstrip('\n')
+            if not line or line.startswith('#'):
+                continue
+            terms.append(re.compile(line[3:]) if line.startswith('re:') else re.compile(re.escape(line), re.I))
+    return terms
+
+
+def load_allow(repo):
+    allow = set()
+    path = repo/'.audit-allow'
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if line and not line.startswith('#'):
+                rule, name, digest, _reason = line.split('\t', 3)
+                allow.add((rule, name, digest))
+    return allow
+
+
+class Audit:
+    def __init__(self, repo, terms):
+        self.repo = repo
+        self.terms = terms
+        self.allow = load_allow(repo)
+        self.findings = []
+        self.allowed = 0
+        self.files = 0
+
+    def hit(self, scope, name, line, rule, match=''):
+        digest = hashlib.sha256(match.encode()).hexdigest()[:16]
+        if (rule, name, digest) in self.allow:
+            self.allowed += 1
+        else:
+            self.findings.append((scope, rule, name, line, digest))
+
+    def name(self, scope, name):
+        if BANNED_NAME.search(name):
+            self.hit(scope, name, 0, 'banned-name')
+            return False
+        return True
+
+    def text(self, scope, name, data):
+        self.files += 1
+        if b'\0' in data:
+            self.hit(scope, name, 0, 'binary')
+            return
+        try:
+            body = data.decode('utf-8')
+        except UnicodeDecodeError:
+            self.hit(scope, name, 0, 'not-utf8')
+            return
+        for number, line in enumerate(body.splitlines(), 1):
+            for rule, pattern in RULES.items():
+                for m in pattern.finditer(line):
+                    self.hit(scope, name, number, rule, m.group(0))
+            for index, pattern in enumerate(self.terms):
+                for m in pattern.finditer(line):
+                    self.hit(scope, name, number, 'private-term-%d' % (index + 1), m.group(0).lower())
+
+    def tree(self):
+        for folder, dirs, files in os.walk(self.repo):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            for d in dirs:
+                if os.path.islink(os.path.join(folder, d)):
+                    self.hit('tree', os.path.relpath(os.path.join(folder, d), self.repo), 0, 'symlink')
+            for f in sorted(files):
+                if f in SKIP_FILES:
+                    continue
+                full = os.path.join(folder, f)
+                rel = os.path.relpath(full, self.repo)
+                info = os.lstat(full)
+                if not stat.S_ISREG(info.st_mode):
+                    self.hit('tree', rel, 0, 'not-regular')
+                    continue
+                if self.name('tree', rel):
+                    with open(full, 'rb') as stream:
+                        self.text('tree', rel, stream.read())
+
+    def git(self, *args, data=None):
+        return subprocess.run(['git', '-C', str(self.repo), *args], input=data, capture_output=True, check=True).stdout
+
+    def local_identity(self):
+        values = []
+        for key in ('user.name', 'user.email'):
+            got = subprocess.run(['git', '-C', str(self.repo), 'config', '--local', '--get', key],
+                                 capture_output=True, text=True)
+            value = got.stdout.strip() if got.returncode == 0 else ''
+            if not value:
+                return None
+            values.append(value)
+        return '%s <%s>' % tuple(values)
+
+    def commit_object(self, data, identity):
+        """Blank the local identity in author/committer header lines only; everything else is scanned."""
+        if identity is None:
+            return data
+        head, sep, body = data.partition(b'\n\n')
+        ident = identity.encode()
+        lines = []
+        for line in head.split(b'\n'):
+            for field in (b'author ', b'committer '):
+                if re.fullmatch(re.escape(field + ident) + rb' \d+ [+-]\d{4}', line):
+                    line = field + b'<local-identity>' + line[len(field) + len(ident):]
+            lines.append(line)
+        return b'\n'.join(lines) + sep + body
+
+    def blob(self, sha):
+        return self.git('cat-file', 'blob', sha)
+
+    def index(self):
+        for entry in self.git('ls-files', '-s', '-z').split(b'\0'):
+            if not entry:
+                continue
+            meta, path = entry.split(b'\t', 1)
+            mode, sha, _stage = meta.decode().split()
+            name = path.decode()
+            if mode not in ('100644', '100755'):
+                self.hit('index', name, 0, 'mode-'+mode)
+                continue
+            if self.name('index', name):
+                self.text('index', name, self.blob(sha))
+
+    def history(self):
+        refs = self.git('for-each-ref', '--format=%(objectname)').split()
+        if not refs:
+            return 0
+        commits = self.git('rev-list', '--all').decode().split()
+        identity = self.local_identity()
+        for commit in commits:
+            self.text('history', 'commit:'+commit[:12], self.commit_object(self.git('cat-file', 'commit', commit), identity))
+        seen = set()
+        for line in self.git('rev-list', '--all', '--objects').decode().splitlines():
+            sha, _, path = line.partition(' ')
+            kind = self.git('cat-file', '-t', sha).decode().strip()
+            if kind == 'blob' and sha not in seen and path:
+                seen.add(sha)
+                if self.name('history', path):
+                    self.text('history', path, self.blob(sha))
+            elif kind == 'tag':
+                self.text('history', 'tag:'+sha[:12], self.git('cat-file', 'tag', sha))
+        return len(commits)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('--tree', action='store_true')
+    p.add_argument('--index', action='store_true')
+    p.add_argument('--all-history', action='store_true')
+    p.add_argument('--terms', help='private term list outside the repository')
+    p.add_argument('--suggest-allow', action='store_true', help='print allowlist keys (no matched text) for review')
+    a = p.parse_args()
+    repo = Path(__file__).resolve().parents[1]
+    top = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
+    if top.returncode or Path(top.stdout.strip()).resolve() != repo:
+        sys.exit('audit-public: not at the repository root')
+    if a.terms and Path(a.terms).resolve().is_relative_to(repo):
+        sys.exit('audit-public: keep the term list outside the repository')
+    audit = Audit(repo, load_terms(a.terms))
+    scopes = [s for s, on in (('tree', a.tree), ('index', a.index), ('history', a.all_history)) if on] or ['tree', 'index', 'history']
+    for scope in scopes:
+        before_files, before_hits, before_allowed = audit.files, len(audit.findings), audit.allowed
+        extra = ''
+        if scope == 'tree':
+            audit.tree()
+        elif scope == 'index':
+            audit.index()
+        else:
+            extra = ' commits=%d' % audit.history()
+        print('%s: files=%d findings=%d allowed=%d%s' % (scope, audit.files-before_files, len(audit.findings)-before_hits,
+                                                       audit.allowed-before_allowed, extra))
+    for scope, rule, name, line, digest in audit.findings:
+        print('  %s %s %s:%d' % (scope, rule, name, line) + ('\t' + digest if a.suggest_allow else ''))
+    print('rules=%d private_terms=%d result=%s' % (len(RULES), len(audit.terms), 'FAIL' if audit.findings else 'PASS'))
+    sys.exit(1 if audit.findings else 0)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Start the loopback UI (production unless --fixtures/--stop). TT_PYTHON selects the interpreter.
+case " $* " in
+  *" --fixtures "*|*" --stop "*) ;;
+  *) set -- --production "$@" ;;
+esac
+exec "${TT_PYTHON:-python3}" -IB "$(cd "$(dirname "$0")/.." && pwd -P)/src/tt/ui/server.py" "$@"

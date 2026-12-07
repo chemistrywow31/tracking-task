@@ -1,0 +1,40 @@
+#!/bin/sh
+# Install and start the UI LaunchAgent. Usage: scripts/install-ui --python /abs/python3 [--port 8764]
+set -eu
+umask 077
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+label=${TT_UI_LABEL:-local.tracking-task.ui}
+port=8764
+python=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --python) python=$2; shift 2 ;;
+    --port) port=$2; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$python" ] || { echo "install-ui: --python is required" >&2; exit 2; }
+domain="gui/$(id -u)"
+dst="$HOME/Library/LaunchAgents/$label.plist"
+state=$(/usr/bin/python3 -IB -c "import sys; sys.path.insert(0, sys.argv[1]); from tt import paths; print(paths.state)" "$repo/src")
+mkdir -p "$(dirname "$dst")" "$state/logs"
+touch "$state/logs/ui.out" "$state/logs/ui.err"
+chmod 600 "$state/logs/ui.out" "$state/logs/ui.err"
+tmp=$(mktemp "$dst.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+"$repo/scripts/render-ui-plist" --python "$python" --port "$port" --label "$label" --state-root "$state" > "$tmp"
+plutil -lint "$tmp" >/dev/null
+if launchctl print "$domain/$label" >/dev/null 2>&1; then
+  cmp -s "$tmp" "$dst" && { echo "install-ui: already installed"; exit 0; }
+  echo "install-ui: a different $label job is loaded; run scripts/uninstall-ui first" >&2; exit 1
+fi
+if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "install-ui: port $port is in use" >&2; exit 1
+fi
+if test -e "$dst"; then
+  cmp -s "$tmp" "$dst" || { echo "install-ui: $dst differs; remove it with scripts/uninstall-ui" >&2; exit 1; }
+else
+  ln "$tmp" "$dst"
+fi
+launchctl bootstrap "$domain" "$dst"
+echo "install-ui: http://127.0.0.1:$port/"

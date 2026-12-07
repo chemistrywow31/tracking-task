@@ -1,0 +1,156 @@
+"""Apply the tracker UI migration to an explicitly selected phase-one database."""
+import argparse
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import time
+import uuid
+
+NAME = '001_ui_controls'
+SOURCE = Path(__file__).resolve().parent / 'migrations' / (NAME + '.sql')
+DDL = [s.strip() for s in SOURCE.read_text().split(';') if s.strip()]
+NAME_002 = '002_model_routing'
+SOURCE_002 = Path(__file__).resolve().parent / 'migrations' / (NAME_002 + '.sql')
+DDL_002 = [s.strip() for s in SOURCE_002.read_text().split(';') if s.strip()]
+# A function, so every call sees DDL lists patched by tests.
+MIGRATIONS = lambda: [(NAME, DDL), (NAME_002, DDL_002)]
+
+
+def signature(sql):
+    # Preserve literals and identifiers while ignoring formatting outside them.
+    return re.findall(r"'[^']*'|[\w]+|[^\w\s]", sql)
+
+
+def missing(db, ddl=None):
+    ddl = DDL if ddl is None else ddl
+    objects = dict(db.execute('SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL'))
+    if 'task' not in objects:
+        raise ValueError('請先初始化 phase 1 schema')
+    columns = {r[1] for r in db.execute('PRAGMA table_info(task)')}
+    todo = []
+    task_sql = signature(objects['task'])
+    for statement in ddl:
+        if statement.startswith('ALTER'):
+            definition = statement.split('ADD COLUMN ', 1)[1]
+            column = definition.split()[0]
+            if column not in columns:
+                todo.append(statement)
+                continue
+            tokens = signature(definition)
+            if not any(task_sql[i:i+len(tokens)] == tokens and
+                       task_sql[i+len(tokens)] in (',', ')')
+                       for i in range(len(task_sql)-len(tokens))):
+                raise ValueError('欄位不相容 ' + column)
+        else:
+            name = re.match(r'CREATE (?:TABLE|INDEX) (\w+)', statement)[1]
+            if name not in objects:
+                todo.append(statement)
+            elif signature(statement) != signature(objects[name]):
+                raise ValueError('結構不相容 ' + name)
+    return todo
+
+
+def applied(db):
+    todo = missing(db)
+    if any(s.startswith('CREATE TABLE schema_migration') for s in todo):
+        return False
+    recorded = db.execute('SELECT 1 FROM schema_migration WHERE name=?', (NAME,)).fetchone()
+    if recorded and todo:
+        raise ValueError('已登記 migration 但結構不完整')
+    return bool(recorded)
+
+
+def applied_all(db):
+    if any(s.startswith('CREATE TABLE schema_migration') for s in missing(db)):
+        return False
+    complete = True
+    for name, ddl in MIGRATIONS():
+        todo = missing(db, ddl)
+        recorded = db.execute('SELECT 1 FROM schema_migration WHERE name=?', (name,)).fetchone()
+        if recorded and todo:
+            raise ValueError('已登記 migration 但結構不完整')
+        complete = complete and bool(recorded)
+    return complete
+
+
+def pending(db):
+    if any(s.startswith('CREATE TABLE schema_migration') for s in missing(db)):
+        return MIGRATIONS()
+    names = {r[0] for r in db.execute('SELECT name FROM schema_migration')}
+    return [(name, ddl) for name, ddl in MIGRATIONS() if name not in names]
+
+
+def names(db):
+    try:
+        return [r[0] for r in db.execute('SELECT name FROM schema_migration ORDER BY name')]
+    except sqlite3.OperationalError:
+        return []
+
+
+def backup(path, number='001'):
+    directory = path.parent / 'backup'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o077:
+        raise ValueError('備份目錄權限不符')
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix='.pre-'+number+'-')
+    os.close(fd)
+    try:
+        src = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)
+        try:
+            dst = sqlite3.connect(tmp)
+            try:
+                src.backup(dst)
+                if dst.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                    raise ValueError('備份驗證失敗')
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        os.rename(tmp, directory / f'tasks.pre-{number}-{int(time.time())}-{uuid.uuid4()}.sqlite3')
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def ensure_migrated(path, readonly=False):
+    path = Path(path).resolve()
+    mode = 'ro' if readonly else 'rw'
+    db = sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, timeout=10)
+    try:
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('BEGIN')
+        current = applied_all(db)
+        db.rollback()
+        if current:
+            return 'already_applied'
+        if readonly:
+            raise ValueError('請先執行 track migrate')
+        db.execute('BEGIN IMMEDIATE')
+        if applied_all(db):
+            db.rollback()
+            return 'already_applied'
+        todo = pending(db)
+        # Validate every pending migration before taking the single backup.
+        for name, ddl in todo:
+            missing(db, ddl)
+        backup(path, todo[0][0].split('_', 1)[0])
+        for name, ddl in todo:
+            for statement in missing(db, ddl):
+                db.execute(statement)
+            if missing(db, ddl):
+                raise ValueError('遷移驗證失敗')
+            db.execute('INSERT INTO schema_migration VALUES (?,?)', (name, int(time.time())))
+        if db.execute('PRAGMA foreign_key_check').fetchone():
+            raise ValueError('遷移驗證失敗')
+        db.commit()
+        return 'applied'
+    finally:
+        db.close()
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--db', required=True)
+    print(NAME_002, ensure_migrated(parser.parse_args().db))

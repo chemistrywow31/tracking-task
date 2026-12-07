@@ -1,0 +1,716 @@
+"""Task controls and draft lifecycle. All mutations share a single transaction."""
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+from .. import catalog as catalog_module, paths
+import sqlite3
+import time
+import unicodedata
+from urllib.parse import parse_qsl, urlsplit
+import uuid
+
+# The only place catalog.py is loaded; track, server and routing use store['catalog'].
+catalog = vars(catalog_module)
+SEGMENTS = catalog['SEGMENTS']
+HEADINGS = ('目標', '範圍', '不碰', '驗收', '依賴', paths.profile.get('original_heading','需求原文'))
+TEMPLATE = ''.join(f'## {h}\n\n' for h in HEADINGS)
+FIELDS = {
+    'create': {'project','title'}, 'priority': {'priority'}, 'move': {'priority','before_id'},
+    'pause': set(), 'resume': set(), 'draft/save': {'body'}, 'draft/unready': set(),
+    'draft/ready': {'draft_rev','body_hash'}, 'draft/ack': {'version'},
+    'draft/register': {'version'},
+    'model/set': {'segment','harness','model','effort'}, 'model/reset': {'segment'}, 'model/defaults': {'force'},
+    'parallel/set': {'segment','mode'}, 'model/chain_set': {'segment','links'}, 'model/chain_reset': {'segment'},
+}
+PARALLEL_SET_MODES = ('parallel', 'serial', 'auto', 'inherit')
+SRC = {'ui': 'ui', 'track-ui': 'cli', 'tt-default': 'tt-default'}
+ROUTE_KEYS = ('harness','model','effort','label','origin','default_rule','updated_at','selectable','blocked_code',
+              'locked','snapshot','claim_error')
+CONFLICT = '其他操作已更新此任務，請重新整理'
+
+
+class Error(Exception):
+    def __init__(self, status, code, message, **fields):
+        super().__init__(message)
+        self.status = status
+        self.payload = dict(code=code, message=message, **fields)
+
+
+def require(condition, status=400, code='invalid', message='欄位格式錯誤', **fields):
+    if not condition:
+        raise Error(status, code, message, **fields)
+
+
+def digest(value):
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+def scan(value):
+    issues = []
+    for line, s in enumerate(value.splitlines(), 1):
+        kinds = []
+        if re.search(r"[\w.!#$%&'*+/=?^_\x60{|}~-]+@[\w.-]+\.[A-Za-z]{2,}", s):
+            kinds.append('email')
+        if re.search(r'(?<!\d)(?:\+(?:[ ()-]*\d){8,15}|0(?:[ ()-]*\d){8,9})(?!\d)', s):
+            kinds.append('電話')
+        if (re.search(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-|ghp_|github_pat_)[\w-]{12,}|\b(?:token|secret|api_key|password)\s*[:=]\s*\S', s, re.I)
+                or any(re.search('[a-zA-Z]', word) and re.search('[0-9]', word)
+                       for word in re.findall(r'[a-zA-Z0-9_-]{32,}', s))):
+            kinds.append('金鑰／長 token')
+        for url in re.findall(r'https?://[^\s<>]+', s, re.I):
+            try:
+                parts = urlsplit(url)
+                params = parse_qsl(parts.query) + parse_qsl(parts.fragment)
+                if parts.username is not None or any(
+                    k.lower() in ('token','access_token','api_key','key','sig','signature','secret','password') and v
+                    for k,v in params
+                ):
+                    kinds.append('帶憑證 URL')
+                    break
+            except ValueError:
+                continue
+        issues.extend(dict(line=line, type=kind) for kind in kinds)
+    return issues
+
+
+def connection(path, readonly=False):
+    mode = 'ro' if readonly else 'rw'
+    db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=' + mode, uri=True,
+                         isolation_level=None, timeout=.25)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA foreign_keys=ON')
+    return db
+
+
+SUMMARY = """SELECT t.id,t.project,t.title,t.state,t.priority,t.sort_key,t.paused,t.paused_at,
+ t.driver,t.term,t.wait_for,t.last_at,t.last_action,t.next_action,t.ui_rev,d.status AS draft_status,
+ coalesce(w.attempts>0 OR w.batch_id IS NOT NULL,0) AS claimed,t.segment
+ FROM task t LEFT JOIN task_draft d ON d.task_id=t.id LEFT JOIN wake w ON
+ w.task_id=t.id AND w.reason='DRAFT_READY' AND w.condition_key='draft:v'||d.ready_version"""
+
+
+def rows(db, sql, args=()):
+    return [dict(r) for r in db.execute(sql, args)]
+
+
+def load_catalog(path):
+    """Catalog dict, or the CatalogError raised while reading it."""
+    try:
+        return catalog['load'](path)
+    except catalog['CatalogError'] as exc:
+        return exc
+
+
+def catalog_failure(exc):
+    return Error(503, exc.code, exc.message, detail=exc.detail)
+
+
+def label(cat, harness, model, effort):
+    return catalog['label'](cat if isinstance(cat, dict) else None, harness, model, effort)
+
+
+def snapshot_view(cat, c):
+    return dict(harness=c['harness'], model=c['model'], effort=c['effort'], label=label(cat, c['harness'], c['model'], c['effort']),
+                cli_model=c['cli_model'], catalog_version=c['catalog_version'], locked_at=c['locked_at'], run_id=c['run_id'])
+
+
+def segment_locked(db, task, segment, snap):
+    """§4.7: leased and not yet dispatched, or the dispatched run is still this segment's live run."""
+    if snap is None:
+        return False
+    if snap['run_id'] is None:
+        return bool(db.execute("""SELECT 1 FROM wake WHERE task_id=? AND reason=? AND condition_key=? AND delivery='leased'""",
+                               (snap['task_id'], snap['reason'], snap['condition_key'])).fetchone())
+    return (snap['run_id'] == task['run_id'] and task['state'] != 'closed'
+            and (task['segment'] or 'dev') == segment)
+
+
+def routes(db, task, cat, now, history=False):
+    """The 12-key route object per segment (§5.3) for one task row (id, project, state, run_id, segment)."""
+    settings = {r['segment']: r for r in db.execute('SELECT * FROM task_model WHERE task_id=?', (task['id'],))}
+    out = {}
+    for seg in SEGMENTS:
+        r = settings.get(seg)
+        snap = db.execute("""SELECT * FROM model_claim WHERE task_id=? AND segment=? AND status='locked'
+            ORDER BY locked_at DESC, rowid DESC LIMIT 1""", (task['id'], seg)).fetchone()
+        blocked = db.execute("""SELECT c.error_code FROM model_claim c JOIN wake w USING (task_id,reason,condition_key)
+            WHERE c.task_id=? AND c.segment=? AND c.status='blocked' AND w.delivery='leased'
+            ORDER BY c.claimed_at DESC, c.rowid DESC LIMIT 1""", (task['id'], seg)).fetchone()
+        view = dict.fromkeys(ROUTE_KEYS)
+        view.update(label='未設定', locked=segment_locked(db, task, seg, snap),
+                    snapshot=snapshot_view(cat, snap) if snap else None, claim_error=blocked[0] if blocked else None)
+        if r:
+            view.update(harness=r['harness'], model=r['model'], effort=r['effort'], origin=r['origin'],
+                        default_rule=r['default_rule'], updated_at=r['updated_at'],
+                        label=label(cat, r['harness'], r['model'], r['effort']))
+            if isinstance(cat, dict):
+                check = catalog['selectable'](cat, r['harness'], r['model'], r['effort'], task['project'], now)
+                view.update(selectable=check['selectable'], blocked_code=check['code'])
+        if history:
+            view['history'] = [dict(status=c['status'], reason=c['reason'], condition_key=c['condition_key'],
+                                    harness=c['harness'], model=c['model'], effort=c['effort'],
+                                    label=label(cat, c['harness'], c['model'], c['effort']) if c['harness'] else None,
+                                    cli_model=c['cli_model'], catalog_version=c['catalog_version'], error_code=c['error_code'],
+                                    claimed_at=c['claimed_at'], locked_at=c['locked_at'], run_id=c['run_id'])
+                               for c in db.execute("""SELECT * FROM model_claim WHERE task_id=? AND segment=?
+                                   ORDER BY claimed_at DESC, rowid DESC LIMIT 5""", (task['id'], seg))]
+        out[seg] = view
+    return out
+
+
+def read(db, key=None, view='tasks', catalog_path=None, now=None):
+    if view == 'drafts':
+        return rows(db, """SELECT t.id,t.project,d.status,d.ready_version,d.updated_at
+            FROM task_draft d JOIN task t ON t.id=d.task_id ORDER BY updated_at DESC,t.id""")
+    if view == 'draft':
+        row = db.execute("""SELECT d.*,t.ui_rev,coalesce(w.attempts>0 OR w.batch_id IS NOT NULL,0) AS claimed
+          FROM task_draft d JOIN task t ON t.id=d.task_id LEFT JOIN wake w ON w.task_id=t.id AND
+          w.reason='DRAFT_READY' AND w.condition_key='draft:v'||d.ready_version WHERE d.task_id=?""", (key,)).fetchone()
+        require(row,404,'missing','無草稿')
+        return dict(row, body_hash=digest(row['body']))
+    now = int(time.time()) if now is None else now
+    tasks = rows(db, SUMMARY + (' WHERE t.id=?' if key else '') + ' ORDER BY priority,sort_key,t.id', (key,) if key else ())
+    unmet = {}
+    for u in db.execute('SELECT * FROM unmet' + (' WHERE child=?' if key else ''), (key,) if key else ()):
+        unmet.setdefault(u['child'], []).append(dict(u))
+    cat = load_catalog(catalog_path) if tasks else None
+    live = {r['id']: r for r in db.execute('SELECT id,project,state,run_id,segment FROM task' + (' WHERE id=?' if key else ''),
+                                           (key,) if key else ())}
+    for t in tasks:
+        t['unmet'] = unmet.get(t['id'], [])
+        t['routes'] = routes(db, live[t['id']], cat, now, history=key is not None)
+        # Stage C (§5.3): new keys beside `routes`; the 12-key segment views stay unchanged.
+        t['parallel'] = parallel_effective(db, t['id'], cat)
+        t['route_fallback'] = {seg: route_fallback(cat, latest_locked(db, t['id'], seg)) for seg in SEGMENTS}
+    if key is None:
+        return dict(tasks=tasks, projects=sorted({t['project'] for t in tasks}))
+    require(tasks,404,'missing','找不到任務')
+    ok = isinstance(cat, dict)
+    summarized = ('ui', 'track-ui', *paths.source_aliases('tt-default'), *paths.source_aliases('tt-model-fallback'))
+    return dict(tasks[0], dependencies=rows(db, """SELECT d.*, m.name IS NOT NULL AS met FROM dep d
+        LEFT JOIN milestone m ON (m.task_id,m.name,m.scope)=(d.parent,d.needs,d.scope)
+        WHERE d.parent=? OR d.child=?""", (key,key)), events=rows(db, """SELECT source,kind,happened_at,
+        CASE WHEN source IN ("""+','.join('?'*len(summarized))+""") THEN evidence_ref END AS summary FROM event
+        WHERE task_id=? ORDER BY happened_at DESC,rowid DESC LIMIT 30""", (*summarized, key)),
+        catalog_status='ok' if ok else cat.code,
+        catalog_message=None if ok else cat.message,
+        route_defaults={seg: catalog['default_view'](cat, tasks[0]['project'], seg, now) for seg in SEGMENTS} if ok else None,
+        parallel_settings=parallel_settings(db, key), fallback=fallback_detail(db, live[key], cat, now))
+
+
+def move(db, task, priority, before, action):
+    require(type(priority) is int and 0 <= priority <= 3)
+    old = task['priority']
+    if action == 'priority' and old == priority:
+        return
+    def group(p):
+        return list(db.execute('SELECT id,sort_key FROM task WHERE priority=? ORDER BY sort_key,id',(p,)))
+    old_ids = [r['id'] for r in group(old)]
+    src = old_ids.index(task['id'])
+    target = [r for r in group(priority) if r['id'] != task['id']]
+    ids = [r['id'] for r in target]
+    require(before is None or before in ids,409,'position',CONFLICT)
+    pos = ids.index(before) if before else len(ids)
+    if old == priority and src == pos:
+        return
+    def midpoint(keys):
+        if not keys:
+            return 0
+        if pos == 0:
+            v = keys[0] - 1024
+        elif pos == len(keys):
+            v = keys[-1] + 1024
+        else:
+            v = keys[pos-1]/2 + keys[pos]/2
+        if math.isfinite(v) and (not pos or keys[pos-1]<v) and (pos==len(keys) or v<keys[pos]):
+            return v
+    sort = midpoint([r['sort_key'] for r in target])
+    if sort is None:
+        keys = [1024*i for i in range(len(target))]
+        db.executemany('UPDATE task SET sort_key=? WHERE id=?', zip(keys,ids))
+        sort = midpoint(keys)
+    db.execute('UPDATE task SET priority=?,sort_key=? WHERE id=?',(priority,sort,task['id']))
+    return f'P{old} → P{priority}' if action=='priority' else f'P{old}/{src+1} → P{priority}/{pos+1}'
+
+
+def insert_wake(db, key, version, now):
+    db.execute("""INSERT OR IGNORE INTO wake(task_id,reason,condition_key,delivery,retry_at)
+        VALUES (?,'DRAFT_READY',?,'pending',?)""", (key, f'draft:v{version}', now))
+
+
+def repair(db, now):
+    if db.execute("""SELECT 1 FROM task_draft d JOIN wake w ON w.task_id=d.task_id
+      AND w.reason='DRAFT_READY' AND w.condition_key='draft:v'||d.ready_version
+      WHERE d.status='ready' AND w.delivery IN ('acked','obsolete') LIMIT 1""").fetchone():
+        raise ValueError('交稿狀態與既有回執不符')
+    for row in db.execute("SELECT task_id,ready_version FROM task_draft WHERE status='ready'"):
+        insert_wake(db, *row, now)
+
+
+def register(db, key, d, version, now):
+    """§4.8 draft → ready. Never reads the model catalog."""
+    require(type(version) is int)
+    evidence = f'draft → ready v{version}'
+    if db.execute("SELECT 1 FROM event WHERE task_id=? AND kind='ui_draft_register' AND evidence_ref=?",
+                  (key, evidence)).fetchone():
+        return None
+    state = db.execute('SELECT state FROM task WHERE id=?', (key,)).fetchone()[0]
+    require(state == 'draft', 409, 'register_invalid', '任務不在草稿狀態')
+    require(d['status'] == 'consumed' and d['ready_hash'] == d['body_hash'], 409, 'not_consumed', '草稿尚未由派工者確認領取')
+    require(version == d['ready_version'], 409, 'version', '版本不符')
+    require(not db.execute('SELECT 1 FROM unmet WHERE child=?', (key,)).fetchone(), 409, 'unmet_dependency', '尚有未達成的前置依賴')
+    require(db.execute("""UPDATE task SET state='ready', segment='spec', rev=rev+1, wait_for=NULL,
+        next_action='派工規格段', last_action='draft-register', last_at=?, check_at=? WHERE id=? AND state='draft'""",
+                       (now, now, key)).rowcount == 1, 409, 'register_invalid', '任務不在草稿狀態')
+    return evidence
+
+
+def draft_action(db, key, action, params, now):
+    d = read(db,key,'draft')
+    status, version = d['status'], d['ready_version']
+    wake_args = (key, f'draft:v{version}')
+    wake_filter = " WHERE task_id=? AND reason='DRAFT_READY' AND condition_key=?"
+    if action == 'draft/save':
+        body = params['body']
+        require(isinstance(body,str))
+        size = len(body.encode())
+        require(size <= 120*1024,413,'too_large','草稿超過大小限制')
+        if body == d['body']:
+            return
+        require(status != 'ready',409,'locked','已交稿，無法變更')
+        db.execute("""UPDATE task_draft SET body=?,draft_rev=draft_rev+1,status='editing',
+            updated_at=? WHERE task_id=?""", (body,now,key))
+        return f'sha256:{digest(body)} bytes:{size}'
+    if action == 'draft/ready':
+        require(type(params['draft_rev']) is int and isinstance(params['body_hash'], str))
+        require(params['draft_rev']==d['draft_rev'] and params['body_hash']==d['body_hash'],409,'revision',CONFLICT)
+        if status in ('ready','consumed'):
+            return
+        task = db.execute('SELECT title,project FROM task WHERE id=?',(key,)).fetchone()
+        issues = scan(d['body'])
+        for field in ('title','project'):
+            issues.extend(dict(hit,field=field) for hit in scan(task[field]))
+        require(not issues,422,'sensitive','請移除敏感資料再交稿', issues=issues)
+        require(any(s.strip() and s.strip() not in TEMPLATE.splitlines() for s in d['body'].splitlines()),
+                422,'empty','請先填寫草稿內容')
+        version += d['ready_hash'] != d['body_hash']
+        args = (key, f'draft:v{version}')
+        insert_wake(db,key,version,now)
+        wake = db.execute('SELECT * FROM wake'+wake_filter,args).fetchone()
+        consumed = wake['delivery']=='acked'
+        if not consumed:
+            require(wake['delivery'] in ('pending','obsolete') and not wake['attempts'] and not wake['batch_id'],409,'locked',CONFLICT)
+            db.execute("UPDATE wake SET delivery='pending',retry_at=?"+wake_filter,(now,*args))
+        db.execute("""UPDATE task_draft SET status=?,ready_version=?,ready_hash=?,ready_at=?,
+          consumed_at=?,updated_at=? WHERE task_id=?""", ('consumed' if consumed else 'ready',version,
+          d['body_hash'],now,d['consumed_at'] if consumed else None,now,key))
+    elif action == 'draft/unready':
+        if status == 'editing':
+            return
+        require(status=='ready' and db.execute("UPDATE wake SET delivery='obsolete'"+wake_filter+
+            " AND delivery='pending' AND attempts=0 AND batch_id IS NULL",wake_args).rowcount,409,'locked','派工者已接手')
+        db.execute("UPDATE task_draft SET status='editing',updated_at=? WHERE task_id=?",(now,key))
+    elif action == 'draft/register':
+        return register(db, key, d, params['version'], now)
+    elif action == 'draft/ack':
+        require(type(params['version']) is int)
+        require(version==params['version'],409,'version','版本不符')
+        if status == 'consumed':
+            return
+        require(status=='ready' and db.execute("UPDATE wake SET delivery='acked'"+wake_filter+
+            " AND delivery='leased' AND attempts>0 AND batch_id IS NOT NULL",wake_args).rowcount,409,'unclaimed','草稿尚未領取')
+        db.execute("UPDATE task_draft SET status='consumed',consumed_at=?,updated_at=? WHERE task_id=?",(now,now,key))
+    return f'{status} → v{version}'
+
+
+def model_event(db, source, key, task, signature, kind, now, evidence):
+    db.execute('INSERT INTO event(source,event_key,task_id,run_id,kind,happened_at,seen_at,evidence_ref) VALUES (?,?,?,?,?,?,?,?)',
+               (source,key,task,signature,kind,now,now,evidence))
+
+
+def change_text(changes, src):
+    """`<段> <舊標籤或∅> → <新標籤>[（<rule>）]`，多段以；分隔，末尾 src=…"""
+    return '；'.join(f"{seg} {old or '∅'} → {new}" + (f'（{rule}）' if rule else '')
+                    for seg, old, new, rule in changes) + ' src=' + src
+
+
+def upsert_model(db, task, segment, harness, model, effort, origin, rule, version, now):
+    db.execute("""INSERT INTO task_model(task_id,segment,harness,model,effort,origin,default_rule,catalog_version,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,segment) DO UPDATE SET harness=excluded.harness,model=excluded.model,
+        effort=excluded.effort,origin=excluded.origin,default_rule=excluded.default_rule,
+        catalog_version=excluded.catalog_version,updated_at=excluded.updated_at""",
+               (task,segment,harness,model,effort,origin,rule,version,now))
+
+
+def ready_catalog(cat):
+    value = cat()
+    if not isinstance(value, dict):
+        raise catalog_failure(value)
+    return value
+
+
+def unselectable(check):
+    extra = dict(until=check['until']) if check['until'] else {}
+    return Error(422, check['code'], check['message'], **extra)
+
+
+def no_default(failures):
+    return Error(422, 'no_valid_default', '；'.join(f['message'] for f in failures.values()),
+                 segments=sorted(failures, key=SEGMENTS.index),
+                 skipped={seg: f['skipped'] for seg, f in failures.items()})
+
+
+def model_action(db, task, action, data, source, now, cat):
+    """model/set, model/reset, model/defaults (§5.2). Returns evidence, or None when nothing changed."""
+    key, project = task['id'], task['project']
+    if action == 'model/defaults':
+        require(type(data['force']) is bool)
+    else:
+        require(data['segment'] in SEGMENTS)
+    if action == 'model/set':
+        require(all(isinstance(data[k], str) and data[k] for k in ('harness','model','effort')))
+    c = ready_catalog(cat)
+    current = {r['segment']: r for r in db.execute('SELECT * FROM task_model WHERE task_id=?', (key,))}
+    old = lambda seg: label(c, current[seg]['harness'], current[seg]['model'], current[seg]['effort']) if seg in current else None
+    src = SRC.get(source, source)
+    if action == 'model/set':
+        seg = data['segment']
+        check = catalog['selectable'](c, data['harness'], data['model'], data['effort'], project, now)
+        if not check['selectable']:
+            raise unselectable(check)
+        r = current.get(seg)
+        if r and (r['harness'], r['model'], r['effort']) == (data['harness'], data['model'], data['effort']):
+            return None
+        upsert_model(db, key, seg, data['harness'], data['model'], data['effort'], 'ui' if source == 'ui' else 'cli',
+                     None, c['catalog_version'], now)
+        return change_text([(seg, old(seg), label(c, data['harness'], data['model'], data['effort']), None)], src)
+    targets = [data['segment']] if action == 'model/reset' else [
+        seg for seg in SEGMENTS if data['force'] or seg not in current]
+    resolved, failures = {}, {}
+    for seg in targets:
+        d = catalog['resolve_default'](c, project, seg, now)
+        (failures if 'error' in d else resolved)[seg] = d
+    if failures:
+        raise no_default(failures)
+    changes = []
+    for seg in targets:
+        d, r = resolved[seg], current.get(seg)
+        if r and r['origin'] == 'default' and (r['harness'], r['model'], r['effort'], r['default_rule']) == (
+                d['harness'], d['model'], d['effort'], d['rule']):
+            continue
+        upsert_model(db, key, seg, d['harness'], d['model'], d['effort'], 'default', d['rule'], c['catalog_version'], now)
+        changes.append((seg, old(seg), label(c, d['harness'], d['model'], d['effort']), d['rule']))
+    return change_text(changes, src) if changes else None
+
+
+def create_routes(routes):
+    """Validate the optional `routes` field of create. None means all defaults."""
+    if routes is None:
+        return None
+    require(isinstance(routes, dict) and set(routes) == set(SEGMENTS))
+    for value in routes.values():
+        require(value is None or (isinstance(value, dict) and set(value) == {'harness','model','effort'} and
+                                  all(isinstance(value[k], str) and value[k] for k in value)))
+    return routes if any(v is not None for v in routes.values()) else None
+
+
+def create_models(db, key, project, chosen, request, signature, now, cat):
+    """§5.2 create: all-default degrades silently; any explicit segment makes the whole create strict."""
+    if chosen is None:
+        c = cat()
+        if not isinstance(c, dict):
+            return
+        resolved = {seg: catalog['resolve_default'](c, project, seg, now) for seg in SEGMENTS}
+        if any('error' in d for d in resolved.values()):
+            return
+        for seg, d in resolved.items():
+            upsert_model(db, key, seg, d['harness'], d['model'], d['effort'], 'default', d['rule'], c['catalog_version'], now)
+        model_event(db, 'tt-default', request+':model', key, signature, 'ui_model_defaults', now,
+                    change_text([(seg, None, label(c, d['harness'], d['model'], d['effort']), d['rule'])
+                                 for seg, d in resolved.items()], 'tt-default'))
+        return
+    c = ready_catalog(cat)
+    rows_, failures = {}, {}
+    for seg in SEGMENTS:
+        value = chosen[seg]
+        if value is None:
+            d = catalog['resolve_default'](c, project, seg, now)
+            if 'error' in d:
+                failures[seg] = d
+            else:
+                rows_[seg] = (d['harness'], d['model'], d['effort'], 'default', d['rule'])
+        else:
+            check = catalog['selectable'](c, value['harness'], value['model'], value['effort'], project, now)
+            if not check['selectable']:
+                raise unselectable(check)
+            rows_[seg] = (value['harness'], value['model'], value['effort'], 'ui', None)
+    if failures:
+        raise no_default(failures)
+    for seg, (h, m, e, origin, rule) in rows_.items():
+        upsert_model(db, key, seg, h, m, e, origin, rule, c['catalog_version'], now)
+    db.execute('UPDATE task SET ui_rev=ui_rev+1 WHERE id=?', (key,))
+    model_event(db, 'ui', request+':model', key, signature, 'ui_model_set', now,
+                change_text([(seg, None, label(c, h, m, e), rule) for seg, (h, m, e, origin, rule) in rows_.items()], 'ui'))
+
+
+# ---------------------------------------------------------------- Stage C: parallel and fallback chains
+
+def parallel_action(db, task, data, source, now):
+    """parallel/set (§5.2): task level (segment null) or one segment; inherit clears. No catalog."""
+    seg, mode = data['segment'], data['mode']
+    require(seg is None or seg in SEGMENTS)
+    require(isinstance(mode, str) and mode in PARALLEL_SET_MODES, 422, 'parallel_invalid',
+            '平行模式須為 parallel、serial、auto 或 inherit')
+    new = None if mode == 'inherit' else mode
+    if seg is None:
+        old = task['parallel_mode']
+        if old == new:
+            return None
+        db.execute('UPDATE task SET parallel_mode=? WHERE id=?', (new, task['id']))
+    else:
+        row = db.execute('SELECT mode FROM task_parallel WHERE task_id=? AND segment=?', (task['id'], seg)).fetchone()
+        old = row[0] if row else None
+        if old == new:
+            return None
+        if new is None:
+            db.execute('DELETE FROM task_parallel WHERE task_id=? AND segment=?', (task['id'], seg))
+        else:
+            db.execute("""INSERT INTO task_parallel(task_id,segment,mode,updated_at) VALUES (?,?,?,?)
+                ON CONFLICT(task_id,segment) DO UPDATE SET mode=excluded.mode,updated_at=excluded.updated_at""",
+                       (task['id'], seg, new, now))
+    return f"{seg or 'task'} {old or '∅'} → {new or '∅'} src={SRC.get(source, source)}"
+
+
+def chain_text(cat, links):
+    """`Codex>agy>Grok`; a link without a model is the harness short name; ∅ for no or an empty chain."""
+    if not links:
+        return '∅'
+    out = []
+    for link in links:
+        h = catalog['harness'](cat, link['harness']) if isinstance(cat, dict) else None
+        short = h['short'] if h else link['harness']
+        if link.get('model') is None:
+            out.append(short)
+        elif link.get('effort') is None:
+            out.append(short+'·'+link['model'])
+        else:
+            out.append(label(cat, link['harness'], link['model'], link['effort']))
+    return '>'.join(out)
+
+
+def chain_links(links):
+    """Validate the shape of model/chain_set links (0–8 {harness, model, effort}); returns normalized copies."""
+    require(isinstance(links, list), 422, 'chain_invalid', '備援鏈須為陣列', detail=dict(index=None))
+    require(len(links) <= catalog['MAX_CHAIN'], 422, 'chain_invalid', '備援鏈最多 8 個環節', detail=dict(index=None))
+    out = []
+    for i, link in enumerate(links):
+        require(isinstance(link, dict) and set(link) == {'harness', 'model', 'effort'}
+                and isinstance(link['harness'], str)
+                and all(link[k] is None or isinstance(link[k], str) for k in ('model', 'effort')),
+                422, 'chain_invalid', '環節須為 {harness, model, effort}', detail=dict(index=i))
+        out.append(dict(harness=link['harness'], model=link['model'], effort=link['effort']))
+    return out
+
+
+def chain_action(db, task, action, data, source, now, cat):
+    """model/chain_set, model/chain_reset (§5.2). Checks existence and duplicate harnesses, not selectability."""
+    seg = data['segment']
+    require(seg in SEGMENTS)
+    row = db.execute('SELECT links FROM task_fallback WHERE task_id=? AND segment=?', (task['id'], seg)).fetchone()
+    old = json.loads(row[0]) if row else None
+    src = SRC.get(source, source)
+    if action == 'model/chain_reset':
+        if row is None:
+            return None
+        db.execute('DELETE FROM task_fallback WHERE task_id=? AND segment=?', (task['id'], seg))
+        c = cat()
+        return f'{seg} {chain_text(c, old)} → ∅ src={src}'
+    links = chain_links(data['links'])
+    c = ready_catalog(cat)
+    try:
+        catalog['_chain'](c['data'], links, '')
+    except catalog['_Invalid'] as exc:
+        parts = exc.path.split('/')
+        index = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        raise Error(422, 'chain_invalid', exc.reason, detail=dict(index=index, path=exc.path))
+    if row is not None and old == links:
+        return None
+    db.execute("""INSERT INTO task_fallback(task_id,segment,links,origin,catalog_version,updated_at) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(task_id,segment) DO UPDATE SET links=excluded.links,origin=excluded.origin,
+        catalog_version=excluded.catalog_version,updated_at=excluded.updated_at""",
+               (task['id'], seg, json.dumps(links, ensure_ascii=False), 'ui' if source == 'ui' else 'cli',
+                c['catalog_version'], now))
+    return f'{seg} {chain_text(c, old)} → {chain_text(c, links)} src={src}'
+
+
+def latest_locked(db, task_id, segment):
+    """The segment's latest locked snapshot (§4.7), or None."""
+    return db.execute("""SELECT * FROM model_claim WHERE task_id=? AND segment=? AND status='locked'
+        ORDER BY locked_at DESC, rowid DESC LIMIT 1""", (task_id, segment)).fetchone()
+
+
+def quota_rows(db, now, catalog_path=None):
+    """GET /api/quota body (§5.3): every cached quota_snapshot row with its read-time state. DB reads only;
+    an unreadable catalog falls back to the built-in quota thresholds."""
+    cat = load_catalog(catalog_path)
+    cfg = catalog['routing_config'](cat if isinstance(cat, dict) else None)['quota']
+    entries = [catalog['quota_view'](r, now, cfg)
+               for r in db.execute('SELECT * FROM quota_snapshot ORDER BY harness, pool, origin')]
+    return dict(ttl_seconds=cfg['ttl_seconds'], now=now, entries=entries)
+
+
+def route_fallback(cat, snap):
+    """§5.3 route_fallback of one segment from its latest locked snapshot; None when no fallback was used."""
+    if snap is None or snap['requested_harness'] is None or (not snap['fallback_index'] and not snap['needs_manual']):
+        return None
+    return dict(used=snap['fallback_index'] > 0, needs_manual=bool(snap['needs_manual']), index=snap['fallback_index'],
+                reason=snap['fallback_reason'],
+                requested_label=label(cat, snap['requested_harness'], snap['requested_model'], snap['requested_effort']),
+                effective_label=label(cat, snap['harness'], snap['model'], snap['effort']),
+                quota_state=snap['quota_state'], quota_source=snap['quota_source'], quota_checked_at=snap['quota_checked_at'])
+
+
+def fallback_detail(db, task, cat, now):
+    """§5.3 task-detail `fallback`: the configured chain per segment (shown as configured, regardless of
+    --extended), each link resolved and with its cached quota, plus the latest locked snapshot's fallback."""
+    ok = isinstance(cat, dict)
+    cfg = catalog['routing_config'](cat)['quota'] if ok else None
+    out = {}
+    for seg in SEGMENTS:
+        chain = catalog['chain_for'](db, cat if ok else None, task['id'], task['project'], seg)
+        links = []
+        for link in chain['links']:
+            item = dict(harness=link['harness'], model=link.get('model'), effort=link.get('effort'),
+                        label=chain_text(cat, [link]), resolved=None, selectable=None, blocked_code=None, quota=None)
+            if ok:
+                r = catalog['resolve_link'](cat, link, seg, task['project'], now)
+                if r['model'] is not None and r['effort'] is not None:
+                    item['resolved'] = dict(model=r['model'], effort=r['effort'],
+                                            label=label(cat, r['harness'], r['model'], r['effort']))
+                item.update(selectable=r['code'] is None, blocked_code=r['code'])
+                if r['code'] is None:
+                    q = catalog['candidate_quota'](db, cfg, r['harness'], r['model'], now)
+                    item['quota'] = dict(state=q['stored_state'], effective_state=q['state'], source=q['source'],
+                                         checked_at=q['checked_at'])
+            links.append(item)
+        snap = latest_locked(db, task['id'], seg)
+        out[seg] = dict(chain_source=chain['chain_source'], links=links, last=route_fallback(cat, snap),
+                        last_eval=json.loads(snap['fallback_eval']) if snap and snap['fallback_eval'] else None)
+    return out
+
+
+def parallel_settings(db, task_id):
+    """§5.3 parallel_settings: what the user stored (None = inherit)."""
+    row = db.execute('SELECT parallel_mode FROM task WHERE id=?', (task_id,)).fetchone()
+    out = dict(task=row[0] if row else None, spec=None, dev=None, ship=None)
+    for seg, mode in db.execute('SELECT segment, mode FROM task_parallel WHERE task_id=?', (task_id,)):
+        out[seg] = mode
+    return out
+
+
+def parallel_effective(db, task_id, cat):
+    """{'spec','dev','ship'} → effective_parallel objects (§2.6.2); an unreadable catalog uses built-ins."""
+    return {seg: catalog['effective_parallel'](db, task_id, seg, cat if isinstance(cat, dict) else None) for seg in SEGMENTS}
+
+
+def mutate(db, key, action, data, source, now, catalog_path=None):
+    require(action in FIELDS and isinstance(data,dict))
+    expected = {'request_id'} | FIELDS[action]
+    if action=='create' and 'routes' in data:
+        expected.add('routes')
+    if action!='create' and (source=='ui' or 'expected_ui_rev' in data):
+        expected.add('expected_ui_rev')
+        require(type(data.get('expected_ui_rev')) is int)
+    require(set(data)==expected)
+    request = data['request_id']
+    try:
+        require(isinstance(request,str) and str(uuid.UUID(request))==request)
+    except ValueError:
+        raise Error(400,'invalid','請求識別碼格式錯誤')
+    data = dict(data)
+    if 'body' in data:
+        require(isinstance(data['body'],str))
+        data['body'] = data['body'].replace('\r\n','\n').replace('\r','\n')
+    fingerprint = dict(data)
+    if 'body' in data:
+        fingerprint['body'] = digest(data['body'])
+    signature = digest(json.dumps([key,action,fingerprint],sort_keys=True,ensure_ascii=False))
+    if action=='create':
+        key = 'draft-'+request
+    loaded = []
+    def cat():
+        # Loaded at most once per call, and only when an action needs it.
+        if not loaded:
+            loaded.append(load_catalog(catalog_path))
+        return loaded[0]
+    def snapshot():
+        if action=='create' or action.startswith('draft/'):
+            return dict(read(db,key,'draft'),id=key)
+        return read(db,key,catalog_path=catalog_path,now=now)
+    aliases = paths.source_aliases(source)
+    previous = db.execute(f"SELECT run_id FROM event WHERE source IN ({','.join('?'*len(aliases))}) AND event_key=?",
+                          (*aliases,request)).fetchone()
+    if previous:
+        require(previous[0]==signature,409,'request_reused','操作識別碼已使用')
+        return snapshot()
+    if action=='create':
+        project,title = data['project'],data['title']
+        require(isinstance(project,str) and isinstance(title,str))
+        title = title.strip()
+        require(re.fullmatch(r'[A-Za-z0-9_-]{1,64}',project) and 1<=len(title)<=120 and
+                not any(unicodedata.category(c)=='Cc' for c in title),422,'invalid_title','專案或標題格式不符')
+        require(not (scan(project) or scan(title)),422,'sensitive','專案或標題含敏感資料')
+        chosen = create_routes(data.get('routes'))
+        db.execute("""INSERT INTO task(id,project,title,state,driver,next_action,last_action,last_at,check_at,segment)
+            VALUES (?,?,?,'draft',?,'等待草稿完成','建立草稿',?,?,'spec')""",(key,project,title,paths.driver,now,now))
+        db.execute("""INSERT INTO task_draft(task_id,body,status,draft_rev,updated_at)
+            VALUES (?,?,'editing',1,?)""",(key,TEMPLATE,now))
+        evidence = 'editing v1'
+    else:
+        task = db.execute('SELECT * FROM task WHERE id=?',(key,)).fetchone()
+        require(task,404,'missing','找不到任務')
+        require(task['ui_rev']==data.get('expected_ui_rev',task['ui_rev']),409,'revision',CONFLICT,ui_rev=task['ui_rev'])
+        if action in ('model/chain_set','model/chain_reset'):
+            evidence = chain_action(db,task,action,data,source,now,cat)
+        elif action.startswith('model/'):
+            evidence = model_action(db,task,action,data,source,now,cat)
+        elif action=='parallel/set':
+            evidence = parallel_action(db,task,data,source,now)
+        elif action in ('priority','move'):
+            evidence = move(db,task,data['priority'],data.get('before_id'),action)
+        elif action in ('pause','resume'):
+            paused = int(action=='pause')
+            if task['paused']==paused:
+                return snapshot()
+            db.execute("""UPDATE task SET paused=?,paused_at=?,check_at=CASE WHEN ?=0 THEN ? ELSE check_at END
+                WHERE id=?""",(paused,now if paused else None,paused,now,key))
+            evidence = f'{1-paused} → {paused}'
+        else:
+            evidence = draft_action(db,key,action,data,now)
+    if evidence is not None:
+        db.execute('UPDATE task SET ui_rev=ui_rev+1 WHERE id=?',(key,))
+        kind = 'ui_draft_create' if action=='create' else 'ui_'+action.replace('/','_')
+        db.execute('INSERT INTO event(source,event_key,task_id,run_id,kind,happened_at,seen_at,evidence_ref) VALUES (?,?,?,?,?,?,?,?)',
+                   (source,request,key,signature,kind,now,now,evidence))
+    if action=='create':
+        create_models(db,key,project,chosen,request,signature,now,cat)
+    return snapshot()
+
+
+def write(path, key, action, data, source='ui', catalog_path=None):
+    for delay in (0,.05,.1,.2,.4):
+        time.sleep(delay)
+        db = connection(path)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            result = mutate(db,key,action,data,source,int(time.time()),catalog_path=catalog_path)
+            db.commit()
+            return result
+        except sqlite3.OperationalError as exc:
+            if getattr(exc,'sqlite_errorcode',0) & 255 not in (5,6) and str(exc) not in ('database is locked','database table is locked'):
+                raise
+        finally:
+            db.close()
+    raise Error(503,'busy','資料庫忙碌，請重試')

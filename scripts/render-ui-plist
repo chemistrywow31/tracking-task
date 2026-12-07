@@ -1,0 +1,52 @@
+#!/usr/bin/python3 -IB
+"""Print the UI LaunchAgent plist for this checkout (loopback only, fixed port)."""
+import argparse
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO/'src'))
+from tt import paths  # noqa: E402
+
+BANNED = {6379, 8570, 8571, 8590, 8599, 27017, 27018}
+
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument('--python', required=True, help='absolute interpreter for the UI (3.9+ with sqlite3)')
+p.add_argument('--port', type=int, default=8764)
+p.add_argument('--label', default='local.tracking-task.ui')
+p.add_argument('--state-root', default=str(paths.state))
+a = p.parse_args()
+python = Path(a.python)
+if not python.is_absolute() or not os.access(python, os.X_OK):
+    sys.exit('render-ui-plist: interpreter must be an absolute executable path')
+check = subprocess.run([str(python), '-IB', '-c', 'import sqlite3,sys; assert sys.version_info>=(3,9); print(sqlite3.sqlite_version)'],
+                       capture_output=True, text=True)
+if check.returncode:
+    sys.exit('render-ui-plist: interpreter check failed')
+if not 1024 <= a.port <= 65535 or a.port in BANNED:
+    sys.exit('render-ui-plist: port not allowed')
+state = Path(a.state_root).expanduser()
+if not state.is_absolute():
+    sys.exit('render-ui-plist: state root must be absolute')
+env = {'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
+profile = os.environ.get('GG_TRACKING_PROFILE') or str(Path.home()/'.config/tt/local.json')
+if Path(profile).is_file():
+    env['GG_TRACKING_PROFILE'] = profile
+plist = {
+    'Label': a.label,
+    'ProgramArguments': [str(python), '-IB', str(REPO/'src/tt/ui/server.py'), '--production',
+                         '--port', str(a.port), '--state-root', str(state)],
+    'RunAtLoad': True,
+    'KeepAlive': True,
+    'ProcessType': 'Background',
+    'ThrottleInterval': 30,
+    'WorkingDirectory': str(REPO),
+    'Umask': 63,
+    'EnvironmentVariables': env,
+    'StandardOutPath': str(state/'logs/ui.out'),
+    'StandardErrorPath': str(state/'logs/ui.err'),
+}
+sys.stdout.buffer.write(plistlib.dumps(plist))

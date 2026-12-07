@@ -1,0 +1,6 @@
+#!/usr/bin/python3 -IB
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
+import runpy  # noqa: E402
+runpy.run_module('tt.event_source', run_name='__main__', alter_sys=False)

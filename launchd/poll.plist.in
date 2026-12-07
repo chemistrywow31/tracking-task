@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>local.tracking-task.poll</string>
+<key>ProgramArguments</key><array><string>EVENT_SOURCE</string><string>--shadow</string></array>
+<key>StartInterval</key><integer>120</integer>
+<key>StandardOutPath</key><string>STDOUT_PATH</string>
+<key>StandardErrorPath</key><string>STDERR_PATH</string>
+</dict></plist>

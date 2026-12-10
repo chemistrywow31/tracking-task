@@ -4,7 +4,7 @@ import json
 import math
 from pathlib import Path
 import re
-from .. import catalog as catalog_module, paths
+from .. import catalog as catalog_module, migrate, paths, task_parallel as scope_module
 import sqlite3
 import time
 import unicodedata
@@ -22,7 +22,10 @@ FIELDS = {
     'draft/ready': {'draft_rev','body_hash'}, 'draft/ack': {'version'},
     'draft/register': {'version'},
     'model/set': {'segment','harness','model','effort'}, 'model/reset': {'segment'}, 'model/defaults': {'force'},
-    'parallel/set': {'segment','mode'}, 'model/chain_set': {'segment','links'}, 'model/chain_reset': {'segment'},
+    'parallel/set': {'segment','mode'}, 'parallel/scope': {'scope'}, 'model/chain_set': {'segment','links'}, 'model/chain_reset': {'segment'},
+    # Stage E API writes (ui/parallel_api.action); same request_id / expected_ui_rev / event contract.
+    'parallel/judge': {'harness','targets'}, 'parallel/retry': {'judge_request'},
+    'parallel/manual': {'peers','verdict','reasons'}, 'spec/ready': {'expect_rev'},
 }
 PARALLEL_SET_MODES = ('parallel', 'serial', 'auto', 'inherit')
 SRC = {'ui': 'ui', 'track-ui': 'cli', 'tt-default': 'tt-default'}
@@ -235,9 +238,15 @@ def move(db, task, priority, before, action):
     return f'P{old} → P{priority}' if action=='priority' else f'P{old}/{src+1} → P{priority}/{pos+1}'
 
 
+def enqueue_wake(db, key, reason, condition_key, now):
+    """Idempotent local enqueue shared by draft hand-in (DRAFT_READY, draft:vN) and the spec hand-off
+    (ready, decimal new rev). The first insert for a key wins; later calls are no-ops."""
+    return db.execute("""INSERT OR IGNORE INTO wake(task_id,reason,condition_key,delivery,retry_at)
+        VALUES (?,?,?,'pending',?)""", (key, reason, condition_key, now)).rowcount
+
+
 def insert_wake(db, key, version, now):
-    db.execute("""INSERT OR IGNORE INTO wake(task_id,reason,condition_key,delivery,retry_at)
-        VALUES (?,'DRAFT_READY',?,'pending',?)""", (key, f'draft:v{version}', now))
+    enqueue_wake(db, key, 'DRAFT_READY', f'draft:v{version}', now)
 
 
 def repair(db, now):
@@ -601,6 +610,98 @@ def fallback_detail(db, task, cat, now):
     return out
 
 
+# Milestone kinds track writes (consume: DONE/PLAN-READY/READY-LOCAL; merged: MERGED).
+MILESTONE_KINDS = ('MERGED', 'DONE', 'PLAN-READY', 'READY-LOCAL')
+UNAVAILABLE = '尚未安裝平行判斷資料表，請先執行 track migrate --task-parallel'
+
+
+def scope_supported(db):
+    require(migrate.task_parallel_supported(db), 409, 'task_parallel_unavailable', UNAVAILABLE)
+
+
+def scope_read(db, task_id):
+    """Work scope of one task (spec §2): depends_on/touches/resources with null = not yet checked."""
+    require(db.execute('SELECT 1 FROM task WHERE id=?', (task_id,)).fetchone(), 404, 'missing', '找不到任務')
+    scope_supported(db)
+    row = db.execute('SELECT * FROM task_work_scope WHERE task_id=?', (task_id,)).fetchone()
+    edges = [dict(parent=r[0], needs=r[1], scope=r[2], met=bool(r[3])) for r in db.execute(
+        """SELECT d.parent,d.needs,d.scope,EXISTS(SELECT 1 FROM milestone m WHERE m.task_id=d.parent
+           AND m.name=d.needs AND m.scope=d.scope) FROM dep d WHERE d.child=? ORDER BY d.parent,d.needs,d.scope""",
+        (task_id,))]
+    return scope_module.view(task_id, row, [e['parent'] for e in edges], edges)
+
+
+def scope_write(db, task, data, now):
+    """parallel/scope: one edit of the work scope inside the caller's transaction. Validates everything,
+    then writes dep edges and task_work_scope; a dependency change that alters ready eligibility CASes
+    task.rev so the old ready/<rev> wake goes obsolete on the next refresh. Returns evidence or None."""
+    scope_supported(db)
+    key = task['id']
+    try:
+        change = scope_module.edit(data, paths.task_parallel_config())
+    except scope_module.ScopeError as exc:
+        raise Error(422, 'scope_invalid', exc.message, field=exc.field)
+    row = db.execute('SELECT * FROM task_work_scope WHERE task_id=?', (key,)).fetchone()
+    current = row['revision'] if row else 0
+    require(change['revision'] == current, 409, 'scope_revision', '工作範圍已被其他操作更新，請重新讀取', revision=current)
+    adds, removes = change.get('add_edges', []), change.get('remove_edges', [])
+    edge = 'SELECT 1 FROM dep WHERE child=? AND parent=? AND needs=? AND scope=?'
+    adds = [e for e in adds if not db.execute(edge, (key, e['parent'], e['needs'], e['scope'])).fetchone()]
+    for e in removes:
+        require(db.execute(edge, (key, e['parent'], e['needs'], e['scope'])).fetchone(), 422, 'scope_invalid',
+                '要刪除的依賴邊不存在', field='remove_edges')
+    for field, ids in (('add_edges', [e['parent'] for e in adds]), ('pending_parents', change.get('pending_parents', []))):
+        for parent in ids:
+            require(parent != key, 422, 'scope_invalid', '任務不能依賴自己', field=field)
+            require(db.execute('SELECT 1 FROM task WHERE id=?', (parent,)).fetchone(), 422, 'scope_invalid',
+                    '前置任務不存在', field=field)
+    # PR-2 F-2: an edge must name a milestone that can actually be written (kind + the parent's run), or it
+    # would never be met. remove_edges is not checked: it is how an old bad edge gets removed.
+    for e in adds:
+        run = db.execute('SELECT run_id FROM task WHERE id=?', (e['parent'],)).fetchone()[0]
+        require(e['needs'] in MILESTONE_KINDS, 422, 'scope_invalid',
+                'needs 只能是 ' + '／'.join(MILESTONE_KINDS), field='add_edges')
+        require(run is not None, 422, 'scope_invalid', '前置任務還沒登錄（沒有 run_id）', field='add_edges')
+        require(e['scope'] == run or db.execute('SELECT 1 FROM milestone WHERE task_id=? AND name=? AND scope=?',
+                (e['parent'], e['needs'], e['scope'])).fetchone(), 422, 'scope_invalid',
+                'scope 須為前置任務目前的 run（' + run + '）', field='add_edges')
+    if adds or removes:
+        require(task['state'] not in ('claiming', 'running', 'saved'), 409, 'scope_active', '任務已領取或執行中，不能改依賴')
+    old = (bool(row['depends_known']), row['pending_parents'], row['touches'], row['resources']) if row else (False, '[]', None, None)
+    text = lambda name, index: (old[index] if name not in change else
+                                None if change[name] is None else scope_module.canonical(change[name]))
+    new = (change.get('depends_known', old[0]), text('pending_parents', 1), text('touches', 2), text('resources', 3))
+    require(not (new[0] and new[1] != '[]'), 422, 'scope_invalid', '還有待補的前置任務，不能標成依賴已確認',
+            field='depends_known')
+    if new == old and not adds and not removes:
+        return None
+    blocked = lambda: bool(db.execute('SELECT 1 FROM unmet WHERE child=?', (key,)).fetchone())
+    before = blocked()
+    for e in removes:
+        db.execute('DELETE FROM dep WHERE child=? AND parent=? AND needs=? AND scope=?', (key, e['parent'], e['needs'], e['scope']))
+    for e in adds:
+        try:
+            db.execute('INSERT INTO dep VALUES (?,?,?,?)', (key, e['parent'], e['needs'], e['scope']))
+        except sqlite3.IntegrityError as exc:
+            require('cyclic' not in str(exc), 422, 'scope_invalid', '新增的依賴會形成環', field='add_edges')
+            raise
+    after = blocked()
+    state = {('ready', True): 'waiting', ('waiting', False): 'ready'}.get((task['state'], after))
+    if before != after and task['state'] in ('ready', 'waiting'):
+        ready = state == 'ready'
+        moved = db.execute("""UPDATE task SET rev=rev+1,state=?,last_action='依賴變更',last_at=?,
+            wait_for=CASE WHEN ? THEN NULL ELSE wait_for END,check_at=CASE WHEN ? THEN ? ELSE check_at END
+            WHERE id=? AND rev=?""", (state or task['state'], now, ready, ready, now, key, task['rev'])).rowcount
+        require(moved == 1, 409, 'revision', CONFLICT)
+    db.execute("""INSERT INTO task_work_scope(task_id,depends_known,pending_parents,touches,resources,revision,updated_at)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET depends_known=excluded.depends_known,
+        pending_parents=excluded.pending_parents,touches=excluded.touches,resources=excluded.resources,
+        revision=excluded.revision,updated_at=excluded.updated_at""", (key, int(new[0]), *new[1:], current + 1, now))
+    fields = [n for n, i in (('depends_known', 0), ('pending_parents', 1), ('touches', 2), ('resources', 3)) if new[i] != old[i]]
+    fields += ['edges'] if adds or removes else []
+    return f"scope r{current} → r{current + 1} {','.join(fields)}"
+
+
 def parallel_settings(db, task_id):
     """§5.3 parallel_settings: what the user stored (None = inherit)."""
     row = db.execute('SELECT parallel_mode FROM task WHERE id=?', (task_id,)).fetchone()
@@ -678,6 +779,12 @@ def mutate(db, key, action, data, source, now, catalog_path=None):
             evidence = model_action(db,task,action,data,source,now,cat)
         elif action=='parallel/set':
             evidence = parallel_action(db,task,data,source,now)
+        elif action=='parallel/scope':
+            evidence = scope_write(db,task,data['scope'],now)
+        elif action in ('parallel/judge','parallel/retry','parallel/manual','spec/ready'):
+            from . import parallel_api  # lazy: parallel_api → spec_delivery → store
+            loaded = cat()
+            evidence = parallel_api.action(db,task,action,data,now,loaded if isinstance(loaded,dict) else None)
         elif action in ('priority','move'):
             evidence = move(db,task,data['priority'],data.get('before_id'),action)
         elif action in ('pause','resume'):
@@ -699,13 +806,17 @@ def mutate(db, key, action, data, source, now, catalog_path=None):
     return snapshot()
 
 
-def write(path, key, action, data, source='ui', catalog_path=None):
+def write(path, key, action, data, source='ui', catalog_path=None, after=None):
+    """after(db, now, result) -> response: optional extra read in the same transaction (Stage E routes)."""
     for delay in (0,.05,.1,.2,.4):
         time.sleep(delay)
         db = connection(path)
         try:
             db.execute('BEGIN IMMEDIATE')
-            result = mutate(db,key,action,data,source,int(time.time()),catalog_path=catalog_path)
+            now = int(time.time())
+            result = mutate(db,key,action,data,source,now,catalog_path=catalog_path)
+            if after:
+                result = after(db,now,result)
             db.commit()
             return result
         except sqlite3.OperationalError as exc:

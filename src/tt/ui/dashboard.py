@@ -5,6 +5,7 @@ string is plain Chinese without field names, error codes or English time units. 
 is supplied by the caller; the public default is only the generic role ``owner``.
 """
 from collections import OrderedDict
+import copy
 import datetime
 from decimal import Decimal, ROUND_HALF_UP
 import math
@@ -25,6 +26,7 @@ ATTENTION_LIMIT = 20
 CACHE_SIZE = 6
 CACHE_TTL = 30  # seconds: overdue and idle figures move with time alone, not only with data_rev
 DAY_OFFSET = 8 * 3600  # daily buckets use UTC+8 calendar days
+MAX_DURATION_SEC = 10 ** 12  # about 31,700 years; anything larger is not a real duration
 OPEN_STATES = ('draft', 'waiting', 'ready', 'claiming', 'running', 'saved', 'review', 'decision', 'blocked')
 CATEGORY_ORDER = ('owner', 'blocked', 'idle', 'review')
 HEALTH_ORDER = ('red', 'amber', 'normal', 'quiet')
@@ -66,7 +68,8 @@ def format_duration_zh(seconds):
 
     Seconds and minutes are truncated (59.9 秒 → 59 秒, 59 分 59 秒 → 59 分鐘). Hours and days are
     rounded half up to one decimal, and the unit is chosen after rounding: a rounded value of 48
-    hours or more is shown in days. Negative, missing, non-numeric or non-finite input gives 「—」.
+    hours or more is shown in days. Negative, missing, non-numeric, non-finite or implausibly large
+    (over ``MAX_DURATION_SEC``) input gives 「—」.
     """
     if seconds is None or isinstance(seconds, bool):
         return '—'
@@ -74,7 +77,7 @@ def format_duration_zh(seconds):
         seconds = float(seconds)
     except (TypeError, ValueError):
         return '—'
-    if not math.isfinite(seconds) or seconds < 0:
+    if not math.isfinite(seconds) or seconds < 0 or seconds > MAX_DURATION_SEC:
         return '—'
     if seconds < 60:
         return f'{int(seconds)} 秒'
@@ -164,6 +167,16 @@ def _day(ts):
     return datetime.datetime.fromtimestamp(ts + DAY_OFFSET, datetime.timezone.utc).date()
 
 
+def window_start(now, days):
+    """Unix time of 00:00 (UTC+8) on the first of the ``days`` calendar days ending today.
+
+    Counts and daily bars share this boundary, so the bars always add up to the counts.
+    """
+    first = _day(now) - datetime.timedelta(days=days - 1)
+    midnight = datetime.datetime.combine(first, datetime.time.min, tzinfo=datetime.timezone.utc)
+    return int(midnight.timestamp()) - DAY_OFFSET
+
+
 def _health(c):
     if c['needs_owner'] or c['blocked'] or c['overdue']:
         return 'red'
@@ -174,7 +187,7 @@ def _health(c):
 
 def _health_reason(c, health):
     if health == 'red':
-        items = (('等我決定', c['needs_owner']), ('受阻', c['blocked']), ('逾期', c['overdue']))
+        items = (('等你決定', c['needs_owner']), ('受阻', c['blocked']), ('逾期', c['overdue']))
     elif health == 'amber':
         items = (('閒置', c['idle']), ('等前置', c['waiting_dep']), ('待審', c['review']))
     elif health == 'normal':
@@ -213,7 +226,7 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
     repos = {} if repos is None else repos
     has_projects = projects.projects_table(db)
     has_gates = events.gates_supported(db)
-    win = now - days * 86400
+    win = window_start(now, days)
     tasks = _tasks(db, now, has_gates)
     flags = {t['id']: classify(t, now, aliases) for t in tasks}
     active = [t for t in tasks if not t['paused']]
@@ -238,14 +251,14 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
     )
 
     # Throughput over the window.
-    closed_rows = db.execute("SELECT id, project, last_at FROM task WHERE state='closed' AND last_at>=?",
-                             (win,)).fetchall()
-    merged_rows = db.execute("""SELECT task_id, min(at) FROM milestone WHERE name='MERGED' AND at>=?
-        GROUP BY task_id""", (win,)).fetchall()
+    closed_rows = db.execute("SELECT id, project, last_at FROM task WHERE state='closed' AND last_at>=? AND last_at<=?",
+                             (win, now)).fetchall()
+    merged_rows = db.execute("""SELECT task_id, min(at) FROM milestone WHERE name='MERGED' AND at>=? AND at<=?
+        GROUP BY task_id""", (win, now)).fetchall()
     dwell = [now - t['last_at'] for t in tasks if t['state'] != 'draft']
     lead = db.execute("""SELECT avg(t.last_at - e.first) FROM task t JOIN
         (SELECT task_id, min(happened_at) AS first FROM event WHERE task_id IS NOT NULL GROUP BY task_id) e
-        ON e.task_id=t.id WHERE t.state='closed' AND t.last_at>=?""", (win,)).fetchone()[0]
+        ON e.task_id=t.id WHERE t.state='closed' AND t.last_at>=? AND t.last_at<=?""", (win, now)).fetchone()[0]
     today = _day(now)
     daily = OrderedDict(((today - datetime.timedelta(days=i)).isoformat(), dict(closed=0, merged=0))
                         for i in range(days - 1, -1, -1))
@@ -317,6 +330,13 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
         summary=summary, throughput=throughput, hints=_hints(summary, throughput, days),
         projects_total=len(rows), projects_truncated=len(rows) > PROJECT_LIMIT, projects=rows[:PROJECT_LIMIT],
         attention_total=len(items), attention=items[:ATTENTION_LIMIT],
+        # Task ids behind each drill-down preset, so the list shows exactly the rows a figure counted.
+        drill=dict(owner=[t['id'] for t in tasks if flags[t['id']]['owner']],
+                   blocked=[t['id'] for t in tasks if flags[t['id']]['blocked_total']],
+                   overdue=[t['id'] for t in tasks if flags[t['id']]['overdue_active'] or (not t['paused'] and t['overdue_cards'] > 0)],
+                   idle=[t['id'] for t in tasks if flags[t['id']]['idle']],
+                   ready_unblocked=[t['id'] for t in active if t['state'] == 'ready' and not t['unmet']],
+                   closed_window=[r[0] for r in closed_rows]),
     )
     return body
 
@@ -358,7 +378,7 @@ class Dashboard:
                 if key in self.cache:
                     self.cache.move_to_end(key)
                     self.hits += 1
-                    return self.cache[key]
+                    return copy.deepcopy(self.cache[key])
             repos = projects.repositories() if self.repos is None else self.repos
             body = aggregate(db, days, self.aliases, now, repos, rev=rev)
             db.rollback()
@@ -369,4 +389,4 @@ class Dashboard:
             self.cache[key] = body
             while len(self.cache) > self.size:
                 self.cache.popitem(last=False)
-        return body
+        return copy.deepcopy(body)

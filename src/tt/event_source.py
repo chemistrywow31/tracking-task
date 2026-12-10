@@ -25,7 +25,11 @@ def main(argv=None):
     p.add_argument('--route', action='store_true', help='add a route object (model snapshot) to every row')
     p.add_argument('--extended', action='store_true', help='Stage C: evaluate fallback chains; add route.fallback, route.warnings and parallel (needs --route)')
     p.add_argument('--catalog', help='model catalog path')
+    p.add_argument('--task-parallel', action='store_true',
+                   help='add a task_parallel summary to every row (needs --readonly; null without migration 003)')
     a = p.parse_args(argv)
+    if a.task_parallel and not a.readonly:
+        p.error('--task-parallel requires --readonly')
     if a.route and a.shadow:
         p.error('--route cannot be combined with --shadow')
     if a.extended and a.shadow:
@@ -42,7 +46,16 @@ def main(argv=None):
         if a.readonly:
             core['migration']['ensure_migrated'](a.db, readonly=True)
             db.execute('BEGIN')
-            batch = core['claim'](db, int(time.time()), readonly=True, route=a.route, extended=a.extended, catalog=a.catalog)
+            now = int(time.time())
+            batch = core['claim'](db, now, readonly=True, route=a.route, extended=a.extended, catalog=a.catalog)
+            if a.task_parallel and batch:
+                # Same read transaction, evaluated once for all rows; never leases, queues or migrates.
+                from .ui import parallel_api, store
+                loaded = store.load_catalog(a.catalog)
+                found = parallel_api.summaries(db, now, loaded if isinstance(loaded, dict) else None,
+                                               sorted({r['task'] for r in batch}))
+                for row in batch:
+                    row['task_parallel'] = found[row['task']]
             db.rollback()
         else:
             MODULE['reconcile'](db, a.watch, int(time.time()))

@@ -6,8 +6,9 @@ import hashlib
 import json
 import os
 import re
-from . import paths, migrate, routing as routing_module
-from .ui import store
+from . import paths, migrate, routing as routing_module, task_parallel as rules, parallel_judge as judges
+from . import spec_delivery as specs, milestones
+from .ui import store, parallel_api
 from .merge import verify_merge, MergeError
 import shlex
 import stat
@@ -15,6 +16,7 @@ import subprocess
 import sqlite3
 import sys
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -104,11 +106,14 @@ def query(db, n, now, **args):
     return db.execute(SQL[n-1],dict(now=now,running_timeout=LIMIT['running'],**args)).fetchall()
 
 
-def milestone(db, t, kind, scope, at, evidence):
-    db.execute('INSERT OR IGNORE INTO milestone VALUES (?,?,?,?,?)',(t,kind,scope,evidence,at))
-    for child in query(db,4,at,parent=t,kind=kind,scope=scope):
-        update(db,child['id'],child['rev'],state='ready',wait_for=None,
-               last_action='前置齊備',last_at=at,check_at=at)
+# Shared with the spec hand-off (spec_delivery.plan_milestone); one copy of the unlock rule.
+milestone = milestones.milestone
+
+
+def open_gates(db):
+    """Tasks with an open spec gate (query ⑧). Empty unless migration 003 is installed; independent of the
+    spec_auto_ready switch, so turning automation off never releases a gate."""
+    return {r[0] for r in query(db,8,0)} if migration['task_parallel_supported'](db) else set()
 
 
 def valid_handoff(ref):
@@ -157,6 +162,9 @@ def refresh(db, now):
         next_action='暫停該次動作並重提卡片' WHERE project=? AND state='decision'
         AND EXISTS(SELECT 1 FROM card WHERE task_id=task.id AND status='open' AND due_at<=?)""",(paths.profile.get("pause_project"),now))
     live = set(conditions(db,now))
+    gates = open_gates(db)
+    if gates:
+        live = {k for k in live if not (k[1]=='ready' and k[0] in gates)}
     for key in live:
         db.execute("""INSERT INTO wake(task_id,reason,condition_key,delivery,retry_at)
             VALUES (?,?,?,'pending',?) ON CONFLICT(task_id,reason,condition_key) DO UPDATE SET
@@ -477,6 +485,8 @@ def handle_command(db,a,now):
     elif cmd=='dispatch':
         if t['paused'] or t['state']!='ready' or db.execute('SELECT 1 FROM unmet WHERE child=?',(a.task,)).fetchone():
             raise ValueError('task is not ready')
+        if a.task in open_gates(db):
+            raise Refusal('gate_open','規格關卡等待擁有者確認，不可派工')
         if getattr(a,'require_route',False) and not routing['has_locked'](db,a.task,t['rev']):
             raise Refusal('route_not_locked','本段尚未鎖定模型，不可派工')
         if not record(db,'gg',a.request,a.task,a.request,cmd,now,'dispatch'):
@@ -486,6 +496,7 @@ def handle_command(db,a,now):
             AND NOT EXISTS (SELECT 1 FROM milestone m WHERE m.task_id=dep.parent AND m.name=dep.needs AND m.scope=dep.scope)""",
                    (a.request,a.task,t['run_id']))
         routing['bind_run'](db,a.task,a.expect_rev,a.request)
+        specs.bind(db,t,a.request,now)
         fields.update(state='claiming',run_id=a.request,baseline=now,session=None,runner='unknown',term_idle=0,
                       check_at=now+LIMIT['lease'],next_action='核對原派工請求的回執')
     elif cmd=='receipt':
@@ -536,6 +547,8 @@ def parser():
             if k=='term-idle':
                 opts['choices']=['yes','no']
             c.add_argument('--'+k,required=True,type=int if k=='expect-rev' else str if k=='handoff' else identifier,**opts)
+    sub.choices['show'].add_argument('--task-parallel',action='store_true',
+                                     help='add a task_parallel block (needs migration 003; null without it)')
     sub.choices['claim'].add_argument('--route',action='store_true')
     sub.choices['claim'].add_argument('--extended',action='store_true')
     sub.choices['dispatch'].add_argument('--require-route',action='store_true')
@@ -544,7 +557,7 @@ def parser():
     spread.add_argument('--every', default='30m')
     spread.add_argument('--batch', type=int, default=10)
     spread.add_argument('--dry-run', action='store_true')
-    sub.add_parser('migrate')
+    mig=sub.add_parser('migrate');mig.add_argument('--task-parallel', action='store_true');mig.add_argument('--projects-ui', action='store_true')
     for name in ('pause','resume','priority'):
         control = sub.add_parser(name)
         control.add_argument('id',type=identifier)
@@ -563,9 +576,19 @@ def parser():
     register.add_argument('--version',type=int,required=True)
     register.add_argument('--expect-ui-rev',type=int)
     register.add_argument('--request-id',type=request_id)
+    add = sub.add_parser('add')
+    add.add_argument('--task',required=True,type=identifier)
+    add.add_argument('--project',required=True,type=project_id)
+    add.add_argument('--title',required=True)
+    add.add_argument('--state',required=True,choices=['ready','waiting','blocked'])
+    add.add_argument('--next-action',required=True)
+    add.add_argument('--term',type=identifier)
+    add.add_argument('--parent',action='append',default=[],type=identifier)
+    add.add_argument('--new-project',action='store_true')
     model_parser(sub)
     quota_parser(sub)
     parallel_parser(sub)
+    spec_parser(sub)
     return p
 
 
@@ -635,6 +658,93 @@ def parallel_parser(sub):
     pset.add_argument('--expect-ui-rev',type=int)
     pset.add_argument('--request-id',type=request_id)
     par.add_parser('show').add_argument('id',type=identifier)
+    par.add_parser('inputs').add_argument('id',type=identifier)
+    pedit = par.add_parser('edit')
+    pedit.add_argument('id',type=identifier)
+    pedit.add_argument('--file',required=True,type=Path)
+    pedit.add_argument('--expect-ui-rev',type=int)
+    pedit.add_argument('--request-id',type=request_id)
+    groups = par.add_parser('groups')
+    groups.add_argument('--dry-run',action='store_true')
+    groups.add_argument('--overlay',type=Path)
+    groups.add_argument('--as-of')
+    # §4 external judgment: queue a request, run one queued request, retry a failed one, read status.
+    pj = par.add_parser('judge')
+    pj.add_argument('--by',required=True)
+    pj.add_argument('--unknown',action='store_true')
+    pj.add_argument('--task',action='append',type=identifier,default=[])
+    pj.add_argument('--peer',action='append',type=identifier,default=[])
+    pj.add_argument('--verdict',choices=judges.VERDICTS)
+    pj.add_argument('--reason',action='append',choices=judges.CODES,default=[])
+    par.add_parser('judge-work').add_argument('--once',action='store_true',required=True)
+    par.add_parser('retry').add_argument('request_id',type=request_id)
+    par.add_parser('requests').add_argument('request_id',type=request_id,nargs='?')
+
+
+def spec_parser(sub):
+    spec = sub.add_parser('spec').add_subparsers(dest='spec_command',required=True)
+    rep = spec.add_parser('report')
+    rep.add_argument('--task',required=True,type=identifier)
+    rep.add_argument('--run',required=True)
+    rep.add_argument('--term',required=True)
+    rep.add_argument('--session',required=True)
+    rep.add_argument('--event-id',required=True)
+    rep.add_argument('--role',default='main')
+    rep.add_argument('--background',choices=('yes','no'),default='no')
+    rep.add_argument('--hash')
+    rep.add_argument('--reuse-hash',action='store_true')
+    ready = spec.add_parser('ready')
+    ready.add_argument('id',type=identifier)
+    ready.add_argument('--expect-rev',type=int,required=True)
+    ready.add_argument('--run')
+    reopen = spec.add_parser('reopen')
+    reopen.add_argument('id',type=identifier)
+    reopen.add_argument('--expect-rev',type=int,required=True)
+    gate = spec.add_parser('gate').add_subparsers(dest='gate_command',required=True)
+    gate.add_parser('show').add_argument('id',type=identifier)
+    res = gate.add_parser('resolve')
+    res.add_argument('id',type=identifier)
+    res.add_argument('--challenge',required=True)
+    res.add_argument('--decision',choices=('approve','deny'),required=True)
+    res.add_argument('--owner-ref',required=True)
+    res.add_argument('--expect-rev',type=int)
+
+
+def spec_main(a):
+    """track spec (spec §5): completion report, manual hand-off and the owner gate. Needs migration 003 and a
+    task_parallel.spec_delivery profile block; never installs 003."""
+    now = int(time.time())
+    try:
+        if a.spec_command=='gate' and a.gate_command=='show':
+            db = reader(a.db)
+            try:
+                if not migration['task_parallel_supported'](db):
+                    raise Refusal('task_parallel_unavailable',ui['UNAVAILABLE'])
+                result = specs.gate_view(db,a.id)
+            finally:
+                db.close()
+        else:
+            text = sys.stdin.read(specs.MAX_BYTES+1) if a.spec_command=='report' else None
+            db = connect(a.db)
+            try:
+                with transaction(db):
+                    if a.spec_command=='report':
+                        result = specs.report(db,a.task,a.run,a.term,digest(a.session),a.event_id,text,now,
+                                              role=a.role,background=a.background=='yes',expect_hash=a.hash,
+                                              reuse=a.reuse_hash)
+                    elif a.spec_command=='ready':
+                        result = specs.handoff(db,a.id,'manual',now,'manual-'+uuid.uuid4().hex,run=a.run,
+                                               expect_rev=a.expect_rev)
+                    elif a.spec_command=='reopen':
+                        result = specs.reopen(db,a.id,now,expect_rev=a.expect_rev)
+                    else:
+                        result = specs.gate_resolve(db,a.id,a.challenge,a.decision,a.owner_ref,now,
+                                                    expect_rev=a.expect_rev)
+            finally:
+                db.close()
+        print(json.dumps(result,ensure_ascii=False))
+    except (Refusal,ui['Error'],OSError,sqlite3.Error,ValueError,KeyError) as exc:
+        emit_refusal(exc)
 
 
 def catalog_parser(c):
@@ -691,8 +801,11 @@ EXIT = dict.fromkeys(('catalog_missing','catalog_permission','catalog_invalid','
 EXIT.update(dict.fromkeys(('harness_unknown','model_unknown','effort_unknown','unverified','unavailable',
     'harness_not_allowed','no_valid_default','advance_invalid','route_not_locked','register_invalid',
     'not_consumed','unmet_dependency','parallel_invalid','chain_invalid','catalog_version_not_newer',
-    'remove_too_early','model_referenced','model_in_use','not_deprecated','model_exists','quota_invalid'),4))
-EXIT.update(dict.fromkeys(('revision','request_reused','task revision changed','version'),5))
+    'remove_too_early','model_referenced','model_in_use','not_deprecated','model_exists','quota_invalid',
+    'add_invalid','parent_missing','parent_not_ready','scope_invalid','task_parallel_unavailable','overlay_invalid',
+    'judge_invalid','input_limit','retry_invalid','final_source_unavailable','pending_completion','run_mismatch',
+    'gate_open','gate_invalid','challenge_used','evidence_changed','receipt_reused'),4))
+EXIT.update(dict.fromkeys(('scope_revision','scope_active','revision','request_reused','task revision changed','version','task_exists'),5))
 
 
 class Refusal(Exception):
@@ -815,6 +928,8 @@ def segment_advance(db, key, expect_rev, to, now):
         return dict(id=key,rev=t['rev'],segment=t['segment'],state='ready')
     if t['state']!='review' or NEXT_SEGMENT.get(t['segment'] or 'dev')!=to:
         raise Refusal('advance_invalid','只有待審查的任務能推進到下一段',dict(state=t['state'],segment=t['segment']))
+    if key in open_gates(db) or (t['segment']=='spec' and specs.pending(db,key,t['run_id'])):
+        raise Refusal('gate_open','規格交接尚未完成或關卡待擁有者確認，請用 track spec ready／gate resolve',dict(state=t['state']))
     if t['rev']!=expect_rev:
         raise ValueError('task revision changed')
     update(db,key,t['rev'],segment=to,state='ready',wait_for=None,next_action='派工'+catalog_module['SEGMENT_NAMES'][to]+'段',
@@ -1235,9 +1350,134 @@ def retarget(a, cat, now):
     return out, failed
 
 
+def scope_file(path):
+    """Local JSON edit file: at most 256 KiB, one object, no duplicate keys."""
+    def pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            raise Refusal('scope_invalid', 'JSON 有重複的鍵', dict(field='request'))
+        return dict(items)
+    with open(path, 'rb') as stream:
+        raw = stream.read(262145)
+    if len(raw) > 262144:
+        raise Refusal('scope_invalid', '檔案超過 256 KiB', dict(field='request'))
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=pairs)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise Refusal('scope_invalid', '檔案不是合法的 UTF-8 JSON', dict(field='request'))
+
+
+def scope_main(a, now):
+    """track parallel inputs/edit (spec §6): read or edit one task's work scope; needs migration 003."""
+    if a.parallel_command=='edit':
+        data = dict(scope=scope_file(a.file), request_id=a.request_id or str(uuid.uuid4()))
+        if a.expect_ui_rev is not None:
+            data['expected_ui_rev'] = a.expect_ui_rev
+        db = connect(a.db)
+        try:
+            with transaction(db):
+                ui['mutate'](db,a.id,'parallel/scope',data,'track-ui',now)
+                refresh(db,now)
+        finally:
+            db.close()
+    db = reader(a.db)
+    try:
+        result = ui['scope_read'](db,a.id)
+        result['ui_rev'] = one(db,a.id)['ui_rev']
+    finally:
+        db.close()
+    print(json.dumps(result,ensure_ascii=False))
+
+
+def groups_main(a, now):
+    """track parallel groups [--dry-run --overlay F --as-of T] (spec §3, §7): read-only grouping advice.
+    The dry run reads only the overlay file: no database, migration, event, wake or lease is touched."""
+    if a.dry_run or a.overlay or a.as_of:
+        if not (a.dry_run and a.overlay and a.as_of):
+            raise Refusal('overlay_invalid', '--dry-run、--overlay、--as-of 三者須一起使用')
+        try:
+            as_of = rules.as_of_seconds(a.as_of)
+            snap = rules.snapshot_from_overlay(scope_file(a.overlay), as_of,
+                                               lambda raw: paths.task_parallel_config(dict(task_parallel=raw)))
+        except rules.ScopeError as exc:
+            raise Refusal('overlay_invalid', exc.message, dict(field=exc.field))
+        except Refusal as exc:
+            raise Refusal('overlay_invalid', exc.message, exc.detail)
+        result = rules.judge(snap, as_of)
+        result['dry_run'] = True
+    else:
+        loaded = ui['load_catalog'](a.catalog)
+        cat = loaded if isinstance(loaded, dict) else None
+        db = reader(a.db)
+        try:
+            ui['scope_supported'](db)
+            result = parallel_api.live_groups(db, now, cat)  # carries external_occupancy (not tracked)
+        finally:
+            db.close()
+        result['dry_run'] = False
+    print(json.dumps(result,ensure_ascii=False))
+
+
+live_snapshot = parallel_api.live_snapshot
+
+
+def judge_main(a, now):
+    """track parallel judge/judge-work/retry/requests (spec §4). Needs migration 003; only adapters registered
+    in the private profile run, and only judge-work starts one. The task itself is never changed."""
+    loaded = ui['load_catalog'](a.catalog)
+    cat = loaded if isinstance(loaded, dict) else None
+    config = paths.judge_config()
+    db = connect(a.db) if a.parallel_command!='requests' else reader(a.db)
+    try:
+        ui['scope_supported'](db)
+        if a.parallel_command=='requests':
+            if a.request_id:
+                out = judges.request_row(db, a.request_id)
+            else:
+                out = [judges.request_row(db, r[0]) for r in db.execute(
+                    'SELECT request_id FROM parallel_request ORDER BY queued_at DESC,request_id LIMIT 50')]
+        elif a.parallel_command=='judge-work':
+            def current():
+                snap = live_snapshot(db, cat)
+                return rules.snapshot_hash(snap)
+            done = judges.work_once(db, transaction, current, config['adapters'], now, lambda: int(time.time()))
+            out = None if done is None else judges.request_row(db, done)
+        elif a.parallel_command=='retry':
+            with transaction(db):
+                out = judges.retry(db, a.request_id, now, config['adapters'])
+        else:
+            with transaction(db):
+                snap = live_snapshot(db, cat)
+                result = rules.judge(snap, now)  # rule baseline: same request key as the reconcile hook
+                if a.by=='manual':
+                    if not (a.verdict and a.reason and len(a.task)==1) or a.unknown:
+                        raise Refusal('judge_invalid', '--by manual 需要一個 --task、--verdict 與 --reason')
+                    out = dict(assessment_id=judges.manual(db, result, a.task[0], a.peer, a.verdict, a.reason, now),
+                               snapshot_hash=result['snapshot_hash'])
+                else:
+                    if a.by in paths.RESERVED_JUDGES or not paths._KEY.fullmatch(a.by) or a.verdict or a.reason or a.peer:
+                        raise Refusal('judge_invalid', '外部判斷只接受已登錄的 harness ID 與 --unknown／--task')
+                    if a.unknown == bool(a.task):
+                        raise Refusal('judge_invalid', '請擇一使用 --unknown 或 --task')
+                    targets = [u['task_id'] for u in result['unknown']] if a.unknown else a.task
+                    row, created = judges.enqueue(db, snap, result, targets, a.by, 'cli', now, config['adapters'])
+                    out = dict(row, created=created)
+    except judges.JudgeError as exc:
+        raise Refusal(exc.code, exc.message)
+    finally:
+        db.close()
+    print(json.dumps(out,ensure_ascii=False))
+
+
 def parallel_main(a):
     now = int(time.time())
     try:
+        if a.parallel_command in ('judge','judge-work','retry','requests'):
+            return judge_main(a, now)
+        if a.parallel_command in ('inputs','edit'):
+            return scope_main(a, now)
+        if a.parallel_command=='groups':
+            return groups_main(a, now)
         loaded = ui['load_catalog'](a.catalog)
         if a.parallel_command=='set':
             d, changed = model_write(a,'parallel/set',dict(segment=a.segment,mode=a.mode))
@@ -1417,6 +1657,76 @@ def quota_main(a):
         emit_refusal(exc)
 
 
+def next_nine(now):
+    """Next 09:00 Taipei, same rule as import_existing.load() for blocked tasks."""
+    nine = dt.datetime.fromtimestamp(now, TPE).replace(hour=9, minute=0, second=0, microsecond=0)
+    if nine.timestamp() <= now:
+        nine += dt.timedelta(days=1)
+    return int(nine.timestamp())
+
+
+def add_text(value, limit, field):
+    value = value.strip()
+    if not (1 <= len(value) <= limit) or any(unicodedata.category(c)=='Cc' for c in value) or store.scan(value):
+        raise Refusal('add_invalid', field+' 需為 1–'+str(limit)+' 字、不含控制字元或敏感資料', dict(field=field))
+    return value
+
+
+def add_check(a):
+    """§3 step 2: argument checks before any transaction."""
+    title = add_text(a.title, 120, 'title')
+    step = add_text(a.next_action, 200, 'next_action')
+    if a.task in a.parent:
+        raise Refusal('add_invalid', '--parent 不可等於 --task', dict(parent=a.task))
+    if a.state=='waiting' and not a.parent:
+        raise Refusal('add_invalid', 'waiting 需要至少一個還沒滿足的 --parent；沒有前置就用 ready 或 blocked')
+    return title, step
+
+
+def add_task(db, a, now, title, step):
+    """track add: INSERT only (task, event, dep); never touches existing rows. Run inside transaction()."""
+    old = db.execute('SELECT project,title,state,rev,last_action FROM task WHERE id=?',(a.task,)).fetchone()
+    if old:
+        raise Refusal('task_exists', '任務已存在，請改用既有指令並帶 --expect-rev', dict(id=a.task, **dict(old)))
+    if not a.new_project and not db.execute('SELECT 1 FROM task WHERE project=? LIMIT 1',(a.project,)).fetchone():
+        raise Refusal('add_invalid', '專案 '+a.project+' 還沒有任何任務；確定要建新專案請加 --new-project',
+                      dict(project=a.project))
+    parents = []
+    for parent in dict.fromkeys(a.parent):
+        row = db.execute('SELECT id,run_id FROM task WHERE id=?',(parent,)).fetchone()
+        if not row:
+            raise Refusal('parent_missing', '前置任務不存在', dict(parent=parent))
+        if row['run_id'] is None:
+            raise Refusal('parent_not_ready', '前置任務還沒登錄（沒有 run_id）', dict(parent=parent))
+        parents.append((parent, row['run_id']))
+    run = a.task+'-r1'
+    db.execute("""INSERT INTO task(id,project,title,state,driver,term,run_id,next_action,
+        last_action,last_at,check_at,baseline) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (a.task, a.project, title, a.state, paths.driver, a.term, run, step, 'track-add', now,
+         next_nine(now) if a.state=='blocked' else now, now))
+    if record(db,'track-add',a.task,a.task,run,'add',now,'track-add') != 1:
+        raise ValueError('event already recorded')
+    for parent, scope in parents:
+        db.execute('INSERT INTO dep VALUES (?,?,?,?)',(a.task,parent,'MERGED',scope))
+    if a.state=='waiting' and not db.execute('SELECT 1 FROM unmet WHERE child=?',(a.task,)).fetchone():
+        raise Refusal('add_invalid', 'waiting 需要至少一個還沒滿足的 --parent；沒有前置就用 ready 或 blocked')
+    return dict(id=a.task, project=a.project, state=a.state, rev=1, run_id=run, parents=[p for p, _ in parents])
+
+
+def add_main(a):
+    try:
+        title, step = add_check(a)
+        db = connect(a.db)
+        try:
+            with transaction(db):
+                result = add_task(db, a, int(time.time()), title, step)
+        finally:
+            db.close()
+    except Exception as exc:
+        emit_refusal(exc)
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def main():
     p=parser()
     a=p.parse_args()
@@ -1424,13 +1734,19 @@ def main():
         p.error('--extended requires --route')
     if a.command=='migrate':
         connect(a.db,migrate=False).close()
-        status=migration['ensure_migrated'](a.db)
+        if a.task_parallel:
+            status=migration['ensure_task_parallel'](a.db)
+        else:
+            status=migration['ensure_migrated'](a.db)
+        if a.projects_ui:  # may be combined with --task-parallel; the last opt-in names the output
+            status=migration['ensure_projects_ui'](a.db)
         db=connect(a.db,True)
         try:
-            names=migration['names'](db)
+            names=migration['names' if a.task_parallel or a.projects_ui else 'core_names'](db)
         finally:
             db.close()
-        print(json.dumps(dict(name=migration['NAME_002'],status=status,applied=names)))
+        name=migration['NAME_004' if a.projects_ui else 'NAME_003' if a.task_parallel else 'NAME_002']
+        print(json.dumps(dict(name=name,status=status,applied=names)))
         return
     if a.command=='model':
         model_main(a)
@@ -1441,8 +1757,14 @@ def main():
     if a.command=='parallel':
         parallel_main(a)
         return
+    if a.command=='spec':
+        spec_main(a)
+        return
     if a.command=='draft' and a.draft_command=='register':
         draft_register(a)
+        return
+    if a.command=='add':
+        add_main(a)
         return
     if a.command in ('pause','resume','priority','draft'):
         reading = a.command=='draft' and a.draft_command in ('list','show')
@@ -1485,6 +1807,14 @@ def main():
         return
     if a.command=='show':
         result=handle_command(db,a,now)
+        if a.task_parallel:
+            loaded=ui['load_catalog'](a.catalog)
+            db.execute('BEGIN')
+            try:
+                result['task_parallel']=parallel_api.summaries(db,now,loaded if isinstance(loaded,dict) else None,
+                                                               [a.task])[a.task]
+            finally:
+                db.rollback()
     else:
         try:
             with transaction(db):

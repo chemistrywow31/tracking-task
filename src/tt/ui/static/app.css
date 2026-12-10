@@ -28,3 +28,60 @@ details.eval{font-size:13px;margin:6px 0}
 details.eval summary{cursor:pointer;color:var(--muted)}
 details.eval ol{padding-left:22px;margin:4px 0}
 @media(max-width:639px){.chainadd{grid-template-columns:1fr}}
+/* 平行分頁與工作範圍（tt-parallel Stage E）。Warm Carbon tokens copied from dashboard.css and scoped here, so the
+   list, board and drawer keep their own palette. Status always has text and a shape; color only helps. */
+#parallelView,#scopeEditor{--pc-surface:#1b1d21;--pc-elevated:#22252b;--pc-border:#282b32;--pc-strong:#383d47;--pc-text:#f0f0ee;
+  --pc-muted:#a8abb3;--pc-accent:#8ec5f8;--pc-danger:#ff9b94;--pc-warn:#f2c46d;--pc-ok:#8fd6a4;color:var(--pc-text)}
+#parallelView{max-width:1320px}
+#navParallel[aria-pressed=true]{background:#b5dcff;color:#12283a;border-color:transparent}
+#parallelView h2{font-size:24px}#parallelView h2:focus{outline:none}
+#parallelView .phead{display:grid;gap:12px;margin-bottom:20px}
+.pfacts{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:0;font-size:14px}
+.pfacts dt{color:var(--pc-muted)}.pfacts dd{margin:0;overflow-wrap:anywhere}.pfacts.small{font-size:13px}
+.psec{margin:0 0 28px}.psec>h3{font-size:16px;margin:0 0 8px;padding-bottom:6px;border-bottom:1px solid var(--pc-border)}
+.pnote{color:var(--pc-muted);font-size:14px;margin:0 0 12px}.pnote.warn,.warn{color:var(--pc-warn)}
+#parallelView .psec{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));gap:12px}
+#parallelView .psec>h3,#parallelView .psec>.pnote,#parallelView .psec>.pactions,#parallelView .psec>.pdis{grid-column:1/-1}
+.pcard{background:var(--pc-surface);border:1px solid var(--pc-border);border-radius:8px;padding:14px;display:grid;gap:8px;align-content:start;min-width:0}
+.pcardhead{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.pbadge{display:inline-flex;align-items:center;gap:6px;font-size:13px;padding:2px 10px 2px 6px;border-radius:999px;border:1px solid var(--pc-strong)}
+.pbadge .pi{fill:none;stroke:currentColor;stroke-width:1.6;flex:none}
+.pbadge.ok{color:var(--pc-ok);border-color:#2f4a37}.pbadge.block{color:var(--pc-danger);border-color:#7a3338}
+.pbadge.wait{color:var(--pc-warn);border-color:#4d4128}.pbadge.info{color:var(--pc-accent);border-color:#2b4256}
+.ptask{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;min-width:0}
+.ptask small,.pmeta,.hint{color:var(--pc-muted);font-size:13px;overflow-wrap:anywhere}
+.plink{background:none;border:0;padding:0;color:var(--pc-text);display:inline-flex;flex-wrap:wrap;gap:8px;text-align:left;overflow-wrap:anywhere;min-width:0}
+.plink:hover span:last-child{text-decoration:underline}.plink.small{font-size:12px;color:var(--pc-accent);display:inline}
+.preasons{margin:0;padding-left:20px;font-size:14px}.preasons li{margin:3px 0;overflow-wrap:anywhere}
+.pseg{white-space:nowrap}
+.pgate{border:1px solid #4d4128;background:#241f14;border-radius:6px;padding:10px;display:grid;gap:6px}
+.pgatehead{color:var(--pc-warn);font-size:14px}
+.pcmd{display:block;font:13px/1.5 ui-monospace,monospace;background:#111214;border:1px solid var(--pc-border);border-radius:4px;padding:4px 8px;overflow-wrap:anywhere;white-space:pre-wrap}
+.ptools summary{cursor:pointer;color:var(--pc-muted);font-size:13px}.ptools[open]{display:grid;gap:10px}
+.pform{display:flex;flex-wrap:wrap;align-items:end;gap:8px;margin-top:8px}.pform label{margin:0;font-size:13px;color:var(--pc-muted);flex:1 1 160px}
+.pform label input,.pform label select{display:block;width:100%;margin-top:4px;color:var(--pc-text)}.pform .hint,.pform .pmeta{flex-basis:100%}
+.preqs h4{font-size:13px;margin:0 0 4px}.preq{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0}
+.preq button{font-size:12px;padding:2px 10px}
+.pdis{display:flex;flex-wrap:wrap;gap:6px 16px;background:var(--pc-surface);border:1px solid var(--pc-border);border-radius:8px;padding:10px 14px;font-size:14px}
+.pdis small{flex-basis:100%;color:var(--pc-warn)}
+.pscope fieldset{border-color:var(--pc-strong)}.pscope legend{font-weight:600}
+.ptri{display:flex;flex-wrap:wrap;gap:6px}.pradio{display:inline-flex;align-items:center;gap:6px;margin:0;padding:4px 10px;border:1px solid var(--pc-strong);border-radius:6px;font-size:13px;cursor:pointer}
+.pradio:has(input:checked){border-color:var(--pc-accent);background:#1b2a38}.pradio input{width:auto;margin:0}
+.plist{list-style:none;padding:0;margin:8px 0;display:grid;gap:4px}.plist li{display:flex;flex-wrap:wrap;align-items:center;gap:8px;overflow-wrap:anywhere}
+.plist li button{font-size:12px;padding:2px 8px}
+.padd{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px}.padd input,.padd select{flex:1 1 120px;min-width:0;color:var(--pc-text)}
+.padd input[type=number]{flex:0 1 80px}.perr{color:var(--pc-danger);font-size:13px;margin:6px 0 0}
+.platest{border:1px solid #4d4128;background:#241f14;border-radius:6px;padding:10px;display:grid;gap:8px;margin-top:12px}.platest h4{font-size:14px;margin:0;color:var(--pc-warn)}
+#scopeEditor footer{flex-wrap:wrap}
+@media(max-width:759px){#parallelView .psec{grid-template-columns:1fr}.pfacts{grid-template-columns:1fr}.pfacts dt{margin-top:4px}}
+@media(max-width:639px){.pform{display:grid}.padd{display:grid}.padd input[type=number]{width:100%}}
+#parallelView button,#parallelView input,#parallelView select,#scopeEditor button,#scopeEditor input,#scopeEditor select{background:var(--pc-elevated);border-color:var(--pc-strong);color:var(--pc-text)}
+#parallelView .primary,#scopeEditor .primary{background:var(--pc-accent);color:#0e1a26;border-color:var(--pc-accent);font-weight:600}
+#parallelView .plink{background:none;border:0}#parallelView .plink.small{color:var(--pc-accent)}
+/* fix1 (UI review): footer flows with the form, hints are not clipped, cards keep their own height. */
+#scopeEditor footer{position:static;background:transparent;margin-top:12px}
+#scopeEditor .padd select{flex:0 0 auto}#scopeEditor .padd input{flex:1 1 160px}#scopeEditor .padd input[type=number]{flex:0 1 80px}
+#parallelView .psec{align-items:start}
+.pnowrap{white-space:nowrap}
+#scopeTab[aria-pressed=true]{background:#b5dcff;color:#12283a;border-color:transparent}
+@media(max-width:639px){#scopeEditor .padd input,#scopeEditor .padd select{width:100%}}

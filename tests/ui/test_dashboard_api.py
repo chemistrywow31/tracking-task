@@ -140,7 +140,8 @@ class DashboardTests(unittest.TestCase):
                           s['blocked_total'], s['idle_sessions'], s['max_idle_sec'], s['paused']),
                          (4, 1, 2, 1, 3, 5, 3, 12240, 1))
         t = body['throughput']
-        win = NOW - 7 * DAY
+        win = dashboard['window_start'](NOW, 7)  # 00:00 (UTC+8) six calendar days before NOW's day
+        self.assertEqual(win, NOW - 6 * DAY - 16 * 3600)
         self.assertEqual(t['closed_count'], sql_count(db, "t.state='closed' AND t.last_at>=:win", dict(win=win)))
         self.assertEqual(t['merged_count'], db.execute("""SELECT count(DISTINCT task_id) FROM milestone
             WHERE name='MERGED' AND at>=?""", (win,)).fetchone()[0])
@@ -163,7 +164,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual([p['id'] for p in body['projects']], ['alpha', 'beta', 'gamma', 'epsilon', 'delta', 'zeta'])
         self.assertEqual({k: rows[k]['health'] for k in rows},
                          dict(alpha='red', beta='red', gamma='amber', epsilon='normal', delta='quiet', zeta='quiet'))
-        self.assertEqual(rows['alpha']['health_reason'], '等我決定 4 · 逾期 1')
+        self.assertEqual(rows['alpha']['health_reason'], '等你決定 4 · 逾期 1')
         self.assertEqual(rows['beta']['health_reason'], '受阻 2 · 逾期 3')
         self.assertEqual(rows['gamma']['health_reason'], '閒置 3 · 待審 3')
         self.assertEqual(rows['zeta']['health_reason'], '靜止 · 0 進行中')
@@ -306,8 +307,13 @@ class DashboardTests(unittest.TestCase):
         synth = Synthetic(self.dir)
         board = dashboard['Dashboard'](synth.path, repos={})
         first = board.get({'days': '7'}, now=NOW)
-        self.assertIs(board.get({'days': '7'}, now=NOW + 1), first)
+        again = board.get({'days': '7'}, now=NOW + 1)
+        self.assertEqual(again, first)
         self.assertEqual((board.hits, board.misses), (1, 1))
+        # Callers get copies: changing one must not change what the cache serves next.
+        again['summary']['needs_owner'] = -1
+        again['projects'].clear()
+        self.assertEqual(board.get({'days': '7'}, now=NOW + 1), first)
         self.assertIsNot(board.get({'days': '14'}, now=NOW), first)
         # A milestone-only write must invalidate the cached body.
         db = sqlite3.connect(synth.path)
@@ -325,6 +331,40 @@ class DashboardTests(unittest.TestCase):
         for i in range(10):
             board.get({'days': '7'}, now=NOW + 10 * 3600 + i * 100)
         self.assertLessEqual(len(board.cache), dashboard['CACHE_SIZE'])
+
+    def test_daily_bars_add_up_to_window_counts(self):
+        synth = Synthetic(self.dir)
+        db = sqlite3.connect(synth.path)
+        for days in (7, 14, 30):
+            start = dashboard['window_start'](NOW, days)
+            # Just inside and just outside the first calendar day of the window.
+            for key, at in ((f'w{days}-in', start + 60), (f'w{days}-out', start - 60)):
+                ui_synth.add_task(db, key, 'delta', 'closed', NOW, last_at=at)
+                db.execute("INSERT INTO milestone VALUES (?,'MERGED','main','synthetic',?)", (key, at))
+        db.commit()
+        db.close()
+        for days in (7, 14, 30):
+            with self.subTest(days=days):
+                body = self.body(synth, days)
+                t = body['throughput']
+                self.assertEqual(len(t['daily']), days)
+                self.assertEqual(sum(d['closed'] for d in t['daily']), t['closed_count'])
+                self.assertEqual(sum(d['merged'] for d in t['daily']), t['merged_count'])
+                self.assertEqual(sum(p['counts']['closed_window'] for p in body['projects']), t['closed_count'])
+                self.assertEqual(t['daily'][0]['closed'], 1)  # the record just inside the first day
+
+    def test_paused_task_overdue_card_is_not_counted(self):
+        synth = Synthetic(self.dir)
+        before = self.body(synth)
+        db = sqlite3.connect(synth.path)
+        ui_synth.add_card(db, 'c-paused-late', 'a-paused', 'open', NOW - 600)
+        db.commit()
+        db.close()
+        after = self.body(synth)
+        self.assertEqual(after['summary']['overdue_cards'], before['summary']['overdue_cards'])
+        self.assertEqual(after['summary']['needs_owner'], before['summary']['needs_owner'])
+        alpha = {p['id']: p for p in after['projects']}['alpha']['counts']
+        self.assertEqual(alpha['overdue'], {p['id']: p for p in before['projects']}['alpha']['counts']['overdue'])
 
     def test_responses_carry_no_local_paths(self):
         synth = Synthetic(self.dir)
@@ -352,7 +392,8 @@ class DurationTests(unittest.TestCase):
 
     def test_rounding_is_half_up_and_unit_follows_rounding(self):
         cases = [(4500, '1.3 小時'), (8100, '2.3 小時'), (6300, '1.8 小時'), (47.95 * 3600, '2 天'),
-                 (2.25 * 86400, '2.3 天'), (float('inf'), '—'), (float('-inf'), '—')]
+                 (2.25 * 86400, '2.3 天'), (float('inf'), '—'), (float('-inf'), '—'),
+                 (1e31, '—'), (10 ** 40, '—'), (10 ** 12, '11574074.1 天')]
         for value, text in cases:
             with self.subTest(value=value):
                 self.assertEqual(fmt(value), text)

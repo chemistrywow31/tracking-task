@@ -250,7 +250,7 @@ class ProjectTests(unittest.TestCase):
         for root in roots:
             self.assertNotIn(root, text)
         self.assertNotIn('relative/gamma', text)
-        self.assertEqual(listing['projects'][0]['bind_command'], 'track project bind alpha --repo <本機-git-目錄>')
+        self.assertEqual(listing['projects'][0]['bind_command'], 'track project bind alpha --repo <專案資料夾>')
         self.assertEqual(profile.read_bytes(), before)
         raw = Path(self.path).read_bytes()
         for root in roots:

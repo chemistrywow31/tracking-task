@@ -102,6 +102,13 @@ class Audit:
                 for m in pattern.finditer(line):
                     self.hit(scope, name, number, 'private-term-%d' % (index + 1), m.group(0).lower())
 
+    @staticmethod
+    def worktree_pointer(full):
+        with open(full, 'rb') as stream:
+            raw = stream.read(4097)
+        lines = raw.decode('utf-8', 'replace').splitlines()
+        return len(raw) <= 4096 and len(lines) == 1 and lines[0].startswith('gitdir: ')
+
     def tree(self):
         for folder, dirs, files in os.walk(self.repo):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
@@ -114,6 +121,8 @@ class Audit:
                 full = os.path.join(folder, f)
                 rel = os.path.relpath(full, self.repo)
                 info = os.lstat(full)
+                if folder == str(self.repo) and f == '.git' and stat.S_ISREG(info.st_mode) and self.worktree_pointer(full):
+                    continue  # a linked worktree's top-level pointer file, not repository content
                 if not stat.S_ISREG(info.st_mode):
                     self.hit('tree', rel, 0, 'not-regular')
                     continue

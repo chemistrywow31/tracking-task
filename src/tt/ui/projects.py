@@ -113,7 +113,7 @@ def repo_status(project, repos):
 def bind_command(project):
     """One copyable terminal line; the placeholder is never filled in by the UI."""
     require(isinstance(project, str) and ID.fullmatch(project), 422, 'invalid_id', ID_HINT)
-    return f'track project bind {project} --repo <本機-git-目錄>'
+    return f'track project bind {project} --repo <專案資料夾>'
 
 
 # ---------------------------------------------------------------- validation

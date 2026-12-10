@@ -16,6 +16,10 @@ SOURCE_002 = Path(__file__).resolve().parent / 'migrations' / (NAME_002 + '.sql'
 DDL_002 = [s.strip() for s in SOURCE_002.read_text().split(';') if s.strip()]
 # A function, so every call sees DDL lists patched by tests.
 MIGRATIONS = lambda: [(NAME, DDL), (NAME_002, DDL_002)]
+# 003 is opt-in: only `track migrate --task-parallel` installs it; connect/serve and bare migrate never do.
+NAME_003 = '003_task_parallel'
+SOURCE_003 = Path(__file__).resolve().parent / 'migrations' / (NAME_003 + '.sql')
+DDL_003 = [s.strip() for s in SOURCE_003.read_text().split(';') if s.strip()]
 
 
 def signature(sql):
@@ -89,6 +93,32 @@ def names(db):
         return []
 
 
+def core_names(db):
+    """Recorded migrations limited to the core set, so bare `track migrate` output stays 001/002."""
+    core = {name for name, _ in MIGRATIONS()}
+    return [name for name in names(db) if name in core]
+
+
+NAME_004 = '004_projects_ui'
+
+
+def ensure_projects_ui(path):
+    """Opt-in 004 (project list for the overview): core 001/002 first, then 004 with its own backup."""
+    ensure_migrated(path)
+    from tt.ui import projects  # lazy: the UI package depends on this module, not the other way round
+    return projects.apply_004(path)
+
+
+def task_parallel_supported(db):
+    """True only when 003 is recorded and its tables and indexes match; any other shape is False."""
+    try:
+        if not db.execute('SELECT 1 FROM schema_migration WHERE name=?', (NAME_003,)).fetchone():
+            return False
+        return not missing(db, DDL_003)
+    except (ValueError, sqlite3.Error):
+        return False
+
+
 def backup(path, number='001'):
     directory = path.parent / 'backup'
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -139,6 +169,44 @@ def ensure_migrated(path, readonly=False):
             for statement in missing(db, ddl):
                 db.execute(statement)
             if missing(db, ddl):
+                raise ValueError('遷移驗證失敗')
+            db.execute('INSERT INTO schema_migration VALUES (?,?)', (name, int(time.time())))
+        if db.execute('PRAGMA foreign_key_check').fetchone():
+            raise ValueError('遷移驗證失敗')
+        db.commit()
+        return 'applied'
+    finally:
+        db.close()
+
+
+def ensure_task_parallel(path, ddl=None):
+    """Install pending 001/002 and 003 in one transaction with a single backup; roll back on any failure."""
+    ddl = DDL_003 if ddl is None else ddl
+    path = Path(path).resolve()
+    db = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)
+    try:
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('BEGIN IMMEDIATE')
+        applied_all(db)  # raises when a recorded core migration has an incomplete structure
+        todo = pending(db)
+        has_log = not any(s.startswith('CREATE TABLE schema_migration') for s in missing(db))
+        recorded = has_log and db.execute('SELECT 1 FROM schema_migration WHERE name=?',
+                                          (NAME_003,)).fetchone() is not None
+        if recorded and missing(db, ddl):
+            raise ValueError('已登記 migration 但結構不完整')
+        if not recorded:
+            todo = todo + [(NAME_003, ddl)]
+        if not todo:
+            db.rollback()
+            return 'already_applied'
+        # Validate every pending migration before taking the single backup.
+        for name, statements in todo:
+            missing(db, statements)
+        backup(path, todo[0][0].split('_', 1)[0])
+        for name, statements in todo:
+            for statement in missing(db, statements):
+                db.execute(statement)
+            if missing(db, statements):
                 raise ValueError('遷移驗證失敗')
             db.execute('INSERT INTO schema_migration VALUES (?,?)', (name, int(time.time())))
         if db.execute('PRAGMA foreign_key_check').fetchone():

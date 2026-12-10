@@ -35,3 +35,6 @@ SELECT wid FROM candidates ORDER BY rank, project<=:previous,project LIMIT 10;
 
 -- ⑦ 草稿交接版本。
 SELECT task_id,ready_version,ready_hash FROM task_draft WHERE status='ready';
+
+-- ⑧ 規格關卡開放中的任務（只在已安裝 003 時使用）。開放 gate 的任務不產生 ready 喚醒、不能派工或推進。
+SELECT DISTINCT task_id FROM spec_delivery WHERE status='gated';

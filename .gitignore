@@ -12,6 +12,8 @@ catalog-backup/
 register-export*
 exports/
 *[Dd][Ii][Ss][Pp][Aa][Tt][Cc][Hh]*
+!src/tt/harnesses/dispatcher.py
+!tests/core/test_cross_harness_dispatch.py
 tasks-data/
 ledger/
 events/
@@ -41,3 +43,4 @@ ui-instance.json
 ui-control.sock
 ui.lock
 .DS_Store
+.worklog/

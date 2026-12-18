@@ -30,6 +30,8 @@ def poll(module, path, watch, now):
             db = core['connect'](snapshot)
             try:
                 module['reconcile'](db,watch,now)
+                if 'drain' in module:
+                    module['drain']()  # bounded; the snapshot is removed after this block
                 journal = directory/'batches.jsonl'
                 with journal.open('a+') as log:
                     log.seek(0)
@@ -46,6 +48,8 @@ def poll(module, path, watch, now):
                             log.flush()
                             os.fsync(log.fileno())
             finally:
+                if 'abandon' in module:
+                    module['abandon']()  # a judgment past the drain must not use the snapshot removed below
                 db.close()
 
 

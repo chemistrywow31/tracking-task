@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
-import time
 import unittest
 import uuid
 
@@ -267,6 +266,58 @@ class ProjectTests(unittest.TestCase):
         db.close()
         listing = projects['list_projects'](self.db(), repos={})
         self.assertEqual((len(listing['projects']), listing['total'], listing['truncated']), (200, 252, True))
+
+    def test_store_read_archived_projects_with_and_without_table(self):
+        store = projects['store']
+        # Without project table (pre-004): archived_projects gracefully returns [], project_meta covers task projects.
+        pre = store['read'](self.db(), None, 'tasks', now=NOW)
+        self.assertEqual(pre['projects'], ['alpha', 'beta'])
+        self.assertEqual(pre['archived_projects'], [])
+        self.assertEqual(pre['project_meta'], {
+            'alpha': dict(id='alpha', label='alpha', description='', archived=False),
+            'beta': dict(id='beta', label='beta', description='', archived=False),
+        })
+
+        # With project table (post-004): archived_projects returns sorted archived ids while projects stays unchanged.
+        projects['apply_004'](self.path)
+        db = sqlite3.connect(self.path)
+        db.executemany(
+            'INSERT INTO project(id,label,description,archived,created_at,updated_at) VALUES (?,?,?,?,?,?)',
+            [
+                ('retired-b', '封存乙', '', 1, NOW, NOW),
+                ('active-p', '活躍專案', '說明', 0, NOW, NOW),
+                ('retired-a', '', '', 1, NOW, NOW),
+            ],
+        )
+        db.commit()
+        db.close()
+        post = store['read'](self.db(), None, 'tasks', now=NOW)
+        self.assertEqual(post['projects'], ['alpha', 'beta'])
+        self.assertEqual(post['archived_projects'], ['retired-a', 'retired-b'])
+        self.assertEqual(post['project_meta'], {
+            'active-p': dict(id='active-p', label='活躍專案', description='說明', archived=False),
+            'alpha': dict(id='alpha', label='alpha', description='', archived=False),
+            'beta': dict(id='beta', label='beta', description='', archived=False),
+            'retired-a': dict(id='retired-a', label='retired-a', description='', archived=True),
+            'retired-b': dict(id='retired-b', label='封存乙', description='', archived=True),
+        })
+
+        # Empty task table still returns archived_projects and project_meta cleanly.
+        db = sqlite3.connect(self.path)
+        db.execute('DELETE FROM task')
+        db.commit()
+        db.close()
+        empty = store['read'](self.db(), None, 'tasks', now=NOW)
+        self.assertEqual(empty, dict(
+            tasks=[],
+            projects=[],
+            archived_projects=['retired-a', 'retired-b'],
+            project_meta={
+                'active-p': dict(id='active-p', label='活躍專案', description='說明', archived=False),
+                'retired-a': dict(id='retired-a', label='retired-a', description='', archived=True),
+                'retired-b': dict(id='retired-b', label='封存乙', description='', archived=True),
+            },
+        ))
 
 
 if __name__ == '__main__':

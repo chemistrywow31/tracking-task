@@ -66,6 +66,10 @@ async function main() {
   const key = async (k, code = k) => {
     for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: k, code, windowsVirtualKeyCode: k === 'Enter' ? 13 : k.charCodeAt(0), ...(type === 'keyDown' ? { text: k === 'Enter' ? '\r' : k } : {}) });
   };
+  const mouseClick = async sel => {
+    const r = await evaluate(`(() => { const b = document.querySelector('${sel}'); b.scrollIntoView({block: 'center'}); const r = b.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x: r[0], y: r[1], button: 'left', clickCount: 1 });
+  };
   const noScroll = () => evaluate('document.documentElement.scrollWidth <= innerWidth');
   const clickable = sel => evaluate(`(() => { const b = document.querySelector('${sel}'); if (!b) return false; b.scrollIntoView({block: 'center'});
     const r = b.getBoundingClientRect(); const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
@@ -139,10 +143,24 @@ async function main() {
   await evaluate(`document.querySelector('#parallelView .pcard[data-task="demo-new"] .plink').click()`);
   check('scope drawer opens from the tab', await waitFor("!document.getElementById('scopeEditor').hidden && document.querySelectorAll('#scopeEditor fieldset').length === 3"));
   check('empty scope shows all three as pending', await evaluate("[...document.querySelectorAll('#scopeEditor input[type=radio]:checked')].map(r => r.value).join() === 'unknown,unknown,unknown'"));
+  // After a refused save the focus belongs on the field's add-row input or its legend, never on the state radios.
+  // {input: true}: the field has an add row, so only its input counts (not the legend).
+  const focusOnField = (field, { input = false } = {}) => evaluate(`(() => { const a = document.activeElement, fs = document.querySelector('#scopeEditor fieldset[data-field=${field}]');
+    if (!a || !fs || !fs.contains(a) || a.type === 'radio') return false;
+    return (a.tagName === 'INPUT' && !!a.closest('.padd')) || (${!input} && a.tagName === 'LEGEND' && a.parentNode === fs); })()`);
+  // The focused element draws the same ring as :focus-visible (2px solid, offset 2px), even after a mouse click.
+  const focusRing = "(() => { const s = getComputedStyle(document.activeElement); return s.outlineStyle === 'solid' && s.outlineWidth === '2px' && s.outlineOffset === '2px'; })()";
+  // The next POST to /inputs answers 422 with this field; every other request goes to the real fetch.
+  const stub422 = field => evaluate(`(() => { const real = window.fetch; window.fetch = function (u, o) {
+    if (o && o.method === 'POST' && String(u).includes('/inputs')) { window.fetch = real;
+      return Promise.resolve(new Response(JSON.stringify({code: 'scope_invalid', field: ${JSON.stringify(field)}, message: 'e2e'}), {status: 422, headers: {'Content-Type': 'application/json'}})); }
+    return real.apply(this, arguments); }; })()`);
+  const focusDesc = "(() => { const a = document.activeElement; return a ? a.tagName + (a.type ? '[' + a.type + ']' : '') + ' ' + (a.getAttribute('aria-label') || a.value || a.textContent || '').slice(0, 20) : 'none'; })()";
   const pick = (name, value) => evaluate(`(() => { const r = document.querySelector('#scopeEditor input[name=${name}][value=${value}]'); r.checked = true; r.dispatchEvent(new Event('change')); })()`);
   await pick('dep', 'none'); await pick('res', 'set'); await pick('touch', 'none');
   await evaluate("document.querySelector('#scopeEditor form').requestSubmit()");
   check('"有內容" with nothing added is not saved as empty', await waitFor("!!document.querySelector('#scopeEditor fieldset[data-field=resources] .perr') && document.getElementById('scopeStatus').textContent.includes('沒有儲存')"));
+  check('"有內容" with nothing added puts focus on that field\'s add-row input', await focusOnField('resources', { input: true }), await evaluate(focusDesc));
   await pick('res', 'none'); await pick('touch', 'set');
   check('scope tab shows as selected', await evaluate("document.getElementById('scopeTab').getAttribute('aria-pressed') === 'true'"));
   check('1440: add-row hints are not clipped', await hintsFit());
@@ -152,11 +170,27 @@ async function main() {
   const save = () => evaluate("document.querySelector('#scopeEditor form').requestSubmit()");
   await addTouch('nowhere', 'src/new/'); await save();
   check('422 is shown on the range field', await waitFor("!!document.querySelector('#scopeEditor fieldset[data-field=touches] .perr')"));
+  check('422 focus is on the failing add-row input, not a radio', await focusOnField('touches', { input: true }), await evaluate(focusDesc));
   await shot('scope-invalid-1440.png');
   await evaluate("document.querySelector('#scopeEditor fieldset[data-field=touches] .plist button').click()");
   await addTouch('app', 'src/new/'); await save();
   check('scope saves', await waitFor("document.getElementById('scopeStatus').textContent.includes('已儲存')"));
   await shot('scope-saved-1440.png');
+  // A 422 on a field with no add row (依賴 is 「已確認沒有」) focuses that field's legend; saved with a real mouse click.
+  await stub422('depends_known'); await mouseClick('#scopeEditor footer .primary');
+  check('422 without an add row focuses the field legend', await waitFor("!!document.querySelector('#scopeEditor fieldset[data-field=add_edges] .perr')")
+    && await evaluate("document.activeElement.tagName === 'LEGEND' && document.activeElement.parentNode.dataset.field === 'add_edges'"), await evaluate(focusDesc));
+  check('legend focused after a mouse save shows the keyboard focus ring', await evaluate(focusRing), await evaluate(focusDesc));
+  const onLegend = "document.activeElement.tagName === 'LEGEND' && document.activeElement.parentNode.dataset.field === 'add_edges'";
+  const onFormError = "document.activeElement !== document.body && document.activeElement.matches('#scopeEditor form > .perr')";
+  await stub422('remove_edges'); await save();
+  check('422 on remove_edges focuses the 依賴 legend, not <body>', await waitFor(onLegend), await evaluate(focusDesc));
+  check('422 on remove_edges is shown in the 依賴 field, not repeated on the form', await evaluate("document.querySelectorAll('#scopeEditor fieldset[data-field=add_edges] .perr').length === 1 && !document.querySelector('#scopeEditor form > .perr')")
+    && await evaluate("document.getElementById('scopeStatus').textContent === '沒有儲存：請看上面標示的欄位'"), await evaluate("[...document.querySelectorAll('#scopeEditor .perr')].map(p => (p.closest('fieldset') ? 'fs:' + p.closest('fieldset').dataset.field : p.parentNode.tagName) + ' ' + p.textContent).join(' | ')"));
+  await stub422(''); await save();
+  check('422 without a field focuses the form message, not <body>', await waitFor(onFormError) && await evaluate(focusRing), await evaluate(focusDesc));
+  await stub422('mystery'); await save();
+  check('422 on an unknown field focuses the form message, not <body>', await waitFor(onFormError) && await evaluate(focusRing), await evaluate(focusDesc));
   // Someone else edits the scope; your unsaved edit must survive the 409.
   await evaluate(`(async () => { const s = await (await fetch('/api/parallel/tasks/demo-new/scope')).json();
     await fetch('/api/parallel/tasks/demo-new/inputs', {method: 'POST', headers: {'Content-Type': 'application/json',
@@ -198,6 +232,7 @@ async function main() {
       check('390: drawer has no horizontal scroll', await evaluate("document.getElementById('drawer').scrollWidth <= document.getElementById('drawer').clientWidth"));
       await addTouch('nowhere', 'docs/x/'); await save();
       check('390: 422 shown on the field', await waitFor("!!document.querySelector('#scopeEditor fieldset[data-field=touches] .perr')"));
+      check('390: 422 focus is on the failing add-row input, not a radio', await focusOnField('touches', { input: true }), await evaluate(focusDesc));
       await evaluate("document.querySelector('#scopeEditor fieldset[data-field=touches] .perr').scrollIntoView({block: 'center'})");
       await shot('scope-invalid-390.png');
       await evaluate("[...document.querySelectorAll('#scopeEditor fieldset[data-field=touches] .plist button')].pop().click()");

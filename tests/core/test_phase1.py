@@ -82,10 +82,12 @@ class RegisterTest(unittest.TestCase):
         self.assertEqual(self.command(*args)['state'],'claiming')
         self.assertEqual(self.command('claim',now=501)[0]['reason'],'claiming')
         def receipt(term):
-            return self.cli('track','receipt','--task','a','--request','round-1','--expect-rev','2','--term',term,'--session','new').returncode
+            return self.cli('track','receipt','--task','a','--request','round-1','--expect-rev','2','--term',term,'--session','new')
         self.db.execute("UPDATE task SET term=NULL WHERE id='a'")
         with ThreadPoolExecutor(2) as pool:
-            self.assertEqual(sorted(pool.map(receipt,['x','y'])),[0,1])
+            results=sorted(pool.map(receipt,['x','y']),key=lambda r:r.returncode)
+        self.assertEqual([r.returncode for r in results],[0,5])
+        self.assertIn(b'task revision changed',results[1].stdout+results[1].stderr)
         t=core['one'](self.db,'a')
         self.assertEqual(t['state'],'running')
         self.assertIn(t['term'],('x','y'))
@@ -159,6 +161,20 @@ class RegisterTest(unittest.TestCase):
             m['difference'](self.db,inv,203)
         self.assertEqual(self.db.execute("SELECT count(*) FROM task WHERE last_action='來源差異'").fetchone()[0],1)
         self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(),[])
+
+    def test_scan_files_replaces_invalid_utf8(self):
+        m=load('import-existing')
+        base=self.root.resolve()/'src'
+        base.mkdir()
+        valid=base/'valid.md'
+        valid.write_text('合法 UTF-8 內容\n',encoding='utf-8')
+        bad=base/'bad.md'
+        bad.write_bytes(b'prefix \x80 suffix\n')
+        sources={'roots':[('src/',str(base))],'files':['src/valid.md','src/bad.md']}
+        with patch.dict(m['paths'].profile,{'sources':sources}):
+            snap=m['scan_files'](200)
+        self.assertEqual(snap.files['src/valid.md'],m['fingerprint']('合法 UTF-8 內容\n'))
+        self.assertEqual(snap.files['src/bad.md'],m['fingerprint']('prefix \ufffd suffix\n'))
 
     def test_saved_handoff_requires_idle_and_unchanged_file(self):
         folder=self.root/'briefs/demo'

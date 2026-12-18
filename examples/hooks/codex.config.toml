@@ -1,0 +1,6 @@
+# OpenAI Codex CLI hook configuration example (~/.codex/config.toml)
+# Forwards turn completion notifications to tracking-task without a daemon.
+notify = ["tt", "hook", "codex", "notify"]
+
+# Thin stateless guardrails live in .codex/rules/*.rules (execpolicy: allow / prompt / forbidden).
+# Keep shared instructions in AGENTS.md and .agents/skills/<name>/SKILL.md.

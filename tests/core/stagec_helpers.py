@@ -8,10 +8,10 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-import runpy
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from ttenv import BIN, EXAMPLES, FIXTURES, load  # noqa: E402,F401
@@ -214,7 +214,10 @@ class StageCBase(unittest.TestCase):
         entry = dict(harness=harness, pool=pool, state=state, remaining_fraction=remaining, windows=[],
                      source='manual' if origin == 'manual' else harness+'-test', checked_at=now, observed_at=now)
         with core['transaction'](self.db):
-            core['quota_upsert'](self.db, entry, origin, now, expires_at=expires_at or now+7*86400)
+            core['quota_upsert'](
+                self.db, entry, origin, now,
+                expires_at=expires_at if expires_at is not None else max(now, int(time.time())) + 7*86400,
+            )
 
     def fallback_columns(self, claim):
         return {k: claim[k] for k in FALLBACK_COLUMNS}

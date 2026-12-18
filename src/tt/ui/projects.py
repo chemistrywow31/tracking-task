@@ -13,7 +13,7 @@ import unicodedata
 import uuid
 
 from .. import migrate as migrate_module, paths
-from . import store as store_module
+from . import dbconn, store as store_module
 
 store = vars(store_module)
 migrate = vars(migrate_module)
@@ -101,6 +101,11 @@ def repositories(profile=None):
 def repo_status(project, repos):
     """(repo_bound, repo_display) without ever returning the configured location."""
     root = repos.get(project) if isinstance(repos, dict) else None
+    if isinstance(root, dict):  # structured entry (spec §2.5): only its location matters here
+        try:
+            root = paths.repository(project, dict(repositories={project: root}))['path']
+        except ValueError:
+            return False, UNBOUND
     if not isinstance(root, str) or not root or not Path(root).is_absolute():
         return False, UNBOUND
     name = Path(root).name
@@ -231,7 +236,7 @@ def create_project(path, data, source='ui', now=None, repos=None):
     """
     fields = validate(data)
     repos = repositories() if repos is None else repos
-    probe = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=.25)
+    probe = dbconn.reader(path)
     try:
         # Checked before any write lock, so a database without 004 (even a read-only file) gets the 409.
         require(projects_table(probe), 409, 'needs_migration', NEEDS_MIGRATION)
@@ -253,7 +258,7 @@ def create_project(path, data, source='ui', now=None, repos=None):
             db.commit()
             return result
         except sqlite3.OperationalError as exc:
-            if getattr(exc, 'sqlite_errorcode', 0) & 255 not in (5, 6) and 'locked' not in str(exc):
+            if not dbconn.busy(exc):
                 raise
         finally:
             db.close()

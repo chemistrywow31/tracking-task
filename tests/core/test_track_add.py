@@ -17,10 +17,11 @@ class TrackAddTest(unittest.TestCase):
         self.db = core['connect'](self.path)
         self.addCleanup(self.db.close)
 
-    def add(self, task, *extra, project='demo', title='標題', state='ready', step='派開發 cc'):
+    def add(self, task, *extra, project='demo', title='標題', state='ready', step='派開發 cc',
+            segment='dev'):
         return subprocess.run([str(BIN/'track'), '--db', str(self.path), 'add', '--task', task,
                                '--project', project, '--title', title, '--state', state,
-                               '--next-action', step, *extra], capture_output=True, text=True)
+                               '--next-action', step, '--segment', segment, *extra], capture_output=True, text=True)
 
     def count(self, sql, *args):
         return self.db.execute(sql, args).fetchone()[0]
@@ -79,6 +80,51 @@ class TrackAddTest(unittest.TestCase):
         self.assertEqual(self.count("SELECT count(*) FROM task WHERE id='orphan'"), 0)
         self.assertEqual(self.count('SELECT count(*) FROM event'), events)
 
+
+    def close(self, task):
+        with core['transaction'](self.db):
+            self.db.execute("UPDATE task SET state='closed',rev=rev+1 WHERE id=?", (task,))
+
+    def assert_closed_parents_refused(self, result, closed):
+        # Same rule as set-state waiting (refusewait): a closed parent never writes its milestone. Nothing is written.
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(result.stdout, '')
+        err = json.loads(result.stderr.strip().splitlines()[-1])
+        self.assertEqual(err['error'], 'add_invalid')
+        self.assertIn('unlink', err['message'])
+        self.assertIn('blocked', err['message'])
+        self.assertEqual(err['detail']['closed_parents'], closed)
+        self.assertEqual(self.count("SELECT count(*) FROM task WHERE id='child'"), 0)
+        self.assertEqual(self.count("SELECT count(*) FROM dep WHERE child='child'"), 0)
+        self.assertEqual(self.count("SELECT count(*) FROM event WHERE task_id='child'"), 0)
+
+    def test_waiting_refused_when_only_parent_is_closed(self):
+        self.assertEqual(self.add('base', '--new-project').returncode, 0)
+        self.close('base')
+        self.assert_closed_parents_refused(self.add('child', '--parent', 'base', state='waiting'), ['base'])
+
+    def test_waiting_refused_when_both_parents_are_closed(self):
+        self.assertEqual(self.add('base', '--new-project').returncode, 0)
+        self.assertEqual(self.add('other').returncode, 0)
+        self.close('base')
+        self.close('other')
+        r = self.add('child', '--parent', 'other', '--parent', 'base', state='waiting')
+        self.assert_closed_parents_refused(r, ['base', 'other'])
+
+    def test_waiting_allowed_while_one_parent_is_still_open(self):
+        self.assertEqual(self.add('base', '--new-project').returncode, 0)
+        self.assertEqual(self.add('other').returncode, 0)
+        self.close('base')
+        r = self.add('child', '--parent', 'base', '--parent', 'other', state='waiting')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.db.execute("SELECT state FROM task WHERE id='child'").fetchone()[0], 'waiting')
+        self.assertEqual(self.count("SELECT count(*) FROM unmet WHERE child='child'"), 2)
+
+    def test_closed_parent_allowed_for_blocked(self):
+        # Only waiting depends on the parent clearing; blocked with a closed parent is still accepted.
+        self.assertEqual(self.add('base', '--new-project').returncode, 0)
+        self.close('base')
+        self.assertEqual(self.add('child', '--parent', 'base', state='blocked').returncode, 0)
 
 if __name__ == '__main__':
     unittest.main()

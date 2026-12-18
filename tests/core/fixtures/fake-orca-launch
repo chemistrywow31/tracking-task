@@ -1,0 +1,67 @@
+#!/usr/bin/python3
+"""Fake of the `orca` calls `tt-helpers.sh launch` makes (tests only; never reaches a real Orca).
+
+Reply shapes follow recorded launcher replies (for `agent launch` and
+`worktree create --agent`): the terminal handle is result.outcome.handle or
+result.launch.outcome.handle; the worktree is result.worktreeId (`<repo>::<path>`) or result.worktree.path.
+
+FAKE_ORCA_LOG: every call appends {"bin":"orca","argv":[...]} (send calls add "snapshot": the task row read from
+GG_TRACKING_DB for FAKE_SNAPSHOT_TASK at the moment of sending).
+FAKE_LAUNCH_TERM: the handle a launch returns. FAKE_LAUNCH_FAIL=1: the launch fails with no terminal.
+FAKE_LAUNCH_SESSION: after a launch, append the idle_prompt Notification a no-prompt Claude emits (handle +
+session) to $CC_WATCH_DIR/events/hook-<local date>.jsonl, the way ~/.cc-watch/hooks/cc-hook-event.py would.
+FAKE_SEND_FAIL=1: orchestration/terminal send fails."""
+import datetime as dt
+import json
+import os
+import sqlite3
+import sys
+
+args = sys.argv[1:]
+entry = dict(bin='orca', argv=args)
+
+
+def log():
+    path = os.environ.get('FAKE_ORCA_LOG')
+    if path:
+        with open(path, 'a') as out:
+            out.write(json.dumps(entry) + '\n')
+
+
+def reply(ok, result=None, code=0):
+    log()
+    body = dict(id='fake', ok=ok, result=result) if ok else dict(id='fake', ok=False,
+                                                                  error=dict(code='fake_failed', message='fake'))
+    print(json.dumps(body))
+    sys.exit(code)
+
+
+if args[:2] in (['agent', 'launch'], ['worktree', 'create']):
+    if os.environ.get('FAKE_LAUNCH_FAIL') == '1':
+        reply(False, code=1)
+    handle = os.environ['FAKE_LAUNCH_TERM']
+    session = os.environ.get('FAKE_LAUNCH_SESSION')
+    if session:
+        now = dt.datetime.now().astimezone()
+        events = os.path.join(os.environ['CC_WATCH_DIR'], 'events')
+        os.makedirs(events, exist_ok=True)
+        rec = dict(v=1, ts=now.isoformat(), src='hook', hook='Notification', handle=handle, session=session,
+                   extra=dict(notification_type='idle_prompt'))
+        with open(os.path.join(events, 'hook-%s.jsonl' % now.strftime('%Y%m%d')), 'a') as out:
+            out.write(json.dumps(rec) + '\n')
+    outcome = dict(kind='terminal', handle=handle)
+    if args[1] == 'launch':
+        reply(True, dict(outcome=outcome, worktreeId='repo1::/fake/wt-agent', operationId='op-1'))
+    reply(True, dict(worktree=dict(id='repo1::/fake/wt-new', path='/fake/wt-new'),
+                     launch=dict(outcome=outcome, worktreeId='repo1::/fake/wt-new', operationId='op-2')))
+if args[:2] in (['orchestration', 'send'], ['terminal', 'send']):
+    task = os.environ.get('FAKE_SNAPSHOT_TASK')
+    if task:
+        with sqlite3.connect(os.environ['GG_TRACKING_DB']) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute('SELECT state,term,rev,run_id,session FROM task WHERE id=?', (task,)).fetchone()
+        entry['snapshot'] = dict(row) if row else None
+    if os.environ.get('FAKE_SEND_FAIL') == '1':
+        reply(False, code=1)
+    reply(True, dict(messageId='msg-1'))
+reply(False, code=2)  # anything else (terminal close included) is unsupported and logged

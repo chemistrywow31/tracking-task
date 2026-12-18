@@ -14,6 +14,15 @@ core = MODULE['core']
 delivery = vars(delivery_module)
 
 
+def settle():
+    """One-shot run: wait (bounded) for the background judgment reconcile started, so the process never
+    exits under a running adapter. Never changes the output or the exit status."""
+    try:
+        MODULE['drain']()
+    except Exception:  # noqa: BLE001 - a judgment left running is marked failed by lease expiry
+        pass
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='event-source', description=__doc__)
     p.add_argument('--db', default=core['DEFAULT_DB'])
@@ -58,12 +67,16 @@ def main(argv=None):
                     row['task_parallel'] = found[row['task']]
             db.rollback()
         else:
-            MODULE['reconcile'](db, a.watch, int(time.time()))
-            if a.post:
-                delivery['post'](db, core, config, int(time.time()), route=a.route, extended=a.extended, catalog=a.catalog)
-                sys.exit(0)
-            with core['transaction'](db):
-                batch = core['claim'](db, int(time.time()), route=a.route, extended=a.extended, catalog=a.catalog)
+            try:
+                MODULE['reconcile'](db, a.watch, int(time.time()))
+                if a.post:
+                    delivery['post'](db, core, config, int(time.time()), route=a.route, extended=a.extended,
+                                     catalog=a.catalog)
+                    sys.exit(0)
+                with core['transaction'](db):
+                    batch = core['claim'](db, int(time.time()), route=a.route, extended=a.extended, catalog=a.catalog)
+            finally:
+                settle()
         if batch:
             print(json.dumps(batch, ensure_ascii=False))
     except (OSError, sqlite3.Error, http.client.HTTPException, ValueError, KeyError) as exc:

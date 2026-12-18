@@ -1,0 +1,23 @@
+{
+  "_comment": "Copy to ~/.config/tt/local.json and run `chmod 600 ~/.config/tt/local.json` (required by tt.paths). Never commit your private local.json to Git.",
+  "state": "~/.local/state/tt",
+  "database": "~/.local/state/tt/tasks.sqlite3",
+  "repositories": {},
+  "_repositories_example": {
+    "acme-shop": {
+      "path": "/path/to/repos/acme-shop",
+      "target_kind": "remote",
+      "target_branch": "main",
+      "remote": "origin"
+    },
+    "private-local-app": {
+      "path": "/path/to/repos/private-local-app",
+      "target_kind": "local",
+      "target_branch": "main",
+      "push_policy": "never"
+    }
+  },
+  "task_parallel": {
+    "max_parallel": 2
+  }
+}

@@ -4,7 +4,7 @@ Machine fields (ids, states, counts, timestamps) and display strings are kept ap
 string is plain Chinese without field names, error codes or English time units. ``owner_aliases``
 is supplied by the caller; the public default is only the generic role ``owner``.
 """
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 import copy
 import datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 
+from .. import groups, metrics
 from . import events, projects
 
 SCHEMA_VERSION = 1
@@ -191,9 +192,9 @@ def _health_reason(c, health):
     elif health == 'amber':
         items = (('閒置', c['idle']), ('等前置', c['waiting_dep']), ('待審', c['review']))
     elif health == 'normal':
-        return f'進行中 {c["open"]}'
+        return f'未結 {c["open"]} · 執行中 {c["running"]}' if c['running'] else f'未結 {c["open"]}'
     else:
-        return '靜止 · 0 進行中'
+        return '靜止 · 0 未結'
     return ' · '.join(f'{k} {v}' for k, v in items if v)
 
 
@@ -208,8 +209,8 @@ def _hints(summary, throughput, days):
                            f'受阻 {summary["blocked"]} · 等前置 {summary["waiting_dep"]} · 逾期 {summary["overdue_active"]}'),
         idle_sessions=pick(summary['idle_sessions'], '所有執行中終端運作正常',
                            '最久閒置 ' + format_duration_zh(summary['max_idle_sec'])),
-        open_tasks=pick(summary['open_tasks'], '尚無進行中任務',
-                        f'執行中 {summary["running"]} · 待審 {summary["review"]} · 草稿 {summary["draft"]}'),
+        open_tasks=pick(summary['open_tasks'], '尚無未結任務',
+                        f'執行中 {summary["running"]} · 待派 {summary["ready_unblocked"]} · 受阻 {summary["blocked"]}'),
         throughput=pick(throughput['closed_count'], f'近 {days} 天尚無完成紀錄',
                         f'近 {days} 天完成 {throughput["closed_count"]} 項，合併 {throughput["merged_count"]} 項'),
         dwell='平均停留 ' + format_duration_zh(throughput['avg_open_dwell_sec']),
@@ -224,12 +225,67 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
     now = int(time.time()) if now is None else int(now)
     aliases = {a.lower() for a in owner_aliases if isinstance(a, str) and a}
     repos = {} if repos is None else repos
-    has_projects = projects.projects_table(db)
-    has_gates = events.gates_supported(db)
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    has_projects = 'project' in tables
+    has_gates = 'spec_delivery' in tables and events.gates_supported(db)
+    has_groups = {'req_group', 'req_group_task'} <= tables
+    has_metrics = 'task_metrics' in tables
     win = window_start(now, days)
     tasks = _tasks(db, now, has_gates)
     flags = {t['id']: classify(t, now, aliases) for t in tasks}
     active = [t for t in tasks if not t['paused']]
+
+    tm_map = {}
+    if has_metrics:
+        cur = db.execute('SELECT * FROM task_metrics')
+        tm_cols = [c[0] for c in cur.description]
+        tm_map = {r[0]: dict(zip(tm_cols, r)) for r in cur.fetchall()}
+    open_views = {t['id']: metrics._view_from_row(t, tm_map[t['id']], now) for t in tasks if t['id'] in tm_map}
+    stale_tasks = sum(1 for t in active if t['state'] in ('claiming', 'running')
+                      and open_views.get(t['id'], {}).get('stale_sec') is not None
+                      and open_views[t['id']]['stale_sec'] >= RUNNING_TIMEOUT)
+
+    active_groups, ungrouped_open, active_groups_preview = 0, len(tasks), []
+    if has_groups:
+        grp_rows = groups._rows(db, "SELECT id, project, title, status, priority, sort_key, created_at FROM req_group WHERE status IN ('active', 'draft') ORDER BY priority, sort_key, id")
+        active_groups = len(grp_rows)
+        grp_members = groups._rows(db, """SELECT r.group_id, r.pr_order, t.id, t.project, t.title, t.state, t.priority,
+            t.paused, t.wait_for, t.last_at, t.check_at, t.runner, t.term_idle, t.handoff_ref
+            FROM req_group_task r JOIN task t ON t.id=r.task_id ORDER BY r.group_id, r.pr_order, r.task_id""")
+        grouped_ids = {r['id'] for r in grp_members}
+        ungrouped_open = sum(1 for t in tasks if t['id'] not in grouped_ids)
+        by_gid = defaultdict(list)
+        for r in grp_members:
+            by_gid[r['group_id']].append(r)
+        top_groups = grp_rows[:5]
+        top_tids = [r['id'] for g in top_groups for r in by_gid.get(g['id'], ())]
+        if top_groups:
+            merged_set = ({r[0] for r in db.execute(f"SELECT DISTINCT task_id FROM milestone WHERE name='MERGED' AND task_id IN ({','.join('?' * len(top_tids))})", tuple(top_tids))}
+                          if top_tids else set())
+            unmet_parents = defaultdict(list)
+            for child, parent in (db.execute(f"SELECT DISTINCT child, parent FROM unmet WHERE child IN ({','.join('?' * len(top_tids))})", tuple(top_tids)) if top_tids else ()):
+                unmet_parents[child].append(parent)
+            open_by_id = {t['id']: t for t in tasks}
+            ctx = dict(
+                live={r['id']: r for g in top_groups for r in by_gid.get(g['id'], ())},
+                open_cards=defaultdict(int, {tid: open_by_id[tid]['open_cards'] for tid in top_tids if tid in open_by_id}),
+                overdue_since={tid: open_by_id[tid]['overdue_since'] for tid in top_tids if tid in open_by_id and open_by_id[tid]['overdue_since'] is not None},
+                unmet=unmet_parents,
+                gated={tid for tid in top_tids if tid in open_by_id and open_by_id[tid]['gated']},
+                views={r['id']: (metrics._view_from_row(r, tm_map[r['id']], now) if r['id'] in tm_map
+                                 else metrics.task_metrics_view(db, r, now=now))
+                       for g in top_groups for r in by_gid.get(g['id'], ())},
+            )
+            for g in top_groups:
+                members = [dict(r, merged_sha='merged' if r['id'] in merged_set else None) for r in by_gid.get(g['id'], ())]
+                roll = metrics.group_metrics_rollup(db, g['id'], members, now=now, group_row=g, owner_aliases=owner_aliases, ctx=ctx)
+                bn = roll['bottleneck']
+                active_groups_preview.append(dict(
+                    id=g['id'], project=g['project'], title=g['title'], status=g['status'], priority=g['priority'],
+                    progress=groups._progress(members), total_active_run_sec=roll['metrics']['total_active_run_sec'],
+                    active_run_display=format_duration_zh(roll['metrics']['total_active_run_sec']),
+                    bottleneck=bn, bottleneck_summary=bn['reason_zh'] if bn else '目前進度正常',
+                ))
 
     def count(flag):
         return sum(1 for t in tasks if flags[t['id']][flag])
@@ -248,6 +304,7 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
         ready_unblocked=sum(1 for t in active if t['state'] == 'ready' and not t['unmet']),
         review=states['review'], decision=states['decision'], waiting=states['waiting'], draft=states['draft'],
         paused=sum(1 for t in tasks if t['paused']),
+        active_groups=active_groups, ungrouped_open=ungrouped_open, stale_tasks=stale_tasks,
     )
 
     # Throughput over the window.
@@ -255,10 +312,29 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
                              (win, now)).fetchall()
     merged_rows = db.execute("""SELECT task_id, min(at) FROM milestone WHERE name='MERGED' AND at>=? AND at<=?
         GROUP BY task_id""", (win, now)).fetchall()
-    dwell = [now - t['last_at'] for t in tasks if t['state'] != 'draft']
-    lead = db.execute("""SELECT avg(t.last_at - e.first) FROM task t JOIN
-        (SELECT task_id, min(happened_at) AS first FROM event WHERE task_id IS NOT NULL GROUP BY task_id) e
-        ON e.task_id=t.id WHERE t.state='closed' AND t.last_at>=? AND t.last_at<=?""", (win, now)).fetchone()[0]
+    if has_metrics and tm_map:
+        dwell_vals = [open_views[t['id']]['stage_dwell_sec'] for t in tasks
+                      if t['state'] != 'draft' and t['id'] in open_views and open_views[t['id']]['stage_dwell_sec'] is not None]
+        avg_open_dwell = round(sum(dwell_vals) / len(dwell_vals)) if dwell_vals else None
+        closed_views = {cid: metrics._view_from_row(dict(id=cid, state='closed', paused=0), tm_map[cid], now)
+                        for cid, _, _ in closed_rows if cid in tm_map}
+        lead_vals = [v['lead_sec'] for v in closed_views.values() if v['lead_sec'] is not None]
+        avg_lead = round(sum(lead_vals) / len(lead_vals)) if lead_vals else None
+        sample = list(open_views.values()) + list(closed_views.values())
+        q_vals = [v['queue_sec'] for v in sample if v['queue_sec'] is not None]
+        a_vals = [v['active_run_sec'] for v in sample if v['active_run_sec'] is not None]
+        r_vals = [v['blocked_ratio'] for v in sample if v['blocked_ratio'] is not None]
+        avg_queue = round(sum(q_vals) / len(q_vals)) if q_vals else None
+        avg_active_run = round(sum(a_vals) / len(a_vals)) if a_vals else None
+        avg_blocked_ratio = round(sum(r_vals) / len(r_vals), 4) if r_vals else None
+    else:
+        dwell = [now - t['last_at'] for t in tasks if t['state'] != 'draft']
+        lead = db.execute("""SELECT avg(t.last_at - e.first) FROM task t JOIN
+            (SELECT task_id, min(happened_at) AS first FROM event WHERE task_id IS NOT NULL GROUP BY task_id) e
+            ON e.task_id=t.id WHERE t.state='closed' AND t.last_at>=? AND t.last_at<=?""", (win, now)).fetchone()[0]
+        avg_open_dwell = round(sum(dwell) / len(dwell)) if dwell else None
+        avg_lead = round(lead) if lead is not None else None
+        avg_queue = avg_active_run = avg_blocked_ratio = None
     today = _day(now)
     daily = OrderedDict(((today - datetime.timedelta(days=i)).isoformat(), dict(closed=0, merged=0))
                         for i in range(days - 1, -1, -1))
@@ -273,8 +349,8 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
     throughput = dict(
         window_days=days, closed_count=len(closed_rows), merged_count=len(merged_rows),
         wip_count=sum(states[s] for s in ('claiming', 'running', 'saved', 'review', 'decision', 'blocked')),
-        avg_open_dwell_sec=round(sum(dwell) / len(dwell)) if dwell else None,
-        avg_lead_sec=round(lead) if lead is not None else None,
+        avg_open_dwell_sec=avg_open_dwell, avg_lead_sec=avg_lead,
+        avg_queue_sec=avg_queue, avg_active_run_sec=avg_active_run, avg_blocked_ratio=avg_blocked_ratio,
         daily=[dict(date=k, **v) for k, v in daily.items()],
     )
 
@@ -325,9 +401,11 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
                               i['task_id']))
     body = dict(
         schema_version=SCHEMA_VERSION, generated_at=now, window_days=days,
-        data_rev=events.data_rev(db) if rev is None else rev,
-        capabilities=dict(projects_table=has_projects, task_parallel=has_gates),
+        data_rev=events.data_rev(db, tables=tables) if rev is None else rev,
+        capabilities=dict(projects_table=has_projects, task_parallel=has_gates,
+                          req_groups=has_groups, task_metrics=has_metrics),
         summary=summary, throughput=throughput, hints=_hints(summary, throughput, days),
+        active_groups_preview=active_groups_preview,
         projects_total=len(rows), projects_truncated=len(rows) > PROJECT_LIMIT, projects=rows[:PROJECT_LIMIT],
         attention_total=len(items), attention=items[:ATTENTION_LIMIT],
         # Task ids behind each drill-down preset, so the list shows exactly the rows a figure counted.
@@ -341,7 +419,8 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
     return body
 
 
-DISPLAY_FIELDS = ('hints', 'projects[].health_reason', 'projects[].repo_display', 'attention[].reason')
+DISPLAY_FIELDS = ('hints', 'projects[].health_reason', 'projects[].repo_display', 'attention[].reason',
+                  'active_groups_preview[].active_run_display', 'active_groups_preview[].bottleneck_summary')
 
 
 def display_strings(body):
@@ -349,6 +428,10 @@ def display_strings(body):
     out = list(body['hints'].values())
     out += [p['health_reason'] for p in body['projects']] + [p['repo_display'] for p in body['projects']]
     out += [a['reason'] for a in body['attention']]
+    for g in body.get('active_groups_preview', ()):
+        out.extend((g['active_run_display'], g['bottleneck_summary']))
+        if g.get('bottleneck') and g['bottleneck'].get('reason_zh'):
+            out.append(g['bottleneck']['reason_zh'])
     return out
 
 

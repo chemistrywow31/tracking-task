@@ -1,7 +1,17 @@
 #!/bin/sh
 # Start the loopback UI (production unless --fixtures/--stop). TT_PYTHON selects the interpreter.
+src="$0"
+while [ -L "$src" ]; do
+  dir=$(cd -P "$(dirname "$src")" && pwd)
+  src=$(readlink "$src")
+  case "$src" in
+    /*) ;;
+    *) src="$dir/$src" ;;
+  esac
+done
+repo=$(cd -P "$(dirname "$src")/.." && pwd)
 case " $* " in
-  *" --fixtures "*|*" --stop "*) ;;
+  *" --fixtures "*|*" --stop "*|*" -h "*|*" --help "*) ;;
   *) set -- --production "$@" ;;
 esac
-exec "${TT_PYTHON:-python3}" -IB "$(cd "$(dirname "$0")/.." && pwd -P)/src/tt/ui/server.py" "$@"
+exec "${TT_PYTHON:-python3}" -IB "$repo/src/tt/ui/server.py" "$@"

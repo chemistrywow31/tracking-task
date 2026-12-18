@@ -232,7 +232,9 @@ def evaluate(db, cat_mod, task_row, segment, now, state, fill, extended=False):
     if error:
         return 'blocked', error, NO_FALLBACK
     setting = task_setting(db, task_row['id'], segment)
-    if setting is None:
+    if setting is not None:
+        setting = dict(setting, origin=cat_mod['effective_origin'](setting))
+    else:
         d = cat_mod['resolve_default'](cat, task_row['project'], segment, now)
         if 'error' in d:
             return 'blocked', d['error'], NO_FALLBACK

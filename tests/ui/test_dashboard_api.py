@@ -156,7 +156,8 @@ class DashboardTests(unittest.TestCase):
         fourteen = self.body(synth, 14)['throughput']
         self.assertEqual((fourteen['closed_count'], fourteen['merged_count'], len(fourteen['daily'])), (3, 2, 14))
         self.assertEqual(body['data_rev'], events['data_rev'](db))
-        self.assertEqual(body['capabilities'], dict(projects_table=True, task_parallel=False))
+        self.assertEqual(body['capabilities'], dict(projects_table=True, task_parallel=False,
+                                                    req_groups=False, task_metrics=False))
 
     def test_projects_health_and_attention(self):
         body = self.body(Synthetic(self.dir), repos={})
@@ -167,7 +168,14 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(rows['alpha']['health_reason'], '等你決定 4 · 逾期 1')
         self.assertEqual(rows['beta']['health_reason'], '受阻 2 · 逾期 3')
         self.assertEqual(rows['gamma']['health_reason'], '閒置 3 · 待審 3')
-        self.assertEqual(rows['zeta']['health_reason'], '靜止 · 0 進行中')
+        self.assertEqual(rows['epsilon']['health_reason'], '未結 1')
+        self.assertEqual(rows['zeta']['health_reason'], '靜止 · 0 未結')
+        s = body['summary']
+        self.assertEqual(body['hints']['open_tasks'],
+                         f'執行中 {s["running"]} · 待派 {s["ready_unblocked"]} · 受阻 {s["blocked"]}')
+        self.assertNotIn('進行中', body['hints']['open_tasks'])
+        for row in rows.values():
+            self.assertNotIn('進行中', row['health_reason'])
         self.assertEqual((rows['zeta']['registered'], rows['zeta']['label'], rows['delta']['registered']),
                          (True, '空專案', False))
         self.assertEqual(rows['delta']['counts']['closed_total'], 3)
@@ -220,7 +228,8 @@ class DashboardTests(unittest.TestCase):
         w.commit()
         w.close()
         body = dashboard['aggregate'](db, 7, now=NOW, repos={})
-        self.assertEqual(body['capabilities'], dict(projects_table=True, task_parallel=True))
+        self.assertEqual(body['capabilities'], dict(projects_table=True, task_parallel=True,
+                                                    req_groups=False, task_metrics=False))
         self.assertEqual((body['summary']['needs_owner'], body['summary']['open_gates']), (5, 1))
         reasons = {a['task_id']: a['reason'] for a in body['attention']}
         # wait_for='lead2' is not an owner alias, so only the gate is the reason.
@@ -268,8 +277,27 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len(t['daily']), 7)
         self.assertEqual((body['projects'], body['attention'], body['window_days']), ([], [], 7))
         self.assertEqual(body['hints']['needs_owner'], '目前沒有等你決定的項目')
+        self.assertEqual(body['hints']['open_tasks'], '尚無未結任務')
         self.assertEqual(body['hints']['throughput'], '近 7 天尚無完成紀錄')
         self.assertEqual(body['hints']['dwell'], '平均停留 —')
+        scan_display(self, dashboard['display_strings'](body))
+
+    def test_normal_project_distinguishes_open_and_running(self):
+        path = ui_synth.new_db(self.dir)
+        projects['apply_004'](path)
+        db = sqlite3.connect(path)
+        ui_synth.add_task(db, 'n-run', 'eta', 'running', NOW, runner='active', check_at=NOW + 99)
+        ui_synth.add_task(db, 'n-ready', 'eta', 'ready', NOW)
+        ui_synth.add_task(db, 'n-draft', 'theta', 'draft', NOW)
+        db.commit()
+        db.close()
+        body = dashboard['Dashboard'](path, repos={}).get({'days': '7'}, now=NOW)
+        rows = {p['id']: p for p in body['projects']}
+        self.assertEqual(rows['eta']['health'], 'normal')
+        self.assertEqual(rows['eta']['health_reason'], '未結 2 · 執行中 1')
+        self.assertEqual(rows['theta']['health'], 'normal')
+        self.assertEqual(rows['theta']['health_reason'], '未結 1')
+        self.assertEqual(body['hints']['open_tasks'], '執行中 1 · 待派 1 · 受阻 0')
         scan_display(self, dashboard['display_strings'](body))
 
     def test_bounds(self):

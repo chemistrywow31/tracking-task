@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import secrets
+import signal
 import subprocess
 import tempfile
 import uuid
@@ -22,6 +23,7 @@ CODES = ('independent', 'dependency', 'overlap', 'resource', 'capacity', 'missin
 ROLES = ('target', 'peer', 'active', 'ancestor')
 WIRE_LIMIT = 256 * 1024
 MAX_TARGETS, MAX_TASKS = 128, 256
+REAP_GRACE = 0.5  # seconds to collect the killed process group before giving up on its pipes
 
 
 class JudgeError(ValueError):
@@ -203,14 +205,35 @@ def run_adapter(adapter, stdin_bytes):
         try:
             out, _ = proc.communicate(stdin_bytes, timeout=adapter['timeout'])
         except subprocess.TimeoutExpired:
-            proc.kill()  # only the child this call started
-            proc.communicate()
+            kill_group(proc)
             return None, 'timeout'
         if proc.returncode != 0:
             return None, 'exit_nonzero'
         if len(out) > WIRE_LIMIT:
             return None, 'output_limit'
         return out, None
+
+
+def kill_group(proc):
+    """Kill the process group this call started (start_new_session=True), then reap within REAP_GRACE.
+    A process that left the group and still holds stdout cannot stall us: close the pipes and give up."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.communicate(timeout=REAP_GRACE)
+    except subprocess.TimeoutExpired:
+        for pipe in (proc.stdin, proc.stdout):
+            try:
+                if pipe:
+                    pipe.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=REAP_GRACE)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def strict_json(raw):

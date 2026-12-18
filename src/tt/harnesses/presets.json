@@ -1,0 +1,368 @@
+{
+  "schema": "tracking-task.harness-presets/1",
+  "aliases": {
+    "claude-code": "claude",
+    "antigravity": "agy",
+    "gemini-cli": "gemini",
+    "cursor-cli": "cursor",
+    "generic-shell": "shell"
+  },
+  "guardrail_presets": {
+    "agy": {
+      "kind": "agy_hooks_json",
+      "config_path": ".agents/hooks.json",
+      "decisions": ["allow", "ask", "deny"],
+      "stateless": true
+    },
+    "claude": {
+      "kind": "claude_exit2",
+      "config_path": ".claude/settings.json",
+      "hook_event": "PreToolUse",
+      "deny_exit_code": 2,
+      "decisions": ["allow", "ask", "deny"],
+      "stateless": true
+    },
+    "codex": {
+      "kind": "codex_execpolicy",
+      "config_path": ".codex/rules",
+      "decisions": ["allow", "ask", "deny"],
+      "stateless": true
+    },
+    "grok": {
+      "kind": "grok_config_ask",
+      "config_path": "~/.grok/config.toml",
+      "default_decision": "ask",
+      "decisions": ["allow", "ask", "deny"],
+      "stateless": true
+    }
+  },
+  "presets": {
+    "claude": {
+      "kind": "harness",
+      "label": "Claude Code",
+      "aliases": ["claude-code"],
+      "cli": "claude",
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG", "ANTHROPIC_BASE_URL"],
+      "argv": ["claude", "-p", "--output-format", "stream-json", "--verbose"],
+      "resume_argv": ["claude", "--resume", "{session_id}", "-p", "--output-format", "stream-json", "--verbose"],
+      "model_args": ["--model", "{cli_model}"],
+      "effort_args": ["--effort", "{effort}"],
+      "prompt_delivery": "stdin",
+      "output_format": "ndjson",
+      "supports_mcp": true,
+      "supports_dispatch": true,
+      "quota": {"adapter": "claude", "passive_hook_429": true},
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false,
+        "native_alias": {"rules_path": "CLAUDE.md", "skills_root": ".claude/skills"}
+      },
+      "guardrail": {
+        "kind": "claude_exit2",
+        "config_path": ".claude/settings.json",
+        "hook_event": "PreToolUse",
+        "deny_exit_code": 2,
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {
+        "sessionstart": "session_started",
+        "stop": "completed",
+        "subagentstop": "completed",
+        "notification": "decision_needed",
+        "sessionend": "completed",
+        "precompact": null
+      }
+    },
+    "codex": {
+      "kind": "harness",
+      "label": "OpenAI Codex CLI",
+      "aliases": [],
+      "cli": "codex",
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG", "OPENAI_BASE_URL"],
+      "argv": ["codex", "exec", "--json"],
+      "resume_argv": ["codex", "exec", "resume", "{session_id}"],
+      "model_args": ["-m", "{cli_model}"],
+      "effort_args": ["-c", "model_reasoning_effort={effort}"],
+      "prompt_delivery": "stdin",
+      "output_format": "ndjson",
+      "supports_mcp": true,
+      "supports_dispatch": true,
+      "quota": {"adapter": "codex", "passive_hook_429": true},
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false
+      },
+      "guardrail": {
+        "kind": "codex_execpolicy",
+        "config_path": ".codex/rules",
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {
+        "notify": "completed",
+        "thread.started": "session_started",
+        "turn.completed": "completed",
+        "turn.failed": "blocked"
+      }
+    },
+    "agy": {
+      "kind": "harness",
+      "label": "Antigravity",
+      "aliases": ["antigravity"],
+      "cli": "agy",
+      "transports": ["hook_cli", "unix_socket", "loopback_http", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"],
+      "argv": ["agy"],
+      "resume_argv": ["agy", "--resume", "{session_id}"],
+      "model_args": ["--model", "{cli_model}"],
+      "effort_args": [],
+      "prompt_delivery": "stdin",
+      "output_format": "json_last_line",
+      "supports_mcp": true,
+      "supports_dispatch": true,
+      "quota": {"adapter": "agy", "pools": ["gemini", "claude-gpt"], "passive_hook_429": true},
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false
+      },
+      "guardrail": {
+        "kind": "agy_hooks_json",
+        "config_path": ".agents/hooks.json",
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {
+        "sessionstart": "session_started",
+        "stop": "completed",
+        "notification": "decision_needed",
+        "sessionend": "completed"
+      }
+    },
+    "gemini": {
+      "kind": "harness",
+      "label": "Gemini CLI",
+      "aliases": ["gemini-cli"],
+      "cli": "gemini",
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"],
+      "argv": ["gemini", "--output-format", "stream-json"],
+      "resume_argv": ["gemini", "--resume", "{session_id}", "--output-format", "stream-json"],
+      "model_args": ["-m", "{cli_model}"],
+      "effort_args": [],
+      "prompt_flag": "-p",
+      "prompt_delivery": "arg",
+      "output_format": "ndjson",
+      "supports_mcp": true,
+      "supports_dispatch": true,
+      "quota": {"adapter": null, "passive_hook_429": true},
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false
+      },
+      "guardrail": {
+        "kind": "thin",
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {
+        "sessionstart": "session_started",
+        "afteragent": "completed",
+        "notification": "decision_needed",
+        "sessionend": "completed"
+      }
+    },
+    "opencode": {
+      "kind": "harness",
+      "label": "OpenCode",
+      "aliases": [],
+      "cli": "opencode",
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"],
+      "argv": ["opencode", "run", "--format", "json"],
+      "resume_argv": ["opencode", "run", "--format", "json", "--session", "{session_id}"],
+      "model_args": ["-m", "{cli_model}"],
+      "effort_args": [],
+      "prompt_delivery": "stdin",
+      "output_format": "ndjson",
+      "supports_mcp": true,
+      "supports_dispatch": true,
+      "quota": {"adapter": null, "passive_hook_429": true},
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false
+      },
+      "guardrail": {
+        "kind": "thin",
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {
+        "session.started": "session_started",
+        "session.idle": "completed",
+        "session.error": "blocked"
+      }
+    },
+    "cursor": {
+      "kind": "harness",
+      "label": "Cursor CLI",
+      "aliases": ["cursor-cli"],
+      "cli": "agent",
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"],
+      "argv": ["agent", "-p", "--output-format", "stream-json"],
+      "resume_argv": ["agent", "-p", "--output-format", "stream-json", "--resume", "{session_id}"],
+      "model_args": ["--model", "{cli_model}"],
+      "effort_args": [],
+      "prompt_delivery": "stdin",
+      "output_format": "ndjson",
+      "supports_mcp": true,
+      "supports_dispatch": true,
+      "quota": {"adapter": null, "passive_hook_429": true},
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false
+      },
+      "guardrail": {
+        "kind": "thin",
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {}
+    },
+    "aider": {
+      "kind": "harness",
+      "label": "Aider",
+      "aliases": [],
+      "cli": "aider",
+      "transports": ["cli_stdio", "hook_cli"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"],
+      "argv": ["aider", "--message-file", "{handoff_file}", "--yes-always", "--no-auto-commits"],
+      "resume_argv": null,
+      "model_args": ["--model", "{cli_model}"],
+      "effort_args": [],
+      "prompt_delivery": "file",
+      "output_format": "text",
+      "supports_mcp": false,
+      "supports_dispatch": true,
+      "quota": {"adapter": null, "passive_hook_429": true},
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false
+      },
+      "guardrail": {
+        "kind": "thin",
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {}
+    },
+    "shell": {
+      "kind": "harness",
+      "label": "Generic Shell",
+      "aliases": ["generic-shell"],
+      "cli": null,
+      "transports": ["cli_stdio", "hook_cli", "file_inbox"],
+      "substrate": "local-process",
+      "timeout_sec": 1800,
+      "env_allowlist": ["PATH", "HOME", "LANG"],
+      "argv": null,
+      "resume_argv": null,
+      "model_args": [],
+      "effort_args": [],
+      "prompt_delivery": "file",
+      "output_format": "json_last_line",
+      "supports_mcp": false,
+      "supports_dispatch": true,
+      "quota": {"adapter": null, "passive_hook_429": false},
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false
+      },
+      "guardrail": {
+        "kind": "thin",
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {}
+    },
+    "orca": {
+      "kind": "substrate",
+      "label": "Orca Substrate",
+      "aliases": [],
+      "cli": "orca",
+      "optional": true,
+      "default_enabled": false,
+      "transports": ["hook_cli", "unix_socket"],
+      "substrate": "orca",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG", "ORCA_CLI_COMMAND", "ORCA_TERMINAL_HANDLE"],
+      "argv": null,
+      "resume_argv": null,
+      "model_args": [],
+      "effort_args": [],
+      "prompt_delivery": "stdin",
+      "output_format": "json",
+      "supports_mcp": true,
+      "supports_dispatch": false,
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false
+      },
+      "guardrail": {
+        "kind": "thin",
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {}
+    },
+    "webhook": {
+      "kind": "notifier",
+      "label": "Webhook Bridge",
+      "aliases": [],
+      "cli": null,
+      "optional": true,
+      "default_enabled": false,
+      "offline_by_default": true,
+      "explicit_config_only": true,
+      "transports": ["loopback_http"],
+      "substrate": "external",
+      "timeout_sec": 30,
+      "env_allowlist": [],
+      "argv": null,
+      "resume_argv": null,
+      "model_args": [],
+      "effort_args": [],
+      "prompt_delivery": "none",
+      "output_format": "json",
+      "supports_mcp": false,
+      "supports_dispatch": false,
+      "rules_projection": {
+        "rules_path": "AGENTS.md",
+        "skills_root": ".agents/skills",
+        "copy_to_tool_dirs": false
+      },
+      "guardrail": {
+        "kind": "thin",
+        "decisions": ["allow", "ask", "deny"]
+      },
+      "event_map": {}
+    }
+  }
+}

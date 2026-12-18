@@ -41,7 +41,7 @@ plist = {
                          '--port', str(a.port), '--state-root', str(state)],
     'RunAtLoad': True,
     'KeepAlive': True,
-    'ProcessType': 'Background',
+    'ProcessType': 'Interactive',
     'ThrottleInterval': 30,
     'WorkingDirectory': str(REPO),
     'Umask': 63,

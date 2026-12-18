@@ -1,6 +1,23 @@
 [project]
 name = "tracking-task"
-version = "0.1.0"
-description = "Local task tracker with a loopback web interface"
+version = "0.2.0"
+description = "All-in-one AI-native software factory monorepo: local task tracker, 8-bit live studio, 0-token sensing, anti-rot shared decision brain, durable mailbox, and self-hosted hub"
 requires-python = ">=3.9"
 dependencies = []
+
+[project.scripts]
+tt = "tt.__main__:main"
+tt-sync = "tt.__main__:main_sync"
+tt-sense = "tt.__main__:main_sense"
+tt-hook-ping = "tt.__main__:main_hook_ping"
+tt-sre = "tt.__main__:main_sre"
+tt-verify-merge = "tt.__main__:main_verify_merge"
+tt-gc = "tt.__main__:main_gc"
+tt-mem = "tt.__main__:main_mem"
+tt-mail = "tt.__main__:main_mail"
+tt-mcp = "tt.__main__:main_mcp"
+tt-hub-mcp = "tt.__main__:main_hub_mcp"
+tt-hubd = "tt.__main__:main_hubd"
+tt-hub-sync = "tt.__main__:main_hub_sync"
+tt-serve = "tt.__main__:main_serve"
+tt-track = "tt.__main__:main_track"

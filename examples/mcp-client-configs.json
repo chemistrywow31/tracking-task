@@ -1,0 +1,113 @@
+{
+  "schema": "tracking-task.mcp-client-configs/1",
+  "description": "Synthetic MCP stdio client configuration snippets for `track mcp`. Replace placeholder paths with your own checkout and state paths.",
+  "transport": "stdio",
+  "server_command": "/path/to/tracking-task/bin/track",
+  "server_args": ["mcp", "--db", "/path/to/state/tasks.sqlite3"],
+  "clients": {
+    "claude-code": {
+      "label": "Claude Code",
+      "config_file": ".mcp.json",
+      "cli_example": "claude mcp add tracking-task -- /path/to/tracking-task/bin/track mcp",
+      "config": {
+        "mcpServers": {
+          "tracking-task": {
+            "type": "stdio",
+            "command": "/path/to/tracking-task/bin/track",
+            "args": ["mcp"],
+            "env": {
+              "TT_DB": "/path/to/state/tasks.sqlite3",
+              "TT_MODEL_CATALOG": "/path/to/config/model-catalog.json"
+            }
+          }
+        }
+      }
+    },
+    "codex": {
+      "label": "OpenAI Codex CLI",
+      "config_file": "~/.codex/config.toml",
+      "format": "toml_equivalent",
+      "cli_example": "codex mcp add tracking-task -- /path/to/tracking-task/bin/track mcp",
+      "config": {
+        "mcp_servers": {
+          "tracking-task": {
+            "command": "/path/to/tracking-task/bin/track",
+            "args": ["mcp", "--db", "/path/to/state/tasks.sqlite3"],
+            "env": {
+              "TT_MODEL_CATALOG": "/path/to/config/model-catalog.json"
+            }
+          }
+        }
+      }
+    },
+    "antigravity": {
+      "label": "Antigravity (agy)",
+      "config_file": "~/.gemini/antigravity/mcp_config.json",
+      "config": {
+        "mcpServers": {
+          "tracking-task": {
+            "command": "/path/to/tracking-task/bin/track",
+            "args": ["mcp"],
+            "env": {
+              "TT_DB": "/path/to/state/tasks.sqlite3",
+              "TT_MODEL_CATALOG": "/path/to/config/model-catalog.json"
+            }
+          }
+        }
+      }
+    },
+    "gemini-cli": {
+      "label": "Gemini CLI",
+      "config_file": "~/.gemini/settings.json",
+      "config": {
+        "mcpServers": {
+          "tracking-task": {
+            "command": "/path/to/tracking-task/bin/track",
+            "args": ["mcp"],
+            "env": {
+              "TT_DB": "/path/to/state/tasks.sqlite3",
+              "TT_MODEL_CATALOG": "/path/to/config/model-catalog.json"
+            }
+          }
+        }
+      }
+    },
+    "opencode": {
+      "label": "OpenCode",
+      "config_file": "opencode.json",
+      "config": {
+        "mcp": {
+          "tracking-task": {
+            "type": "local",
+            "command": [
+              "/path/to/tracking-task/bin/track",
+              "mcp",
+              "--db",
+              "/path/to/state/tasks.sqlite3"
+            ],
+            "environment": {
+              "TT_MODEL_CATALOG": "/path/to/config/model-catalog.json"
+            },
+            "enabled": true
+          }
+        }
+      }
+    },
+    "cursor": {
+      "label": "Cursor",
+      "config_file": ".cursor/mcp.json",
+      "config": {
+        "mcpServers": {
+          "tracking-task": {
+            "command": "/path/to/tracking-task/bin/track",
+            "args": ["mcp"],
+            "env": {
+              "TT_DB": "/path/to/state/tasks.sqlite3",
+              "TT_MODEL_CATALOG": "/path/to/config/model-catalog.json"
+            }
+          }
+        }
+      }
+    }
+  }
+}

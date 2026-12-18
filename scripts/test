@@ -1,6 +1,7 @@
 #!/bin/sh
-# Run both suites in a sandbox: temporary HOME, synthetic profile, no inherited tracker settings.
+# Run both suites in a sandbox: temporary HOME, synthetic profile, no inherited tracker settings except TT_HELPER_CANDIDATE.
 # Usage: scripts/test [--core-python PY] [--ui-python PY] [--log-dir DIR]
+# Passed through: TT_HELPER_CANDIDATE (tt-helpers.sh copy for test_close_cascade; empty = checked-in fixture).
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 core_py=/usr/bin/python3
@@ -24,7 +25,7 @@ run() {
   out="$sandbox/$name.log"
   status=0
   env -i HOME="$sandbox/userhome" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 TMPDIR="$sandbox" \
-      TT_TEST_SANDBOX=1 GG_TRACKING_QUOTA_SEARCH_DIRS= \
+      TT_TEST_SANDBOX=1 GG_TRACKING_QUOTA_SEARCH_DIRS= TT_HELPER_CANDIDATE="${TT_HELPER_CANDIDATE-}" \
       "$py" -B -m unittest discover -s "$repo/tests/$dir" -p 'test_*.py' -v >"$out" 2>&1 || status=$?
   if [ -n "$log_dir" ]; then cp "$out" "$log_dir/$name.txt"; fi
   grep -E '^(Ran [0-9]+ tests|OK|FAILED)' "$out" | sed "s/^/$name: /"

@@ -1,0 +1,50 @@
+# Example local configuration for tt AI-native factory monorepo.
+# Copy to ~/.config/tt/factory.toml (or set TT_FACTORY_CONFIG) and customize.
+# Never commit your private config file or secrets to git.
+
+[paths]
+tasks_db = "~/.local/state/tt/tasks.sqlite3"
+hub_db = "~/.local/state/tt/hub.sqlite3"
+alerts_dir = "~/.local/state/tt/alerts"
+
+[defaults]
+owner_bot = "bot:Lead"
+architect_bot = "bot:Architect"
+escalation_bot = "bot:Coordinator"
+remote_host = "hub-host"
+
+[projects.my-web-app]
+repo = "acme-dev/my-web-app"
+owner_bot = "bot:WebLead"
+aliases = ["webapp", "web"]
+confidential = false
+
+[projects.my-api]
+repo = "acme-dev/my-api"
+owner_bot = "bot:ApiLead"
+aliases = ["api", "backend"]
+confidential = false
+
+[projects.private-finance-app]
+repo = "acme-dev/private-finance-app"
+owner_bot = "bot:FinanceLead"
+aliases = ["finance", "fin-app"]
+confidential = true
+redline_note = "Confidential project: keep all work local-only; do not auto-push, auto-merge, or sync off-machine."
+
+[confidential]
+scopes = ["confidential", "project:private-finance-app"]
+blocked_agents = ["bot:FinanceLead"]
+blocked_markers = ["private-finance-app", "fin-app"]
+
+[sense]
+stall_min = 15
+starved_min = 20
+aging_min = 240
+nudge_cooldown_min = 30
+burst_limit = 3
+
+[hub_sync]
+# Point to your always-on LAN/Tailscale self-hosted tt hubd instance.
+url = "http://100.64.0.10:8780"
+token_file = "~/.config/tt-hub/token"

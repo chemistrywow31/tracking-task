@@ -20,6 +20,10 @@ MIGRATIONS = lambda: [(NAME, DDL), (NAME_002, DDL_002)]
 NAME_003 = '003_task_parallel'
 SOURCE_003 = Path(__file__).resolve().parent / 'migrations' / (NAME_003 + '.sql')
 DDL_003 = [s.strip() for s in SOURCE_003.read_text().split(';') if s.strip()]
+# 005_ai_native_harness is opt-in: only `track migrate --ai-native` installs it (5 side tables, zero ALTER TABLE task).
+NAME_005_AI = '005_ai_native_harness'
+SOURCE_005_AI = Path(__file__).resolve().parent / 'migrations' / (NAME_005_AI + '.sql')
+DDL_005_AI = [s.strip() for s in SOURCE_005_AI.read_text().split(';') if s.strip()]
 
 
 def signature(sql):
@@ -109,12 +113,32 @@ def ensure_projects_ui(path):
     return projects.apply_004(path)
 
 
+NAME_006 = '006_req_groups'
+
+
+def ensure_req_groups(path):
+    """Opt-in 006 (requirement groups & task metrics): core 001/002 first, then 006 with its own backup."""
+    ensure_migrated(path)
+    from . import groups
+    return groups.apply_006(path)
+
+
 def task_parallel_supported(db):
     """True only when 003 is recorded and its tables and indexes match; any other shape is False."""
     try:
         if not db.execute('SELECT 1 FROM schema_migration WHERE name=?', (NAME_003,)).fetchone():
             return False
         return not missing(db, DDL_003)
+    except (ValueError, sqlite3.Error):
+        return False
+
+
+def ai_native_supported(db):
+    """True only when 005_ai_native_harness is recorded and all 5 side tables and indexes match."""
+    try:
+        if not db.execute('SELECT 1 FROM schema_migration WHERE name=?', (NAME_005_AI,)).fetchone():
+            return False
+        return not missing(db, DDL_005_AI)
     except (ValueError, sqlite3.Error):
         return False
 
@@ -213,6 +237,50 @@ def ensure_task_parallel(path, ddl=None):
             raise ValueError('遷移驗證失敗')
         db.commit()
         return 'applied'
+    finally:
+        db.close()
+
+
+def ensure_ai_native(path, ddl=None):
+    """Install pending 001/002 and 005_ai_native_harness in one transaction with a single 0600 backup."""
+    ddl = DDL_005_AI if ddl is None else ddl
+    path = Path(path).resolve()
+    db = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10, isolation_level=None)
+    try:
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            applied_all(db)
+            todo = pending(db)
+            has_log = not any(s.startswith('CREATE TABLE schema_migration') for s in missing(db))
+            recorded = has_log and db.execute('SELECT 1 FROM schema_migration WHERE name=?',
+                                              (NAME_005_AI,)).fetchone() is not None
+            if recorded and missing(db, ddl):
+                raise ValueError('已登記 migration 但結構不完整')
+            if not recorded:
+                todo = todo + [(NAME_005_AI, ddl)]
+            if not todo:
+                db.rollback()
+                return 'already_applied'
+            for _, statements in todo:
+                missing(db, statements)
+            backup(path, todo[0][0].split('_', 1)[0])
+            for name, statements in todo:
+                for statement in missing(db, statements):
+                    db.execute(statement)
+                if missing(db, statements):
+                    raise ValueError('遷移驗證失敗')
+                db.execute('INSERT INTO schema_migration VALUES (?,?)', (name, int(time.time())))
+            if db.execute('PRAGMA foreign_key_check').fetchone():
+                raise ValueError('遷移驗證失敗')
+            if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                raise ValueError('遷移驗證失敗')
+            db.commit()
+            return 'applied'
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
     finally:
         db.close()
 

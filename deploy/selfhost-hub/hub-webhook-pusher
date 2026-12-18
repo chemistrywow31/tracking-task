@@ -1,0 +1,1760 @@
+#!/usr/bin/env python3
+"""Self-Hosted Hub Outbound HTTPS Webhook Pusher Sidecar (Pure Python 3.9+ Stdlib).
+
+Zero-restart, dual-DB sidecar that tails a Hub SQLite mailbox strictly in read-only WAL
+mode and pushes coalesced, red-line-screened dispatch batches over outbound HTTPS POST.
+
+Architecture invariants:
+- Zero inbound ports, zero modifications to the Hub SQLite DB schema or rows.
+- Hub SQLite DB opened strictly read-only (`file:<path>?mode=ro`, `busy_timeout=5000`,
+  `query_only=ON`) and closed promptly after each poll/check cycle.
+- Dedicated `0600` SQLite WAL state DB for dedupe, coalescing, exponential backoff,
+  red-line quarantine, and optional repush-once tracking.
+- Fail-closed recipient/op filtering + 3-layer hard red-line interception (L1 scope/marker/
+  forbidden patterns, L2 secret patterns & self-key guard, L3 final serialized JSON gate).
+- Graceful import of optional `HUB_LIB_MODULE` / sibling `hub_lib` / `tt.hub.hub_lib` / `tt.hub`
+  with built-in pure-stdlib fallback checks (fail-closed in live mode if neither `hub_lib` nor
+  `WEBHOOK_FORBIDDEN_PATTERNS` is configured).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import http.client
+import importlib
+import inspect
+import json
+import os
+import re
+import signal
+import sqlite3
+import stat
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+DEFAULT_HUB_DB = "~/.local/state/tt/hub.sqlite3"
+DEFAULT_STATE_DB = "~/.local/state/tt-hub/webhook_pusher.sqlite3"
+DEFAULT_ENV_FILE = "~/.config/tt-hub/webhook-pusher.env"
+
+DEFAULT_AUTH_MODE = "bearer"
+VALID_AUTH_MODES = frozenset({"bearer", "hmac-sha256"})
+DEFAULT_BATCH_WINDOW_SEC = 20
+DEFAULT_POLL_INTERVAL_SEC = 3.0
+DEFAULT_REPUSH_TIMEOUT_SEC = 0
+DEFAULT_INITIAL_LOOKBACK_SEC = 60
+DEFAULT_HTTP_TIMEOUT_SEC = 15.0
+MAX_SUMMARY_LEN = 500
+MIN_SELF_KEY_GUARD_LEN = 8
+
+RETRY_BACKOFF_SECS: tuple[int, ...] = (30, 120, 300)
+
+ELIGIBLE_OPS = frozenset({"add", "dispatch"})
+EXCLUDED_OPS = frozenset({"update", "done", "start", "block", "heartbeat", "ping", "ack", "reply"})
+ACTIVITY_OPS = frozenset({"start", "update", "block", "done"})
+ELIGIBLE_SUBJECT_PREFIXES: tuple[str, ...] = (
+    "[tt-sre:add]",
+    "[tt-sre:dispatch]",
+    "[sre:dispatch]",
+)
+
+_PRIORITY_MAP: dict[str, str] = {
+    "p0": "P0",
+    "0": "P0",
+    "critical": "P0",
+    "urgent": "P0",
+    "sev0": "P0",
+    "p1": "P1",
+    "1": "P1",
+    "high": "P1",
+    "sev1": "P1",
+    "p2": "P2",
+    "2": "P2",
+    "normal": "P2",
+    "medium": "P2",
+    "default": "P2",
+    "sev2": "P2",
+    "p3": "P3",
+    "3": "P3",
+    "low": "P3",
+    "sev3": "P3",
+}
+
+# Built-in L2 high-confidence secret leak patterns (always enforced regardless of hub_lib).
+BUILTIN_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private_key_block", re.compile(r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----")),
+    ("github_classic_pat", re.compile(r"\bghp_[A-Za-z0-9_]{8,}")),
+    ("github_fine_grained_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}")),
+    ("api_sk_key", re.compile(r"(?<![A-Za-z0-9_])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}")),
+    ("slack_token", re.compile(r"\bxox[abpr]-[A-Za-z0-9-]{8,}")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{16,}")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("bearer_credential", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE)),
+    ("webhook_key_assignment", re.compile(r"\bWEBHOOK_KEY\s*=", re.IGNORECASE)),
+)
+
+_PLAIN_EXCLUDED_KV_RE = re.compile(
+    r"(?:^|[\s\[])(?:op|event|action|type|status)\s*[:=]\s*"
+    r"(?:update|done|start|block|heartbeat|ping|ack|reply)\b",
+    re.IGNORECASE,
+)
+_PLAIN_EXCLUDED_BRACKET_RE = re.compile(
+    r"\[(?:tt-sre:|sre:)?(?:update|done|start|block|heartbeat|ping|ack|reply)\]",
+    re.IGNORECASE,
+)
+_PLAIN_EXCLUDED_LEAD_RE = re.compile(
+    r"^(?:re:|fwd:|update\b|done\b|start\b|block\b|heartbeat\b|ping\b|ack\b|reply\b)",
+    re.IGNORECASE,
+)
+_PLAIN_EXCLUDED_BODY_LINE_RE = re.compile(
+    r"^(?:update|done|start|block|heartbeat|ping|ack|reply)(?:\s*[:\-].*)?$",
+    re.IGNORECASE,
+)
+_HEARTBEAT_WORD_RE = re.compile(r"\bheartbeat\b", re.IGNORECASE)
+
+_ACTIVITY_SUBJECT_RE = re.compile(
+    r"^\s*\[(?:tt-sre:|sre:)?(?:start|update|block|done)\]",
+    re.IGNORECASE,
+)
+_ACTIVITY_LEAD_RE = re.compile(
+    r"^\s*(?:start|update|block|done)(?:\b|[:\-])",
+    re.IGNORECASE,
+)
+_ACTIVITY_KV_RE = re.compile(
+    r"(?:^|[\s\[])(?:op|event|action|status)\s*[:=]\s*(?:start|update|block|done)\b",
+    re.IGNORECASE,
+)
+
+STATE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS pusher_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  task_id TEXT PRIMARY KEY,
+  mail_id TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  project TEXT NOT NULL DEFAULT '',
+  op TEXT NOT NULL DEFAULT 'dispatch',
+  priority TEXT NOT NULL DEFAULT 'P2',
+  commit_sha TEXT NOT NULL DEFAULT '',
+  deploy_card_path TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN (
+    'queued', 'retry_wait', 'pushed', 'failed_permanent', 'blocked_redline'
+  )),
+  first_seen_at INTEGER NOT NULL,
+  batch_ready_at INTEGER NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER,
+  pushed_at INTEGER,
+  repush_count INTEGER NOT NULL DEFAULT 0,
+  started_seen_at INTEGER,
+  last_http_status INTEGER,
+  last_error TEXT,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status
+  ON webhook_deliveries(status, batch_ready_at, next_retry_at);
+"""
+
+
+_MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+
+
+class ConfigError(ValueError):
+    """Raised when live webhook configuration violates security or schema requirements."""
+
+
+@dataclass(frozen=True)
+class PusherConfig:
+    enabled: bool = False
+    webhook_url: str = ""
+    webhook_key: str = ""
+    auth_mode: str = DEFAULT_AUTH_MODE
+    recipients: tuple[str, ...] = ()
+    batch_window_sec: int = DEFAULT_BATCH_WINDOW_SEC
+    poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC
+    repush_timeout_sec: int = DEFAULT_REPUSH_TIMEOUT_SEC
+    initial_lookback_sec: int = DEFAULT_INITIAL_LOOKBACK_SEC
+    forbidden_patterns: tuple[str, ...] = ()
+    http_timeout_sec: float = DEFAULT_HTTP_TIMEOUT_SEC
+    hub_lib_module: str = ""
+    env_file: Path | None = None
+    env_file_exists: bool = False
+    allow_insecure_http_local: bool = False
+
+
+class _TTHubAdapter:
+    """Adapter bridging `tt.hub.hubd` / `tt.hub.store` / `tt.config` when running inside tt."""
+
+    def __init__(self, hubd_mod: Any, store_mod: Any, cfg_mod: Any) -> None:
+        self._hubd = hubd_mod
+        self._store = store_mod
+        self._cfg_mod = cfg_mod
+
+    def _load_cfg(self) -> Any:
+        return self._cfg_mod.load_config()
+
+    def check_mail_redline(self, item: dict[str, Any]) -> str | None:
+        return self._hubd.check_mail_redline(item, config=self._load_cfg())
+
+    def is_confidential_scope(self, scope: str | None) -> bool:
+        return bool(self._load_cfg().is_confidential_scope(scope))
+
+    def has_blocked_marker(self, text: str | None) -> bool:
+        return bool(self._load_cfg().has_blocked_marker(text))
+
+    def is_blocked_agent(self, agent: str | None) -> bool:
+        return bool(self._load_cfg().is_blocked_agent(agent))
+
+    def check_secret_leak(self, text: str | None) -> str | None:
+        return self._store.check_secret_leak(text)
+
+
+def load_hub_lib(module_name: str | None = None) -> Any | None:
+    """Gracefully import configured HUB_LIB_MODULE, sibling hub_lib, tt.hub.hub_lib, or tt.hub adapter.
+
+    Returns the imported module/adapter, or None to rely on built-in fallback checks.
+    """
+    script_dir = Path(__file__).resolve().parent
+    if str(script_dir) not in sys.path:
+        sys.path.insert(0, str(script_dir))
+
+    # Add tt monorepo src/ when running inside the tt checkout.
+    try:
+        repo_src = script_dir.parents[1] / "src"
+        if (repo_src / "tt").is_dir() and str(repo_src) not in sys.path:
+            sys.path.append(str(repo_src))
+    except IndexError:
+        pass
+
+    candidates: list[str] = []
+    custom_mod = (module_name or "").strip()
+    if custom_mod:
+        if not _MODULE_NAME_RE.match(custom_mod):
+            raise ConfigError(f"invalid HUB_LIB_MODULE identifier: {custom_mod!r}")
+        candidates.append(custom_mod)
+    for default_mod in ("hub_lib", "tt.hub.hub_lib"):
+        if default_mod not in candidates:
+            candidates.append(default_mod)
+
+    for name in candidates:
+        try:
+            return importlib.import_module(name)
+        except ModuleNotFoundError as exc:
+            missing = exc.name or ""
+            if missing and missing != name and not name.startswith(missing + "."):
+                raise
+
+    try:
+        hubd_mod = importlib.import_module("tt.hub.hubd")
+        store_mod = importlib.import_module("tt.hub.store")
+        cfg_mod = importlib.import_module("tt.config")
+        return _TTHubAdapter(hubd_mod, store_mod, cfg_mod)
+    except ModuleNotFoundError:
+        return None
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE config file ignoring comments/blank lines, handling export & quotes."""
+    if not path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            out[key] = val
+    return out
+
+
+def _parse_bool_flag(raw: str | None) -> bool:
+    return (raw or "").strip().lower() in {"1", "true", "yes"}
+
+
+def _parse_int(raw: str | None, default: int, *, minimum: int = 0) -> int:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = int(str(raw).strip())
+    except ValueError as exc:
+        raise ConfigError(f"expected integer value, got invalid input ({type(exc).__name__})") from exc
+    if val < minimum:
+        raise ConfigError(f"integer configuration value must be >= {minimum}")
+    return val
+
+
+def _parse_float(raw: str | None, default: float, *, minimum: float = 0.05) -> float:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+    except ValueError as exc:
+        raise ConfigError(f"expected numeric value, got invalid input ({type(exc).__name__})") from exc
+    if val < minimum:
+        raise ConfigError(f"numeric configuration value must be >= {minimum}")
+    return val
+
+
+def _parse_csv_lower(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    items = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    return tuple(dict.fromkeys(items))
+
+
+def load_config(
+    env_file: Path | str | None,
+    *,
+    allow_insecure_http_local: bool = False,
+    hub_lib_module_override: str | None = None,
+) -> PusherConfig:
+    """Load PusherConfig from an external env file (defaulting safely to WEBHOOK_ENABLED=0)."""
+    resolved_env: Path | None = None
+    env_exists = False
+    raw: dict[str, str] = {}
+    if env_file is not None and str(env_file).strip():
+        resolved_env = Path(str(env_file)).expanduser()
+        env_exists = resolved_env.is_file()
+        if env_exists:
+            raw = parse_env_file(resolved_env)
+
+    enabled = _parse_bool_flag(raw.get("WEBHOOK_ENABLED", "0"))
+    webhook_url = (raw.get("WEBHOOK_URL") or "").strip()
+    webhook_key = (raw.get("WEBHOOK_KEY") or "").strip()
+    auth_mode = (raw.get("WEBHOOK_AUTH_MODE") or DEFAULT_AUTH_MODE).strip().lower()
+    recipients = _parse_csv_lower(raw.get("WEBHOOK_RECIPIENTS"))
+    batch_window_sec = _parse_int(raw.get("WEBHOOK_BATCH_WINDOW_SEC"), DEFAULT_BATCH_WINDOW_SEC, minimum=0)
+    poll_interval_sec = _parse_float(raw.get("WEBHOOK_POLL_INTERVAL_SEC"), DEFAULT_POLL_INTERVAL_SEC, minimum=0.05)
+    repush_timeout_sec = _parse_int(raw.get("WEBHOOK_REPUSH_TIMEOUT_SEC"), DEFAULT_REPUSH_TIMEOUT_SEC, minimum=0)
+    initial_lookback_sec = _parse_int(
+        raw.get("WEBHOOK_INITIAL_LOOKBACK_SEC"), DEFAULT_INITIAL_LOOKBACK_SEC, minimum=0
+    )
+    forbidden_patterns = _parse_csv_lower(raw.get("WEBHOOK_FORBIDDEN_PATTERNS"))
+    http_timeout_sec = _parse_float(raw.get("WEBHOOK_HTTP_TIMEOUT_SEC"), DEFAULT_HTTP_TIMEOUT_SEC, minimum=0.5)
+    hub_lib_module = (
+        (hub_lib_module_override or "").strip()
+        or (raw.get("HUB_LIB_MODULE") or "").strip()
+        or os.environ.get("HUB_LIB_MODULE", "").strip()
+    )
+
+    return PusherConfig(
+        enabled=enabled,
+        webhook_url=webhook_url,
+        webhook_key=webhook_key,
+        auth_mode=auth_mode,
+        recipients=recipients,
+        batch_window_sec=batch_window_sec,
+        poll_interval_sec=poll_interval_sec,
+        repush_timeout_sec=repush_timeout_sec,
+        initial_lookback_sec=initial_lookback_sec,
+        forbidden_patterns=forbidden_patterns,
+        http_timeout_sec=http_timeout_sec,
+        hub_lib_module=hub_lib_module,
+        env_file=resolved_env,
+        env_file_exists=env_exists,
+        allow_insecure_http_local=allow_insecure_http_local,
+    )
+
+
+def validate_webhook_url(url: str, *, allow_insecure_http_local: bool = False) -> None:
+    """Enforce https:// URLs by default; allow local http:// ONLY with explicit opt-in."""
+    if not url or not url.strip():
+        raise ConfigError("WEBHOOK_URL is required when live webhook pushing is enabled")
+    parsed = urllib.parse.urlparse(url.strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ConfigError("WEBHOOK_URL must include a valid host")
+    if scheme == "https":
+        return
+    if scheme == "http" and allow_insecure_http_local and host in {"127.0.0.1", "localhost", "::1"}:
+        return
+    if scheme == "http":
+        raise ConfigError(
+            "refusing insecure http:// WEBHOOK_URL (https:// required; pass "
+            "--allow-insecure-http-local only for local loopback tests)"
+        )
+    raise ConfigError(f"unsupported WEBHOOK_URL scheme: {scheme!r} (expected 'https')")
+
+
+def check_env_file_permissions(env_file: Path) -> None:
+    """Require strict owner-only permissions (0600; no group/world bits) on env file."""
+    if not env_file.is_file():
+        raise ConfigError(f"env file not found: {env_file}")
+    mode = stat.S_IMODE(os.stat(env_file).st_mode)
+    if (mode & 0o077) != 0:
+        raise ConfigError(
+            f"refusing to send with insecure env file permissions {oct(mode)} on {env_file}; "
+            "require chmod 600 (no group/world access)"
+        )
+
+
+def validate_live_config(
+    cfg: PusherConfig,
+    *,
+    hub_lib: Any | None = None,
+    require_l1_guard: bool = True,
+) -> None:
+    """Validate all security invariants before any live outbound HTTP send."""
+    if cfg.env_file is not None:
+        check_env_file_permissions(cfg.env_file)
+    if cfg.auth_mode not in VALID_AUTH_MODES:
+        raise ConfigError(f"invalid WEBHOOK_AUTH_MODE {cfg.auth_mode!r}; expected one of {sorted(VALID_AUTH_MODES)}")
+    validate_webhook_url(cfg.webhook_url, allow_insecure_http_local=cfg.allow_insecure_http_local)
+    if not cfg.webhook_key:
+        raise ConfigError("WEBHOOK_KEY is required when live webhook pushing is enabled")
+    if require_l1_guard and hub_lib is None and not cfg.forbidden_patterns:
+        raise ConfigError(
+            "fail-closed L1 guard: in live mode, either a hub_lib module must load "
+            "(HUB_LIB_MODULE / hub_lib / tt.hub) or WEBHOOK_FORBIDDEN_PATTERNS must be non-empty"
+        )
+
+
+def sanitize_text(text: str, *, webhook_key: str = "", webhook_url: str = "") -> str:
+    """Remove webhook secrets, URLs, and high-confidence tokens before logging."""
+    out = str(text or "")
+    if webhook_key and len(webhook_key) >= 4:
+        out = out.replace(webhook_key, "[REDACTED_KEY]")
+    if webhook_url:
+        out = out.replace(webhook_url, "[REDACTED_URL]")
+    for _label, pattern in BUILTIN_SECRET_PATTERNS:
+        out = pattern.sub("[REDACTED_SECRET]", out)
+    return out
+
+
+def _chmod_0600_if_exists(path: Path) -> None:
+    try:
+        if path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def connect_hub_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open Hub SQLite DB strictly in read-only URI mode with busy_timeout=5000."""
+    resolved = db_path.expanduser().resolve()
+    quoted = urllib.parse.quote(str(resolved), safe="/:")
+    uri = f"file:{quoted}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def connect_state_db(state_db_path: Path) -> sqlite3.Connection:
+    """Open dedicated 0600 SQLite WAL state DB and ensure schema exists."""
+    resolved = state_db_path.expanduser()
+    parent = resolved.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    existed = resolved.exists()
+    conn = sqlite3.connect(str(resolved), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.executescript(STATE_SCHEMA_SQL)
+    conn.commit()
+    if not existed:
+        _chmod_0600_if_exists(resolved)
+    else:
+        _chmod_0600_if_exists(resolved)
+    _chmod_0600_if_exists(Path(f"{resolved}-wal"))
+    _chmod_0600_if_exists(Path(f"{resolved}-shm"))
+    return conn
+
+
+def get_or_init_watermark(conn: sqlite3.Connection, *, now: int, initial_lookback_sec: int) -> int:
+    """Read persisted watermark_ts or initialize it on first boot to (now - lookback)."""
+    row = conn.execute("SELECT value FROM pusher_meta WHERE key = 'watermark_ts'").fetchone()
+    if row is not None:
+        return int(row["value"])
+    watermark_ts = max(0, int(now) - max(0, int(initial_lookback_sec)))
+    conn.execute(
+        "INSERT OR REPLACE INTO pusher_meta (key, value, updated_at) VALUES ('watermark_ts', ?, ?)",
+        (str(watermark_ts), int(now)),
+    )
+    conn.commit()
+    return watermark_ts
+
+
+def _normalize_priority(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    return _PRIORITY_MAP.get(val, "P2")
+
+
+def _clip_summary(text: str) -> str:
+    collapsed = re.sub(r"\s+", " ", (text or "").strip())
+    if len(collapsed) <= MAX_SUMMARY_LEN:
+        return collapsed
+    return collapsed[: MAX_SUMMARY_LEN - 3] + "..."
+
+
+def _subject_has_eligible_prefix(subject: str) -> tuple[bool, str]:
+    stripped = (subject or "").strip()
+    lower = stripped.lower()
+    for prefix in ELIGIBLE_SUBJECT_PREFIXES:
+        if lower.startswith(prefix):
+            return True, stripped[len(prefix) :].strip()
+    return False, stripped
+
+
+def _plain_text_indicates_excluded(subject_rest: str, body: str) -> bool:
+    if _PLAIN_EXCLUDED_BRACKET_RE.search(subject_rest) or _PLAIN_EXCLUDED_BRACKET_RE.search(body):
+        return True
+    if _PLAIN_EXCLUDED_KV_RE.search(subject_rest) or _PLAIN_EXCLUDED_KV_RE.search(body):
+        return True
+    if _HEARTBEAT_WORD_RE.search(subject_rest) or _HEARTBEAT_WORD_RE.search(body):
+        return True
+    if _PLAIN_EXCLUDED_LEAD_RE.search(subject_rest.strip()):
+        return True
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _PLAIN_EXCLUDED_BODY_LINE_RE.match(line):
+            return True
+        break
+    return False
+
+
+def parse_and_filter_mail(
+    row: dict[str, Any],
+    *,
+    recipients: tuple[str, ...],
+) -> tuple[bool, dict[str, Any] | None, str]:
+    """Fail-closed recipient & op filter + task field extraction.
+
+    Returns `(eligible, task_dict_or_none, reason)`.
+    """
+    if not recipients:
+        return False, None, "recipients_empty"
+    if str(row.get("status") or "").strip().lower() != "pending":
+        return False, None, "not_pending"
+
+    to_agent = str(row.get("to_agent") or "").strip().lower()
+    if to_agent not in recipients:
+        return False, None, "recipient_not_allowed"
+
+    subject = str(row.get("subject") or "")
+    body = str(row.get("body") or "")
+    prefix_ok, subject_rest = _subject_has_eligible_prefix(subject)
+
+    parsed_obj: dict[str, Any] | None = None
+    body_stripped = body.strip()
+    if body_stripped.startswith("{"):
+        try:
+            candidate = json.loads(body_stripped)
+            if isinstance(candidate, dict):
+                parsed_obj = candidate
+        except ValueError:
+            parsed_obj = None
+
+    if parsed_obj is not None:
+        raw_op = parsed_obj.get("op")
+        op_str = str(raw_op).strip().lower() if raw_op is not None else ""
+        if op_str:
+            if op_str not in ELIGIBLE_OPS:
+                return False, None, f"excluded_op:{op_str}"
+        else:
+            if not prefix_ok:
+                return False, None, "json_missing_op_and_prefix"
+            for alt_key in ("event", "action", "type"):
+                alt_val = str(parsed_obj.get(alt_key) or "").strip().lower()
+                if alt_val in EXCLUDED_OPS:
+                    return False, None, f"excluded_alt_op:{alt_val}"
+            if _plain_text_indicates_excluded(subject_rest, ""):
+                return False, None, "subject_indicates_excluded"
+    else:
+        if not prefix_ok:
+            return False, None, "plain_missing_prefix"
+        if _plain_text_indicates_excluded(subject_rest, body):
+            return False, None, "plain_indicates_excluded"
+
+    mail_id = str(row.get("id") or "").strip()
+    json_task_id = str(parsed_obj.get("task_id") or "").strip() if parsed_obj else ""
+    row_task_id = str(row.get("task_id") or "").strip()
+    task_id = json_task_id or row_task_id or f"mail:{mail_id}"
+
+    project = ""
+    if parsed_obj and parsed_obj.get("project") is not None:
+        project = str(parsed_obj.get("project") or "").strip()
+    if not project:
+        scope_raw = str(row.get("scope") or "").strip()
+        if scope_raw.lower().startswith("project:"):
+            project = scope_raw.split(":", 1)[1].strip()
+        elif scope_raw and scope_raw.lower() != "global":
+            project = scope_raw
+
+    raw_prio = None
+    if parsed_obj and parsed_obj.get("priority") is not None and str(parsed_obj.get("priority")).strip():
+        raw_prio = parsed_obj.get("priority")
+    else:
+        raw_prio = row.get("priority")
+    priority = _normalize_priority(raw_prio)
+
+    commit_sha = ""
+    if parsed_obj:
+        for sha_key in ("commit_sha", "sha", "commit"):
+            val = str(parsed_obj.get(sha_key) or "").strip()
+            if val:
+                commit_sha = val
+                break
+
+    deploy_card_path = ""
+    if parsed_obj:
+        for path_key in ("deploy_card_path", "contract_path"):
+            val = str(parsed_obj.get(path_key) or "").strip()
+            if val:
+                deploy_card_path = val
+                break
+    if not deploy_card_path:
+        deploy_card_path = str(row.get("contract_path") or "").strip()
+
+    summary_raw = ""
+    if parsed_obj:
+        for sum_key in ("summary", "title", "message", "note"):
+            val = str(parsed_obj.get(sum_key) or "").strip()
+            if val:
+                summary_raw = val
+                break
+    if not summary_raw:
+        if parsed_obj is not None:
+            summary_raw = subject_rest or subject.strip()
+        else:
+            body_one_line = re.sub(r"\s+", " ", body.strip())
+            head = subject_rest or subject.strip()
+            if head and body_one_line and body_one_line != head:
+                summary_raw = f"{head} — {body_one_line}"
+            else:
+                summary_raw = head or body_one_line
+
+    task_payload = {
+        "task_id": task_id,
+        "project": project,
+        "op": "dispatch",
+        "priority": priority,
+        "commit_sha": commit_sha,
+        "deploy_card_path": deploy_card_path,
+        "summary": _clip_summary(summary_raw),
+    }
+    return True, task_payload, "eligible"
+
+
+def _interpret_check_result(res: Any, default_label: str) -> str | None:
+    if res is None or res is False or res == "":
+        return None
+    if isinstance(res, str):
+        return res
+    if isinstance(res, tuple) and len(res) >= 1 and res[0] is False:
+        return str(res[1]) if len(res) > 1 and res[1] else default_label
+    return None
+
+
+def _invoke_redline_fn(fn: Any, candidate: dict[str, Any]) -> Any:
+    """Call hub_lib redline helper supporting both dict-arg and kwargs signatures."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(candidate)
+
+    params = list(sig.parameters.values())
+    if not params:
+        return fn()
+
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    pos_params = [
+        p
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    param_names = {p.name for p in params}
+    known_field_names = set(candidate.keys())
+
+    # If the function expects multiple named domain parameters (e.g. scope=..., task_id=...),
+    # pass matching keyword arguments instead of a single dict.
+    if len(pos_params) > 1 or (len(pos_params) == 0 and param_names & known_field_names):
+        kwargs = {k: v for k, v in candidate.items() if has_var_kw or k in param_names}
+        return fn(**kwargs)
+    return fn(candidate)
+
+
+def _call_hub_lib_redline(hub_lib: Any, candidate: dict[str, Any]) -> str | None:
+    """Invoke available hub_lib / tt.hub red-line helpers defensively."""
+    if hub_lib is None:
+        return None
+
+    for fn_name in ("check_sre_redline", "check_mail_redline"):
+        fn = getattr(hub_lib, fn_name, None)
+        if not callable(fn):
+            continue
+        try:
+            res = _invoke_redline_fn(fn, candidate)
+        except Exception as exc:  # noqa: BLE001 - fail closed on external redline helper errors
+            return f"L1:{fn_name}:{type(exc).__name__}"
+        reason = _interpret_check_result(res, f"L1:{fn_name}")
+        if reason:
+            return f"L1:{fn_name}"
+
+    is_conf_scope = getattr(hub_lib, "is_confidential_scope", None)
+    if callable(is_conf_scope):
+        scope_candidates = [
+            candidate.get("scope"),
+            candidate.get("project"),
+            f"project:{candidate.get('project')}" if candidate.get("project") else "",
+            candidate.get("task_id"),
+        ]
+        for val in scope_candidates:
+            if not val:
+                continue
+            try:
+                if bool(is_conf_scope(str(val))):
+                    return "L1:hub_lib.is_confidential_scope"
+            except Exception as exc:  # noqa: BLE001 - fail closed on external redline helper errors
+                return f"L1:hub_lib.is_confidential_scope:{type(exc).__name__}"
+
+    is_blocked_agent = getattr(hub_lib, "is_blocked_agent", None)
+    if callable(is_blocked_agent):
+        for field in ("from_agent", "to_agent"):
+            val = str(candidate.get(field) or "")
+            if not val:
+                continue
+            try:
+                if bool(is_blocked_agent(val)):
+                    return f"L1:hub_lib.is_blocked_agent:{field}"
+            except Exception as exc:  # noqa: BLE001 - fail closed on external redline helper errors
+                return f"L1:hub_lib.is_blocked_agent:{type(exc).__name__}"
+
+    has_blocked_marker = getattr(hub_lib, "has_blocked_marker", None)
+    if callable(has_blocked_marker):
+        for field, raw_val in candidate.items():
+            val = str(raw_val or "")
+            if not val:
+                continue
+            try:
+                if bool(has_blocked_marker(val)):
+                    return f"L1:hub_lib.has_blocked_marker:{field}"
+            except Exception as exc:  # noqa: BLE001 - fail closed on external redline helper errors
+                return f"L1:hub_lib.has_blocked_marker:{type(exc).__name__}"
+
+    return None
+
+
+def check_layer1_redline(
+    raw_row: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    cfg: PusherConfig,
+    hub_lib: Any | None = None,
+) -> str | None:
+    """Layer 1: Scope / Project / Task / Agent marker + hub_lib + WEBHOOK_FORBIDDEN_PATTERNS."""
+    candidate: dict[str, Any] = {
+        "scope": str(raw_row.get("scope") or ""),
+        "task_id": str(raw_row.get("task_id") or task.get("task_id") or ""),
+        "extracted_task_id": str(task.get("task_id") or ""),
+        "project": str(task.get("project") or ""),
+        "from_agent": str(raw_row.get("from_agent") or ""),
+        "to_agent": str(raw_row.get("to_agent") or ""),
+        "subject": str(raw_row.get("subject") or ""),
+        "body": str(raw_row.get("body") or ""),
+        "contract_path": str(raw_row.get("contract_path") or ""),
+        "thread_ref": str(raw_row.get("thread_ref") or ""),
+        "receipt_note": str(raw_row.get("receipt_note") or ""),
+        "dedupe_key": str(raw_row.get("dedupe_key") or ""),
+        "deploy_card_path": str(task.get("deploy_card_path") or ""),
+        "commit_sha": str(task.get("commit_sha") or ""),
+        "summary": str(task.get("summary") or ""),
+    }
+
+    lib_hit = _call_hub_lib_redline(hub_lib, candidate)
+    if lib_hit:
+        return lib_hit
+
+    for field, val in candidate.items():
+        low = val.lower()
+        if not low:
+            continue
+        if "confidential" in low:
+            return f"L1:confidential_marker:{field}"
+        for idx, pat in enumerate(cfg.forbidden_patterns, start=1):
+            if pat and (pat in low or (field in ("task_id", "extracted_task_id") and low.startswith(pat))):
+                return f"L1:forbidden_pattern_{idx}:{field}"
+    return None
+
+
+def _check_text_secrets(text: str, *, webhook_key: str, hub_lib: Any | None = None) -> str | None:
+    if not text:
+        return None
+    if webhook_key and len(webhook_key) >= MIN_SELF_KEY_GUARD_LEN and webhook_key in text:
+        return "L2:self_webhook_key_leak"
+    if hub_lib is not None:
+        fn = getattr(hub_lib, "check_secret_leak", None)
+        if callable(fn):
+            try:
+                res = fn(text)
+            except Exception as exc:  # noqa: BLE001 - fail closed on external secret helper errors
+                return f"L2:hub_lib.check_secret_leak:{type(exc).__name__}"
+            if _interpret_check_result(res, "L2:hub_lib.check_secret_leak"):
+                return "L2:hub_lib.check_secret_leak"
+    for label, pattern in BUILTIN_SECRET_PATTERNS:
+        if pattern.search(text):
+            return f"L2:secret_pattern:{label}"
+    return None
+
+
+def check_layer2_secrets(
+    raw_row: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    cfg: PusherConfig,
+    hub_lib: Any | None = None,
+) -> str | None:
+    """Layer 2: High-confidence secret patterns, hub_lib.check_secret_leak, and self-key guard."""
+    fields: dict[str, str] = {
+        "scope": str(raw_row.get("scope") or ""),
+        "task_id": str(raw_row.get("task_id") or ""),
+        "extracted_task_id": str(task.get("task_id") or ""),
+        "project": str(task.get("project") or ""),
+        "from_agent": str(raw_row.get("from_agent") or ""),
+        "to_agent": str(raw_row.get("to_agent") or ""),
+        "subject": str(raw_row.get("subject") or ""),
+        "body": str(raw_row.get("body") or ""),
+        "contract_path": str(raw_row.get("contract_path") or ""),
+        "thread_ref": str(raw_row.get("thread_ref") or ""),
+        "receipt_note": str(raw_row.get("receipt_note") or ""),
+        "dedupe_key": str(raw_row.get("dedupe_key") or ""),
+        "deploy_card_path": str(task.get("deploy_card_path") or ""),
+        "commit_sha": str(task.get("commit_sha") or ""),
+        "summary": str(task.get("summary") or ""),
+    }
+    for field, val in fields.items():
+        hit = _check_text_secrets(val, webhook_key=cfg.webhook_key, hub_lib=hub_lib)
+        if hit:
+            return f"{hit}:{field}"
+    return None
+
+
+def check_layer3_serialized_json(
+    payload_bytes: bytes,
+    tasks: list[dict[str, Any]],
+    *,
+    cfg: PusherConfig,
+    hub_lib: Any | None = None,
+) -> str | None:
+    """Layer 3: Final serialized UTF-8 JSON bytes gate right before urllib.request.urlopen."""
+    try:
+        serialized_text = payload_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return "L3:invalid_utf8"
+
+    low = serialized_text.lower()
+    if "confidential" in low:
+        return "L3:confidential_marker"
+    for idx, pat in enumerate(cfg.forbidden_patterns, start=1):
+        if pat and pat in low:
+            return f"L3:forbidden_pattern_{idx}"
+
+    secret_hit = _check_text_secrets(serialized_text, webhook_key=cfg.webhook_key, hub_lib=hub_lib)
+    if secret_hit:
+        return f"L3:{secret_hit}"
+
+    for task in tasks:
+        candidate = {
+            "scope": f"project:{task.get('project', '')}" if task.get("project") else "",
+            "project": str(task.get("project") or ""),
+            "task_id": str(task.get("task_id") or ""),
+            "contract_path": str(task.get("deploy_card_path") or ""),
+            "deploy_card_path": str(task.get("deploy_card_path") or ""),
+            "commit_sha": str(task.get("commit_sha") or ""),
+            "subject": str(task.get("summary") or ""),
+            "body": serialized_text,
+            "summary": str(task.get("summary") or ""),
+        }
+        lib_hit = _call_hub_lib_redline(hub_lib, candidate)
+        if lib_hit:
+            return f"L3:{lib_hit}"
+
+    return None
+
+
+def build_batch_payload(tasks: list[dict[str, Any]]) -> tuple[dict[str, Any], bytes]:
+    """Serialize tasks into schema_version=1 outbound JSON envelope."""
+    envelope = {
+        "schema_version": 1,
+        "tasks": tasks,
+    }
+    body_bytes = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return envelope, body_bytes
+
+
+def build_auth_headers(body_bytes: bytes, *, auth_mode: str, webhook_key: str) -> dict[str, str]:
+    """Build outbound HTTP authentication headers (bearer or hmac-sha256)."""
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json",
+        "User-Agent": "tt-hub-webhook-pusher/1.0",
+    }
+    if auth_mode == "bearer":
+        headers["Authorization"] = f"Bearer {webhook_key}"
+    elif auth_mode == "hmac-sha256":
+        digest = hmac.new(webhook_key.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+        headers["X-Hub-Signature-256"] = f"sha256={digest}"
+    else:
+        raise ConfigError(f"unsupported WEBHOOK_AUTH_MODE: {auth_mode!r}")
+    return headers
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable all HTTP 3xx redirects so credentials never leak and POST is never converted to GET."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fh: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def send_webhook_post(
+    body_bytes: bytes,
+    *,
+    cfg: PusherConfig,
+) -> tuple[bool, int | None, str]:
+    """Execute outbound HTTPS POST using stdlib urllib.request with redirects strictly disabled."""
+    validate_live_config(cfg, require_l1_guard=False)
+    headers = build_auth_headers(body_bytes, auth_mode=cfg.auth_mode, webhook_key=cfg.webhook_key)
+    req = urllib.request.Request(cfg.webhook_url, data=body_bytes, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=cfg.http_timeout_sec) as resp:
+            status_code = int(getattr(resp, "status", resp.getcode()))
+            resp.read(4096)
+            if 200 <= status_code <= 299:
+                return True, status_code, ""
+            return False, status_code, f"http_status_{status_code}"
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        try:
+            exc.read(1024)
+        except (OSError, http.client.HTTPException):
+            pass
+        if 300 <= code <= 399:
+            return False, code, f"http_redirect_blocked_{code}"
+        return False, code, f"http_error_{code}"
+    except urllib.error.URLError as exc:
+        reason_name = type(exc.reason).__name__ if exc.reason is not None else type(exc).__name__
+        return False, None, sanitize_text(
+            f"url_error:{reason_name}",
+            webhook_key=cfg.webhook_key,
+            webhook_url=cfg.webhook_url,
+        )
+    except http.client.HTTPException as exc:
+        return False, None, sanitize_text(
+            f"http_client_error:{type(exc).__name__}",
+            webhook_key=cfg.webhook_key,
+            webhook_url=cfg.webhook_url,
+        )
+    except OSError as exc:
+        return False, None, sanitize_text(
+            f"network_error:{type(exc).__name__}",
+            webhook_key=cfg.webhook_key,
+            webhook_url=cfg.webhook_url,
+        )
+
+
+def _fetch_pending_mailbox_rows(
+    hub_db_path: Path,
+    *,
+    watermark_ts: int,
+    recipients: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    if not recipients:
+        return []
+    if not hub_db_path.expanduser().is_file():
+        return []
+    placeholders = ",".join("?" for _ in recipients)
+    sql = (
+        "SELECT * FROM mailbox "
+        f"WHERE status = 'pending' AND created_at >= ? AND LOWER(TRIM(to_agent)) IN ({placeholders}) "
+        "ORDER BY created_at ASC, id ASC"
+    )
+    conn = connect_hub_readonly(hub_db_path)
+    try:
+        rows = conn.execute(sql, (int(watermark_ts), *recipients)).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return []
+        raise
+    finally:
+        conn.close()
+
+
+def _row_represents_activity(row: dict[str, Any], *, task_id: str, original_mail_id: str, pushed_at: int) -> bool:
+    """Determine if a Hub mailbox row shows start/update/block/done or claimed/acked after pushed_at."""
+    row_id = str(row.get("id") or "")
+    row_status = str(row.get("status") or "").strip().lower()
+    created_at = int(row.get("created_at") or 0)
+    claimed_at = int(row.get("claimed_at") or 0)
+    acked_at = int(row.get("acked_at") or 0)
+
+    # Verify task association
+    row_task_id = str(row.get("task_id") or "").strip()
+    body = str(row.get("body") or "")
+    parsed_obj: dict[str, Any] | None = None
+    if body.strip().startswith("{"):
+        try:
+            obj = json.loads(body.strip())
+            if isinstance(obj, dict):
+                parsed_obj = obj
+        except ValueError:
+            parsed_obj = None
+
+    body_task_id = str(parsed_obj.get("task_id") or "").strip() if parsed_obj else ""
+    matches_task = (
+        row_id == original_mail_id
+        or (row_task_id and row_task_id == task_id)
+        or (body_task_id and body_task_id == task_id)
+    )
+    if not matches_task:
+        return False
+
+    # Case 1: claimed or acked for this task after (or at) pushed_at
+    if row_status in ("claimed", "acked"):
+        latest_ack_ts = max(claimed_at, acked_at, created_at)
+        if latest_ack_ts >= pushed_at or row_id == original_mail_id:
+            return True
+
+    # Case 2: follow-up start/update/block/done event created after pushed_at
+    if row_id != original_mail_id and created_at >= pushed_at:
+        if parsed_obj is not None:
+            for k in ("op", "event", "action", "status"):
+                val = str(parsed_obj.get(k) or "").strip().lower()
+                if val in ACTIVITY_OPS:
+                    return True
+        subject = str(row.get("subject") or "")
+        if (
+            _ACTIVITY_SUBJECT_RE.search(subject)
+            or _ACTIVITY_LEAD_RE.search(subject)
+            or _ACTIVITY_KV_RE.search(subject)
+            or _ACTIVITY_KV_RE.search(body)
+        ):
+            return True
+
+    return False
+
+
+def _has_post_push_activity(
+    hub_db_path: Path,
+    *,
+    task_id: str,
+    original_mail_id: str,
+    pushed_at: int,
+) -> bool:
+    if not hub_db_path.expanduser().is_file():
+        return False
+    conn = connect_hub_readonly(hub_db_path)
+    try:
+        rows = conn.execute(
+            "SELECT * FROM mailbox "
+            "WHERE id = ? OR task_id = ? OR (created_at >= ? AND body LIKE ?)",
+            (original_mail_id, task_id, int(pushed_at), f"%{task_id}%"),
+        ).fetchall()
+        for r in rows:
+            if _row_represents_activity(
+                dict(r),
+                task_id=task_id,
+                original_mail_id=original_mail_id,
+                pushed_at=pushed_at,
+            ):
+                return True
+        return False
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return False
+        raise
+    finally:
+        conn.close()
+
+
+def _check_repush_candidates(
+    state_conn: sqlite3.Connection,
+    hub_db_path: Path,
+    *,
+    cfg: PusherConfig,
+    now: int,
+    dry_run: bool,
+) -> dict[str, int]:
+    """Check pushed tasks for optional repush-once when repush_timeout_sec > 0."""
+    stats = {"started_seen": 0, "repushed_queued": 0}
+    if cfg.repush_timeout_sec <= 0:
+        return stats
+
+    rows = state_conn.execute(
+        "SELECT task_id, mail_id, pushed_at "
+        "FROM webhook_deliveries "
+        "WHERE status = 'pushed' "
+        "  AND repush_count = 0 "
+        "  AND started_seen_at IS NULL "
+        "  AND pushed_at IS NOT NULL "
+        "  AND (? - pushed_at) >= ? "
+        "ORDER BY pushed_at ASC, task_id ASC",
+        (int(now), int(cfg.repush_timeout_sec)),
+    ).fetchall()
+
+    for row in rows:
+        tid = str(row["task_id"])
+        mid = str(row["mail_id"])
+        pushed_at = int(row["pushed_at"])
+        if _has_post_push_activity(hub_db_path, task_id=tid, original_mail_id=mid, pushed_at=pushed_at):
+            if not dry_run:
+                state_conn.execute(
+                    "UPDATE webhook_deliveries SET started_seen_at = ?, updated_at = ? WHERE task_id = ?",
+                    (int(now), int(now), tid),
+                )
+            stats["started_seen"] += 1
+        else:
+            if not dry_run:
+                state_conn.execute(
+                    "UPDATE webhook_deliveries "
+                    "SET status = 'queued', repush_count = 1, attempt_count = 0, "
+                    "    next_retry_at = NULL, batch_ready_at = ?, last_error = NULL, updated_at = ? "
+                    "WHERE task_id = ? AND status = 'pushed' AND repush_count = 0",
+                    (int(now), int(now), tid),
+                )
+            stats["repushed_queued"] += 1
+
+    if not dry_run and (stats["started_seen"] or stats["repushed_queued"]):
+        state_conn.commit()
+    return stats
+
+
+def _quarantine_redline(
+    state_conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    mail_id: str,
+    recipient: str,
+    task: dict[str, Any],
+    reason: str,
+    now: int,
+    cfg: PusherConfig,
+) -> None:
+    safe_reason = sanitize_text(reason, webhook_key=cfg.webhook_key, webhook_url=cfg.webhook_url)
+    # Never store raw secret-bearing payload in state DB; store minimal sanitized stub.
+    safe_stub = json.dumps(
+        {
+            "task_id": "[REDACTED]" if "self_webhook_key" in safe_reason else task_id,
+            "blocked_reason": safe_reason,
+        },
+        ensure_ascii=False,
+    )
+    state_conn.execute(
+        "INSERT INTO webhook_deliveries ("
+        "  task_id, mail_id, recipient, project, op, priority, commit_sha, deploy_card_path, "
+        "  summary, payload_json, status, first_seen_at, batch_ready_at, attempt_count, "
+        "  next_retry_at, pushed_at, repush_count, started_seen_at, last_http_status, last_error, updated_at"
+        ") VALUES (?, ?, ?, '', 'dispatch', ?, '', '', '[BLOCKED_REDLINE]', ?, 'blocked_redline', ?, ?, 0, "
+        "  NULL, NULL, 0, NULL, NULL, ?, ?) "
+        "ON CONFLICT(task_id) DO UPDATE SET "
+        "  status = 'blocked_redline', payload_json = excluded.payload_json, "
+        "  summary = '[BLOCKED_REDLINE]', next_retry_at = NULL, pushed_at = NULL, "
+        "  last_error = excluded.last_error, updated_at = excluded.updated_at",
+        (
+            task_id,
+            mail_id,
+            recipient,
+            str(task.get("priority") or "P2"),
+            safe_stub,
+            int(now),
+            int(now),
+            safe_reason,
+            int(now),
+        ),
+    )
+
+
+def _select_flush_candidates(state_conn: sqlite3.Connection, *, now: int) -> list[sqlite3.Row]:
+    """Select coalesced queued tasks (when MIN(batch_ready_at) <= now) + due retry_wait tasks."""
+    selected: list[sqlite3.Row] = []
+    min_row = state_conn.execute(
+        "SELECT MIN(batch_ready_at) AS min_ready FROM webhook_deliveries WHERE status = 'queued'"
+    ).fetchone()
+    if min_row is not None and min_row["min_ready"] is not None and int(now) >= int(min_row["min_ready"]):
+        queued_rows = state_conn.execute(
+            "SELECT * FROM webhook_deliveries WHERE status = 'queued' ORDER BY first_seen_at ASC, task_id ASC"
+        ).fetchall()
+        selected.extend(queued_rows)
+
+    retry_rows = state_conn.execute(
+        "SELECT * FROM webhook_deliveries "
+        "WHERE status = 'retry_wait' AND next_retry_at IS NOT NULL AND next_retry_at <= ? "
+        "ORDER BY first_seen_at ASC, task_id ASC",
+        (int(now),),
+    ).fetchall()
+    selected.extend(retry_rows)
+
+    selected.sort(key=lambda r: (int(r["first_seen_at"]), str(r["task_id"])))
+    return selected
+
+
+def run_cycle(
+    *,
+    hub_db_path: Path,
+    state_db_path: Path,
+    cfg: PusherConfig,
+    now: int | None = None,
+    dry_run_flag: bool = False,
+    hub_lib: Any | None = None,
+    sender: Any | None = None,
+) -> dict[str, Any]:
+    """Execute one complete poll -> filter -> L1/L2 -> repush check -> coalesce -> L3 -> push cycle."""
+    ts = int(time.time()) if now is None else int(now)
+    effective_dry_run = bool(dry_run_flag or (not cfg.enabled))
+
+    if not effective_dry_run:
+        validate_live_config(cfg, hub_lib=hub_lib, require_l1_guard=True)
+
+    state_conn = connect_state_db(state_db_path)
+    try:
+        watermark_ts = get_or_init_watermark(
+            state_conn,
+            now=ts,
+            initial_lookback_sec=cfg.initial_lookback_sec,
+        )
+
+        # 1. Poll Hub DB strictly read-only and filter eligible pending rows
+        mailbox_rows = _fetch_pending_mailbox_rows(
+            hub_db_path,
+            watermark_ts=watermark_ts,
+            recipients=cfg.recipients,
+        )
+
+        polled_new = 0
+        skipped_duplicate = 0
+        skipped_filtered = 0
+        blocked_redline: list[dict[str, str]] = []
+        seen_in_cycle: set[str] = set()
+
+        for mrow in mailbox_rows:
+            eligible, task, _reason = parse_and_filter_mail(mrow, recipients=cfg.recipients)
+            if not eligible or task is None:
+                skipped_filtered += 1
+                continue
+
+            task_id = str(task["task_id"])
+            mail_id = str(mrow.get("id") or "")
+            recipient = str(mrow.get("to_agent") or "").strip().lower()
+
+            if task_id in seen_in_cycle:
+                skipped_duplicate += 1
+                continue
+            existing = state_conn.execute(
+                "SELECT status FROM webhook_deliveries WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if existing is not None:
+                skipped_duplicate += 1
+                seen_in_cycle.add(task_id)
+                continue
+
+            seen_in_cycle.add(task_id)
+
+            # Layer 1 & Layer 2 hard red-line interception BEFORE queueing (even in dry-run)
+            redline_reason = check_layer1_redline(mrow, task, cfg=cfg, hub_lib=hub_lib)
+            if not redline_reason:
+                redline_reason = check_layer2_secrets(mrow, task, cfg=cfg, hub_lib=hub_lib)
+
+            if redline_reason:
+                _quarantine_redline(
+                    state_conn,
+                    task_id=task_id,
+                    mail_id=mail_id,
+                    recipient=recipient,
+                    task=task,
+                    reason=redline_reason,
+                    now=ts,
+                    cfg=cfg,
+                )
+                blocked_redline.append(
+                    {
+                        "task_id": "[REDACTED]" if "self_webhook_key" in redline_reason else task_id,
+                        "reason": sanitize_text(
+                            redline_reason,
+                            webhook_key=cfg.webhook_key,
+                            webhook_url=cfg.webhook_url,
+                        ),
+                    }
+                )
+                continue
+
+            batch_ready_at = ts + max(0, int(cfg.batch_window_sec))
+            state_conn.execute(
+                "INSERT INTO webhook_deliveries ("
+                "  task_id, mail_id, recipient, project, op, priority, commit_sha, deploy_card_path, "
+                "  summary, payload_json, status, first_seen_at, batch_ready_at, attempt_count, "
+                "  next_retry_at, pushed_at, repush_count, started_seen_at, last_http_status, last_error, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0, NULL, NULL, 0, NULL, NULL, NULL, ?)",
+                (
+                    task_id,
+                    mail_id,
+                    recipient,
+                    task["project"],
+                    task["op"],
+                    task["priority"],
+                    task["commit_sha"],
+                    task["deploy_card_path"],
+                    task["summary"],
+                    json.dumps(task, ensure_ascii=False),
+                    ts,
+                    batch_ready_at,
+                    ts,
+                ),
+            )
+            polled_new += 1
+
+        state_conn.commit()
+
+        # 2. Optional repush-once check
+        repush_stats = _check_repush_candidates(
+            state_conn,
+            hub_db_path,
+            cfg=cfg,
+            now=ts,
+            dry_run=effective_dry_run,
+        )
+
+        # 3. Select coalesced batch / due retries
+        due_rows = _select_flush_candidates(state_conn, now=ts)
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "mode": "dry_run" if effective_dry_run else "live",
+            "webhook_enabled": cfg.enabled,
+            "auth_mode": cfg.auth_mode,
+            "url_configured": bool(cfg.webhook_url),
+            "recipients_count": len(cfg.recipients),
+            "now": ts,
+            "watermark_ts": watermark_ts,
+            "polled_new": polled_new,
+            "skipped_duplicate": skipped_duplicate,
+            "skipped_filtered": skipped_filtered,
+            "blocked_redline": blocked_redline,
+            "repush": repush_stats,
+            "due_count": len(due_rows),
+            "sent": False,
+            "would_send": False,
+            "http_status": None,
+            "error": None,
+            "payload": None,
+        }
+
+        if not due_rows:
+            return result
+
+        tasks_batch: list[dict[str, Any]] = []
+        for drow in due_rows:
+            parsed_task: dict[str, Any] | None = None
+            try:
+                loaded = json.loads(str(drow["payload_json"]))
+                if isinstance(loaded, dict):
+                    parsed_task = loaded
+            except ValueError:
+                parsed_task = None
+            if parsed_task is None:
+                parsed_task = {
+                    "task_id": str(drow["task_id"]),
+                    "project": str(drow["project"]),
+                    "op": "dispatch",
+                    "priority": _normalize_priority(drow["priority"]),
+                    "commit_sha": str(drow["commit_sha"]),
+                    "deploy_card_path": str(drow["deploy_card_path"]),
+                    "summary": _clip_summary(str(drow["summary"])),
+                }
+            tasks_batch.append(parsed_task)
+
+        envelope, body_bytes = build_batch_payload(tasks_batch)
+
+        # 4. Layer 3: Final serialized UTF-8 JSON outbound gate (0 bytes sent if violated!)
+        l3_reason = check_layer3_serialized_json(body_bytes, tasks_batch, cfg=cfg, hub_lib=hub_lib)
+        if l3_reason:
+            quarantined_any = False
+            for drow, task_obj in zip(due_rows, tasks_batch):
+                _single_env, single_bytes = build_batch_payload([task_obj])
+                single_hit = check_layer3_serialized_json(single_bytes, [task_obj], cfg=cfg, hub_lib=hub_lib)
+                if single_hit:
+                    _quarantine_redline(
+                        state_conn,
+                        task_id=str(drow["task_id"]),
+                        mail_id=str(drow["mail_id"]),
+                        recipient=str(drow["recipient"]),
+                        task=task_obj,
+                        reason=single_hit,
+                        now=ts,
+                        cfg=cfg,
+                    )
+                    blocked_redline.append(
+                        {
+                            "task_id": "[REDACTED]" if "self_webhook_key" in single_hit else str(drow["task_id"]),
+                            "reason": sanitize_text(
+                                single_hit,
+                                webhook_key=cfg.webhook_key,
+                                webhook_url=cfg.webhook_url,
+                            ),
+                        }
+                    )
+                    quarantined_any = True
+            if not quarantined_any:
+                for drow, task_obj in zip(due_rows, tasks_batch):
+                    _quarantine_redline(
+                        state_conn,
+                        task_id=str(drow["task_id"]),
+                        mail_id=str(drow["mail_id"]),
+                        recipient=str(drow["recipient"]),
+                        task=task_obj,
+                        reason=l3_reason,
+                        now=ts,
+                        cfg=cfg,
+                    )
+                    blocked_redline.append(
+                        {
+                            "task_id": "[REDACTED]" if "self_webhook_key" in l3_reason else str(drow["task_id"]),
+                            "reason": sanitize_text(
+                                l3_reason,
+                                webhook_key=cfg.webhook_key,
+                                webhook_url=cfg.webhook_url,
+                            ),
+                        }
+                    )
+            state_conn.commit()
+            result["blocked_redline"] = blocked_redline
+            result["error"] = sanitize_text(
+                l3_reason,
+                webhook_key=cfg.webhook_key,
+                webhook_url=cfg.webhook_url,
+            )
+            return result
+
+        # 5. Dry-run exits BEFORE any HTTP request and NEVER sets pushed_at
+        if effective_dry_run:
+            result["would_send"] = True
+            result["payload"] = envelope
+            return result
+
+        # 6. Live outbound HTTPS POST
+        post_fn = sender if sender is not None else send_webhook_post
+        ok, http_status, err_msg = post_fn(body_bytes, cfg=cfg)
+        safe_err = sanitize_text(err_msg, webhook_key=cfg.webhook_key, webhook_url=cfg.webhook_url)
+
+        if ok and http_status is not None and 200 <= http_status <= 299:
+            for drow in due_rows:
+                new_attempts = int(drow["attempt_count"]) + 1
+                state_conn.execute(
+                    "UPDATE webhook_deliveries "
+                    "SET status = 'pushed', attempt_count = ?, next_retry_at = NULL, "
+                    "    pushed_at = ?, last_http_status = ?, last_error = NULL, updated_at = ? "
+                    "WHERE task_id = ?",
+                    (new_attempts, ts, http_status, ts, str(drow["task_id"])),
+                )
+            state_conn.commit()
+            result["sent"] = True
+            result["http_status"] = http_status
+            result["payload"] = envelope
+            return result
+
+        # Failure -> exponential backoff [30, 120, 300] then failed_permanent after 4 failures
+        for drow in due_rows:
+            new_attempts = int(drow["attempt_count"]) + 1
+            if new_attempts <= len(RETRY_BACKOFF_SECS):
+                delay = RETRY_BACKOFF_SECS[new_attempts - 1]
+                new_status = "retry_wait"
+                next_retry_at: int | None = ts + delay
+            else:
+                new_status = "failed_permanent"
+                next_retry_at = None
+            state_conn.execute(
+                "UPDATE webhook_deliveries "
+                "SET status = ?, attempt_count = ?, next_retry_at = ?, "
+                "    last_http_status = ?, last_error = ?, updated_at = ? "
+                "WHERE task_id = ?",
+                (new_status, new_attempts, next_retry_at, http_status, safe_err or "delivery_failed", ts, str(drow["task_id"])),
+            )
+        state_conn.commit()
+        result["http_status"] = http_status
+        result["error"] = safe_err or "delivery_failed"
+        return result
+    finally:
+        state_conn.close()
+
+
+def collect_status(state_db_path: Path, *, cfg: PusherConfig) -> dict[str, Any]:
+    """Return a sanitized JSON status summary (ZERO secrets, ZERO URLs)."""
+    counts: dict[str, int] = {
+        "queued": 0,
+        "retry_wait": 0,
+        "pushed": 0,
+        "failed_permanent": 0,
+        "blocked_redline": 0,
+        "total": 0,
+    }
+    watermark_ts: int | None = None
+    repush_total = 0
+    resolved = state_db_path.expanduser()
+
+    if resolved.is_file():
+        conn = connect_state_db(resolved)
+        try:
+            wm = conn.execute("SELECT value FROM pusher_meta WHERE key = 'watermark_ts'").fetchone()
+            if wm is not None:
+                watermark_ts = int(wm["value"])
+            for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM webhook_deliveries GROUP BY status").fetchall():
+                st = str(row["status"])
+                cnt = int(row["cnt"])
+                counts[st] = cnt
+                counts["total"] += cnt
+            rp = conn.execute("SELECT COALESCE(SUM(repush_count), 0) AS total FROM webhook_deliveries").fetchone()
+            if rp is not None:
+                repush_total = int(rp["total"])
+        finally:
+            conn.close()
+
+    return {
+        "ok": True,
+        "state_db": str(resolved),
+        "state_db_exists": resolved.is_file(),
+        "webhook_enabled": cfg.enabled,
+        "mode": "live" if cfg.enabled else "dry_run",
+        "auth_mode": cfg.auth_mode,
+        "url_configured": bool(cfg.webhook_url),
+        "recipients_count": len(cfg.recipients),
+        "batch_window_sec": cfg.batch_window_sec,
+        "poll_interval_sec": cfg.poll_interval_sec,
+        "repush_timeout_sec": cfg.repush_timeout_sec,
+        "watermark_ts": watermark_ts,
+        "repush_total": repush_total,
+        "counts": counts,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hub-webhook-pusher",
+        description="Zero-restart, pure-stdlib Hub outbound HTTPS webhook pusher sidecar.",
+    )
+    parser.add_argument(
+        "--db",
+        default=os.environ.get("TT_HUB_DB") or DEFAULT_HUB_DB,
+        help=f"Hub SQLite DB path opened strictly read-only (default: {DEFAULT_HUB_DB})",
+    )
+    parser.add_argument(
+        "--state-db",
+        default=DEFAULT_STATE_DB,
+        help=f"Dedicated 0600 pusher state SQLite DB path (default: {DEFAULT_STATE_DB})",
+    )
+    parser.add_argument(
+        "--env-file",
+        default=os.environ.get("TT_WEBHOOK_PUSHER_ENV") or DEFAULT_ENV_FILE,
+        help=f"External 0600 env config file path (default: {DEFAULT_ENV_FILE})",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single poll/repush/flush cycle and exit.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run full poll/filter/red-line/coalescing/L3 gate without HTTP requests or setting pushed_at.",
+    )
+    parser.add_argument(
+        "--now",
+        type=int,
+        default=None,
+        help="Deterministic Unix timestamp override (seconds) for testing.",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Print sanitized JSON summary of delivery counts and exit.",
+    )
+    parser.add_argument(
+        "--hub-lib-module",
+        default=None,
+        help="Optional Python module name to try importing first for hub red-line helpers (overrides HUB_LIB_MODULE).",
+    )
+    parser.add_argument(
+        "--allow-insecure-http-local",
+        action="store_true",
+        help="Allow http://127.0.0.1 or http://localhost ONLY (for local unit tests).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    hub_db_path = Path(args.db).expanduser()
+    state_db_path = Path(args.state_db).expanduser()
+    env_file_path = Path(args.env_file).expanduser() if args.env_file else None
+
+    try:
+        cfg = load_config(
+            env_file_path,
+            allow_insecure_http_local=bool(args.allow_insecure_http_local),
+            hub_lib_module_override=args.hub_lib_module,
+        )
+    except ConfigError as exc:
+        print(f"hub-webhook-pusher config error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.status:
+        status = collect_status(state_db_path, cfg=cfg)
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return 0
+
+    try:
+        hub_lib = load_hub_lib(cfg.hub_lib_module)
+    except ConfigError as exc:
+        print(f"hub-webhook-pusher config error: {exc}", file=sys.stderr)
+        return 2
+
+    effective_dry_run = bool(args.dry_run or (not cfg.enabled))
+    if not effective_dry_run:
+        try:
+            validate_live_config(cfg, hub_lib=hub_lib, require_l1_guard=True)
+        except ConfigError as exc:
+            print(f"hub-webhook-pusher security/config error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.once:
+        try:
+            summary = run_cycle(
+                hub_db_path=hub_db_path,
+                state_db_path=state_db_path,
+                cfg=cfg,
+                now=args.now,
+                dry_run_flag=bool(args.dry_run),
+                hub_lib=hub_lib,
+            )
+        except ConfigError as exc:
+            print(f"hub-webhook-pusher security/config error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    # Daemon mode with graceful SIGTERM / SIGINT shutdown
+    stop_event = threading.Event()
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    print(
+        json.dumps(
+            {
+                "event": "started",
+                "mode": "dry_run" if effective_dry_run else "live",
+                "auth_mode": cfg.auth_mode,
+                "recipients_count": len(cfg.recipients),
+                "poll_interval_sec": cfg.poll_interval_sec,
+                "batch_window_sec": cfg.batch_window_sec,
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+
+    active_hub_lib_module = cfg.hub_lib_module
+    while not stop_event.is_set():
+        loop_cfg = cfg
+        try:
+            # Zero-restart config reload on each poll cycle (re-validates 0600, HTTPS, and L1 guard in live mode)
+            loop_cfg = load_config(
+                env_file_path,
+                allow_insecure_http_local=bool(args.allow_insecure_http_local),
+                hub_lib_module_override=args.hub_lib_module,
+            )
+            if loop_cfg.hub_lib_module != active_hub_lib_module:
+                hub_lib = load_hub_lib(loop_cfg.hub_lib_module)
+                active_hub_lib_module = loop_cfg.hub_lib_module
+            summary = run_cycle(
+                hub_db_path=hub_db_path,
+                state_db_path=state_db_path,
+                cfg=loop_cfg,
+                now=args.now,
+                dry_run_flag=bool(args.dry_run),
+                hub_lib=hub_lib,
+            )
+            if (
+                summary["polled_new"]
+                or summary["blocked_redline"]
+                or summary["sent"]
+                or summary["would_send"]
+                or summary["error"]
+            ):
+                log_entry = {
+                    "event": "cycle",
+                    "mode": summary["mode"],
+                    "polled_new": summary["polled_new"],
+                    "blocked_redline": len(summary["blocked_redline"]),
+                    "due_count": summary["due_count"],
+                    "sent": summary["sent"],
+                    "would_send": summary["would_send"],
+                    "http_status": summary["http_status"],
+                    "error": summary["error"],
+                }
+                print(json.dumps(log_entry, ensure_ascii=False), flush=True)
+        except ConfigError as exc:
+            print(f"hub-webhook-pusher security/config error: {exc}", file=sys.stderr, flush=True)
+        except Exception as exc:  # noqa: BLE001 - daemon loop boundary logs sanitized error and continues
+            safe_msg = sanitize_text(
+                f"{type(exc).__name__}: {exc}",
+                webhook_key=loop_cfg.webhook_key,
+                webhook_url=loop_cfg.webhook_url,
+            )
+            print(f"hub-webhook-pusher cycle error: {safe_msg}", file=sys.stderr, flush=True)
+
+        stop_event.wait(timeout=loop_cfg.poll_interval_sec)
+
+    print(json.dumps({"event": "stopped"}, ensure_ascii=False), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

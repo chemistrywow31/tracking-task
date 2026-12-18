@@ -3,10 +3,10 @@ Temporary DB, in-process loopback server on a random port; nothing outside the s
 import http.client
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 import uuid
@@ -224,8 +224,11 @@ class ParallelApiTest(unittest.TestCase):
         with track['transaction'](db):
             store['enqueue_wake'](db, 'child', 'ready', '1', 100)
         db.close()
-        run = lambda tool, *args: subprocess.run([str(BIN/tool), '--db', str(self.path), *args], capture_output=True,
-                                                 text=True, env=dict(os.environ))
+        def run(tool, *args):
+            return subprocess.run(
+                [str(BIN/tool), '--db', str(self.path), *args],
+                capture_output=True, text=True, env=dict(os.environ),
+            )
         plain, flagged = run('track', 'show', '--task', 'child'), run('track', 'show', '--task', 'child', '--task-parallel')
         self.assertEqual((plain.returncode, flagged.returncode), (0, 0), plain.stderr + flagged.stderr)
         plain, flagged = json.loads(plain.stdout), json.loads(flagged.stdout)
@@ -252,18 +255,42 @@ class ParallelFrontEndTest(unittest.TestCase):
 
     def test_u01_markup_and_script_contract(self):
         html = (self.STATIC/'index.html').read_text(encoding='utf-8')
-        for anchor in ('<button id="navParallel" hidden>', '<section id="parallelView" aria-labelledby="parallelTitle" hidden>',
+        nav_match = re.search(r'<nav aria-label="主要畫面">(.*?)</nav>', html)
+        self.assertIsNotNone(nav_match)
+        nav_buttons = re.findall(r'<button id="([^"]+)">([^<]+)</button>', nav_match.group(1))
+        self.assertEqual(
+            nav_buttons,
+            [('navDashboard', '總覽'), ('navStudio', '實況'), ('navOffice', '辦公室'), ('navRpg', '魔導公會'), ('list', '列表'), ('board', '看板')],
+        )
+        # PR-5a U5-7: three groups split by two hairlines; 草稿 is no longer a tab
+        self.assertEqual(nav_match.group(1).count('<span class="nav-sep" aria-hidden="true"></span>'), 2)
+        self.assertNotIn('navDrafts', html)
+        self.assertNotIn('navParallel', html)
+        self.assertNotIn('平行', nav_match.group(1))
+        for anchor in ('<section id="parallelView" aria-labelledby="parallelTitle" hidden>',
                        '<section id="scopeEditor" aria-label="工作範圍" hidden>', '<button id="scopeTab" hidden>'):
             self.assertIn(anchor, html)
         js = (self.STATIC/'app.js').read_text(encoding='utf-8')
         block = js[js.index('// ---- 平行分頁'):]
         for name in ('showParallel()', 'renderGroups()', 'renderScopeEditor()', 'renderGate('):
             self.assertIn(name, block)
-        self.assertIn("task_parallel===true", block)  # anything else (404, network error) means not installed
+        self.assertNotIn('/api/parallel/capabilities', js)
+        self.assertNotIn('navParallel', js)
+        self.assertIn("if(v==='parallel'){router.navigate({view:'studio'},{replace:true});return}", js)
         for banned in ('innerHTML', 'insertAdjacentHTML', 'gate-resolve', 'challenge', 'https://', 'http://127'):
             self.assertNotIn(banned, block)
         for word in ('協調者', '擁有者', '派工者'):
             self.assertNotIn(word, block)
+        # A refused scope save focuses the add-row input or the legend, never the fieldset's first input (a radio).
+        save = block[block.index('async function renderScopeSave'):block.index('const dict=')]
+        self.assertNotRegex(save, r'''data-field="'\+[^;]*"\] input''')
+        for call in ('focusScopeField(empty[0])', "focusScopeField(['depends_known','remove_edges'].includes(st.error.field)?'add_edges':st.error.field)",
+                     "querySelector('.padd input')", "fs.querySelector('legend'):box.querySelector('form>.perr')", 'target.tabIndex=-1',
+                     'CSS.escape(field)'):
+            self.assertIn(call, save)
+        self.assertNotIn('footer', save[save.index('function focusScopeField'):])  # never the save button
+        css = (self.STATIC/'app.css').read_text(encoding='utf-8')
+        self.assertIn('#scopeEditor legend:focus,#scopeEditor .perr:focus{outline:2px solid var(--focus);outline-offset:2px}', css)
 
     def test_preview_data_covers_the_main_cases(self):
         import parallel_preview

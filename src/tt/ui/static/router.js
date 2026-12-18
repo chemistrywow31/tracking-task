@@ -2,27 +2,55 @@
 // Bare "/" always opens the overview; personal preferences live in localStorage under the v2 key
 // and only fill in what the URL leaves out. The v1 key belongs to the list view and is never touched.
 
-// 'parallel' is the task-parallel tab; the page falls back to the overview when that feature is not installed.
-export const VIEWS = ['dashboard', 'list', 'board', 'drafts', 'parallel'];
+// Retired '?view=parallel' links redirect cleanly to 'studio' via replaceState.
+// 'drafts' has no tab of its own any more (it is the first status chip of the list), but old '?view=drafts' links
+// still open the drafts-only list.
+export const VIEWS = ['dashboard', 'studio', 'office', 'rpg', 'list', 'board', 'drafts'];
+// The six tabs of the top bar, in three groups: overview | the three live lenses | the two work lists.
+export const NAV_GROUPS = Object.freeze([
+  Object.freeze(['dashboard']),
+  Object.freeze(['studio', 'office', 'rpg']),
+  Object.freeze(['list', 'board']),
+]);
+// Which tab is lit for a view (the legacy drafts view lights the list tab).
+export function navViewFor(view) {
+  return view === 'drafts' ? 'list' : NAV_GROUPS.some(group => group.includes(view)) ? view : 'dashboard';
+}
+// What a tab switch resets to: every filter goes back to its default, the window and the project in focus stay.
+export function viewSwitchState(current, view, { keepProject = true } = {}) {
+  const from = current || DEFAULTS;
+  return { ...DEFAULTS, days: from.days ?? DEFAULTS.days, project: keepProject ? (from.project ?? null) : null, view };
+}
+// True when two states show the same screen and differ at most in the task panel (task / tab).
+export function sameScreen(a, b) {
+  if (!a || !b) return false;
+  return ORDER.every(name => name === 'task' || name === 'tab' || a[name] === b[name]);
+}
+// history.state marker of an entry this page pushed to open a task panel: closing the panel steps back over it.
+export const TASK_ENTRY_KEY = 'ttTaskEntry';
+export const TASK_BACK_WAIT_MS = 800;
 export const PRESETS = ['owner', 'blocked', 'overdue', 'idle', 'ready_unblocked', 'closed_window'];
 export const WINDOWS = [7, 14, 30];
 export const PREF_KEY = 'gg.tracking.ui.v2';
 const BOARD_BY = ['state', 'project'];
+const LAYOUTS = ['groups', 'flat'];
 const TABS = ['details', 'draft', 'models'];
 const STATES = ['draft', 'waiting', 'ready', 'claiming', 'running', 'saved', 'review', 'decision', 'blocked', 'closed'];
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const TASK = /^[^\s/?#]{1,128}$/;
 
 export const DEFAULTS = Object.freeze({
-  view: 'dashboard', project: null, state: null, priority: null, preset: null, closed: null,
+  view: 'dashboard', layout: null, group: null, project: null, state: null, priority: null, preset: null, closed: null,
   days: 7, board_by: null, q: '', task: null, tab: null,
 });
-const ORDER = ['view', 'project', 'state', 'priority', 'preset', 'closed', 'days', 'board_by', 'q', 'task', 'tab'];
+const ORDER = ['view', 'layout', 'group', 'project', 'state', 'priority', 'preset', 'closed', 'days', 'board_by', 'q', 'task', 'tab'];
 
 function clean(name, value) {
   if (value == null) return null;
   switch (name) {
-    case 'view': return VIEWS.includes(value) ? value : null;
+    case 'view': return value === 'groups' ? 'list' : value === 'parallel' ? 'studio' : VIEWS.includes(value) ? value : null;
+    case 'layout': return LAYOUTS.includes(value) ? (value === 'groups' ? null : value) : null;
+    case 'group': return ID.test(value) ? value : null;
     case 'project': return ID.test(value) ? value : null;
     case 'state': return STATES.includes(value) ? value : null;
     case 'priority': return /^[0-3]$/.test(String(value)) ? Number(value) : null;
@@ -104,38 +132,84 @@ export function resolveInitialState(search, storage) {
   return { ...DEFAULTS, days: prefs.days || DEFAULTS.days };
 }
 
+function isRetiredParallelQuery(search) {
+  return new URLSearchParams(search || '').get('view') === 'parallel';
+}
+
 export function createRouter({ win, storage, onChange }) {
   let current = resolveInitialState(win.location.search, storage);
+  let backWaiters = [];
   const emit = () => onChange && onChange({ ...current });
-  const write = (state, replace) => {
+  const write = (state, replace, entryState = null) => {
     const url = buildQuery(state);
-    win.history[replace ? 'replaceState' : 'pushState'](null, '', url);
+    win.history[replace ? 'replaceState' : 'pushState'](entryState, '', url);
   };
-  const onPop = () => { current = resolveInitialState(win.location.search, storage); emit(); };
+  const entryState = () => { try { return win.history.state || null; } catch { return null; } };
+  const settleBack = () => { const waiting = backWaiters; backWaiters = []; for (const done of waiting) done(); };
+  if (isRetiredParallelQuery(win.location.search)) write(current, true);
+  const onPop = () => {
+    current = resolveInitialState(win.location.search, storage);
+    if (isRetiredParallelQuery(win.location.search)) write(current, true);
+    settleBack();
+    emit();
+  };
   win.addEventListener('popstate', onPop);
   const router = {
     get: () => ({ ...current }),
-    navigate(patch, { replace = false } = {}) {
-      current = { ...current, ...patch };
+    navigate(patch, { replace = false, state = null } = {}) {
+      const retiredParallel = patch.view === 'parallel';
+      current = { ...current, ...patch, ...(retiredParallel ? { view: 'studio' } : {}) };
       if (!current.task) current.tab = null;
       if (patch.days !== undefined && clean('days', patch.days) !== null) savePrefs(storage, { days: current.days });
-      write(current, replace);
+      write(current, replace || retiredParallel, state);
       emit();
       return router.get();
     },
+    // A tab switch: filters reset, the project in focus travels along.
+    switchView(view, opts) { return router.navigate(viewSwitchState(current, view, opts)); },
     // A drill-down starts a fresh list view: earlier filters do not leak into it.
     drilldown(params) {
       return router.navigate({ ...DEFAULTS, days: current.days, view: 'list', ...params });
     },
-    openTask(id, tab = 'details') { return router.navigate({ task: id, tab }); },
-    closeTask() { return router.navigate({ task: null, tab: null }); },
+    // Opening a task panel adds one history entry (marked as ours), so the browser's Back closes the panel and
+    // stays on the same screen. Moving from one task to another reuses that entry instead of stacking more.
+    openTask(id, tab = null) {
+      const onTask = Boolean(current.task);
+      return router.navigate({ task: id, tab }, { replace: onTask, state: onTask ? entryState() : { [TASK_ENTRY_KEY]: true } });
+    },
+    // Closing the panel leaves view, project and filters alone. An entry this page pushed is stepped back over (no
+    // history pile-up, and Back never reopens a panel the user closed); a deep link opened directly has nothing
+    // behind it, so its own entry is rewritten instead. Resolves once the URL no longer carries the task.
+    closeTask() {
+      if (!current.task) return Promise.resolve(router.get());
+      // A close is already stepping back (the URL only changes when its popstate arrives): wait for that one.
+      // A second history.back() here would walk out of the screen, or out of the app.
+      if (backWaiters.length) return new Promise(resolve => { backWaiters.push(() => resolve(router.get())); });
+      const marked = entryState();
+      if (!(marked && marked[TASK_ENTRY_KEY] && typeof win.history.back === 'function')) {
+        return Promise.resolve(router.navigate({ task: null, tab: null }, { replace: true }));
+      }
+      return new Promise(resolve => {
+        let timer = null;
+        const done = () => { if (timer != null) win.clearTimeout(timer); resolve(router.get()); };
+        backWaiters.push(done);
+        // No popstate (a history that cannot go back): rewrite the entry instead and release everyone waiting
+        timer = win.setTimeout(() => {
+          timer = null;
+          if (!backWaiters.includes(done)) return;
+          if (current.task) router.navigate({ task: null, tab: null }, { replace: true });
+          settleBack();
+        }, TASK_BACK_WAIT_MS);
+        win.history.back();
+      });
+    },
     href() { return win.location.origin + buildQuery(current); },
     async copyLink() {
       const text = router.href();
       if (win.navigator && win.navigator.clipboard) await win.navigator.clipboard.writeText(text);
       return text;
     },
-    destroy() { win.removeEventListener('popstate', onPop); },
+    destroy() { win.removeEventListener('popstate', onPop); settleBack(); },
   };
   return router;
 }

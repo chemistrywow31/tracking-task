@@ -353,7 +353,9 @@ ADAPTERS = {'claude': check_claude, 'codex': check_codex, 'agy': check_agy, 'gro
 # ---------------------------------------------------------------- wrapper
 
 def default_search_dirs(home):
-    env = os.environ.get('GG_TRACKING_QUOTA_SEARCH_DIRS')
+    env = os.environ.get('TT_QUOTA_SEARCH_DIRS')
+    if env is None:
+        env = os.environ.get('GG_TRACKING_QUOTA_SEARCH_DIRS')
     if env is not None:
         return [d for d in env.split(':') if d]
     return ['/opt/homebrew/bin', '/usr/local/bin', str(Path(home)/'.local/bin'), str(Path(home)/'.grok/bin')]

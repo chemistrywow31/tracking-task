@@ -1,0 +1,85 @@
+{
+  "schema": "tracking-task.hub-mcp-client-configs/1",
+  "description": "Generic stdio MCP client snippets for the 9-tool tt Hub MCP server (`tt mcp`: mem_match, mem_search, mem_put, mem_list, mail_send, mail_inbox, mail_claim, mail_ack, sense_status). Ensure `tt` is on PATH (via scripts/install-cli) or replace `tt` with /path/to/tracking-task/bin/tt.",
+  "transport": "stdio",
+  "server_command": "tt",
+  "server_args": ["mcp"],
+  "tools": [
+    "mem_match",
+    "mem_search",
+    "mem_put",
+    "mem_list",
+    "mail_send",
+    "mail_inbox",
+    "mail_claim",
+    "mail_ack",
+    "sense_status"
+  ],
+  "clients": {
+    "claude-code": {
+      "label": "Claude Code",
+      "config_file": "~/.claude.json",
+      "cli_example": "claude mcp add tt-hub -- tt mcp",
+      "config": {
+        "mcpServers": {
+          "tt-hub": {
+            "type": "stdio",
+            "command": "tt",
+            "args": ["mcp"]
+          }
+        }
+      }
+    },
+    "codex": {
+      "label": "OpenAI Codex CLI",
+      "config_file": "~/.codex/config.toml",
+      "format": "toml_equivalent",
+      "cli_example": "codex mcp add tt-hub -- tt mcp",
+      "config": {
+        "mcp_servers": {
+          "tt-hub": {
+            "command": "tt",
+            "args": ["mcp"]
+          }
+        }
+      }
+    },
+    "antigravity": {
+      "label": "Antigravity (agy)",
+      "config_file": "~/.gemini/antigravity/mcp_config.json",
+      "config": {
+        "mcpServers": {
+          "tt-hub": {
+            "command": "tt",
+            "args": ["mcp"]
+          }
+        }
+      }
+    },
+    "gemini-cli": {
+      "label": "Gemini CLI",
+      "config_file": "~/.gemini/settings.json",
+      "config": {
+        "mcpServers": {
+          "tt-hub": {
+            "command": "tt",
+            "args": ["mcp"]
+          }
+        }
+      }
+    },
+    "grok": {
+      "label": "Grok CLI",
+      "config_file": "~/.grok/config.toml",
+      "format": "toml_equivalent",
+      "config": {
+        "mcp_servers": {
+          "tt-hub": {
+            "command": "tt",
+            "args": ["mcp"]
+          }
+        }
+      }
+    }
+  }
+}

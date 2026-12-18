@@ -1,8 +1,46 @@
 // Live updates over Server-Sent Events with a 15-second polling fallback.
 // The client only reports changes; it never redraws the page or touches forms itself.
+// A burst of changes is reported once, after it settles: onChanged runs 500 ms after the latest change (each new
+// change restarts the wait, so nothing is refetched while writes are still streaming in) and no later than 3 s after
+// the first one, so a steady stream cannot starve the screen. While that call is still running (it usually refetches
+// the view) further changes only mark one follow-up run instead of starting overlapping refreshes.
+// The stream has a second, lighter report: `sense` means only agent heartbeats arrived and no task changed. That one
+// goes to onSense (the caller refetches /api/sense, a few hundred bytes) and never to onChanged.
 
 export const POLL_MS = 15000;
+export const CHANGE_DEBOUNCE_MS = 500;
+export const CHANGE_MAX_WAIT_MS = 3000;
+export const SENSE_DEBOUNCE_MS = 250;
 export const HIDDEN_CLOSE_MS = 10000;
+export const ASSET_RELOAD_DELAY_MS = 800;
+// The status probe and the polling request give up after this long. A connection that accepts and then never
+// answers would otherwise leave the await pending forever: no next poll is scheduled and the page stops updating.
+export const PROBE_TIMEOUT_MS = 4000;
+
+// Runs `request(signal)` and rejects once `ms` has passed, aborting the request through the signal when the
+// platform has AbortController. The clock covers everything `request` awaits (headers and body), and the timer is
+// always cleared, so a request that answers in time leaves nothing behind.
+export async function withTimeout(request, {
+  ms = PROBE_TIMEOUT_MS,
+  setTimeoutImpl = (fn, wait) => setTimeout(fn, wait),
+  clearTimeoutImpl = id => clearTimeout(id),
+  AbortControllerCtor = globalThis.AbortController,
+} = {}) {
+  const controller = typeof AbortControllerCtor === 'function' ? new AbortControllerCtor() : null;
+  let timer = null;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeoutImpl(() => {
+      timer = null;
+      if (controller) controller.abort();
+      reject(new Error('timeout'));
+    }, ms);
+  });
+  try {
+    return await Promise.race([(async () => request(controller ? controller.signal : undefined))(), expired]);
+  } finally {
+    if (timer != null) clearTimeoutImpl(timer);
+  }
+}
 const MAX_BACKOFF_MS = 30000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const FULL_MESSAGE = '即時更新的連線已滿，畫面會改成每 15 秒自動更新。';
@@ -23,12 +61,160 @@ export function formatClock(ts) {
   return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
 }
 
+export function createAssetReloadGuard({
+  isBusy = () => false,
+  onNotice = () => {},
+  onPendingChange = () => {},
+  reload = () => {},
+  setTimeoutImpl = (fn, ms) => setTimeout(fn, ms),
+  clearTimeoutImpl = id => clearTimeout(id),
+  delayMs = ASSET_RELOAD_DELAY_MS,
+} = {}) {
+  let initialAssetVer = null;
+  let latestAssetVer = null;
+  let pendingAssetReload = false;
+  let reloadingForAsset = false;
+  let timer = null;
+
+  function triggerReload(immediate = false) {
+    if (reloadingForAsset) return false;
+    reloadingForAsset = true;
+    pendingAssetReload = false;
+    onPendingChange(false);
+    if (timer != null) {
+      clearTimeoutImpl(timer);
+      timer = null;
+    }
+    if (immediate) {
+      reload();
+      return true;
+    }
+    onNotice('偵測到介面更新，正在載入新版…');
+    timer = setTimeoutImpl(() => {
+      timer = null;
+      reload();
+    }, delayMs);
+    return true;
+  }
+
+  function handleAssetVersion(ver) {
+    if (typeof ver !== 'string' || !ver) return 'ignored';
+    if (initialAssetVer == null) {
+      initialAssetVer = ver;
+      latestAssetVer = ver;
+      return 'initial';
+    }
+    latestAssetVer = ver;
+    if (ver === initialAssetVer) return 'unchanged';
+    if (reloadingForAsset) return 'reloading';
+    if (isBusy()) {
+      if (!pendingAssetReload) {
+        pendingAssetReload = true;
+        onPendingChange(true);
+      }
+      return 'deferred';
+    }
+    triggerReload(false);
+    return 'reloading';
+  }
+
+  function flushIfIdle() {
+    if (!pendingAssetReload || reloadingForAsset) return false;
+    if (isBusy()) return false;
+    return triggerReload(false);
+  }
+
+  function applyNow() {
+    if (!pendingAssetReload && (initialAssetVer == null || latestAssetVer === initialAssetVer)) return false;
+    return triggerReload(true);
+  }
+
+  function dispose() {
+    if (timer != null) {
+      clearTimeoutImpl(timer);
+      timer = null;
+    }
+  }
+
+  return {
+    handleAssetVersion,
+    flushIfIdle,
+    applyNow,
+    dispose,
+    getState: () => ({ initialAssetVer, latestAssetVer, pendingAssetReload, reloadingForAsset }),
+  };
+}
+
 export function createLiveClient({
   streamUrl = '/api/events', pollUrl = null, EventSourceCtor, fetchImpl, doc, win,
-  onChanged = () => {}, onStatus = () => {}, getLastRev = () => null, now = () => Date.now(), rng = Math.random,
+  onChanged = () => {}, onSense = () => {}, onStatus = () => {}, onAssetVersion = () => {},
+  getLastRev = () => null, now = () => Date.now(), rng = Math.random, changeDebounceMs = CHANGE_DEBOUNCE_MS, changeMaxWaitMs = CHANGE_MAX_WAIT_MS,
+  senseDebounceMs = SENSE_DEBOUNCE_MS, probeTimeoutMs = PROBE_TIMEOUT_MS,
+  // Kept apart from win.setTimeout: these are per-request watchdogs, not part of the reconnect / poll schedule
+  probeTimers = { setTimeoutImpl: (fn, ms) => setTimeout(fn, ms), clearTimeoutImpl: id => clearTimeout(id) },
 }) {
   let source = null, state = 'idle', attempt = 0, lastRev = null, lastAt = null;
   let retryTimer = null, countdownTimer = null, pollTimer = null, hiddenTimer = null, retryAt = 0, stopped = true;
+  // Coalesced change reporting. Kept apart from clearTimers(): a reconnect must not drop a change already seen.
+  let changeTimer = null, changeFirstAt = null, changePending = null, changeRunning = false, changeAgain = false;
+  // Heartbeat-only reports, coalesced the same way but with one short fixed wait.
+  let senseTimer = null, sensePending = null, senseRunning = false;
+
+  function scheduleChange() {
+    if (stopped) return;
+    const t = now();
+    if (changeFirstAt == null) changeFirstAt = t;
+    if (changeTimer != null) win.clearTimeout(changeTimer);
+    const quiet = Math.max(0, changeDebounceMs);
+    const latest = Math.max(0, changeFirstAt + Math.max(quiet, changeMaxWaitMs) - t);
+    changeTimer = win.setTimeout(flushChange, Math.min(quiet, latest));
+  }
+  async function flushChange() {
+    changeTimer = null;
+    changeFirstAt = null;
+    if (stopped || changePending == null) return;
+    const payload = changePending;
+    changePending = null;
+    changeRunning = true;
+    try {
+      await onChanged(payload);
+    } catch { /* the caller reports its own errors; live updates keep going */ }
+    changeRunning = false;
+    if (changeAgain) {
+      changeAgain = false;
+      scheduleChange();
+    }
+  }
+  // Latest payload wins; at most one onChanged is in flight and at most one more is queued behind it.
+  function reportChange(payload) {
+    changePending = payload;
+    // The coming onChanged reloads the sense data as part of its refresh, so a waiting sense report is redundant.
+    if (senseTimer != null) { win.clearTimeout(senseTimer); senseTimer = null; }
+    sensePending = null;
+    if (changeRunning) { changeAgain = true; return; }
+    scheduleChange();
+  }
+
+  async function flushSense() {
+    senseTimer = null;
+    if (stopped || sensePending == null || senseRunning) return;
+    const payload = sensePending;
+    sensePending = null;
+    senseRunning = true;
+    try {
+      await onSense(payload);
+    } catch { /* the caller reports its own errors; live updates keep going */ }
+    senseRunning = false;
+    if (!stopped && sensePending != null && senseTimer == null) senseTimer = win.setTimeout(flushSense, Math.max(0, senseDebounceMs));
+  }
+  // A heartbeat: at most one onSense in flight, the latest one queued behind it. Dropped while a change report is
+  // still waiting to run, because that run fetches the sense data anyway.
+  function reportSense(payload) {
+    if (stopped || changePending != null) return;
+    sensePending = payload;
+    if (senseRunning || senseTimer != null) return;
+    senseTimer = win.setTimeout(flushSense, Math.max(0, senseDebounceMs));
+  }
 
   const status = extra => onStatus({ state, lastAt, ...(state === 'polling' ? { message: FULL_MESSAGE } : {}), ...extra });
   const clearTimers = () => {
@@ -38,12 +224,31 @@ export function createLiveClient({
   const closeSource = () => { if (source) { source.close(); source = null; } };
   const seen = data => {
     lastAt = data && data.ts ? data.ts : Math.floor(now() / 1000);
+    if (data && typeof data.asset_ver === 'string' && data.asset_ver) {
+      onAssetVersion(data.asset_ver);
+    }
     if (!data || data.rev == null) return;
     const known = lastRev ?? getLastRev();
     lastRev = data.rev;
-    if (known != null && data.rev !== known) onChanged({ rev: data.rev, ts: lastAt });
+    if (known != null && data.rev !== known) reportChange({ rev: data.rev, ts: lastAt });
+  };
+  // `sense` carries the unchanged content revision: it updates the clock and the asset version, never lastRev.
+  const seenSense = data => {
+    lastAt = data && data.ts ? data.ts : Math.floor(now() / 1000);
+    if (data && typeof data.asset_ver === 'string' && data.asset_ver) {
+      onAssetVersion(data.asset_ver);
+    }
+    reportSense({ rev: data && data.rev != null ? data.rev : null, ts: lastAt });
   };
   const parse = event => { try { return JSON.parse(event.data); } catch { return null; } };
+  // Every fetch this client makes goes through here and is bounded by probeTimeoutMs
+  const bounded = request => withTimeout(request, {
+    ms: probeTimeoutMs,
+    setTimeoutImpl: probeTimers.setTimeoutImpl,
+    clearTimeoutImpl: probeTimers.clearTimeoutImpl,
+    AbortControllerCtor: (win && win.AbortController) || globalThis.AbortController,
+  });
+  const withSignal = (opts, signal) => (signal ? { ...opts, signal } : opts);
 
   function tick() {
     const seconds = Math.max(0, Math.ceil((retryAt - now()) / 1000));
@@ -67,18 +272,23 @@ export function createLiveClient({
     try {
       if (pollUrl) {
         const since = encodeURIComponent(lastRev ?? getLastRev() ?? '');
-        const r = await fetchImpl(`${pollUrl}?since=${since}`, { cache: 'no-store' });
-        if (r.ok) seen(await r.json());
+        const data = await bounded(async signal => {
+          const r = await fetchImpl(`${pollUrl}?since=${since}`, withSignal({ cache: 'no-store' }, signal));
+          return r.ok ? r.json() : undefined;
+        });
+        if (data !== undefined) seen(data);
       } else {
         // No polling endpoint: let the caller refetch its own view.
         lastAt = Math.floor(now() / 1000);
-        onChanged({ rev: null, ts: lastAt });
+        reportChange({ rev: null, ts: lastAt });
       }
       status({});
       // A slot may have freed up: a HEAD probe that is not 503 sends the page back to live streaming.
-      const probe = fetchImpl ? await fetchImpl(streamUrl, { method: 'HEAD', cache: 'no-store' }) : null;
+      const probe = fetchImpl
+        ? await bounded(signal => fetchImpl(streamUrl, withSignal({ method: 'HEAD', cache: 'no-store' }, signal)))
+        : null;
       if (probe && probe.ok && !stopped && state === 'polling') { attempt = 0; connect(); return; }
-    } catch { /* keep polling */ }
+    } catch { /* a failed or timed-out request: keep polling */ }
     if (!stopped && state === 'polling') pollTimer = win.setTimeout(poll, POLL_MS);
   }
 
@@ -93,9 +303,9 @@ export function createLiveClient({
   async function diagnose() {
     if (!fetchImpl) return scheduleRetry();
     try {
-      const r = await fetchImpl(streamUrl, { method: 'HEAD', cache: 'no-store' });
+      const r = await bounded(signal => fetchImpl(streamUrl, withSignal({ method: 'HEAD', cache: 'no-store' }, signal)));
       if (r.status === 503) return startPolling();
-    } catch { /* treat as offline */ }
+    } catch { /* no answer within the timeout counts as offline too */ }
     scheduleRetry();
   }
 
@@ -108,6 +318,7 @@ export function createLiveClient({
     source = new EventSourceCtor(streamUrl);
     source.addEventListener('hello', e => { attempt = 0; state = 'live'; seen(parse(e)); status({}); });
     source.addEventListener('changed', e => { seen(parse(e)); status({}); });
+    source.addEventListener('sense', e => { seenSense(parse(e)); status({}); });
     source.addEventListener('reconnect', () => { attempt = 0; connect(); });
     source.onerror = () => { if (state !== 'paused' && !stopped) diagnose(); };
   }
@@ -138,6 +349,12 @@ export function createLiveClient({
     stop() {
       stopped = true;
       clearTimers();
+      if (changeTimer != null) { win.clearTimeout(changeTimer); changeTimer = null; }
+      changeFirstAt = null;
+      changePending = null;
+      changeAgain = false;
+      if (senseTimer != null) { win.clearTimeout(senseTimer); senseTimer = null; }
+      sensePending = null;
       closeSource();
       doc.removeEventListener('visibilitychange', onVisibility);
       state = 'idle';

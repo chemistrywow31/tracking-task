@@ -5,12 +5,15 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from ttenv import BIN, load  # noqa: E402
 
 core = load('track')
 migrate = load('migrate')
+reconcile = load('reconcile')
+judges = vars(sys.modules['tt.parallel_judge'])
 FAKE = str(Path(__file__).resolve().parent/'fake_judge.py')
 MARK = 'PRIVMARK7'
 
@@ -171,6 +174,231 @@ class JudgeTest(unittest.TestCase):
         req = self.ok(self.track('judge', '--by', 'not-registered', '--task', 'other-task-9'))
         self.assertEqual((req['status'], req['error_code']), ('unavailable', 'harness_unregistered'))
         self.assertEqual(len(self.dumps()), 1)
+
+
+    # --- F-1: timeout kills the whole process group, reconcile runs judgments on a bounded worker -------
+
+    def adapter(self, mode, timeout):
+        return {'argv': [sys.executable, FAKE, mode, str(self.dump)], 'cwd': None, 'timeout': timeout}
+
+    def wire(self):
+        return json.dumps({'request_id': 'r1', 'context': 'c1', 'tasks': [{'id': 'T1'}, {'id': 'T2'}],
+                           'targets': ['T1']}).encode()
+
+    def gone(self, pid, within=2.0):
+        end = time.monotonic() + within
+        while time.monotonic() < end:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_f1_grandchild_holding_stdout_returns_within_three_seconds(self):
+        start = time.monotonic()
+        pidfile = self.dump/'grandchild.pid'
+        try:
+            out, error = judges['run_adapter'](self.adapter('grandchild', 1), self.wire())
+            elapsed = time.monotonic() - start
+            self.assertEqual((out, error), (None, 'timeout'))
+            self.assertLessEqual(elapsed, 3.0)
+            self.assertTrue(self.gone(int(pidfile.read_text())), 'grandchild survived the group kill')
+        finally:
+            if pidfile.exists():
+                try:
+                    os.kill(int(pidfile.read_text()), 9)  # cleanup: only the exact PID this test started
+                except (ProcessLookupError, ValueError):
+                    pass
+
+    def test_f1_success_returns_answer(self):
+        out, error = judges['run_adapter'](self.adapter('can', 10), self.wire())
+        self.assertIsNone(error)
+        self.assertEqual(json.loads(out)['results'][0]['verdict'], 'can_parallel')
+
+    def test_f1_plain_timeout(self):
+        start = time.monotonic()
+        self.assertEqual(judges['run_adapter'](self.adapter('sleep', 1), self.wire()), (None, 'timeout'))
+        self.assertLessEqual(time.monotonic() - start, 2.0)
+
+    def test_f1_reconcile_judge_runs_in_background_and_drains(self):
+        self.add('a')
+        migrate['ensure_task_parallel'](self.path)
+        config = {'auto_unknown': True, 'auto_unknown_harness': 'fake-offline',
+                  'adapters': {'fake-offline': self.adapter('sleep', 1)}}
+        worker = reconcile['WORKER']
+        self.addCleanup(worker.drain, 5)
+        start = time.monotonic()
+        self.assertIsNone(reconcile['auto_judge'](self.db, int(time.time()), config))
+        self.assertLess(time.monotonic() - start, 0.9)  # the poll does not wait on the adapter
+        self.assertTrue(worker.busy())
+        self.assertIsNone(reconcile['auto_judge'](self.db, int(time.time()), config))  # busy: only queues
+        done = worker.drain(5)
+        self.assertFalse(worker.busy())
+        row = self.db.execute('SELECT request_id,status,error_code FROM parallel_request').fetchall()
+        self.assertEqual([(r[0], r[1], r[2]) for r in row], [(done, 'failed', 'timeout')])
+
+    def auto_sleep_request(self):
+        self.add('a')
+        migrate['ensure_task_parallel'](self.path)
+        self.profile('sleep', auto=True, timeout=1)
+
+    def statuses(self):
+        return [tuple(r) for r in self.db.execute('SELECT trigger_source,status,error_code FROM parallel_request')]
+
+    def test_f1_event_source_default_exit_waits_for_judgment(self):
+        self.auto_sleep_request()
+        r = self.run_bin('event-source', '--watch', str(self.dir/'watch'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.statuses(), [('auto', 'failed', 'timeout')])  # never left running
+
+    def test_f1_event_source_post_exit_waits_for_judgment(self):
+        import socket
+        with socket.socket() as s:  # a random local port nobody listens on
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+        hook = self.dir/'webhook.env'
+        hook.write_text('GG_TRACKING_WEBHOOK_URL=http://127.0.0.1:%d/hook\nGG_TRACKING_WEBHOOK_SECRET=test-only\n' % port)
+        hook.chmod(0o600)
+        self.auto_sleep_request()
+        self.env['GG_TRACKING_WEBHOOK_CONFIG'] = str(hook)
+        r = self.run_bin('event-source', '--watch', str(self.dir/'watch'), '--post')
+        self.assertIn(r.returncode, (0, 1), r.stderr)  # 1 only if a batch met the closed port
+        self.assertEqual(self.statuses(), [('auto', 'failed', 'timeout')])
+
+    def test_f1_reconcile_cli_exit_waits_for_judgment(self):
+        self.auto_sleep_request()
+        self.assertEqual(self.run_bin('reconcile', '--watch', str(self.dir/'watch')).returncode, 0)
+        self.assertEqual(self.statuses(), [('auto', 'failed', 'timeout')])
+
+
+    def stuck(self):
+        """A fresh Worker whose job is still alive; the returned Event releases it."""
+        import threading
+        gate = threading.Event()
+        worker = reconcile['Worker']()
+        worker.thread = threading.Thread(target=gate.wait, daemon=True)
+        worker.thread.start()
+        self.addCleanup(worker.thread.join, 5)
+        self.addCleanup(gate.set)
+        return worker, gate
+
+    def test_fu_submit_counts_skipped_and_overdue_rounds(self):
+        import contextlib
+        import io
+        worker, _ = self.stuck()
+        adapters = {'fake-offline': self.adapter('sleep', 1)}
+        worker.deadline = time.monotonic() + 60  # busy, not yet overdue: only queues
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(worker.submit(self.db, adapters, 100, None))
+            worker.deadline = time.monotonic() - 1  # overdue
+            self.assertIsNone(worker.submit(self.db, adapters, 100, None))
+            self.assertIsNone(worker.submit(self.db, adapters, 100, None))
+        self.assertEqual((worker.skipped, worker.overdue), (3, 2))
+        lines = err.getvalue().splitlines()
+        self.assertEqual(lines.count('reconcile: auto_judge worker overdue; skipped this round'), 2)  # unchanged
+        self.assertIn('reconcile: auto_judge worker overdue count=2 skipped=3', lines)
+
+
+    def test_fu_shadow_poll_abandons_judgment_left_on_snapshot(self):
+        import threading
+        from unittest import mock
+        shadow = load('shadow')
+        self.add('a')
+        migrate['ensure_task_parallel'](self.path)
+        config = {'auto_unknown': True, 'auto_unknown_harness': 'fake-offline',
+                  'adapters': {'fake-offline': self.adapter('sleep', 1)}}
+        worker = reconcile['WORKER']
+        self.addCleanup(worker.drain, 5)
+        module = dict(reconcile)
+        module['reconcile'] = lambda db, watch, now: reconcile['auto_judge'](db, now, config)
+        module['drain'] = lambda: worker.drain(0.2)  # times out: the adapter is still sleeping
+        real = reconcile['core']['transaction']
+        late = []
+        returned = threading.Event()
+
+        def recording(db):
+            if returned.is_set() and threading.current_thread().name == 'tt-judge':
+                late.append(1)
+            return real(db)
+        with mock.patch.dict(reconcile['core'], transaction=recording):
+            shadow['poll'](module, self.path, self.dir/'watch', int(time.time()))
+            returned.set()
+            worker.drain(5)
+            self.assertFalse(worker.busy())
+        self.assertEqual(late, [])  # no use of the removed snapshot after poll returned
+
+
+    def test_fu_busy_and_drain_read_under_lock_and_join_outside_it(self):
+        import threading
+
+        class Recording:
+            def __init__(self):
+                self.inner = threading.Lock()
+                self.taken = 0
+
+            def __enter__(self):
+                self.inner.acquire()
+                self.taken += 1
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.release()
+
+        worker, gate = self.stuck()
+        worker.lock = Recording()
+        worker.deadline = time.monotonic() + 60
+        self.assertTrue(worker.busy())
+        self.assertGreaterEqual(worker.lock.taken, 1)  # busy reads thread under the lock
+        before = worker.lock.taken
+        out = []
+        drainer = threading.Thread(target=lambda: out.append(worker.drain(5)))
+        drainer.start()
+        time.sleep(0.2)  # drainer is now joining the stuck job
+        self.assertGreater(worker.lock.taken, before)  # drain read thread/deadline under the lock
+        free = worker.lock.inner.acquire(timeout=1)
+        self.assertTrue(free, 'drain held the lock while joining')
+        worker.lock.inner.release()
+        gate.set()
+        drainer.join(5)
+        self.assertEqual(out, [None])
+
+    def test_fu2_abandon_waits_for_transaction_past_cancel_check(self):
+        import contextlib
+        import threading
+        from unittest import mock
+        migrate['ensure_task_parallel'](self.path)
+        worker = reconcile['Worker']()
+        self.addCleanup(worker.drain, 5)
+        real = reconcile['core']['transaction']
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        order = []
+
+        @contextlib.contextmanager
+        def stalling(db):  # reached only after the cancel check passed
+            if threading.current_thread().name != 'tt-judge':
+                with real(db):
+                    yield
+                return
+            order.append('enter')
+            entered.set()
+            release.wait(5)  # e.g. BEGIN IMMEDIATE waiting, or a slow write-back
+            with real(db):
+                yield
+            order.append('exit')
+        with mock.patch.dict(reconcile['core'], transaction=stalling):
+            worker.submit(self.db, {'fake-offline': self.adapter('sleep', 1)}, int(time.time()), None)
+            self.assertTrue(entered.wait(5))
+            abandoner = threading.Thread(target=lambda: (worker.abandon(), order.append('abandoned')))
+            abandoner.start()
+            time.sleep(0.2)  # abandon() has set the Event; the job is still inside its transaction
+            release.set()
+            abandoner.join(5)
+            worker.drain(5)
+            self.assertFalse(worker.busy())
+        self.assertEqual(order, ['enter', 'exit', 'abandoned'])  # no transaction still open when abandon returned
 
 
 if __name__ == '__main__':

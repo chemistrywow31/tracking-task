@@ -22,7 +22,8 @@ SEGMENT_NAMES = {'spec': '規格', 'dev': '開發', 'ship': '交付'}
 OFFICIAL = paths.catalog
 EXAMPLE = Path(__file__).resolve().parents[2]/'examples/model-catalog.example.json'
 FIXTURE = Path(__file__).resolve().parents[2]/'fixtures/catalog.sample.json'
-ENV = 'GG_TRACKING_MODEL_CATALOG'
+ENV = 'TT_MODEL_CATALOG'
+LEGACY_ENV = 'GG_TRACKING_MODEL_CATALOG'
 MAX_BYTES = 256*1024
 TPE = dt.timezone(dt.timedelta(hours=8))
 
@@ -53,8 +54,8 @@ class CatalogError(Exception):
 
 
 def locate(explicit=None):
-    """CLI --catalog, then GG_TRACKING_MODEL_CATALOG, then the official path."""
-    value = explicit or os.environ.get(ENV) or OFFICIAL
+    """CLI --catalog, then TT_MODEL_CATALOG / GG_TRACKING_MODEL_CATALOG, then the official path."""
+    value = explicit or os.environ.get(ENV) or os.environ.get(LEGACY_ENV) or OFFICIAL
     return Path(value).expanduser().absolute()
 
 
@@ -322,6 +323,19 @@ def launch_args(cat, harness_id, model, effort):
     if h['launch']['effort']:
         out += [s.replace('{cli_effort}', e['cli_effort']) for s in h['launch']['effort']]
     return out
+
+
+RETARGET = 'retarget:'
+
+
+def effective_origin(row):
+    """task_model origin as a pick's provenance: a default row moved by `track model retarget` (default_rule
+    'retarget:<rule>') no longer holds its rule's model, so it reads as 'cli'. The stored origin stays 'default'
+    (rule 3 in deps.py counts only ui/cli rows). The single provenance entry point: the UI and the claim go through it;
+    only deps rule 3 reads the raw origin."""
+    if row['origin'] == 'default' and (row['default_rule'] or '').startswith(RETARGET):
+        return 'cli'
+    return row['origin']
 
 
 def label(cat, harness_id, model, effort):

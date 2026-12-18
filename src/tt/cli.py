@@ -7,15 +7,18 @@ import json
 import os
 import re
 from . import paths, migrate, routing as routing_module, task_parallel as rules, parallel_judge as judges
-from . import spec_delivery as specs, milestones
+from . import spec_delivery as specs, milestones, deps, live_slots, groups, metrics, ai_cli
+from .harnesses import notifiers as harness_notifiers, registry as harness_registry, spi as harness_spi, transports as harness_transports
 from .ui import store, parallel_api
-from .merge import verify_merge, MergeError
+from .merge import verify_merge, MergeError, _git as merge_git
 import shlex
+import shutil
 import stat
 import subprocess
 import sqlite3
 import sys
 import time
+import traceback
 import unicodedata
 import uuid
 from contextlib import contextmanager
@@ -106,8 +109,24 @@ def query(db, n, now, **args):
     return db.execute(SQL[n-1],dict(now=now,running_timeout=LIMIT['running'],**args)).fetchall()
 
 
+def _paused(row):
+    return row['paused'] if 'paused' in row.keys() else 0
+
+
+def _hook(db, task_id, event_kind, prev_state, new_state, paused, now, harness=None):
+    metrics.on_transition(db, task_id, event_kind=event_kind, prev_state=prev_state, new_state=new_state,
+                          prev_paused=paused, new_paused=paused, now=now, harness=harness)
+
+
 # Shared with the spec hand-off (spec_delivery.plan_milestone); one copy of the unlock rule.
-milestone = milestones.milestone
+def milestone(db, t, kind, scope, at, evidence):
+    waiting = ({r[0]: r[1] for r in db.execute(
+        "SELECT DISTINCT t.id, t.paused FROM dep d JOIN task t ON t.id=d.child WHERE d.parent=? AND d.needs=? AND d.scope=? AND t.state='waiting'",
+        (t, kind, scope))} if metrics.supported(db) else {})
+    milestones.milestone(db, t, kind, scope, at, evidence)
+    for cid, paused in waiting.items():
+        if db.execute('SELECT state FROM task WHERE id=?', (cid,)).fetchone()[0] == 'ready':
+            _hook(db, cid, 'milestone-unlock', 'waiting', 'ready', paused, at)
 
 
 def open_gates(db):
@@ -153,14 +172,20 @@ def conditions(db, now):
 
 
 def refresh(db, now):
-    for r in db.execute("""SELECT id,rev FROM task WHERE state='waiting' AND EXISTS
+    for r in db.execute("""SELECT id,rev,paused FROM task WHERE state='waiting' AND EXISTS
         (SELECT 1 FROM dep WHERE child=task.id) AND NOT EXISTS(SELECT 1 FROM unmet WHERE child=task.id)""").fetchall():
         update(db,r['id'],r['rev'],state='ready',wait_for=None,last_at=now,last_action='前置齊備',check_at=now)
+        _hook(db,r['id'],'dep-met','waiting','ready',r['paused'],now)
     db.execute("""UPDATE task SET check_at=? WHERE paused=0 AND state='saved' AND runner='active' AND check_at<=?""",
                (now+LIMIT['poll'],now))
+    timed = (db.execute("""SELECT id,paused FROM task WHERE project=? AND state='decision'
+        AND EXISTS(SELECT 1 FROM card WHERE task_id=task.id AND status='open' AND due_at<=?)""",
+        (paths.profile.get("pause_project"),now)).fetchall() if metrics.supported(db) else ())
     db.execute("""UPDATE task SET state='blocked',rev=rev+1,last_action='card-timeout',
         next_action='暫停該次動作並重提卡片' WHERE project=? AND state='decision'
         AND EXISTS(SELECT 1 FROM card WHERE task_id=task.id AND status='open' AND due_at<=?)""",(paths.profile.get("pause_project"),now))
+    for r in timed:
+        _hook(db,r['id'],'card-timeout','decision','blocked',r['paused'],now)
     live = set(conditions(db,now))
     gates = open_gates(db)
     if gates:
@@ -206,6 +231,8 @@ def claim(db, now, *, readonly=False, route=False, extended=False, catalog=None)
             # Only extended claims evaluate the fallback chain (§2.7.2).
             task_row = db.execute('SELECT id,project,segment,run_id FROM task WHERE id=?',(r['task_id'],)).fetchone()
             view = routing['snapshot'](db,catalog_module,r,task_row,batch,now,state,extended=extended)
+            if view and view.get('status')=='locked' and view.get('harness'):
+                metrics.record_harness(db,r['task_id'],view['harness'],now)
         elif route and r['reason']=='ready':
             view = routing['preview'](db,catalog_module,r,now,state,extended=extended)
         elif route:
@@ -309,6 +336,7 @@ def consume(db, data, source, stats=None):
         ref=ref if valid_handoff(ref) and (ROOT/ref).stat().st_mtime>=t['baseline'] else None
         update(db,tag,t['rev'],handoff_ref=ref,handoff_hash=handoff_hash(ref),state=state,session=session,runner='active' if active else 'unknown',
                term_idle=0,last_at=at,check_at=at+LIMIT['saved'],last_action=kind,next_action=next_step)
+        _hook(db,tag,kind,t['state'],state,_paused(t),at)
         if state=='review':
             milestone(db,tag,kind,run,at,evidence)
     if hook=='Stop' and extra.get('bg') in (0,'0') and not active:
@@ -388,14 +416,286 @@ def project_id(value):
     return value
 
 
+TERM_HANDLE=re.compile(r'term_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|term_[0-9a-f]{8}')
+# Reasons that may close an item of a project with a configured repository (no merge exists to verify).
+CLOSE_ANY_PROJECT=('duplicate','superseded')
+CLOSE_REASONS=('merged-elsewhere','spec-approved','superseded','duplicate','abandoned','owner-decided')
+
+
+def all_close_reasons():
+    """Canonical close reasons plus any legacy aliases configured in the external profile."""
+    return tuple(dict.fromkeys((*CLOSE_REASONS, *paths.legacy_close_reasons())))
+
+
+def _parked_re():
+    return re.compile(r'parent-closed:[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}:(?:%s)' % '|'.join(re.escape(r) for r in all_close_reasons()))
+
+
+PARKED=_parked_re()  # close_task's own wait_for (default canonical set)
+# Commands whose free-text --reason is written into event.evidence_ref: scanned once at the top of handle_command,
+# before the task lookup, the merged replay, git verify_merge and any write (same check as track add).
+# set-state is not listed: edit_task already scans its reason (add_text; :526 at 8f114cb). requeue joins this tuple when it lands.
+REASON_TEXT=('close','unlink','fix-receipt','merged')
+
+
+SESSION_PLACEHOLDER='tt-session-pending'  # tt-helpers.sh launch: receipt before the real session is known
+
+
+def task_state(t, **extra):
+    """Refusal detail for progress / set-term / receipt (AR1): the task's current state, term, run and rev."""
+    return dict(task=t['id'],state=t['state'],term=t['term'],run_id=t['run_id'],rev=t['rev'],**extra)
+
+
+def term_in_use(db, t, term, **extra):
+    """NM-A + n4-2 pre-005: refuse (exit 5) before any write when another claiming/running/saved task holds term,
+    so the live_term unique index never surfaces as an IntegrityError."""
+    row=db.execute("SELECT id AS task,state,term,run_id FROM task WHERE term=? AND id!=?"
+                   " AND state IN ('claiming','running','saved') LIMIT 1",(term,t['id'])).fetchone()
+    if row:
+        holder=dict(task=row[0],state=row[1],term=row[2],run_id=row[3])
+        raise Refusal('term_in_use','此 terminal 已由其他進行中的任務使用 (term in use)',task_state(t,holder=holder,**extra))
+
+
+def close_task(db, a, t, now):
+    """track close (spec §2.1 item 5, NM1.1-1.2, NM1.4). MERGED only for merged-elsewhere (the legacy no-reason
+    default) or owner-decided (and profile-configured legacy aliases) on a no-repo/artifact project; spec-approved
+    writes SPEC-READY + PLAN-READY; every other
+    waiting child still waiting on this parent is cascaded: blocked:parent-closed (default) or unlink_parent(); a
+    claiming/running/saved child only gets a parent-closed-while-active event (fix1); a child already parked by another
+    parent (blocked, parent-closed:*) gets only a parent-closed-while-parked event; other blocked/decision ones are left."""
+    if t['state']=='closed':
+        raise deps.closed(a.task)
+    try:
+        repo=paths.repository(t['project'])
+    except ValueError:  # malformed entry: treated as a configured repository
+        repo=dict(target_kind='invalid')
+    git=repo is not None and repo['target_kind']!='artifact'
+    reason=a.close_reason or (a.reason if a.reason in CLOSE_ANY_PROJECT else 'merged-elsewhere')
+    if git and reason=='merged-elsewhere':
+        raise ValueError('project has a configured repository; use merged (or reason duplicate/superseded)')
+    if reason=='spec-approved' and deps.derive(db,t)[0]!='SPEC-READY':
+        raise ValueError('spec-approved needs a spec parent')
+    owner_reasons=('owner-decided', *paths.legacy_close_reasons())
+    merged=reason=='merged-elsewhere' or reason in owner_reasons and not git
+    parked_re=_parked_re()
+    def children():
+        return db.execute("""SELECT DISTINCT c.id,c.rev,c.run_id,c.state,c.wait_for,u.needs FROM unmet u JOIN task c ON c.id=u.child
+        WHERE u.parent=? AND c.state!='closed' ORDER BY c.id""",(a.task,)).fetchall()
+    if reason=='spec-approved' and a.cascade_children is None and any(c['needs']=='MERGED' for c in children()):
+        raise Refusal('child_dep_needs_mismatch','仍有子項等待此規格的 MERGED；請改 dep needs 或加 --cascade-children',
+                      dict(task=a.task,children=sorted({c['id'] for c in children() if c['needs']=='MERGED'})))
+    record(db,'action',digest(a.task,a.evidence,'close'),a.task,t['run_id'],'closed',now,a.reason) or fail('receipt already used')
+    for kind in ('MERGED',) if merged else ('SPEC-READY','PLAN-READY') if reason=='spec-approved' else ():
+        milestone(db,a.task,kind,t['run_id'],now,a.evidence)
+    wait='parent-closed:%s:%s'%(a.task,reason)
+    skip=merged or reason=='spec-approved' and a.cascade_children is None  # spec-approved cascades only on request
+    for c in () if skip else {c['id']:c for c in children()}.values():
+        if c['state'] in ('claiming','running','saved'):
+            record(db,'dep',digest(c['id'],c['rev'],'parent-closed',a.task),c['id'],c['run_id'],'parent-closed-while-active',now,wait)
+            continue
+        if c['state']=='blocked' and (c['wait_for'] or '').startswith('parent-closed:'):  # parked by another parent
+            record(db,'dep',digest(c['id'],c['rev'],'parent-closed',a.task),c['id'],c['run_id'],
+                   'parent-closed-while-parked',now,'%s parked-by %s'%(wait,c['wait_for'] if parked_re.fullmatch(c['wait_for'])
+                                                                       else 'parent-closed:?'))
+            continue
+        if c['state']!='waiting':
+            continue
+        if a.cascade_children=='ready':
+            cp=db.execute('SELECT paused FROM task WHERE id=?',(c['id'],)).fetchone()[0] if metrics.supported(db) else 0
+            ns=deps.unlink_parent(db,c['id'],a.task,wait,now)
+            _hook(db,c['id'],'unlinked',c['state'],ns,cp,now)
+            continue
+        record(db,'dep',digest(c['id'],c['rev'],'parent-closed',a.task),c['id'],c['run_id'],'child-blocked-parent-closed',now,wait)
+        cp=db.execute('SELECT paused FROM task WHERE id=?',(c['id'],)).fetchone()[0] if metrics.supported(db) else 0
+        update(db,c['id'],c['rev'],state='blocked',wait_for=wait,last_at=now,last_action='parent-closed',check_at=now,
+               next_action='待核對：前置已關閉（unlink 或 close）')
+        _hook(db,c['id'],'child-blocked-parent-closed',c['state'],'blocked',cp,now)
+    update(db,a.task,t['rev'],state='closed',term=None,last_at=now,last_action='close',check_at=now,
+           next_action='已關閉（重複或被取代）' if a.reason in CLOSE_ANY_PROJECT and not a.close_reason
+           else '已關閉（無 repo 合併）' if merged else '已關閉（%s）'%reason)
+    _hook(db,a.task,'closed',t['state'],'closed',_paused(t),now)
+
+
+EDITABLE_STATES=('ready','waiting','blocked','review')  # never claiming/running/saved: a live worker is not edited from under it (PR-1C)
+ORCA_GONE=('terminal_handle_stale',)  # Orca error codes read as "terminal no longer exists"; any other error is unknown
+
+
+def orca_term_status(handle):
+    """Read-only probe for set-state on a running row: ('dead', why) when Orca cannot find the terminal
+    (terminal_handle_stale) or reports it orphaned / not connected, ('live', None) when it is connected, otherwise
+    ('unknown', why). Fails closed: a missing binary, timeout, non-JSON or other error code is never read as dead.
+    Binary: $TT_ORCA_BIN, else orca on PATH; timeout $TT_ORCA_TIMEOUT seconds (default 5)."""
+    binary=os.environ.get('TT_ORCA_BIN') or shutil.which('orca')
+    if not binary:
+        return 'unknown','orca-not-found'
+    try:
+        timeout=float(os.environ.get('TT_ORCA_TIMEOUT') or 5)  # below connect()'s 8 s busy timeout: the probe holds BEGIN IMMEDIATE
+        out=subprocess.run([binary,'terminal','show','--terminal',handle,'--json'],capture_output=True,text=True,
+                           timeout=timeout,stdin=subprocess.DEVNULL).stdout
+        reply=json.loads(out)
+    except subprocess.TimeoutExpired:
+        return 'unknown','orca-timeout'
+    except (OSError,ValueError):
+        return 'unknown','orca-unreadable'
+    if not isinstance(reply,dict):
+        return 'unknown','orca-unreadable'
+    if reply.get('ok') is False:
+        code=(reply.get('error') or {}).get('code') if isinstance(reply.get('error'),dict) else None
+        return ('dead','stale') if code in ORCA_GONE else ('unknown','orca-error:%s'%(code or '?'))
+    term=((reply.get('result') or {}).get('terminal') if reply.get('ok') is True and isinstance(reply.get('result'),dict) else None)
+    if not isinstance(term,dict) or not isinstance(term.get('orphaned'),bool) or not isinstance(term.get('connected'),bool):
+        return 'unknown','orca-unreadable'
+    if term['orphaned']:
+        return 'dead','orphaned'
+    if not term['connected']:
+        return 'dead','disconnected'
+    return 'live',None
+
+
+def edit_task(db, a, t, now):
+    """track set-state (blocked / waiting only) and track set-title: manual operator edits, one audited action event each.
+    set-title writes only title (plus the event and rev): never last_at / last_action, which wakes and overdue read.
+    Closed tasks are refused (task_closed); draft / decision keep their own flows (state_invalid). Leaving any state for
+    blocked / waiting clears term (run_id is kept), so the row never holds a terminal outside the live_term states and a
+    later set-term / receipt still goes through term_in_use. waiting follows track add: at least one unmet parent, and
+    not only closed ones (a closed parent never writes its milestone): those point to track unlink or blocked.
+    A running row may also be held when its term is NULL or dead (orca_term_status); a live term is refused (term_alive),
+    an unreadable one too (term_status_unknown). That event's text ends with [term=null] / [term=dead:<handle>:<why>],
+    and the idle signals (runner, term_idle) are reset with the term. --wait-for replaces the manual / dependency default."""
+    if t['state']=='closed':
+        raise deps.closed(a.task)
+    if a.command=='set-title':
+        title=add_text(a.title,120,'title')
+        record(db,'action',digest(a.task,a.expect_rev,'set-title',title),a.task,t['run_id'],'set-title',now,a.task) or fail('receipt already used')
+        update(db,a.task,t['rev'],title=title)  # a title is not progress: last_at / last_action feed wakes and overdue
+        return
+    running=t['state']=='running'
+    if not (t['state'] in EDITABLE_STATES or running) or t['state']==a.state:  # same state: keep wait_for (parent-closed:...)
+        raise Refusal('state_invalid','此狀態不可直接改（worker 進行中不改；同狀態改下一步用 set-next；draft 走登錄、decision 先回覆卡片）',
+                      task_state(t,target=a.state))
+    step=add_text(a.next_action,200,'next_action') if a.next_action is not None else None
+    reason=add_text(a.reason,200,'reason')  # same check as track add: length, control chars, secret scan
+    wait=add_text(a.wait_for,200,'wait_for') if getattr(a,'wait_for',None) is not None else None
+    if wait and wait.startswith('parent-closed:'):  # reserved: track close / unlink parse this prefix
+        raise Refusal('add_invalid','wait_for 不可用保留前綴 parent-closed:',dict(field='wait_for'))
+    if a.state=='waiting' and not db.execute('SELECT 1 FROM unmet WHERE child=?',(a.task,)).fetchone():
+        raise Refusal('add_invalid','waiting 需要至少一個還沒滿足的前置（unmet parent）；沒有前置就用 blocked',task_state(t,target=a.state))
+    if a.state=='waiting':  # a closed parent never writes its milestone: waiting on closed parents alone never clears
+        pending=db.execute("""SELECT u.parent,p.state FROM unmet u LEFT JOIN task p ON p.id=u.parent
+            WHERE u.child=? ORDER BY u.parent""",(a.task,)).fetchall()
+        if all(r['state']=='closed' for r in pending):
+            raise Refusal('add_invalid','所有未滿足的前置都已關閉，waiting 永遠不會解除；請用 track unlink 移除前置，或改用 blocked',
+                          task_state(t,target=a.state,closed_parents=sorted({r['parent'] for r in pending})))
+    note,idle='',{}
+    if running:  # only after the cheap checks: the Orca probe runs inside this write transaction
+        status,why=('dead','null') if t['term'] is None else orca_term_status(t['term'])
+        if status=='live':
+            raise Refusal('term_alive','此任務的 terminal 仍在執行，不可改狀態 (term alive)',task_state(t,target=a.state))
+        if status!='dead':
+            raise Refusal('term_status_unknown','無法確認 terminal 狀態（Orca 讀取失敗），不改狀態 (term status unknown)',
+                          task_state(t,target=a.state,orca=why))
+        note=' [term=null]' if t['term'] is None else ' [term=dead:%s:%s]'%(t['term'],why)
+        idle=dict(runner='unknown',term_idle=0)  # the dead term's idle signals no longer describe this row
+    elif t['term'] is not None:
+        idle=dict(runner='unknown',term_idle=0)  # cleared residual term's idle signals no longer describe this row
+    record(db,'action',digest(a.task,a.expect_rev,'set-state',a.state),a.task,t['run_id'],'set-state',now,
+           '%s->%s: %s%s'%(t['state'],a.state,reason,note)) or fail('receipt already used')
+    blocked=a.state=='blocked'
+    update(db,a.task,t['rev'],state=a.state,term=None,wait_for=wait or ('manual' if blocked else 'dependency'),last_at=now,
+           last_action='set-state',check_at=next_nine(now) if blocked else now,
+           next_action=step or ('待核對：手動標記受阻' if blocked else '等待前置完成'),**idle)
+    _hook(db,a.task,'set-state',t['state'],a.state,_paused(t),now)
+
+
+def merge_holder(db, sha):
+    """Task holding a plain (unshared, current) merge receipt whose sha prefix overlaps ``sha``, else None."""
+    row=db.execute("""SELECT task_id FROM event WHERE source='merge' AND kind='merged' AND event_key NOT LIKE 'shared:%'
+        AND (substr(event_key,1,length(:s))=:s OR substr(:s,1,length(event_key))=event_key)""",dict(s=sha)).fetchone()
+    return row[0] if row else None
+
+
+MERGE_REASON=(re.compile(r'merge-receipt: (.+)',re.S),re.compile(r'shared-receipt \(first holder: [^)]*\): (.+)',re.S),
+              re.compile(r'(fix-receipt: .+) \(supersedes [0-9a-f]{7,40}\)',re.S))
+
+
+def merge_reason(evidence_ref):
+    """Reason carried by a current merge event (n-10): merge/shared receipts give the reason, a fix-receipt
+    gives 'fix-receipt: <reason>'; receipts written without a reason give None."""
+    for pattern in MERGE_REASON:
+        hit=pattern.fullmatch(evidence_ref or '')
+        if hit:
+            return hit.group(1)
+    return None
+
+
+def publish_check(db, now, project=None, task=None, repositories=None, merge_refs=None):
+    """N5: record PUBLISHED for closed tasks on local targets whose MERGED sha the locally present
+    refs/remotes/<remote>/<branch> already contains. Read-only git; never fetches or pushes."""
+    source=paths.profile if repositories is None else dict(repositories=repositories,merge_refs=merge_refs or {})
+    repos=source.get('repositories',{})
+    out=dict(published=[],pending=[],skipped=[])
+    for name in sorted(repos if isinstance(repos,dict) else ()):
+        if project and name!=project:
+            continue
+        try:
+            entry=paths.repository(name,source)
+        except ValueError:
+            out['skipped'].append(dict(project=name,reason='invalid_entry'))
+            continue
+        reason=('artifact' if entry['target_kind']=='artifact' else 'push_policy_never' if entry['push_policy']=='never'
+                else 'remote_target' if entry['target_kind']!='local' else None)
+        if reason:
+            out['skipped'].append(dict(project=name,reason=reason))
+            continue
+        ref='refs/remotes/%s/%s'%(entry['remote'],entry['target_branch'])
+        if merge_git(entry['path'],'rev-parse','--verify','--quiet',ref+'^{commit}').returncode:
+            out['skipped'].append(dict(project=name,reason='remote_ref_unavailable'))
+            continue
+        for row in db.execute("""SELECT t.id,m.scope,m.evidence FROM task t JOIN milestone m ON m.task_id=t.id
+            AND m.name='MERGED' AND m.scope=t.run_id WHERE t.project=? AND t.state='closed' AND (? IS NULL OR t.id=?)
+            AND NOT EXISTS (SELECT 1 FROM milestone p WHERE p.task_id=t.id AND p.name='PUBLISHED' AND p.scope=m.scope)
+            ORDER BY t.id""",(name,task,task)).fetchall():
+            sha=row['evidence']
+            if not re.fullmatch('[a-f0-9]{7,40}',sha):
+                continue
+            if merge_git(entry['path'],'merge-base','--is-ancestor',sha,ref).returncode:
+                out['pending'].append(row['id'])
+                continue
+            milestone(db,row['id'],'PUBLISHED',row['scope'],now,sha)
+            out['published'].append(dict(task=row['id'],sha=sha))
+    return out
+
+
+def term_handle(value):
+    if not TERM_HANDLE.fullmatch(value):
+        raise argparse.ArgumentTypeError('terminal handle such as term_<8 hex> or term_<uuid> required')
+    return value
+
+
+def close_reason(value):
+    if not 3<=len(value.strip())<=200 or any(ord(ch)<32 or ord(ch)==127 for ch in value):
+        raise argparse.ArgumentTypeError('reason of 3-200 printable characters required')
+    return value.strip()
+
+
 def identifier(value):
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}',value):
         raise argparse.ArgumentTypeError('short identifier required')
     return value
 
 
+def parent_needs(value):
+    """--parent <id>[:<needs>] -> (id, needs or None)."""
+    parent, colon, needs = value.partition(':')
+    if colon and needs not in deps.NEEDS:
+        raise argparse.ArgumentTypeError('needs must be one of '+', '.join(deps.NEEDS))
+    return identifier(parent), needs or None
+
+
 def handle_command(db,a,now):
     cmd=a.command
+    if cmd in REASON_TEXT and a.reason is not None:
+        a.reason=add_text(a.reason,200,'reason')
     if cmd=='claim':
         return claim(db,now,route=getattr(a,'route',False),extended=getattr(a,'extended',False),
                      catalog=getattr(a,'catalog',None))
@@ -423,12 +723,22 @@ def handle_command(db,a,now):
         db.execute('UPDATE card SET status=?,answer=?,rev=rev+1 WHERE id=?',
                    ('skipped' if skipped else 'answered',('pause' if t['project']==paths.profile.get('pause_project') else c['fallback']) if skipped else a.choice,c['id']))
         pause=t['project']==paths.profile.get('pause_project') and (skipped or a.choice!='approve')
-        update(db,t['id'],t['rev'],state='blocked' if pause else 'review',last_action=cmd,last_at=now,
+        ns='blocked' if pause else 'review'
+        update(db,t['id'],t['rev'],state=ns,last_action=cmd,last_at=now,
                check_at=now,next_action='暫停該次動作並回報' if pause else '回報並核對卡片處置')
+        _hook(db,t['id'],'card-reply',t['state'],ns,_paused(t),now)
         return
     t=one(db,a.task)
     if cmd=='show':
-        return dict(t)
+        row=db.execute("""SELECT evidence_ref FROM event WHERE source='merge' AND kind='merged' AND task_id=?
+            ORDER BY happened_at DESC,rowid DESC LIMIT 1""",(a.task,)).fetchone()
+        out=dict(t,merge_reason=merge_reason(row[0]) if row else None)
+        if groups.supported(db):
+            out['group']=groups.task_group(db,a.task)
+            out['metrics']=metrics.task_metrics_view(db,t,now=now)
+        else:
+            out['metrics']=None
+        return out
     if cmd=='ack':
         wakes=db.execute("SELECT rowid,* FROM wake WHERE reason!='DRAFT_READY' AND batch_id=? AND task_id=? AND (? IS NULL OR reason=?)",
                          (a.batch,a.task,a.reason,a.reason)).fetchall()
@@ -453,7 +763,26 @@ def handle_command(db,a,now):
         return
     if cmd=='dispatch' and t['run_id']==a.request and t['state'] in ('claiming','running'):
         return dict(task=a.task,request=a.request,state=t['state'],term=t['term'])
+    if cmd=='receipt' and t['state']=='running' and t['run_id']==a.request and db.execute(
+            "SELECT 1 FROM event WHERE source='gg' AND event_key=?",(digest('implicit-receipt',a.task,a.request),)).fetchone():
+        # FX-1: progress already took the receipt; replaying it binds a missing term and the session, idempotently.
+        if t['term'] and t['term']!=a.term:
+            raise Refusal('progress_term_mismatch','回執的 terminal 與任務不符 (receipt term mismatch)',
+                          task_state(t,request=a.request,caller_term=a.term))
+        term_in_use(db,t,a.term,request=a.request)
+        session=receipt_session(t,a)  # bind the session only while empty, never overwrite it
+        if (t['term'],t['session'])!=(a.term,session):
+            record(db,'gg',digest(a.request,a.session,now),a.task,a.request,cmd,now,'receipt')
+            update(db,a.task,t['rev'],term=a.term,session=session,last_at=now,last_action=cmd)
+            _hook(db,a.task,'receipt','running','running',_paused(t),now)
+        return dict(task=a.task,request=a.request,state='running',term=a.term,implicit_receipt=True)
     if cmd=='receipt' and t['state']=='running' and t['term']==a.term and t['run_id']==a.request:
+        # Replay of an accepted receipt: idempotent for the bound session, binds a missing one, refuses another.
+        session=receipt_session(t,a)
+        if t['session']!=session:
+            record(db,'gg',digest(a.request,a.session,now),a.task,a.request,cmd,now,'receipt')
+            update(db,a.task,t['rev'],session=session,runner='unknown',term_idle=0,last_at=now,last_action=cmd)
+            _hook(db,a.task,'receipt','running','running',_paused(t),now)
         return
     if cmd=='merged':
         previous=db.execute("SELECT evidence FROM milestone WHERE task_id=? AND name='MERGED' AND scope=?",(a.task,a.scope)).fetchone()
@@ -462,19 +791,105 @@ def handle_command(db,a,now):
                 raise ValueError('conflicting merge receipt')
             return
     if t['rev']!=a.expect_rev:
+        if cmd=='progress':
+            raise Refusal('task revision changed','任務版本已變更 (task revision changed)',task_state(t,request=a.request))
         raise ValueError('task revision changed')
     fields=dict(last_at=now,last_action=cmd,check_at=now)
+    direct=t['driver']==paths.driver and not t['term']
+    direct_states=('ready','waiting','blocked','running','review')
     if cmd=='note':
         if a.kind not in ('reported','reviewed'):
             raise ValueError('unknown action receipt')
-        record(db,'action',a.evidence,a.task,t['run_id'],a.kind,now,'action-receipt')
+        if record(db,'action',a.evidence,a.task,t['run_id'],a.kind,now,'action-receipt') and a.kind=='reviewed':
+            _hook(db,a.task,'reviewed',t['state'],t['state'],_paused(t),now)
         return
+    if cmd=='close':
+        return close_task(db,a,t,now)
+    if cmd=='fix-receipt':
+        ms=db.execute("SELECT evidence FROM milestone WHERE task_id=? AND name='MERGED' AND scope=?",(a.task,t['run_id'])).fetchone()
+        if t['state']!='closed' or not ms:
+            raise ValueError('no merge receipt to correct')
+        old=ms[0]
+        if old==a.evidence:
+            raise ValueError('new evidence equals the current receipt')
+        verify_merge(t['project'],a.evidence)
+        if merge_holder(db,a.evidence):
+            fail('receipt already used')
+        # Never delete: the old receipt stays, re-labelled superseded, which frees its sha for the right item.
+        if db.execute("""UPDATE event SET source='merge-superseded',kind='merged-superseded' WHERE source='merge'
+            AND task_id=? AND run_id=? AND event_key IN (?,?)""",(a.task,t['run_id'],old,'shared:'+old+':'+a.task)).rowcount!=1:
+            raise ValueError('no merge receipt to correct')
+        record(db,'merge',a.evidence,a.task,t['run_id'],'merged',now,
+               'fix-receipt: '+a.reason+' (supersedes '+old+')') or fail('receipt already used')
+        record(db,'action',digest(a.task,a.expect_rev,'fix-receipt',old,a.evidence),a.task,t['run_id'],'fix-receipt',now,a.reason)
+        db.execute("UPDATE milestone SET evidence=? WHERE task_id=? AND name='MERGED' AND scope=?",(a.evidence,a.task,t['run_id']))
+        update(db,a.task,t['rev'],last_at=now,last_action=cmd)
+        return
+    if cmd=='set-next':
+        text=add_text(a.text,200,'next_action')
+        record(db,'action',digest(a.task,a.expect_rev,'set-next',text),a.task,t['run_id'],'set-next',now,'next-receipt') or fail('receipt already used')
+        update(db,a.task,t['rev'],next_action=text)  # a note is not progress: last_at / last_action stay (wake and overdue unchanged)
+        return
+    if cmd in ('set-state','set-title'):
+        return edit_task(db,a,t,now)
+    if cmd=='unlink':
+        ns=deps.unlink_parent(db,a.task,a.parent,a.reason,now)
+        _hook(db,a.task,'unlinked',t['state'],ns,_paused(t),now)
+        return
+    if cmd=='set-term':
+        if t['state']=='closed':
+            raise deps.closed(a.task)
+        if a.session==SESSION_PLACEHOLDER:  # launch order spec Q21: the placeholder is never a real session
+            raise Refusal('session_placeholder','佔位 session 不能當真值寫入 (placeholder session)',task_state(t))
+        term=None if a.clear else a.term
+        if term:
+            term_in_use(db,t,term)
+        run=a.run_id or t['run_id']
+        key=(term,run)+((digest(a.session),) if a.session else ())
+        record(db,'action',digest(a.task,a.expect_rev,'set-term',*key),a.task,run,'set-term',now,'term-receipt') or fail('receipt already used')
+        fields=dict(last_at=now,last_action=cmd,term=term,run_id=run)
+        if a.session:  # rebind to a new cc session: its hooks match again; the old session's idle signals no longer apply
+            fields.update(session=digest(a.session),runner='unknown',term_idle=0)
+        if t['state']=='running':
+            fields['check_at']=now+LIMIT['running']
+        if t['state']=='ready' and term:
+            fields['baseline']=now
+        update(db,a.task,t['rev'],**fields)
+        return
+    ev_kind=cmd
     if cmd=='progress':
-        if t['state']!='running' or t['run_id']!=a.request:
-            raise ValueError('progress does not match active run')
+        detail,state,promote=task_state(t,request=a.request),t['state'],{}
+        if t['run_id']!=a.request:
+            raise Refusal('progress_run_mismatch','progress does not match active run (request)',detail)
+        if state=='claiming' or state=='ready' and t['term']:
+            # FX-1 implicit receipt (claiming) / AR1 implicit start (ready + term), checked against the caller's handle.
+            caller=detail['caller_term']=a.handle or None  # parser defaults --handle to a checked $ORCA_TERMINAL_HANDLE
+            if t['term'] and caller!=t['term']:
+                raise Refusal('progress_term_mismatch','呼叫端 terminal 與任務不符 (progress term mismatch)',detail)
+            if state=='ready' and (t['paused'] or a.task in open_gates(db)
+                                   or db.execute('SELECT 1 FROM unmet WHERE child=?',(a.task,)).fetchone()):
+                raise Refusal('run_not_active','task is not ready to start (paused, unmet dependency or open gate)',detail)
+            if caller or t['term']:
+                term_in_use(db,t,caller or t['term'],request=a.request,caller_term=caller)
+            ev_kind='implicit-receipt' if state=='claiming' else 'implicit-start'
+            record(db,'gg',digest(ev_kind,a.task,a.request),a.task,a.request,ev_kind,now,ev_kind)
+            promote=dict(state='running',term=caller or t['term'],signal_at=now,resumed_at=now,next_action='核對本輪實質進展')
+            if state=='claiming':
+                promote.update(session=None,runner='unknown',term_idle=0)
+        elif not (state=='running' or direct and state in direct_states):  # n-6: pre-005 direct path untouched
+            raise Refusal('run_not_active','progress does not match active run',detail)
         if not record(db,'progress',a.evidence,a.task,a.request,cmd,now,'progress-receipt'):
-            return
-        fields.update(check_at=now+LIMIT['running'])
+            # The event PK is (source, event_key): idempotent only for the same (task, run); reuse elsewhere is refused.
+            held=db.execute("SELECT task_id,run_id FROM event WHERE source='progress' AND event_key=?",(a.evidence,)).fetchone()
+            if held and (held[0],held[1])!=(a.task,a.request):
+                raise Refusal('receipt_reused','progress evidence already used by another task or run',
+                              dict(detail,holder_task=held[0],holder_run=held[1]))
+            if not promote:
+                return
+        if state in ('blocked','waiting'):  # hold: a late progress is recorded (event) but leaves the row as is,
+            _hook(db,a.task,'progress',state,state,_paused(t),now)
+            return                          # rev included: wake identity is (task, reason, rev), reason reads last_action
+        fields.update(check_at=now+LIMIT['running'],**promote)
     elif cmd=='open-card':
         if t['state'] in ('closed','decision'):
             raise ValueError('card cannot block this task')
@@ -489,6 +904,8 @@ def handle_command(db,a,now):
             raise Refusal('gate_open','規格關卡等待擁有者確認，不可派工')
         if getattr(a,'require_route',False) and not routing['has_locked'](db,a.task,t['rev']):
             raise Refusal('route_not_locked','本段尚未鎖定模型，不可派工')
+        if t['term']:
+            term_in_use(db,t,t['term'],request=a.request)
         if not record(db,'gg',a.request,a.task,a.request,cmd,now,'dispatch'):
             raise ValueError('request already in use')
         # Only unmet dependencies follow the new run; met ones from an earlier segment stay met (§4.5).
@@ -502,16 +919,28 @@ def handle_command(db,a,now):
     elif cmd=='receipt':
         if t['state'] not in ('claiming','saved') or t['run_id']!=a.request or (t['term'] and t['term']!=a.term):
             raise ValueError('receipt does not match active request')
+        term_in_use(db,t,a.term,request=a.request)
         fields.update(state='running',term=a.term,session=digest(a.session),runner='unknown',term_idle=0,
                       check_at=now+LIMIT['running'],next_action='核對本輪實質進展',signal_at=now,resumed_at=now)
         record(db,'gg',digest(a.request,a.session,now),a.task,a.request,cmd,now,'receipt')
     elif cmd=='merged':
-        if t['run_id']!=a.scope or a.branch!='main' or t['state'] not in ('running','review'):
+        # Non-active waiting/blocked/ready rows with a residual term (or another driver) may still land a verified
+        # merge receipt; claiming/saved/draft/decision/closed stay refused. Closing clears term like close_task().
+        if t['run_id']!=a.scope or a.branch!='main' or t['state'] not in direct_states:
             raise ValueError('merge scope, target or state mismatch')
         verify_merge(t['project'],a.evidence)
-        record(db,'merge',a.evidence,a.task,a.scope,cmd,now,'merge-receipt') or fail('receipt already used')
+        if a.shared_receipt:
+            # One squash commit may carry several items: an explicit, reasoned receipt that names the sharing.
+            holder=merge_holder(db,a.evidence)
+            record(db,'merge','shared:'+a.evidence+':'+a.task,a.task,a.scope,cmd,now,
+                   'shared-receipt (first holder: '+(holder or 'none')+'): '+a.reason) or fail('receipt already used')
+        else:
+            if merge_holder(db,a.evidence):
+                fail('receipt already used')
+            record(db,'merge',a.evidence,a.task,a.scope,cmd,now,
+                   'merge-receipt: '+a.reason if a.reason else 'merge-receipt') or fail('receipt already used')
         milestone(db,a.task,'MERGED',a.scope,now,a.evidence)
-        fields.update(state='closed',next_action='已合併')
+        fields.update(state='closed',term=None,next_action='已合併')
     elif cmd=='probe':
         if (t['state']!='saved' or not valid_handoff(a.handoff)
             or (ROOT/a.handoff).stat().st_mtime<t['baseline']):
@@ -521,21 +950,47 @@ def handle_command(db,a,now):
                handoff_ref=a.handoff,handoff_hash=handoff_hash(a.handoff),check_at=now,signal_at=now)
         return
     update(db,a.task,t['rev'],**fields)
+    _hook(db,a.task,ev_kind,t['state'],fields.get('state',t['state']),_paused(t),now,
+          harness=metrics.locked_harness(db,a.task,a.request) if cmd=='dispatch' else None)
+
+
+def receipt_session(t,a):
+    """Session a receipt replay leaves on a running task: the bound one, or the receipt's while none is bound.
+    A different session already bound is refused, never kept silently (exit 0, nothing changed) nor overwritten:
+    a replay cannot tell a newer cc session from a stale retry; rebinding is set-term --session's job."""
+    session=digest(a.session)
+    if t['session'] and t['session']!=session:
+        raise Refusal('receipt_session_mismatch',
+                      '回執的 session 與任務已綁定的不同；換 session 請用 set-term --session (receipt session mismatch)',
+                      task_state(t,request=a.request,caller_term=a.term))
+    return session
 
 
 def fail(message):
     raise ValueError(message)
 
 
+class JsonArgumentParser(argparse.ArgumentParser):
+    """Usage errors become one JSON line on stderr (exit 2); subparsers inherit the class."""
+    command = None
+
+    def error(self, message):
+        words = self.prog.split()
+        command = self.command or (words[1] if len(words)>1 else None)
+        write_error('usage_error', scrub(message), dict(command=command))
+        sys.exit(2)
+
+
 def parser():
-    p=argparse.ArgumentParser(description=__doc__)
+    p=JsonArgumentParser(description=__doc__)
     p.add_argument('--db',default=DEFAULT_DB)
     p.add_argument('--watch',type=Path,default=WATCH)
     p.add_argument('--catalog')
+    p.add_argument('--harnesses')
     sub=p.add_subparsers(dest='command',required=True)
     for name,keys in {'dispatch':'task expect-rev request','receipt':'task expect-rev request term session',
             'merged':'task expect-rev scope branch evidence','probe':'task expect-rev handoff term-idle runner',
-            'note':'task expect-rev kind evidence','progress':'task expect-rev request evidence','open-card':'task expect-rev card scope','use-card':'task card scope','card-reply':'card reply choice','show':'task','ack':'batch task result','renew':'batch task',
+            'note':'task expect-rev kind evidence','close':'task expect-rev evidence reason','unlink':'task expect-rev parent reason','fix-receipt':'task expect-rev evidence reason','progress':'task expect-rev request evidence','open-card':'task expect-rev card scope','use-card':'task card scope','card-reply':'card reply choice','show':'task','ack':'batch task result','renew':'batch task',
             'claim':'','ingest-ledger':''}.items():
         c=sub.add_parser(name)
         if name=='ack':
@@ -546,7 +1001,46 @@ def parser():
                 opts['choices']=['active','idle','unknown']
             if k=='term-idle':
                 opts['choices']=['yes','no']
-            c.add_argument('--'+k,required=True,type=int if k=='expect-rev' else str if k=='handoff' else identifier,**opts)
+            c.add_argument('--'+k,required=True,type=int if k=='expect-rev' else str if k=='handoff' else close_reason if k=='reason' else identifier,**opts)
+    sub.choices['merged'].add_argument('--shared-receipt',action='store_true',
+                                       help='this merge commit also closes another item; needs --reason')
+    sub.choices['merged'].add_argument('--reason',type=close_reason)
+    sub.choices['progress'].add_argument('--handle',type=term_handle,default=os.environ.get('ORCA_TERMINAL_HANDLE') or None,
+                                         help='caller terminal (default $ORCA_TERMINAL_HANDLE)')
+    sub.choices['close'].add_argument('--close-reason',choices=all_close_reasons())
+    sub.choices['close'].add_argument('--cascade-children',choices=('blocked','ready'),
+                                      help='open children still waiting on this parent (default blocked)')
+    sl=sub.add_parser('slots')  # read-only: free slots per role from live Orca state (spec tt-slot-count-live-runner)
+    sl.add_argument('--format',choices=('json','text'),default='json')
+    sl.add_argument('--limit',type=slot_limit,default=3,help='ready rows per role, 1..20 (default 3)')
+    sl.add_argument('--explain',action='store_true',help='list each excluded ready task with its reason')
+    sl.add_argument('--save',action='store_true',help='also write the Orca snapshot for the panel')
+    pc=sub.add_parser('publish-check')
+    pc.add_argument('--project',type=project_id)
+    pc.add_argument('--task',type=identifier)
+    nx=sub.add_parser('set-next')
+    nx.add_argument('--task',required=True,type=identifier)
+    nx.add_argument('--expect-rev',required=True,type=int)
+    nx.add_argument('--text',required=True)
+    ss=sub.add_parser('set-state')
+    ss.add_argument('--task',required=True,type=identifier)
+    ss.add_argument('--expect-rev',required=True,type=int)
+    ss.add_argument('--state',required=True,choices=['blocked','waiting'])
+    ss.add_argument('--reason',required=True,type=close_reason)
+    ss.add_argument('--next-action')
+    ss.add_argument('--wait-for',help='what the task waits on (task.wait_for; default manual / dependency)')
+    ti=sub.add_parser('set-title')
+    ti.add_argument('--task',required=True,type=identifier)
+    ti.add_argument('--expect-rev',required=True,type=int)
+    ti.add_argument('--title',required=True)
+    st=sub.add_parser('set-term')
+    st.add_argument('--task',required=True,type=identifier)
+    st.add_argument('--expect-rev',required=True,type=int)
+    target=st.add_mutually_exclusive_group(required=True)
+    target.add_argument('--term',type=term_handle)
+    target.add_argument('--clear',action='store_true')
+    st.add_argument('--run-id',type=identifier)
+    st.add_argument('--session',type=identifier,help='rebind the task to this cc session (needs --term)')
     sub.choices['show'].add_argument('--task-parallel',action='store_true',
                                      help='add a task_parallel block (needs migration 003; null without it)')
     sub.choices['claim'].add_argument('--route',action='store_true')
@@ -557,7 +1051,11 @@ def parser():
     spread.add_argument('--every', default='30m')
     spread.add_argument('--batch', type=int, default=10)
     spread.add_argument('--dry-run', action='store_true')
-    mig=sub.add_parser('migrate');mig.add_argument('--task-parallel', action='store_true');mig.add_argument('--projects-ui', action='store_true')
+    mig=sub.add_parser('migrate')
+    mig.add_argument('--task-parallel', action='store_true')
+    mig.add_argument('--projects-ui', action='store_true')
+    mig.add_argument('--req-groups', action='store_true')
+    mig.add_argument('--ai-native', action='store_true')
     for name in ('pause','resume','priority'):
         control = sub.add_parser(name)
         control.add_argument('id',type=identifier)
@@ -583,13 +1081,67 @@ def parser():
     add.add_argument('--state',required=True,choices=['ready','waiting','blocked'])
     add.add_argument('--next-action',required=True)
     add.add_argument('--term',type=identifier)
-    add.add_argument('--parent',action='append',default=[],type=identifier)
+    add.add_argument('--parent',action='append',default=[],type=parent_needs)
+    add.add_argument('--segment',required=True,choices=SEGMENTS)
+    add.add_argument('--needs',choices=deps.NEEDS)
     add.add_argument('--new-project',action='store_true')
+    add.add_argument('--group')
+    add.add_argument('--split-rationale')
+    add.add_argument('--pr-order',type=int)
+    add.add_argument('--role',choices=groups.ROLES)
+    add.add_argument('--allow-cross-project',action='store_true')
+    dep = sub.add_parser('dep').add_subparsers(dest='dep_command',required=True)
+    set_needs = dep.add_parser('set-needs')
+    set_needs.add_argument('child',type=identifier)
+    set_needs.add_argument('parent',type=identifier)
+    set_needs.add_argument('kind',choices=deps.NEEDS)
+    set_needs.add_argument('--expect-rev',type=int,required=True)
+    set_needs.add_argument('--scope')
     model_parser(sub)
     quota_parser(sub)
     parallel_parser(sub)
     spec_parser(sub)
+    group_parser(sub)
+    metrics_parser(sub)
+    hook_parser(sub)
+    outbox_parser(sub)
+    ai_cli.register_parsers(sub)
+    mcp = sub.add_parser('mcp')
+    mcp.add_argument('--db', default=argparse.SUPPRESS)
+    mcp.add_argument('--watch', type=Path, default=argparse.SUPPRESS)
+    mcp.add_argument('--catalog', default=argparse.SUPPRESS)
+    mcp.add_argument('--harnesses', default=argparse.SUPPRESS)
     return p
+
+
+def slot_limit(value):
+    if not re.fullmatch(r'[0-9]{1,2}',value) or not 1<=int(value)<=20:
+        raise argparse.ArgumentTypeError('limit must be 1..20')
+    return int(value)
+
+
+def slots_main(a):
+    """track slots: read Orca (agent list + terminal list only), then the DB read-only; never writes the DB.
+    Orca binary: $TT_ORCA_BIN, else $ORCA_BIN, else orca on PATH; timeout $TT_ORCA_TIMEOUT (default 10 s).
+    --save writes <state>/slots/orca-snapshot.json, the snapshot the panel replays."""
+    now=int(time.time())
+    try:
+        cfg=live_slots.caps(paths.profile)
+        binary=os.environ.get('TT_ORCA_BIN') or os.environ.get('ORCA_BIN') or shutil.which('orca')
+        snap=live_slots.read_orca(binary,live_slots.orca_timeout(os.environ.get('TT_ORCA_TIMEOUT')),
+                                  os.environ.get('ORCA_TERMINAL_HANDLE') or None,cfg['ignore_handles'],now)
+    except live_slots.SlotsError as exc:
+        raise Refusal(exc.code,exc.message,exc.detail)
+    db=reader(a.db)
+    try:
+        db.execute('BEGIN')  # one consistent read
+        out=live_slots.compute(db,snap,cfg,now,a.limit,a.explain)
+    finally:
+        db.rollback()
+        db.close()
+    if a.save:
+        live_slots.save(snap,Path(paths.state)/'slots')
+    print(live_slots.text(out) if a.format=='text' else json.dumps(out,ensure_ascii=False))
 
 
 def request_id(value):
@@ -728,6 +1280,8 @@ def spec_main(a):
             db = connect(a.db)
             try:
                 with transaction(db):
+                    tid = a.task if a.spec_command=='report' else a.id
+                    prev = db.execute('SELECT state,paused FROM task WHERE id=?',(tid,)).fetchone() if metrics.supported(db) else None
                     if a.spec_command=='report':
                         result = specs.report(db,a.task,a.run,a.term,digest(a.session),a.event_id,text,now,
                                               role=a.role,background=a.background=='yes',expect_hash=a.hash,
@@ -740,6 +1294,11 @@ def spec_main(a):
                     else:
                         result = specs.gate_resolve(db,a.id,a.challenge,a.decision,a.owner_ref,now,
                                                     expect_rev=a.expect_rev)
+                    if prev:
+                        after = db.execute('SELECT state,paused FROM task WHERE id=?',(tid,)).fetchone()
+                        if after and after['state'] != prev['state']:
+                            ev = 'gate_opened' if after['state']=='decision' else 'spec_reopened' if a.spec_command=='reopen' else 'spec_ready'
+                            _hook(db,tid,ev,prev['state'],after['state'],after['paused'],now)
             finally:
                 db.close()
         print(json.dumps(result,ensure_ascii=False))
@@ -804,8 +1363,12 @@ EXIT.update(dict.fromkeys(('harness_unknown','model_unknown','effort_unknown','u
     'remove_too_early','model_referenced','model_in_use','not_deprecated','model_exists','quota_invalid',
     'add_invalid','parent_missing','parent_not_ready','scope_invalid','task_parallel_unavailable','overlay_invalid',
     'judge_invalid','input_limit','retry_invalid','final_source_unavailable','pending_completion','run_mismatch',
-    'gate_open','gate_invalid','challenge_used','evidence_changed','receipt_reused'),4))
-EXIT.update(dict.fromkeys(('scope_revision','scope_active','revision','request_reused','task revision changed','version','task_exists'),5))
+    'gate_open','gate_invalid','challenge_used','evidence_changed','receipt_reused','artifact_project_no_git_merge',
+    'dep_missing','dep_ambiguous','task_closed','state_invalid','term_alive','term_status_unknown','child_dep_needs_mismatch','progress_run_mismatch','run_not_active','session_placeholder',
+    'req_groups_unavailable','needs_migration','group_missing','group_invalid','cross_project_denied','sensitive'),4))
+EXIT.update(dict.fromkeys(('scope_revision','scope_active','revision','request_reused','task revision changed','version','task_exists',
+    'term_in_use','progress_term_mismatch','receipt_session_mismatch','group_exists','task_already_grouped'),5))
+EXIT.update(dict.fromkeys(('orca_unavailable','slots_config_invalid'),3))
 
 
 class Refusal(Exception):
@@ -822,21 +1385,35 @@ def refusal(exc):
         payload = dict(exc.payload)
         code, message = payload.pop('code'), payload.pop('message')
         return Refusal(code, message, payload)
-    if isinstance(exc, catalog_module['CatalogError']):
+    if isinstance(exc, (catalog_module['CatalogError'],deps.DepError)):
         return Refusal(exc.code, exc.message, exc.detail)
+    if isinstance(exc, MergeError) and exc.code:
+        return Refusal(exc.code, 'track: merged refused: '+str(exc))
     if str(exc)=='task revision changed':
-        return Refusal('task revision changed', '任務版本已變更')
+        return Refusal('task revision changed', '任務版本已變更 (task revision changed)')
     if str(exc)=='unknown task':
-        return Refusal('missing', '找不到任務')
+        return Refusal('missing', '找不到任務 (unknown task)')
     if str(exc)=='請先執行 track migrate':
         return Refusal('migrate_required', '請先執行 track migrate')
     return Refusal('error', type(exc).__name__+' (check input, revision and source availability)')
 
 
+def status_for(exc, r):
+    """Exit status for refusal r built from exc: explicit codes keep EXIT; raw exceptions map by class."""
+    if r.code not in ('error','migrate_required') or isinstance(exc,(Refusal,ui['Error'],catalog_module['CatalogError'],deps.DepError)):
+        return EXIT.get(r.code,1)
+    if r.code=='migrate_required' or isinstance(exc,(OSError,sqlite3.Error)):
+        return 3
+    if isinstance(exc,(ValueError,KeyError)):
+        return 4
+    log_exception(exc)
+    return 1
+
+
 def emit_refusal(exc):
     r = refusal(exc)
-    sys.stderr.write(json.dumps(dict(error=r.code,message=r.message,detail=r.detail),ensure_ascii=False)+'\n')
-    sys.exit(EXIT.get(r.code,1))
+    write_error(r.code, scrub(r.message,None), r.detail)
+    sys.exit(status_for(exc,r))
 
 
 def reader(path):
@@ -936,6 +1513,7 @@ def segment_advance(db, key, expect_rev, to, now):
            last_action='segment-advance',last_at=now,check_at=now,term=None,session=None,handoff_ref=None,
            handoff_hash=None,runner='unknown',term_idle=0)
     record(db,'gg',marker,key,t['run_id'],'segment-advance',now,'advance')
+    _hook(db,key,'segment-advance',t['state'],'ready',_paused(t),now)
     return dict(id=key,rev=t['rev']+1,segment=to,state='ready')
 
 
@@ -1316,18 +1894,21 @@ def retarget(a, cat, now):
                     else:
                         item['status'] = 'would_change' if a.dry_run else 'changed'
                         if not a.dry_run:
-                            db.execute("""UPDATE task_model SET model=?,origin='cli',default_rule=NULL,catalog_version=?,updated_at=?
-                                WHERE task_id=? AND segment=?""",(a.to,cat['catalog_version'],now,key,r['segment']))
+                            db.execute("""UPDATE task_model SET model=?1,origin=CASE origin WHEN 'default' THEN origin ELSE 'cli' END,
+                                default_rule=CASE WHEN origin!='default' THEN NULL WHEN substr(default_rule,1,length(?2))=?2
+                                THEN default_rule ELSE ?2||default_rule END,catalog_version=?3,updated_at=?4
+                                WHERE task_id=?5 AND segment=?6""",
+                                       (a.to,catalog_module['RETARGET'],cat['catalog_version'],now,key,r['segment']))
                             changes.append((r['segment'],catalog_module['label'](cat,a.harness,a.old_model,r['effort']),
                                             catalog_module['label'](cat,a.harness,a.to,r['effort']),None))
                     rows.append(item)
                 for r in db.execute('SELECT * FROM task_fallback WHERE task_id=? ORDER BY segment',(key,)).fetchall():
                     links = json.loads(r['links'])
-                    hits = [i for i,l in enumerate(links) if l.get('harness')==a.harness and l.get('model')==a.old_model]
+                    hits = [i for i, link in enumerate(links) if link.get('harness')==a.harness and link.get('model')==a.old_model]
                     if not hits:
                         continue
                     bad = [i for i in hits if links[i].get('effort') is not None and links[i]['effort'] not in efforts]
-                    new = [dict(l,model=a.to) if i in hits else l for i,l in enumerate(links)]
+                    new = [dict(link,model=a.to) if i in hits else link for i, link in enumerate(links)]
                     item = dict(id=key,segment=r['segment'],table='task_fallback',
                                 **{'from':[links[i] for i in hits]},to=[new[i] for i in hits],status=None,error=None)
                     if bad:
@@ -1676,15 +2257,24 @@ def add_check(a):
     """§3 step 2: argument checks before any transaction."""
     title = add_text(a.title, 120, 'title')
     step = add_text(a.next_action, 200, 'next_action')
-    if a.task in a.parent:
-        raise Refusal('add_invalid', '--parent 不可等於 --task', dict(parent=a.task))
+    explicit = {}
+    for parent, needs in a.parent:
+        if parent==a.task:
+            raise Refusal('add_invalid', '--parent 不可等於 --task', dict(parent=a.task))
+        if parent in explicit and explicit[parent]!=needs:
+            raise Refusal('add_invalid', '同一 --parent 不可指定兩種 needs', dict(parent=parent))
+        explicit[parent] = needs
+    a.parent = explicit
     if a.state=='waiting' and not a.parent:
         raise Refusal('add_invalid', 'waiting 需要至少一個還沒滿足的 --parent；沒有前置就用 ready 或 blocked')
     return title, step
 
 
 def add_task(db, a, now, title, step):
-    """track add: INSERT only (task, event, dep); never touches existing rows. Run inside transaction()."""
+    """track add: INSERT only (task, event, dep); never touches existing rows. Run inside transaction().
+    waiting needs at least one unmet parent that is not closed (same rule as set-state); a refusal rolls back."""
+    if getattr(a, 'group', None):
+        groups.require_supported(db)
     old = db.execute('SELECT project,title,state,rev,last_action FROM task WHERE id=?',(a.task,)).fetchone()
     if old:
         raise Refusal('task_exists', '任務已存在，請改用既有指令並帶 --expect-rev', dict(id=a.task, **dict(old)))
@@ -1692,25 +2282,39 @@ def add_task(db, a, now, title, step):
         raise Refusal('add_invalid', '專案 '+a.project+' 還沒有任何任務；確定要建新專案請加 --new-project',
                       dict(project=a.project))
     parents = []
-    for parent in dict.fromkeys(a.parent):
-        row = db.execute('SELECT id,run_id FROM task WHERE id=?',(parent,)).fetchone()
+    for parent, needs in a.parent.items():
+        row = db.execute('SELECT id,project,segment,run_id FROM task WHERE id=?',(parent,)).fetchone()
         if not row:
             raise Refusal('parent_missing', '前置任務不存在', dict(parent=parent))
         if row['run_id'] is None:
             raise Refusal('parent_not_ready', '前置任務還沒登錄（沒有 run_id）', dict(parent=parent))
-        parents.append((parent, row['run_id']))
+        needs, why = (needs or a.needs, 'explicit') if needs or a.needs else deps.derive(db, row)
+        parents.append((parent, row['run_id'], dict(parent=parent, needs=needs, needs_derived_from=why)))
     run = a.task+'-r1'
     db.execute("""INSERT INTO task(id,project,title,state,driver,term,run_id,next_action,
-        last_action,last_at,check_at,baseline) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        last_action,last_at,check_at,baseline,segment) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (a.task, a.project, title, a.state, paths.driver, a.term, run, step, 'track-add', now,
-         next_nine(now) if a.state=='blocked' else now, now))
+         next_nine(now) if a.state=='blocked' else now, now, a.segment))
     if record(db,'track-add',a.task,a.task,run,'add',now,'track-add') != 1:
         raise ValueError('event already recorded')
-    for parent, scope in parents:
-        db.execute('INSERT INTO dep VALUES (?,?,?,?)',(a.task,parent,'MERGED',scope))
+    for parent, scope, d in parents:
+        db.execute('INSERT INTO dep VALUES (?,?,?,?)',(a.task,parent,d['needs'],scope))
     if a.state=='waiting' and not db.execute('SELECT 1 FROM unmet WHERE child=?',(a.task,)).fetchone():
         raise Refusal('add_invalid', 'waiting 需要至少一個還沒滿足的 --parent；沒有前置就用 ready 或 blocked')
-    return dict(id=a.task, project=a.project, state=a.state, rev=1, run_id=run, parents=[p for p, _ in parents])
+    if a.state=='waiting':  # same rule as set-state: a closed parent never writes its milestone, so waiting never clears
+        pending = db.execute("""SELECT u.parent,p.state FROM unmet u LEFT JOIN task p ON p.id=u.parent
+            WHERE u.child=? ORDER BY u.parent""",(a.task,)).fetchall()
+        if all(r['state']=='closed' for r in pending):
+            raise Refusal('add_invalid', '所有未滿足的前置都已關閉，waiting 永遠不會解除；請拿掉已關閉的 --parent（既有任務用 track unlink 移除前置），或改用 blocked',
+                          dict(state=a.state, closed_parents=sorted({r['parent'] for r in pending})))
+    metrics.on_transition(db,a.task,event_kind='add',prev_state=None,new_state=a.state,prev_paused=0,new_paused=0,now=now)
+    result = dict(id=a.task, project=a.project, state=a.state, rev=1, run_id=run, segment=a.segment,
+                  parents=[p for p, _, _ in parents], deps=[d for _, _, d in parents])
+    if getattr(a, 'group', None):
+        groups.attach_tasks(db, a.group, [a.task], split_rationale=a.split_rationale or '', pr_order=a.pr_order,
+                            role=a.role, allow_cross_project=a.allow_cross_project, source='cli', now=now)
+        result['group'] = groups.task_group(db, a.task)
+    return result
 
 
 def add_main(a):
@@ -1727,26 +2331,410 @@ def add_main(a):
     print(json.dumps(result, ensure_ascii=False))
 
 
+def dep_main(a):
+    try:
+        db = connect(a.db)
+        try:
+            with transaction(db):
+                now = int(time.time())
+                prev = db.execute('SELECT state,paused FROM task WHERE id=?', (a.child,)).fetchone() if metrics.supported(db) else None
+                result = deps.set_needs(db, a.child, a.parent, a.kind, a.expect_rev, a.scope, now)
+                if prev:
+                    _hook(db, a.child, 'dep-set-needs', prev['state'], result['state'], prev['paused'], now)
+        except deps.DepError as exc:
+            raise Refusal(exc.code, exc.message, exc.detail)
+        finally:
+            db.close()
+    except Exception as exc:
+        emit_refusal(exc)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def group_parser(sub):
+    gp = sub.add_parser('group').add_subparsers(dest='group_command', required=True)
+    def text_args(p):
+        for name in ('refined-spec', 'original-quote', 'split-criteria'):
+            mx = p.add_mutually_exclusive_group()
+            mx.add_argument('--' + name)
+            mx.add_argument('--' + name + '-file')
+    c = gp.add_parser('create')
+    for k in ('id', 'project', 'title'):
+        c.add_argument('--' + k, required=True)
+    text_args(c)
+    c.add_argument('--priority', type=int, choices=range(4), default=2)
+    c.add_argument('--status', choices=groups.CREATE_STATUSES, default='active')
+    c.add_argument('--source-channel')
+    c.add_argument('--request-id', type=request_id)
+    sh = gp.add_parser('show')
+    sh.add_argument('id')
+    sh.add_argument('--open-only', action='store_true')
+    sh.add_argument('--compact', action='store_true')
+    ls = gp.add_parser('list')
+    ls.add_argument('--project')
+    ls.add_argument('--status')
+    ls.add_argument('--limit', type=int, default=100)
+    for flag in ('include-empty', 'include-tasks', 'include-text'):
+        ls.add_argument('--' + flag, action='store_true')
+    up = gp.add_parser('update')
+    up.add_argument('id')
+    up.add_argument('--expect-rev', type=int, required=True)
+    up.add_argument('--title')
+    text_args(up)
+    up.add_argument('--status', choices=groups.STATUSES)
+    up.add_argument('--priority', type=int, choices=range(4))
+    up.add_argument('--request-id', type=request_id)
+    at = gp.add_parser('attach')
+    at.add_argument('id')
+    at.add_argument('--task', action='append', required=True)
+    at.add_argument('--split-rationale')
+    at.add_argument('--pr-order', type=int)
+    at.add_argument('--role', choices=groups.ROLES)
+    at.add_argument('--force-move', action='store_true')
+    at.add_argument('--allow-cross-project', action='store_true')
+    at.add_argument('--request-id', type=request_id)
+    dt_ = gp.add_parser('detach')
+    dt_.add_argument('--task', required=True)
+    dt_.add_argument('--request-id', type=request_id)
+    ro = gp.add_parser('reorder')
+    ro.add_argument('id')
+    ro.add_argument('--expect-rev', type=int, required=True)
+    ro.add_argument('--order', required=True)
+    ro.add_argument('--request-id', type=request_id)
+    sg = gp.add_parser('suggest')
+    sg.add_argument('--project')
+    sg.add_argument('--open-only', action=argparse.BooleanOptionalAction, default=True)
+    sg.add_argument('--limit', type=int, default=100)
+
+
+def _group_texts(a, default):
+    out, stdin_used = {}, False
+    for name in ('refined_spec', 'original_quote', 'split_criteria'):
+        val, fpath = getattr(a, name), getattr(a, name + '_file')
+        if fpath == '-':
+            if stdin_used:
+                raise Refusal('group_invalid', '一次最多只能有一個欄位從 stdin (-) 讀取', dict(field=name))
+            stdin_used, out[name] = True, sys.stdin.read()
+        else:
+            out[name] = Path(fpath).read_text(encoding='utf-8') if fpath is not None else (default if val is None else val)
+    return out
+
+
+def group_main(a):
+    cmd, now = a.group_command, int(time.time())
+    try:
+        if cmd in ('show', 'list', 'suggest'):
+            db = connect(a.db, True)
+            try:
+                result = (groups.show_group(db, a.id, open_only=a.open_only, compact=a.compact) if cmd == 'show'
+                          else groups.list_groups(db, project=a.project, status=a.status, include_empty=a.include_empty,
+                                                  include_tasks=a.include_tasks, include_text=a.include_text, limit=a.limit) if cmd == 'list'
+                          else groups.suggest_groups(db, project=a.project, open_only=a.open_only, limit=a.limit))
+            finally:
+                db.close()
+        else:
+            texts = _group_texts(a, '' if cmd == 'create' else groups.UNSET) if cmd in ('create', 'update') else {}
+            if not Path(a.db).expanduser().exists():
+                raise Refusal('req_groups_unavailable', groups.UNAVAILABLE)
+            probe = connect(a.db, True)
+            try:
+                groups.require_supported(probe)
+            finally:
+                probe.close()
+            db = connect(a.db, migrate=False)
+            try:
+                with transaction(db):
+                    if cmd == 'create':
+                        result = groups.create_group(db, group_id=a.id, project=a.project, title=a.title, priority=a.priority,
+                                                     status=a.status, source_channel=a.source_channel, request_id=a.request_id, source='cli', now=now, **texts)
+                    elif cmd == 'update':
+                        result = groups.update_group(db, a.id, expect_rev=a.expect_rev, title=groups.UNSET if a.title is None else a.title,
+                                                     status=groups.UNSET if a.status is None else a.status, priority=groups.UNSET if a.priority is None else a.priority,
+                                                     request_id=a.request_id, source='cli', now=now, **texts)
+                    elif cmd == 'attach':
+                        result = groups.attach_tasks(db, a.id, a.task, split_rationale=a.split_rationale, pr_order=a.pr_order, role=a.role,
+                                                     force_move=a.force_move, allow_cross_project=a.allow_cross_project, request_id=a.request_id, source='cli', now=now)
+                    elif cmd == 'detach':
+                        result = groups.detach_task(db, a.task, request_id=a.request_id, source='cli', now=now)
+                    else:
+                        order = [] if a.order == '' else [x.strip() for x in a.order.split(',')]
+                        result = groups.reorder_tasks(db, a.id, order, expect_rev=a.expect_rev, request_id=a.request_id, source='cli', now=now)
+            finally:
+                db.close()
+    except Exception as exc:
+        emit_refusal(exc)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def metrics_parser(sub):
+    mp = sub.add_parser('metrics').add_subparsers(dest='metrics_command', required=True)
+    bf = mp.add_parser('backfill')
+    bf.add_argument('--dry-run', action='store_true')
+    bf.add_argument('--force', action='store_true')
+    sh = mp.add_parser('show')
+    mx = sh.add_mutually_exclusive_group(required=True)
+    mx.add_argument('--task', type=identifier)
+    mx.add_argument('--group')
+
+
+def metrics_main(a):
+    cmd, now = a.metrics_command, int(time.time())
+    try:
+        if cmd == 'backfill':
+            if not Path(a.db).expanduser().exists():
+                raise Refusal('req_groups_unavailable', groups.UNAVAILABLE)
+            probe = connect(a.db, True)
+            try:
+                groups.require_supported(probe)
+                if a.dry_run:
+                    result = metrics.backfill_all(probe, dry_run=True, force=a.force, now=now)
+            finally:
+                probe.close()
+            if not a.dry_run:
+                db = connect(a.db, migrate=False)
+                try:
+                    with transaction(db):
+                        result = metrics.backfill_all(db, dry_run=False, force=a.force, now=now)
+                finally:
+                    db.close()
+        else:
+            db = connect(a.db, True)
+            try:
+                if a.task:
+                    t = one(db, a.task)
+                    result = dict(task_id=t['id'], state=t['state'], metrics_table=metrics.supported(db),
+                                  metrics=metrics.task_metrics_view(db, t, now=now))
+                else:
+                    groups.require_supported(db)
+                    grp = groups.show_group(db, a.group)
+                    views = metrics.task_metrics_views(db, grp['tasks'], now=now)
+                    tasks_v = [dict(t, metrics=views[t['id']]) for t in grp['tasks']]
+                    rollup = metrics.group_metrics_rollup(db, a.group, tasks_v, now=now, group_row=grp)
+                    result = dict(group_id=grp['id'], title=grp['title'], status=grp['status'],
+                                  progress=grp['progress'], metrics=rollup['metrics'],
+                                  bottleneck=rollup['bottleneck'],
+                                  tasks=[dict(id=t['id'], title=t['title'], state=t['state'],
+                                              pr_order=t['pr_order'], metrics=t['metrics']) for t in tasks_v])
+            finally:
+                db.close()
+    except Exception as exc:
+        emit_refusal(exc)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def hook_parser(sub):
+    h = sub.add_parser('hook')
+    h.add_argument('harness', nargs='?')
+    h.add_argument('event', nargs='?')
+    h.add_argument('--task')
+    h.add_argument('--run', '--run-id', dest='run_id')
+    h.add_argument('--session')
+    h.add_argument('--file')
+    h.add_argument('--harnesses', default=argparse.SUPPRESS)
+    h.add_argument('--drain-inbox', action='store_true')
+    h.add_argument('--inbox-dir')
+    h.add_argument('--no-archive', action='store_true')
+    h.add_argument('--limit', type=int, default=100)
+
+
+def outbox_parser(sub):
+    ob = sub.add_parser('outbox').add_subparsers(dest='outbox_command', required=True)
+    ls = ob.add_parser('list')
+    ls.add_argument('--state', choices=harness_notifiers.STATES)
+    ls.add_argument('--priority', choices=harness_notifiers.PRIORITIES)
+    ls.add_argument('--task')
+    ls.add_argument('--limit', type=int, default=50)
+    disp = ob.add_parser('dispatch')
+    disp.add_argument('--limit', type=int, default=20)
+    disp.add_argument('--max-attempts', type=int, default=harness_notifiers.DEFAULT_MAX_ATTEMPTS)
+    disp.add_argument('--base-backoff', type=int, default=harness_notifiers.DEFAULT_BASE_BACKOFF_SEC)
+    disp.add_argument('--drop-dir')
+    disp.add_argument('--dry-run', action='store_true')
+    disp.add_argument('--harnesses', default=argparse.SUPPRESS)
+    ob.add_parser('ack').add_argument('id')
+    ob.add_parser('retry').add_argument('id')
+
+
+def _emit_harness_error(exc):
+    if isinstance(exc, harness_spi.SpiError):
+        sys.stderr.write(json.dumps(dict(ok=False, code=exc.code, message=exc.safe_message(),
+                                         detail=exc.safe_detail()), ensure_ascii=False) + '\n')
+        sys.exit(exc.exit_code)
+    if isinstance(exc, (OSError, sqlite3.Error)):
+        code = 'io_error' if isinstance(exc, OSError) else 'db_error'
+        msg = harness_spi.scrub_log_text(type(exc).__name__, limit=200)
+        sys.stderr.write(json.dumps(dict(ok=False, code=code, message=msg, detail={}), ensure_ascii=False) + '\n')
+        sys.exit(3)
+    if isinstance(exc, ValueError) and str(exc) == '請先執行 track migrate':
+        sys.stderr.write(json.dumps(dict(ok=False, code='migrate_required', message=str(exc), detail={}), ensure_ascii=False) + '\n')
+        sys.exit(3)
+    log_exception(exc)
+    msg = harness_spi.scrub_log_text(f'{type(exc).__name__}: {exc}', limit=200)
+    sys.stderr.write(json.dumps(dict(ok=False, code='internal_error', message=msg, detail={}), ensure_ascii=False) + '\n')
+    sys.exit(1)
+
+
+def hook_main(a, parser_obj):
+    if a.drain_inbox:
+        if a.event is not None or a.file is not None or a.task is not None or a.run_id is not None or a.session is not None:
+            parser_obj.error('--drain-inbox only accepts an optional harness filter, --inbox-dir, --no-archive, --limit, --harnesses')
+        try:
+            inbox_root = Path(a.inbox_dir).expanduser() if a.inbox_dir else (Path(paths.state) / 'inbox')
+            db = connect(a.db)
+            try:
+                res = harness_transports.FileInboxTransport().drain_inbox(
+                    db, inbox_root, harness=a.harness, config_path=a.harnesses,
+                    archive=not a.no_archive, limit=a.limit,
+                )
+            finally:
+                db.close()
+            print(json.dumps(res, ensure_ascii=False))
+        except Exception as exc:
+            _emit_harness_error(exc)
+        return
+    if not a.harness or not a.event:
+        parser_obj.error('hook requires <harness> <event> or --drain-inbox')
+    try:
+        db = connect(a.db)
+        try:
+            res = harness_transports.HookCliTransport().ingest(
+                db, a.harness, a.event, file_path=a.file,
+                task_id=a.task, run_id=a.run_id, session_id=a.session,
+                config_path=a.harnesses,
+            )
+        finally:
+            db.close()
+        print(json.dumps(res, ensure_ascii=False))
+    except Exception as exc:
+        _emit_harness_error(exc)
+
+
+def outbox_main(a):
+    try:
+        cmd = a.outbox_command
+        if cmd == 'list':
+            db = reader(a.db)
+            try:
+                items = harness_notifiers.list_outbox(db, state=a.state, priority=a.priority, task_id=a.task, limit=a.limit)
+            finally:
+                db.close()
+            print(json.dumps(dict(ok=True, count=len(items), items=items), ensure_ascii=False))
+            return
+        if cmd == 'dispatch':
+            cfg, _ = harness_registry.load_config(path=a.harnesses)
+            sinks = harness_notifiers.offline_sinks_from_config(cfg, drop_dir=a.drop_dir)
+            db = reader(a.db) if a.dry_run else connect(a.db)
+            try:
+                res = harness_notifiers.dispatch_due(
+                    db, sinks=sinks, limit=a.limit, max_attempts=a.max_attempts,
+                    base_backoff=a.base_backoff, dry_run=a.dry_run,
+                )
+            finally:
+                db.close()
+            print(json.dumps(res, ensure_ascii=False))
+            return
+        db = connect(a.db)
+        try:
+            res = (harness_notifiers.ack_notification(db, a.id) if cmd == 'ack'
+                   else harness_notifiers.retry_dead_letter(db, a.id))
+        finally:
+            db.close()
+        print(json.dumps(res, ensure_ascii=False))
+    except Exception as exc:
+        _emit_harness_error(exc)
+
+
+_MONOREPO_COMMANDS = frozenset(('mem', 'mail', 'hub-mcp', 'hubd', 'hub-sync', 'sync', 'sense', 'verify-merge', 'gc'))
+
+
+def _try_monorepo_dispatch(argv=None):
+    """Forward Hub/Ops subcommands cleanly before core argparse so subcommand flags pass untouched."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        return None
+    idx = 0
+    top_db = None
+    while idx < len(args):
+        tok = args[idx]
+        if tok == '--db' and idx + 1 < len(args):
+            top_db = args[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith('--db='):
+            top_db = tok.split('=', 1)[1]
+            idx += 1
+            continue
+        if tok in ('--watch', '--catalog', '--harnesses') and idx + 1 < len(args):
+            idx += 2
+            continue
+        if tok.startswith(('--watch=', '--catalog=', '--harnesses=')):
+            idx += 1
+            continue
+        break
+    if idx >= len(args) or args[idx] not in _MONOREPO_COMMANDS:
+        return None
+    cmd = args[idx]
+    rest = args[idx + 1 :]
+    if top_db and cmd in ('sync', 'sense') and '--db' not in rest and not any(a.startswith('--db=') for a in rest):
+        rest = ['--db', top_db, *rest]
+    from . import __main__ as tt_main
+    return tt_main.dispatch_subcommand(cmd, rest)
+
+
 def main():
+    mono_rc = _try_monorepo_dispatch()
+    if mono_rc is not None:
+        sys.exit(mono_rc)
     p=parser()
     a=p.parse_args()
+    global COMMAND
+    COMMAND=p.command=a.command
+    if a.command=='claim':
+        ai_cli.check_claim_args(p, a)
     if a.command=='claim' and a.extended and not a.route:
         p.error('--extended requires --route')
+    if a.command in ai_cli.AI_COMMANDS or ai_cli.is_ai_claim(a):
+        ai_cli.run_command(a, connect_fn=connect, reader_fn=reader, scrub_fn=scrub, log_exc_fn=log_exception)
+        return
+    if a.command=='mcp':
+        from . import mcp_server
+        mcp_server.run_command(a, connect_fn=connect, scrub_fn=scrub, log_exc_fn=log_exception)
+        return
+    if a.command=='merged' and a.shared_receipt and not a.reason:
+        p.error('--shared-receipt requires --reason')
+    if a.command=='set-term' and a.session and a.clear:
+        p.error('--session requires --term')
+    if a.command=='add' and not a.group:
+        for flag, val in (('--split-rationale',a.split_rationale),('--pr-order',a.pr_order),
+                          ('--role',a.role),('--allow-cross-project',a.allow_cross_project)):
+            if val is not None and val is not False:
+                p.error(flag+' requires --group')
     if a.command=='migrate':
         connect(a.db,migrate=False).close()
         if a.task_parallel:
             status=migration['ensure_task_parallel'](a.db)
+        elif a.ai_native and not a.projects_ui:
+            status=migration['ensure_ai_native'](a.db)
         else:
             status=migration['ensure_migrated'](a.db)
-        if a.projects_ui:  # may be combined with --task-parallel; the last opt-in names the output
+        if a.projects_ui:  # may be combined with --task-parallel / --ai-native; the last opt-in names the output
             status=migration['ensure_projects_ui'](a.db)
+        if a.ai_native and (a.task_parallel or a.projects_ui):
+            status=migration['ensure_ai_native'](a.db)
+        if a.req_groups:
+            status=migration['ensure_req_groups'](a.db)
         db=connect(a.db,True)
         try:
-            names=migration['names' if a.task_parallel or a.projects_ui else 'core_names'](db)
+            names=migration['names' if a.task_parallel or a.projects_ui or a.ai_native or a.req_groups else 'core_names'](db)
         finally:
             db.close()
-        name=migration['NAME_004' if a.projects_ui else 'NAME_003' if a.task_parallel else 'NAME_002']
+        name=migration['NAME_006' if a.req_groups else 'NAME_005_AI' if a.ai_native else 'NAME_004' if a.projects_ui else 'NAME_003' if a.task_parallel else 'NAME_002']
         print(json.dumps(dict(name=name,status=status,applied=names)))
+        return
+    if a.command=='group':
+        group_main(a)
+        return
+    if a.command=='metrics':
+        metrics_main(a)
         return
     if a.command=='model':
         model_main(a)
@@ -1757,14 +2745,26 @@ def main():
     if a.command=='parallel':
         parallel_main(a)
         return
+    if a.command=='slots':
+        slots_main(a)
+        return
     if a.command=='spec':
         spec_main(a)
+        return
+    if a.command=='hook':
+        hook_main(a, p)
+        return
+    if a.command=='outbox':
+        outbox_main(a)
         return
     if a.command=='draft' and a.draft_command=='register':
         draft_register(a)
         return
     if a.command=='add':
         add_main(a)
+        return
+    if a.command=='dep':
+        dep_main(a)
         return
     if a.command in ('pause','resume','priority','draft'):
         reading = a.command=='draft' and a.draft_command in ('list','show')
@@ -1799,6 +2799,11 @@ def main():
         return
     db=connect(a.db,a.command=='show')
     now=int(time.time())
+    if a.command=='publish-check':
+        with transaction(db):
+            result=publish_check(db,now,a.project,a.task)
+        print(json.dumps(result,ensure_ascii=False))
+        return
     if a.command=='ingest-ledger':
         stats=ingest(db,a.watch,now)
         with transaction(db):
@@ -1825,14 +2830,75 @@ def main():
         print(json.dumps(result,ensure_ascii=False))
 
 
-if __name__=='__main__':
+# bin/track keeps a verbatim copy (SECRET there); tests pin them equal.
+SECRET = re.compile(r'''(?i)(https?://\S+|[\w-]{0,64}(?:token|secret|password|passwd|api[_-]?key|webhook|authorization)[\w-]{0,64}'''
+                    r'''["']?\s*[=:]\s*(?:["']?digest\s+[^\n]{0,500}|"(?:[^"\\\n]|\\.){0,200}"\S{0,200}|'(?:[^'\\\n]|\\.){0,200}'\S{0,200}|'''
+                    r'''["']?(?:(?:bearer|basic|token|digest)\s+)?\S+)|bearer\s+\S+)''')
+COMMAND = None
+
+
+def scrub(text, limit=500):
+    """Redact URLs and credential-looking assignments; keep the first limit chars (None: all)."""
+    return SECRET.sub('[redacted]', text)[:limit]
+
+
+def write_error(code, message, detail=None):
+    sys.stderr.write(json.dumps(dict(error=code,message=message,detail=detail or {}),ensure_ascii=False)+'\n')
+
+
+def log_exception(exc):
+    """Append a scrubbed traceback to <state>/logs/cli-errors.log (0600); never raises."""
+    try:
+        folder = Path(paths.state)/'logs'
+        folder.mkdir(parents=True,exist_ok=True,mode=0o700)
+        os.chmod(folder,0o700)
+        fd = os.open(folder/'cli-errors.log',os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NONBLOCK
+                     |getattr(os,'O_NOFOLLOW',0),0o600)
+        with os.fdopen(fd,'a',encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(),0o600)
+            stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
+            text = ''.join(traceback.format_exception(type(exc),exc,exc.__traceback__))
+            stream.write(stamp+' '+str(COMMAND)+'\n'+scrub(text[-40000:],None)[-20000:]+'\n')
+    except Exception:
+        pass
+
+
+def failure(exc):
+    """Map an exception escaping main() to (code, message, detail, exit status)."""
+    r = refusal(exc)
+    if r.code!='error':  # ui Error, unknown task, revision, migrate: same answer as inside a command
+        return r.code, scrub(r.message,None), r.detail, status_for(exc,r)
+    if isinstance(exc, MergeError):
+        return 'merge_refused', scrub('track: merged refused: '+str(exc)), {}, 4
+    kind = type(exc).__name__
+    if type(exc) is ValueError:
+        return 'validation_error', scrub('track: ValueError: '+str(exc)), {}, 4
+    if isinstance(exc, (OSError,sqlite3.Error,ValueError,KeyError)):
+        code = 'io_error' if isinstance(exc,OSError) else 'db_error' if isinstance(exc,sqlite3.Error) else 'validation_error'
+        return code, 'track: '+kind+' (check input, revision and source availability)', dict(type=kind), status_for(exc,r)
+    log_exception(exc)
+    return 'internal_error', scrub(kind+': '+str(exc)), dict(type=kind), 1
+
+
+def run():
+    """Entry point: every failure is one JSON line on stderr with a known exit status."""
     try:
         main()
-    except ui['Error'] as exc:
-        sys.exit('track: '+str(exc))
-    except MergeError as exc:
-        sys.exit('track: merged refused: '+str(exc))
-    except (OSError,sqlite3.Error,ValueError,KeyError) as exc:
-        if str(exc)=='請先執行 track migrate':
-            sys.exit(str(exc))
-        sys.exit('track: '+type(exc).__name__+' (check input, revision and source availability)')
+    except SystemExit as exc:
+        if exc.code is None or isinstance(exc.code,int):
+            raise
+        write_error('error', scrub(str(exc.code)))
+        sys.exit(1)
+    except KeyboardInterrupt:
+        write_error('interrupted', 'track: interrupted')
+        sys.exit(130)
+    except (Refusal,catalog_module['CatalogError']) as exc:
+        emit_refusal(exc)
+    except Exception as exc:
+        code, message, detail, status = failure(exc)
+        write_error(code, message, detail)
+        sys.exit(status)
+
+
+if __name__=='__main__':
+    run()

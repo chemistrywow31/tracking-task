@@ -1,0 +1,66 @@
+#!/usr/bin/python3
+"""Read-only fake of a few `orca ... --json` commands for tests (never reaches a real Orca).
+
+terminal show --terminal <handle> (set-state): FAKE_ORCA_TERMS is a JSON object handle -> live | orphaned |
+disconnected | stale | error | garbage | hang (absent: stale).
+agent list / terminal list (track slots): FAKE_ORCA_FIXTURE names a JSON file {"agents": [...], "terminals": [...],
+"host_ids": [...], "omitted_host_ids": [...], "truncated": "agent"|"terminal", "fail": {"agent"|"terminal":
+"exit"|"garbage"|"hang"|"not_ok"}, "drop": {"agent"|"terminal": [result keys to leave out]}}; rows are returned
+in the real envelope (ok, result.agents|terminals, truncated, hostScope).
+FAKE_ORCA_LOG: optional file; every call appends its argv as one JSON line."""
+import json
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+log = os.environ.get('FAKE_ORCA_LOG')
+if log:
+    with open(log, 'a') as out:
+        out.write(json.dumps(args) + '\n')
+
+
+def unsupported():
+    print(json.dumps(dict(ok=False, error=dict(code='fake_unsupported', message='fake-orca: unsupported command'))))
+    sys.exit(2)
+
+
+if args[:2] in (['agent', 'list'], ['terminal', 'list']) and '--json' in args:
+    kind = args[0]
+    with open(os.environ['FAKE_ORCA_FIXTURE']) as stream:
+        fixture = json.load(stream)
+    mode = (fixture.get('fail') or {}).get(kind)
+    if mode == 'exit':
+        print(json.dumps(dict(id='fake', ok=False, error=dict(code='runtime_unavailable', message='down'))))
+        sys.exit(1)
+    if mode == 'garbage':
+        print('not json')
+        sys.exit(0)
+    if mode == 'hang':
+        time.sleep(30)
+    hosts = fixture.get('host_ids', ['host-local'])
+    scope = dict(hostIds=hosts, omittedHostIds=fixture.get('omitted_host_ids', []), omittedHostSelectors=[])
+    rows = fixture.get('agents' if kind == 'agent' else 'terminals', [])
+    result = {'agents' if kind == 'agent' else 'terminals': rows, 'truncated': fixture.get('truncated') == kind,
+              'hostScope': scope}
+    if kind == 'terminal':
+        result.update(totalCount=len(rows), topologyRevisions={})
+    for key in (fixture.get('drop') or {}).get(kind, []):
+        result.pop(key, None)
+    print(json.dumps(dict(id='fake', ok=mode != 'not_ok', result=result)))
+    sys.exit(0)
+if args[:2] != ['terminal', 'show'] or '--json' not in args or '--terminal' not in args:
+    unsupported()
+handle = args[args.index('--terminal') + 1]
+mode = json.loads(os.environ.get('FAKE_ORCA_TERMS') or '{}').get(handle, 'stale')
+if mode == 'garbage':
+    print('not json')
+    sys.exit(1)
+if mode == 'hang':
+    time.sleep(30)
+if mode in ('stale', 'error'):
+    code = 'terminal_handle_stale' if mode == 'stale' else 'runtime_unavailable'
+    print(json.dumps(dict(id='fake', ok=False, error=dict(code=code, message=code))))
+    sys.exit(1)
+terminal = dict(handle=handle, orphaned=mode == 'orphaned', connected=mode != 'disconnected', writable=True)
+print(json.dumps(dict(id='fake', ok=True, result=dict(terminal=terminal))))

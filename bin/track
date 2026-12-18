@@ -3,4 +3,14 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
 import runpy  # noqa: E402
-runpy.run_module('tt.cli', run_name='__main__', alter_sys=False)
+try:
+    runpy.run_module('tt.cli', run_name='__main__', alter_sys=False)
+except Exception as exc:  # module-load failure (profile/paths) before tt.cli.run() exists
+    import json, re
+    SECRET = (r'''(?i)(https?://\S+|[\w-]{0,64}(?:token|secret|password|passwd|api[_-]?key|webhook|authorization)[\w-]{0,64}'''
+              r'''["']?\s*[=:]\s*(?:["']?digest\s+[^\n]{0,500}|"(?:[^"\\\n]|\\.){0,200}"\S{0,200}|'(?:[^'\\\n]|\\.){0,200}'\S{0,200}|'''
+              r'''["']?(?:(?:bearer|basic|token|digest)\s+)?\S+)|bearer\s+\S+)''')  # same as tt.cli.SECRET
+    text = type(exc).__name__ if isinstance(exc, OSError) else type(exc).__name__+': '+str(exc)
+    text = re.sub(SECRET, '[redacted]', text)[:500]
+    sys.stderr.write(json.dumps(dict(error='config_error', message=text, detail={}), ensure_ascii=False)+'\n')
+    sys.exit(3)

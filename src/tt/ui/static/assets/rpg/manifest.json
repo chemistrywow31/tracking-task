@@ -1,0 +1,573 @@
+{
+  "version": 1,
+  "style": "style_c_urban_magitech_hd2d",
+  "worldSize": {
+    "width": 2048,
+    "height": 1280
+  },
+  "worldMap": "world_map_night.png",
+  "walkmask": "walkmask.json",
+  "masks": [
+    {
+      "id": "citadel_gate_arch",
+      "file": "masks/citadel_gate_arch.png",
+      "x": 434,
+      "y": 144,
+      "w": 235,
+      "h": 286,
+      "sortY": 422
+    },
+    {
+      "id": "bridge_rails",
+      "file": "masks/bridge_rails.png",
+      "x": 574,
+      "y": 471,
+      "w": 423,
+      "h": 220,
+      "sortY": 678
+    },
+    {
+      "id": "guild_roof_eaves",
+      "file": "masks/guild_roof_eaves.png",
+      "x": 96,
+      "y": 621,
+      "w": 525,
+      "h": 286,
+      "sortY": 965
+    },
+    {
+      "id": "bounty_holo_frame",
+      "file": "masks/bounty_holo_frame.png",
+      "x": 641,
+      "y": 780,
+      "w": 142,
+      "h": 209,
+      "sortY": 976
+    },
+    {
+      "id": "elder_spire_pillars",
+      "file": "masks/elder_spire_pillars.png",
+      "x": 1041,
+      "y": 909,
+      "w": 220,
+      "h": 154,
+      "sortY": 1052
+    },
+    {
+      "id": "ruins_arch",
+      "file": "masks/ruins_arch.png",
+      "x": 1746,
+      "y": 170,
+      "w": 115,
+      "h": 169,
+      "sortY": 326
+    },
+    {
+      "id": "mushroom_canopy",
+      "file": "masks/mushroom_canopy.png",
+      "x": 1844,
+      "y": 304,
+      "w": 89,
+      "h": 119,
+      "sortY": 412
+    },
+    {
+      "id": "guild_lantern_post",
+      "file": "masks/guild_lantern_post.png",
+      "x": 541,
+      "y": 1120,
+      "w": 72,
+      "h": 160,
+      "sortY": 1276
+    },
+    {
+      "id": "rift_bridge_rail",
+      "file": "masks/rift_bridge_rail.png",
+      "x": 1420,
+      "y": 610,
+      "w": 171,
+      "h": 87,
+      "sortY": 690
+    }
+  ],
+  "paperdoll": {
+    "frameSize": {
+      "width": 128,
+      "height": 128
+    },
+    "anchor": {
+      "x": 64,
+      "y": 114,
+      "anchorX": 0.5,
+      "anchorY": 0.891
+    },
+    "layerOrder": [
+      "awakening_back",
+      "body",
+      "bottom",
+      "top",
+      "hair",
+      "head",
+      "weapon",
+      "awakening_front"
+    ],
+    "skinMask": "paperdoll/body_skin_mask.png",
+    "landmarks": {
+      "headCenter": [
+        64,
+        34
+      ],
+      "neck": [
+        64,
+        50
+      ],
+      "waist": [
+        64,
+        76
+      ],
+      "feet": [
+        64,
+        114
+      ],
+      "rightHand": [
+        46,
+        78
+      ],
+      "leftHand": [
+        80,
+        78
+      ]
+    },
+    "bodies": {
+      "idle": {
+        "file": "paperdoll/body_idle.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "walk_1": {
+        "file": "paperdoll/body_walk_1.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "walk_2": {
+        "file": "paperdoll/body_walk_2.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "attack": {
+        "file": "paperdoll/body_attack.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "cast": {
+        "file": "paperdoll/body_cast.png",
+        "offsetX": 0,
+        "offsetY": 0
+      }
+    },
+    "hair": {
+      "dreadlocks": {
+        "file": "paperdoll/hair_dreadlocks.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "neon_spiky": {
+        "file": "paperdoll/hair_neon_spiky.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "high_ponytail": {
+        "file": "paperdoll/hair_high_ponytail.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "sleek_parted": {
+        "file": "paperdoll/hair_sleek_parted.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "messy_bun": {
+        "file": "paperdoll/hair_messy_bun.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "bob_cut": {
+        "file": "paperdoll/hair_bob_cut.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "undercut": {
+        "file": "paperdoll/hair_undercut.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "buzz": {
+        "file": "paperdoll/hair_buzz.png",
+        "offsetX": 0,
+        "offsetY": 0
+      }
+    },
+    "head": {
+      "fedora": {
+        "file": "paperdoll/head_fedora.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "punk_beanie": {
+        "file": "paperdoll/head_punk_beanie.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "cyber_goggles": {
+        "file": "paperdoll/head_cyber_goggles.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "headphones": {
+        "file": "paperdoll/head_headphones.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "sunglasses": {
+        "file": "paperdoll/head_sunglasses.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "monocle": {
+        "file": "paperdoll/head_monocle.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "mask": {
+        "file": "paperdoll/head_mask.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "halo_crown": {
+        "file": "paperdoll/head_halo_crown.png",
+        "offsetX": 0,
+        "offsetY": 0
+      }
+    },
+    "tops": {
+      "black_suit": {
+        "file": "paperdoll/top_black_suit.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "punk_leather": {
+        "file": "paperdoll/top_punk_leather.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "rune_trench": {
+        "file": "paperdoll/top_rune_trench.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "street_hoodie": {
+        "file": "paperdoll/top_street_hoodie.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "denim_vest": {
+        "file": "paperdoll/top_denim_vest.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "techwear_parka": {
+        "file": "paperdoll/top_techwear_parka.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "sweater_vest": {
+        "file": "paperdoll/top_sweater_vest.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "awakened_coat": {
+        "file": "paperdoll/top_awakened_coat.png",
+        "offsetX": 0,
+        "offsetY": 0
+      }
+    },
+    "bottoms": {
+      "ripped_jeans_boots": {
+        "file": "paperdoll/bottom_ripped_jeans_boots.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "suit_slacks_shoes": {
+        "file": "paperdoll/bottom_suit_slacks_shoes.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "cargo_sneakers": {
+        "file": "paperdoll/bottom_cargo_sneakers.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "leather_boots": {
+        "file": "paperdoll/bottom_leather_boots.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "pleated_boots": {
+        "file": "paperdoll/bottom_pleated_boots.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "tactical_pants": {
+        "file": "paperdoll/bottom_tactical_pants.png",
+        "offsetX": 0,
+        "offsetY": 0
+      }
+    },
+    "weapons": {
+      "neon_katana": {
+        "file": "paperdoll/weapon_neon_katana.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "runic_rapier": {
+        "file": "paperdoll/weapon_runic_rapier.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "dual_revolvers": {
+        "file": "paperdoll/weapon_dual_revolvers.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "holo_grimoire": {
+        "file": "paperdoll/weapon_holo_grimoire.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "power_gauntlets": {
+        "file": "paperdoll/weapon_power_gauntlets.png",
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "plasma_scythe": {
+        "file": "paperdoll/weapon_plasma_scythe.png",
+        "offsetX": 0,
+        "offsetY": 0
+      }
+    },
+    "awakening": {
+      "aura_ring_cyan": {
+        "file": "paperdoll/awakening_aura_ring_cyan.png",
+        "offsetX": 0,
+        "offsetY": 0,
+        "slot": "back"
+      },
+      "aura_ring_gold": {
+        "file": "paperdoll/awakening_aura_ring_gold.png",
+        "offsetX": 0,
+        "offsetY": 0,
+        "slot": "back"
+      },
+      "orbit_cards": {
+        "file": "paperdoll/awakening_orbit_cards.png",
+        "offsetX": 0,
+        "offsetY": 0,
+        "slot": "front"
+      },
+      "orbit_blades": {
+        "file": "paperdoll/awakening_orbit_blades.png",
+        "offsetX": 0,
+        "offsetY": 0,
+        "slot": "front"
+      },
+      "holo_wings": {
+        "file": "paperdoll/awakening_holo_wings.png",
+        "offsetX": 0,
+        "offsetY": 0,
+        "slot": "back"
+      }
+    }
+  },
+  "monsters": {
+    "crystal_slime": {
+      "file": "monsters/crystal_slime.png",
+      "width": 160,
+      "height": 160,
+      "tier": 1,
+      "radius": 15,
+      "scale": 0.42,
+      "anchorY": 0.925,
+      "habitat": "crystal_grove"
+    },
+    "glitch_wisp": {
+      "file": "monsters/glitch_wisp.png",
+      "width": 160,
+      "height": 160,
+      "tier": 1,
+      "radius": 15,
+      "scale": 0.42,
+      "anchorY": 0.931,
+      "habitat": "crystal_grove"
+    },
+    "rift_goblin": {
+      "file": "monsters/rift_goblin.png",
+      "width": 160,
+      "height": 160,
+      "tier": 2,
+      "radius": 17,
+      "scale": 0.48,
+      "anchorY": 0.931,
+      "habitat": "crystal_grove"
+    },
+    "brass_sapper": {
+      "file": "monsters/brass_sapper.png",
+      "width": 160,
+      "height": 160,
+      "tier": 2,
+      "radius": 17,
+      "scale": 0.48,
+      "anchorY": 0.931,
+      "habitat": "crystal_grove"
+    },
+    "rune_skeleton": {
+      "file": "monsters/rune_skeleton.png",
+      "width": 176,
+      "height": 176,
+      "tier": 3,
+      "radius": 20,
+      "scale": 0.52,
+      "anchorY": 0.932,
+      "habitat": "rune_ruins"
+    },
+    "crystal_wolf": {
+      "file": "monsters/crystal_wolf.png",
+      "width": 176,
+      "height": 176,
+      "tier": 3,
+      "radius": 20,
+      "scale": 0.52,
+      "anchorY": 0.932,
+      "habitat": "rune_ruins"
+    },
+    "obsidian_golem": {
+      "file": "monsters/obsidian_golem.png",
+      "width": 192,
+      "height": 192,
+      "tier": 4,
+      "radius": 24,
+      "scale": 0.58,
+      "anchorY": 0.932,
+      "habitat": "rune_ruins"
+    },
+    "shadow_twinblade": {
+      "file": "monsters/shadow_twinblade.png",
+      "width": 192,
+      "height": 192,
+      "tier": 4,
+      "radius": 24,
+      "scale": 0.56,
+      "anchorY": 0.932,
+      "habitat": "rune_ruins"
+    },
+    "abyssal_knight": {
+      "file": "monsters/abyssal_knight.png",
+      "width": 208,
+      "height": 208,
+      "tier": 5,
+      "radius": 28,
+      "scale": 0.62,
+      "anchorY": 0.938,
+      "habitat": "rift_bridge"
+    },
+    "void_warlock": {
+      "file": "monsters/void_warlock.png",
+      "width": 208,
+      "height": 208,
+      "tier": 5,
+      "radius": 28,
+      "scale": 0.62,
+      "anchorY": 0.938,
+      "habitat": "rift_bridge"
+    },
+    "thunder_wyvern": {
+      "file": "monsters/thunder_wyvern.png",
+      "width": 240,
+      "height": 240,
+      "tier": 6,
+      "radius": 33,
+      "scale": 0.68,
+      "anchorY": 0.938,
+      "habitat": "obsidian_wastes"
+    },
+    "inferno_mech": {
+      "file": "monsters/inferno_mech.png",
+      "width": 224,
+      "height": 224,
+      "tier": 6,
+      "radius": 33,
+      "scale": 0.66,
+      "anchorY": 0.938,
+      "habitat": "obsidian_wastes"
+    },
+    "void_dragon": {
+      "file": "monsters/void_dragon.png",
+      "width": 256,
+      "height": 256,
+      "tier": 7,
+      "radius": 38,
+      "scale": 0.76,
+      "anchorY": 0.941,
+      "habitat": "obsidian_wastes"
+    },
+    "crimson_archduke": {
+      "file": "monsters/crimson_archduke.png",
+      "width": 240,
+      "height": 240,
+      "tier": 7,
+      "radius": 36,
+      "scale": 0.72,
+      "anchorY": 0.942,
+      "habitat": "obsidian_wastes"
+    },
+    "astral_overlord": {
+      "file": "monsters/astral_overlord.png",
+      "width": 256,
+      "height": 256,
+      "tier": 8,
+      "radius": 42,
+      "scale": 0.84,
+      "anchorY": 0.938,
+      "habitat": "abyssal_altar"
+    },
+    "wild_mimic": {
+      "file": "monsters/wild_mimic.png",
+      "width": 160,
+      "height": 160,
+      "tier": 3,
+      "radius": 18,
+      "scale": 0.46,
+      "anchorY": 0.931,
+      "habitat": "wild_arena"
+    },
+    "loot_chest": {
+      "file": "monsters/loot_chest.png",
+      "width": 144,
+      "height": 144,
+      "tier": 0,
+      "radius": 14,
+      "scale": 0.4,
+      "anchorY": 0.931,
+      "habitat": "wild_arena"
+    },
+    "overlord_boss": {
+      "file": "monsters/overlord_boss.png",
+      "width": 256,
+      "height": 256,
+      "tier": 8,
+      "radius": 42,
+      "scale": 0.86,
+      "anchorY": 0.938,
+      "habitat": "citadel"
+    }
+  }
+}

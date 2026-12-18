@@ -1,20 +1,265 @@
 import {render as markdown} from './md.js';
-import {createRouter,DEFAULTS as ROUTE_DEFAULTS} from './router.js';
-import {createLiveClient,renderLiveChrome} from './live.js';
+import {createRouter,DEFAULTS as ROUTE_DEFAULTS,navViewFor,sameScreen} from './router.js';
+import {createLiveClient,renderLiveChrome,createAssetReloadGuard} from './live.js';
 import {renderDashboard,renderDashboardSkeleton,renderDashboardError,formatQuotaNodes} from './dashboard.js';
 import {createProjectModal} from './projects.js';
+import {renderGroupsView,renderDrawerExtras,createGroupModal} from './groups.js';
+// 實況／辦公室／魔導公會三個重模組改為進入該視圖才下載：總覽、列表、看板首載不帶這些程式碼。
+// 載入成功後留在 viewModules（之後同步取用）；載入失敗不快取，下次進入視圖會重試。
+const VIEW_MODULE_LOADERS={
+  studio:()=>import('./studio.js'),
+  office:()=>import('./office/office-view.js'),
+  rpg:()=>import('/static/rpg/rpg-view.js'),
+};
+const viewModules={studio:null,office:null,rpg:null},viewModuleLoads={studio:null,office:null,rpg:null};
+function loadViewModule(name){
+  if(viewModules[name])return Promise.resolve(viewModules[name]);
+  if(!viewModuleLoads[name])viewModuleLoads[name]=VIEW_MODULE_LOADERS[name]().then(m=>{viewModules[name]=m;return m},e=>{viewModuleLoads[name]=null;throw e});
+  return viewModuleLoads[name];
+}
 const $=id=>document.getElementById(id);
+const THEME_KEY='tt.ui.theme.v1',THEMES=new Set(['bauhaus-light','bauhaus-dark']),THEME_SVG_NS='http://www.w3.org/2000/svg';
+const THEME_PATHS={
+  moon:'M6 2h5v1H6zM4 3h5v1H4zM3 4h4v1H3zM3 5h3v1H3zM2 6h3v4H2zM3 10h3v1H3zM3 11h4v1H3zM4 12h5v1H4zM6 13h5v1H6z',
+  sun:'M7 1h2v2H7zM7 13h2v2H7zM1 7h2v2H1zM13 7h2v2H13zM3 3h2v2H3zM11 3h2v2H11zM3 11h2v2H3zM11 11h2v2H11zM6 5h4v6H6zM5 6h6v4H5z',
+};
+let activeTheme='bauhaus-light';
+function applyTheme(next,persist=false){
+  activeTheme=THEMES.has(next)?next:'bauhaus-light';
+  document.documentElement.dataset.theme=activeTheme;
+  const dark=activeTheme==='bauhaus-dark',btn=$('themeToggle'),lbl=$('themeLabel'),ic=$('themeIcon');
+  if(btn)btn.setAttribute('aria-pressed',String(dark));
+  if(lbl)lbl.textContent=dark?'淺色':'深色';
+  if(ic){
+    const path=document.createElementNS(THEME_SVG_NS,'path');
+    path.setAttribute('fill','currentColor');
+    path.setAttribute('d',dark?THEME_PATHS.sun:THEME_PATHS.moon);
+    ic.replaceChildren(path);
+  }
+  if(persist){try{localStorage.setItem(THEME_KEY,activeTheme)}catch{}}
+}
+function toggleTheme(){applyTheme(activeTheme==='bauhaus-dark'?'bauhaus-light':'bauhaus-dark',true)}
+try{const saved=localStorage.getItem(THEME_KEY);applyTheme(THEMES.has(saved)?saved:'bauhaus-light',false)}catch{applyTheme('bauhaus-light',false)}
+function markDrawerTab(active){
+  for(const id of ['details','draft','models','scopeTab']){const el=$(id);if(el)el.setAttribute('aria-pressed',String(id===active))}
+}
 const stateNames={draft:'草稿',waiting:'等待前置',ready:'可派工',claiming:'等候接單',running:'執行中',saved:'已存交接',review:'待審查',decision:'待決定',blocked:'受阻',closed:'已結案'};
+const STALL_REASON_ZH={no_active_worker:'無活躍 Worker',ci_failed:'CI 失敗',merge_conflict:'合併衝突',starved_project_idle:'專案閒置待開工',backlog_aging:'排隊已久'};
+const LIVE_STATE_ZH={live:'LIVE 活躍',stalled:'卡住',starved:'專案閒置',queued:'等前置排隊',waiting:'等待中',idle:'待機'};
+const PR_CI_ZH={pass:'CI 通過',fail:'CI 失敗',pending:'CI 執行中',conflict:'合併衝突',merged:'已合併',unknown:'未知'};
+let senseData=null,senseBusy=false;
+const officePendingHandoffs=[];
+const nudgedIds=new Set();
 const key='gg.tracking.ui.v1',defaults={project:[],state:[],priority:[],search:'',view:'list'};
-let filters={...defaults},tasks=[],visible=[],selected=null,opened=null,draft=null,editing=false;
+let filters={...defaults},tasks=[],archivedProjects=[],projectMeta={},visible=[],selected=null,opened=null,draft=null,editing=false;
 let debounce,inflight=null,pendingSave=null,toastTimer,dragged=null;
-let view='list',drill=null;  // current screen (router state) and an overview drill-down applied to the list
+let view='list',drill=null,router=null,groupModal=null;  // current screen (router state) and an overview drill-down applied to the list
+let groupsData=null,groupsLoaded=false,lastGroupsUrl='',tasksFull=false,showClosed=false,lastGroupIds=[];
+const groupUi={expandedGroups:new Set(),expandedQuotes:new Set(),expandedInferred:new Set(),ungroupedOpen:null,highlightTaskId:null};
 try{
   const f=JSON.parse(localStorage.getItem(key));
   if(f && ['project','state','priority'].every(k=>Array.isArray(f[k]) && f[k].every(x=>typeof x===(k==='priority'?'number':'string'))) &&
     typeof f.search==='string' && ['list','board'].includes(f.view)) filters=f;
 }catch{}
 const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n};
+function makeGripSvg(){
+  const svg=document.createElementNS(THEME_SVG_NS,'svg');
+  for(const [k,v] of [['class','handle-grip'],['width','18'],['height','18'],['viewBox','0 0 18 18'],['aria-hidden','true'],['shape-rendering','crispEdges']])svg.setAttribute(k,v);
+  for(const x of [5,10]){
+    for(const y of [2,7,12]){
+      const r=document.createElementNS(THEME_SVG_NS,'rect');
+      r.setAttribute('x',String(x));r.setAttribute('y',String(y));r.setAttribute('width','3');r.setAttribute('height','3');r.setAttribute('fill','currentColor');
+      svg.append(r);
+    }
+  }
+  return svg;
+}
+function makeSenseSvg(kind){
+  const svg=document.createElementNS(THEME_SVG_NS,'svg');
+  for(const [k,v] of [['class','sense-ic sense-ic-'+kind],['width','12'],['height','12'],['viewBox','0 0 12 12'],['aria-hidden','true'],['shape-rendering','crispEdges']])svg.setAttribute(k,v);
+  const rects={
+    alert:[[5,1,2,1],[4,2,4,1],[3,3,2,2],[7,3,2,2],[2,5,2,3],[8,5,2,3],[1,8,10,2],[5,4,2,3],[5,8,2,1]],
+    mail:[[1,2,10,1],[1,3,1,6],[10,3,1,6],[1,9,10,1],[2,3,2,1],[8,3,2,1],[4,4,1,1],[7,4,1,1],[5,5,2,1]],
+    mem:[[3,1,6,1],[2,2,1,2],[9,2,1,2],[1,4,1,4],[10,4,1,4],[2,8,1,2],[9,8,1,2],[3,10,6,1],[4,3,1,6],[7,3,1,6],[5,5,2,2]],
+    hourglass:[[2,1,8,1],[3,2,6,1],[4,3,4,1],[5,4,2,4],[4,8,4,1],[3,9,6,1],[2,10,8,1]],
+    clock:[[4,1,4,1],[2,2,2,1],[8,2,2,1],[1,3,1,6],[10,3,1,6],[2,9,2,1],[8,9,2,1],[4,10,4,1],[5,3,1,4],[6,6,3,1]],
+  }[kind]||[];
+  for(const [x,y,w,h] of rects){
+    const r=document.createElementNS(THEME_SVG_NS,'rect');
+    r.setAttribute('x',String(x));r.setAttribute('y',String(y));r.setAttribute('width',String(w));r.setAttribute('height',String(h));r.setAttribute('fill','currentColor');
+    svg.append(r);
+  }
+  return svg;
+}
+function stallReasonText(t){
+  const r=String(t?.stall_reason||'');
+  if(r&&STALL_REASON_ZH[r])return STALL_REASON_ZH[r];
+  if(t?.pr_ci==='fail')return 'CI 失敗';
+  if(t?.pr_ci==='conflict')return '合併衝突';
+  if(t?.live_state==='starved')return '專案閒置待開工';
+  return '需介入確認';
+}
+function formatSenseAgeText(data){
+  if(!data||data.last_sense_at==null)return '未感測';
+  const diff=Math.max(0,Math.floor(Date.now()/1000-Number(data.last_sense_at)));
+  const age=diff<60?`${diff}s 前`:diff<3600?`${Math.floor(diff/60)}m 前`:`${Math.floor(diff/3600)}h 前`;
+  return (data.stale_sensor||diff>180)?`過期 · ${age}`:age;
+}
+function renderSenseBar(){
+  const bar=$('senseBar');if(!bar)return;
+  const showBar=(view==='board'||view==='list'||view==='studio')&&!parallelOn;
+  bar.hidden=!showBar;
+  if(!showBar)return;
+  const d=senseData||{ok:true,last_sense_at:null,sensor_age_s:null,stale_sensor:true,active_workers_count:0,active_workers:[],active_bots_count:0,active_bots:[],stalled_count:0,starved_count:0,mail_pending_count:0,mem_count:0,mac_mini_online:false};
+  const active=Number(d.active_workers_count)||0;
+  const activeBots=Number(d.active_bots_count)||(Array.isArray(d.active_bots)?d.active_bots.length:0);
+  const stuck=(Number(d.stalled_count)||0)+(Number(d.starved_count)||0);
+  const mail=Number(d.mail_pending_count)||0;
+  const mem=Number(d.mem_count)||0;
+  const stale=d.last_sense_at==null||Boolean(d.stale_sensor)||(Math.floor(Date.now()/1000-Number(d.last_sense_at))>180);
+
+  const inner=node('div',null,'sense-bar-inner');
+  const metrics=node('div',null,'sense-metrics');
+
+  const livePill=node('span',null,'sense-pill is-pulse'+(active>0?' is-active':''));
+  livePill.append(node('span',null,'sense-dot'+(active>0?' is-live':'')),node('span','即時感知 · '+active+' 活躍'));
+  if(Array.isArray(d.active_workers)&&d.active_workers.length){
+    livePill.title='活躍執行器：'+d.active_workers.map(w=>typeof w==='string'?w:(w.worktree||w.worker||w.name||w.task_id||'')).filter(Boolean).join('、');
+  }
+  metrics.append(livePill);
+  if(activeBots>0){
+    const botPill=node('span',null,'sense-pill is-bots');
+    botPill.dataset.activeBots=String(activeBots);
+    botPill.append(node('span',null,'sense-dot is-bot'),node('span','協調中 '+activeBots));
+    if(Array.isArray(d.active_bots)&&d.active_bots.length){
+      const lines=d.active_bots.map(b=>{
+        if(typeof b==='string')return b;
+        const nm=b.name||b.bot||'';
+        const pr=b.project?`（${b.project}）`:'';
+        return nm?nm+pr:'';
+      }).filter(Boolean);
+      if(lines.length)botPill.title='活躍協調者：'+lines.join('、');
+    }
+    metrics.append(botPill);
+  }
+  const stallPill=node('span',null,'sense-pill is-stall'+(Number(d.stalled_count)>0?' is-alert':stuck>0?' is-warn':''));
+  stallPill.append(makeSenseSvg('alert'),node('span',stuck+' 卡住'));
+  if(stuck>0)stallPill.title=`卡死 ${d.stalled_count||0} · 閒置待開工 ${d.starved_count||0}`;
+
+  const mailPill=node('span',null,'sense-pill is-mail'+(mail>0?' has-items':''));
+  mailPill.append(makeSenseSvg('mail'),node('span',mail+' 待收信'));
+
+  const memPill=node('span',null,'sense-pill is-mem');
+  memPill.append(makeSenseSvg('mem'),node('span',mem+' 決策'));
+
+  metrics.append(stallPill,mailPill,memPill);
+  if(d.mac_mini_online){metrics.append(node('span','Mac mini 線上','sense-pill is-node'))}
+
+  const actions=node('div',null,'sense-actions');
+  const ageEl=node('span',formatSenseAgeText(d),'sense-age'+(stale?' is-stale':''));
+  ageEl.id='senseAgeText';
+  if(d.last_sense_at!=null)ageEl.title='上次感測：'+time(d.last_sense_at);
+  const runBtn=node('button',senseBusy?'感測中…':'立即感測','sense-run-btn');
+  runBtn.type='button';runBtn.id='senseRunBtn';runBtn.disabled=senseBusy;
+  runBtn.onclick=run(()=>runSenseNow());
+  actions.append(ageEl,runBtn);
+
+  inner.append(metrics,actions);
+  bar.replaceChildren(inner);
+}
+async function loadSense(redrawStudio=false){
+  const prevSig=JSON.stringify(senseData?.active_workers||[]);
+  try{senseData=await api('/api/sense')}catch{senseData=senseData||null}
+  renderSenseBar();
+  if(redrawStudio&&view==='studio'&&!typing()){
+    const nextSig=JSON.stringify(senseData?.active_workers||[]);
+    if(nextSig!==prevSig)drawStudio();
+  }else if(redrawStudio&&view==='office'){
+    const nextSig=JSON.stringify(senseData?.active_workers||[]);
+    if(nextSig!==prevSig)drawOffice();
+  }else if(redrawStudio&&view==='rpg'){
+    const nextSig=JSON.stringify(senseData?.active_workers||[]);
+    if(nextSig!==prevSig)drawRpg();
+  }
+}
+async function runSenseNow(){
+  if(senseBusy)return;
+  senseBusy=true;renderSenseBar();
+  try{
+    const res=await api('/api/sense/run',{});
+    if(res&&res.sense)senseData=res.sense;
+    await refresh();
+    const s=senseData||{};
+    const stuck=(Number(s.stalled_count)||0)+(Number(s.starved_count)||0);
+    notice(`已完成即時感測（${s.active_workers_count||0} 活躍 · ${stuck} 卡住）`);
+  }finally{
+    senseBusy=false;renderSenseBar();
+  }
+}
+async function nudgeTask(t,btn){
+  if(!t||t.state==='closed')return;
+  if(btn){btn.disabled=true;btn.textContent='催辦中…'}
+  try{
+    const res=await api(url(t.id)+'/nudge',{});
+    nudgedIds.add(t.id);
+    if(btn){btn.textContent='已催辦';btn.classList.add('is-nudged');btn.disabled=true}
+    notice(`已催辦 ${t.id} → ${res.target_bot}`);
+    await Promise.all([loadSense(),refresh()]);
+  }catch(e){
+    if(btn){btn.disabled=false;btn.textContent='催辦'}
+    throw e;
+  }
+}
+function makeNudgeBtn(t){
+  const done=nudgedIds.has(t.id);
+  const b=node('button',done?'已催辦':'催辦','nudge-btn'+(done?' is-nudged':''));
+  b.type='button';b.disabled=done;b.dataset.nudgeTask=t.id;
+  for(const ev of ['mousedown','pointerdown','dragstart'])b.addEventListener(ev,e=>e.stopPropagation());
+  b.onclick=e=>{e.stopPropagation();run(()=>nudgeTask(t,b))()};
+  return b;
+}
+function renderTaskSenseRow(t){
+  const row=node('div',null,'sense-row');
+  if(t.state==='closed')return row;
+  let needsNudge=false;
+  if(t.live_state==='live'){
+    const b=node('span',null,'sense-badge is-live');
+    b.append(node('span',null,'sense-dot is-live'),node('span',t.live_worker?'LIVE · '+t.live_worker:'LIVE'));
+    if(t.live_seen_at)b.title='最後感測：'+time(t.live_seen_at);
+    row.append(b);
+  }else if(t.live_state==='stalled'||t.live_state==='starved'){
+    const mins=Number.isFinite(Number(t.idle_mins))?Number(t.idle_mins):0;
+    const b=node('span',null,'sense-badge '+(t.live_state==='starved'?'is-starved':'is-stalled'));
+    b.append(makeSenseSvg('alert'),node('span',`卡住 ${mins}m · ${stallReasonText(t)}`));
+    row.append(b);
+    needsNudge=true;
+  }else if(t.live_state==='queued'&&Array.isArray(t.unmet_deps)&&t.unmet_deps.length){
+    const first=t.unmet_deps[0],more=t.unmet_deps.length>1?` +${t.unmet_deps.length-1}`:'';
+    const b=node('span',null,'sense-badge is-queued');
+    b.append(makeSenseSvg('hourglass'),node('span',`等前置 ${first}${more}`));
+    b.title='等待前置任務：'+t.unmet_deps.join('、');
+    row.append(b);
+  }else if(t.stall_reason==='backlog_aging'){
+    const hrs=Math.max(1,Math.round((Number(t.idle_mins)||60)/60));
+    const b=node('span',null,'sense-badge is-aging');
+    b.append(makeSenseSvg('clock'),node('span',`待排 ${hrs}h`));
+    row.append(b);
+  }
+  const dupCi=needsNudge&&((t.pr_ci==='fail'&&t.stall_reason==='ci_failed')||(t.pr_ci==='conflict'&&t.stall_reason==='merge_conflict'));
+  if((t.pr_ci==='fail'||t.pr_ci==='conflict')&&!dupCi){
+    const ci=node('span',t.pr_ci==='fail'?'CI 失敗':'合併衝突','sense-badge is-ci-bad');
+    row.append(ci);
+  }
+  if(needsNudge)row.append(makeNudgeBtn(t));
+  return row;
+}
+function clearDragState(){
+  dragged=null;
+  const w=$('work');
+  if(!w)return;
+  w.classList.remove('is-dragging');
+  for(const n of w.querySelectorAll('.dragging,.over'))n.classList.remove('dragging','over');
+}
 const run=fn=>async event=>{try{await fn(event)}catch(e){notice(e.message)}};
 function button(name,fn){const b=node('button',name);b.onclick=run(fn);return b}
 function notice(text,undo){
@@ -29,33 +274,206 @@ async function api(path,body){
   const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':document.querySelector('meta[name=csrf]').content},body:JSON.stringify(body)}:{});
   const data=await r.json();if(!r.ok)throw Object.assign(new Error(data.message),data);return data;
 }
+// /api/tasks 是最大的一包（500 個任務約 1 MB）。記住上次的 ETag 與原文，下次帶 If-None-Match：資料沒變時伺服器回空的 304，
+// 就用手上那份原文重新 parse（呼叫端拿到的仍是全新物件，不會共用到被改過的舊物件）。回應本身仍是 no-store，瀏覽器不存。
+let tasksEtag='',tasksText='';
+async function apiTasks(){
+  const r=await fetch('/api/tasks',tasksEtag?{headers:{'If-None-Match':tasksEtag}}:{});
+  if(r.status===304&&tasksText)return JSON.parse(tasksText);
+  const text=await r.text(),data=JSON.parse(text);
+  if(!r.ok)throw Object.assign(new Error(data.message),data);
+  tasksEtag=r.headers.get('ETag')||'';tasksText=tasksEtag?text:'';
+  return data;
+}
 const url=id=>'/api/tasks/'+encodeURIComponent(id);
 const task=id=>tasks.find(t=>t.id===id);
 function write(t,action,params={},rev=t.ui_rev){
   return api(url(t.id)+'/'+action,{request_id:crypto.randomUUID(),expected_ui_rev:rev,...params});
 }
-async function refresh(){
-  const [data]=await Promise.all([api('/api/tasks'),loadGlobalCatalog()]);tasks=data.tasks;
-  $('projects').replaceChildren(...data.projects.map(p=>node('option',p)));draw();
+const routeState=()=>router?router.get():ROUTE_DEFAULTS;
+const wantsClosed=()=>{const s=routeState();return showClosed||s.closed===1||s.preset==='closed_window'||filters.state.includes('closed')};
+const isGroupView=()=>view==='list'&&routeState().layout!=='flat'&&Boolean(groupsData?.req_groups_table);
+function groupsUrl(){
+  const s=routeState(),inc=wantsClosed()?'1':'0';
+  const status=s.group?'all':(wantsClosed()?'active,draft,done':'active,draft');
+  return '/api/groups?status='+encodeURIComponent(status)+'&include_closed='+inc+'&infer_legacy=1';
 }
-function change(patch){Object.assign(filters,patch);try{localStorage.setItem(key,JSON.stringify(filters))}catch{}draw()}
+function tasksFromTree(tree){
+  const seen=new Map();
+  const add=t=>{if(t&&!seen.has(t.id))seen.set(t.id,t)};
+  for(const g of tree.groups||[])for(const t of g.tasks||[])add(t);
+  for(const sg of tree.legacy?.inferred_groups||[])for(const t of sg.tasks||[])add(t);
+  for(const t of tree.legacy?.standalone_open||[])add(t);
+  for(const t of tree.legacy?.closed_ungrouped||[])add(t);
+  return [...seen.values()];
+}
+async function loadGroups(){
+  const u=groupsUrl();
+  try{groupsData=await api(u);lastGroupsUrl=u}catch{groupsData=null;lastGroupsUrl=''}
+  groupsLoaded=true;
+  return groupsData;
+}
+// 即時更新（SSE／輪詢）觸發的 refresh 若抓回的資料與畫面上那份相同，就不重建 DOM。
+// 每次請求都在跳的時鐘衍生欄位（*_sec 與由它算出的 *_ratio、idle_mins、age_text、generated_at、data_rev）與只代表「還活著」的心跳時間戳不算變化；
+// 活躍 worker／bot 名單依「最近心跳」排序，心跳一到順序就輪轉，所以比對前先排成固定順序。
+// 為了讓「最後感測」「活躍 18s」這類相對時間不會過期太久，同一份資料最多 60 秒仍會重畫一次。使用者操作觸發的重畫一律照畫。
+const VOLATILE_KEY=/^(?:data_rev|generated_at|asset_ver|live_seen_at|seen_at|last_sense_at|sensor_age_s|age_text|idle_mins)$|_(?:sec|ratio)$/;
+const RECENCY_LIST_KEY=/^active_(?:workers|bots)$/;
+const fingerprintValue=(k,v)=>VOLATILE_KEY.test(k)?undefined:(RECENCY_LIST_KEY.test(k)&&Array.isArray(v))?v.map(o=>JSON.stringify(o,fingerprintValue)).sort():v;
+const dataFingerprint=(...parts)=>JSON.stringify(parts,fingerprintValue);
+const LIVE_REDRAW_MAX_AGE_MS=60000;
+const drawnData={key:'',fprint:'',at:0};
+function sameAsDrawn(key,fprint,live){
+  const same=live&&drawnData.key===key&&drawnData.fprint===fprint&&Date.now()-drawnData.at<LIVE_REDRAW_MAX_AGE_MS;
+  if(!same){drawnData.key=key;drawnData.fprint=fprint;drawnData.at=Date.now()}
+  return same;
+}
+// 純心跳（SSE `sense`：沒有任何任務變動，只是 agent 回報還活著）：只重抓幾百位元組的 /api/sense，不重抓任務。
+// 1. 任務卡上的「最後感測」原本跟著 /api/tasks 更新；現在改從活躍名單（每筆帶 task_id 與 seen_at）補進手上的任務，時間只會往後走。
+// 2. 名單真的變了（多一個、少一個、換任務；每次都在跳的相對時間不算）才重畫目前視圖；同一份名單最多 60 秒重畫一次，
+//    與 refresh 的即時更新是同一條規則，所以心跳再密也不會每一拍都重建畫面。
+async function senseBeat(){
+  const before=dataFingerprint(senseData);
+  try{senseData=await api('/api/sense')}catch{return}
+  renderSenseBar();
+  for(const w of senseData?.active_workers||[]){
+    const t=w&&w.task_id&&w.seen_at?task(w.task_id):null;
+    if(t&&!(t.live_seen_at>=w.seen_at))t.live_seen_at=w.seen_at;
+  }
+  if(typing())return;
+  if(dataFingerprint(senseData)===before&&Date.now()-drawnData.at<LIVE_REDRAW_MAX_AGE_MS)return;
+  // 這次重畫用的是新的 sense，但 drawnData.fprint 還是上一次 refresh（舊 sense）算的。不作廢的話，名單之後若變回原樣，
+  // 下一次即時 refresh 算出的指紋會和那份舊指紋相同而略過重畫，畫面就停在中間這一版。作廢後下一次 refresh 一定重畫並記下新指紋。
+  drawnData.fprint='';drawnData.at=Date.now();
+  if(view==='studio')drawStudio();
+  else if(view==='office')drawOffice();
+  else if(view==='rpg')drawRpg();
+  else if(view==='list'||view==='board')draw();
+}
+async function refresh(opts={}){
+  const live=opts?.live===true;
+  const s=routeState(),wantGroups=view==='list'&&s.layout!=='flat';
+  if(wantGroups){
+    await Promise.all([loadGroups(),globalCatalog?Promise.resolve():loadGlobalCatalog(),loadSense(),loadPipelines()]);
+    if(groupsData?.req_groups_table){
+      tasks=tasksFromTree(groupsData);tasksFull=false;
+      if(sameAsDrawn('groups|'+lastGroupsUrl,dataFingerprint(groupsData,senseData,pipelinesData),live))return;
+      const projs=[...new Set([...(groupsData.groups||[]).map(g=>g.project),...tasks.map(t=>t.project)])].sort();
+      $('projects').replaceChildren(...projs.map(p=>node('option',p)));
+      draw();return;
+    }
+  }
+  const [data,,,,newOfficeHandoffs]=await Promise.all([apiTasks(),loadGlobalCatalog(),groupsLoaded?Promise.resolve():loadGroups(),loadSense(),view==='office'?loadOfficeHandoffs(false):Promise.resolve(),loadPipelines(),view==='studio'?loadStudioEvents():Promise.resolve(),view==='office'?loadOfficeDashboard(officeDashDays):Promise.resolve()]);
+  if(data&&typeof data.asset_ver==='string'){latestAssetVer=data.asset_ver;assetReload.handleAssetVersion(data.asset_ver)}
+  tasks=data.tasks;archivedProjects=Array.isArray(data.archived_projects)?data.archived_projects:[];
+  projectMeta=(data.project_meta&&typeof data.project_meta==='object')?data.project_meta:{};
+  tasksFull=true;
+  const handoffs=Array.isArray(newOfficeHandoffs)?newOfficeHandoffs:[];
+  const fprint=dataFingerprint(data,senseData,pipelinesData,view==='studio'?studioEvents:null,view==='office'?officeDash:null);
+  // 新的交接事件只送一次，一定要交給辦公室，不能因為任務資料沒變就略過
+  if(sameAsDrawn(view+'|tasks',fprint,live)&&!handoffs.length)return;
+  const knownProjs=[...new Set([...(data.projects||[]),...Object.keys(projectMeta).filter(k=>!projectMeta[k]?.archived)])].sort();
+  $('projects').replaceChildren(...knownProjs.map(p=>node('option',p)));
+  if(view==='office'){drawOffice(handoffs);return}
+  if(view==='rpg'){drawRpg();return}
+  draw();
+}
+function change(patch){
+  Object.assign(filters,patch);try{localStorage.setItem(key,JSON.stringify(filters))}catch{}
+  if(isGroupView()&&groupsUrl()!==lastGroupsUrl){run(refresh)();return}
+  draw();
+}
+// 草稿數：手上任務裡狀態是草稿的筆數（顯示在狀態篩選第一顆「草稿」上）
+function draftCount(){return tasks.filter(t=>t.state==='draft').length}
+function updateListToolbar(grpMode){
+  const s=routeState(),groupCap=Boolean(groupsData?.req_groups_table),inList=view==='list';
+  $('layoutSwitch').hidden=!(inList&&groupCap);
+  $('layoutGroups').setAttribute('aria-pressed',String(grpMode));
+  $('layoutFlat').setAttribute('aria-pressed',String(!grpMode));
+  $('newGroupBtn').hidden=!(inList&&groupCap);
+  $('toggleExpandAll').hidden=!grpMode;
+  const hideToggle=view==='drafts'||s.preset==='closed_window'||s.closed!=null;
+  $('toggleClosed').hidden=hideToggle;
+  const closedCnt=grpMode
+    ?((groupsData?.counts?.groups_done||0)+(groupsData?.counts?.ungrouped_closed_tasks||0))
+    :tasks.filter(t=>t.state==='closed').length;
+  $('toggleClosed').textContent=closedCnt>0?'顯示已結案（'+closedCnt+'）':'顯示已結案';
+  $('toggleClosed').setAttribute('aria-pressed',String(showClosed));
+}
+// 任務快捷鍵（Space／E／M／0–3／Enter）只作用在鍵盤焦點所在的任務列或任務卡；焦點不在任務上就回傳 null。
+const keyTaskId=target=>target?.closest?.('#work .task[data-id]')?.dataset.id??null;
 function draw(){
+  if(view==='studio'){drawStudio();return}
+  if(view==='office'){drawOffice();return}
+  if(view==='rpg'){drawRpg();return}
+  // 重繪會重建任務列／卡，鍵盤焦點要留在同一筆任務上，否則暫停後再按一次空白鍵就落空。
+  const keep=keyTaskId(document.activeElement);
+  drawWork();
+  if(keep&&!keyTaskId(document.activeElement))document.querySelector('#work .task[data-id="'+CSS.escape(keep)+'"]')?.focus({preventScroll:true});
+}
+function drawWork(){
   $('search').value=filters.search;
-  const board=filters.view==='board';
+  const board=filters.view==='board',s=routeState(),grpMode=isGroupView();
   markNav();
-  document.querySelector('main h2').textContent=board?'優先度看板':'任務列表';
+  updateListToolbar(grpMode);
+  document.querySelector('main h2').textContent=board?'優先度看板':grpMode?'需求群組':'任務列表';
+  const projSet=new Set(tasks.map(t=>t.project));
+  if(grpMode)for(const g of groupsData?.groups||[])projSet.add(g.project);
   $('filters').replaceChildren();
-  for(const [field,label,values] of [['project','專案',[...new Set(tasks.map(t=>t.project))].sort()],['state','狀態',Object.keys(stateNames)],['priority','優先度',[0,1,2,3]]]){
+  for(const [field,label,values] of [['project','專案',[...projSet].sort()],['state','狀態',Object.keys(stateNames)],['priority','優先度',[0,1,2,3]]]){
     const row=node('div',null,'chips');row.append(node('span',label));
     for(const v of values){const on=filters[field].includes(v);
       const b=button(field==='state'?stateNames[v]:field==='priority'?'P'+v:v,()=>change({[field]:on?filters[field].filter(x=>x!==v):[...filters[field],v]}));
-      b.setAttribute('aria-pressed',on);row.append(b)}
+      b.setAttribute('aria-pressed',on);
+      // 「草稿」原本是頂欄第七個分頁，現在是狀態篩選的第一顆，帶著草稿數量
+      if(field==='state'&&v==='draft'){
+        const n=draftCount();
+        b.id='draftsChip';b.dataset.count=String(n);
+        if(n>0){const badge=node('span',String(n),'chip-count');badge.setAttribute('aria-label',n+' 筆草稿');b.append(badge)}
+      }
+      row.append(b)}
     $('filters').append(row)
   }
-  const wait=t=>t.unmet.map(u=>u.parent+' '+u.needs).join('、')||t.wait_for||'—';
-  $('drill').hidden=!drill;$('filters').hidden=$('clear').hidden=!!drill;
+  const focusGrp=s.group&&grpMode?(groupsData?.groups||[]).find(g=>g.id===s.group):null;
+  const hasDrill=Boolean(drill||focusGrp);
+  $('drill').hidden=!hasDrill;$('filters').hidden=$('clear').hidden=hasDrill;
   if(drill)$('drillText').textContent='篩選：'+drill.label+'　';
-  visible=tasks.filter(t=>(drill?drill.test(t):['project','state','priority'].every(k=>!filters[k].length||filters[k].includes(t[k]))) &&
+  else if(focusGrp)$('drillText').textContent='篩選：需求群組 · '+focusGrp.title+'　';
+
+  if(grpMode){
+    const res=renderGroupsView($('work'),groupsData,{...groupUi,filters,drill,focusGroupId:s.group,selectedTaskId:selected,nudgedIds},{
+      onOpenTask:id=>run(()=>openTask(id))(),
+      onSelectTask:id=>{selected=id;document.querySelector('.task.selected')?.classList.remove('selected');
+        document.querySelector('.task[data-id="'+CSS.escape(id)+'"]')?.classList.add('selected')},
+      onToggleGroup:gid=>{if(groupUi.expandedGroups.has(gid))groupUi.expandedGroups.delete(gid);else groupUi.expandedGroups.add(gid);draw()},
+      onToggleQuote:gid=>{if(groupUi.expandedQuotes.has(gid))groupUi.expandedQuotes.delete(gid);else groupUi.expandedQuotes.add(gid);draw()},
+      onBottleneckClick:(gid,tid)=>{
+        groupUi.expandedGroups.add(gid);groupUi.highlightTaskId=tid;selected=tid;draw();
+        const el=document.querySelector('[data-group-id="'+CSS.escape(gid)+'"] [data-id="'+CSS.escape(tid)+'"]');
+        if(el){el.scrollIntoView({behavior:'auto',block:'center'});el.focus()}
+      },
+      onToggleUngrouped:next=>{groupUi.ungroupedOpen=next;draw()},
+      onToggleInferred:id=>{if(groupUi.expandedInferred.has(id))groupUi.expandedInferred.delete(id);else groupUi.expandedInferred.add(id);draw()},
+      onPromoteInferred:(sg,trigger)=>groupModal?.open({promote:sg,trigger}),
+      onNewGroup:trigger=>groupModal?.open({defaultProject:filters.project[0]||s.project||'',trigger}),
+      onClearFilters:clear,
+      onNewDraft:()=>run(newDraft)(),
+      onNudgeTask:(t,btn)=>run(()=>nudgeTask(t,btn))(),
+    });
+    lastGroupIds=res.visibleGroupIds;
+    visible=res.visibleTaskIds.map(id=>task(id)).filter(Boolean);
+    if(!visible.some(t=>t.id===selected))selected=visible[0]?.id;
+    $('count').textContent=res.visibleGroupIds.length+' 個群組 · '+res.totalShownTasks+' 筆任務';
+    $('toggleExpandAll').hidden=res.visibleGroupIds.length===0;
+    const allOpen=res.visibleGroupIds.length>0&&res.visibleGroupIds.every(id=>groupUi.expandedGroups.has(id));
+    $('toggleExpandAll').textContent=allOpen?'全部收合':'展開全部';
+    return;
+  }
+
+  const wait=t=>(t.unmet||[]).map(u=>u.parent+' '+u.needs).join('、')||t.wait_for||'';
+  const hideClosed=!drill&&!wantsClosed();
+  visible=tasks.filter(t=>(!hideClosed||t.state!=='closed') &&
+    (drill?drill.test(t):['project','state','priority'].every(k=>!filters[k].length||filters[k].includes(t[k]))) &&
     [t.id,t.project,t.title,t.driver,t.term,wait(t),t.next_action].some(v=>String(v??'').toLowerCase().includes(filters.search.toLowerCase())));
   if(!visible.some(t=>t.id===selected))selected=visible[0]?.id;
   $('count').textContent=visible.length+' / '+tasks.length+' 筆';const work=$('work');work.replaceChildren();work.className=board?'board':'';
@@ -65,31 +483,46 @@ function draw(){
     lane.append(node('h3','P'+p+'　'+['緊急','優先','一般','低'][p]+'　·　'+group.length));
     for(const t of group){
       const card=node('div',null,'task '+(board?'boardcard':'list')+(t.id===selected?' selected':''));card.tabIndex=0;card.dataset.id=t.id;
-      card.onclick=run(()=>open(t.id));card.onfocus=()=>{selected=t.id;document.querySelector('.task.selected')?.classList.remove('selected');card.classList.add('selected')};
-      const handle=node('span','⠿ '+t.id,'handle mono');handle.title='拖曳調整順位';handle.draggable=true;
-      handle.ondragstart=e=>{dragged=t.id;e.dataTransfer.setData('text/plain',t.id)};handle.ondragend=()=>{dragged=null};
-      const title=node('div');title.append(node('strong',t.title),node('div',t.project+'　'+t.driver+' / '+(t.term||'—'),'meta'),chips(t));
-      const status=node('div',stateNames[t.state], 'state '+t.state);if(t.paused)status.append(node('div','Ⅱ 已暫停','paused'));
+      card.onclick=run(()=>openTask(t.id));card.onfocus=()=>{selected=t.id;document.querySelector('.task.selected')?.classList.remove('selected');card.classList.add('selected')};
+      const handle=node('span',null,'handle');handle.title='按住拖曳調整優先度與順位';handle.draggable=true;
+      const gripMain=node('span',null,'handle-main');gripMain.append(makeGripSvg(),node('span',t.id,'handle-id mono'));
+      handle.append(gripMain,node('span','拖曳','handle-hint'));
+      handle.onclick=e=>e.stopPropagation();
+      handle.ondragstart=e=>{dragged=t.id;e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',t.id);$('work').classList.add('is-dragging');card.classList.add('dragging')};
+      handle.ondragend=clearDragState;
+      const activeRun=!t.paused&&['running','claiming','saved'].includes(t.state)&&t.term;
+      const metaText=activeRun?(t.project+'　'+t.driver+' / '+t.term):t.project;
+      const title=node('div');title.append(node('strong',t.title),node('div',metaText,'meta'));
+      const senseRow=renderTaskSenseRow(t);if(senseRow.childNodes.length)title.append(senseRow);
+      const alertChips=chips(t);if(alertChips.childNodes.length)title.append(alertChips);
+      const status=node('div',stateNames[t.state], 'state '+t.state);if(t.paused&&t.state!=='closed')status.append(node('div','已暫停','paused'));
       card.append(handle,title,status);
-      if(!board){const detail=node('div','等待 '+wait(t),'meta');detail.append(node('div',time(t.last_at)));card.append(detail)}
+      if(!board){
+        const detail=node('div',null,'meta');const w=wait(t);
+        if(w&&t.state!=='closed')detail.append(node('div','等待 '+w));
+        detail.append(node('div',time(t.last_at)));card.append(detail);
+      }
       card.append(node('div',t.next_action,'meta'));
       const controls=node('div',null,'itemhead');controls.onclick=e=>e.stopPropagation();
-      const menu=node('select');menu.setAttribute('aria-label',t.id+' 優先度與順位');
-      for(const val of [0,1,2,3,'up','down']){const opt=node('option',val==='up'?'向上移動':val==='down'?'向下移動':'P'+val);opt.value=val;menu.append(opt)}
-      menu.value=p;menu.onchange=run(async()=>{const val=menu.value;menu.value=p;const i=group.indexOf(t);
-        if(val==='up'&&i>0)await reorder(t,p,group[i-1].id);
-        else if(val==='down'&&i<group.length-1)await reorder(t,p,group[i+2]?.id??null);
-        else if(!isNaN(val))await reorder(t,Number(val),null,'priority')});
-      controls.append(menu,button(t.paused?'恢復':'暫停',()=>pause(t)));card.append(controls);
+      if(t.state!=='closed'){
+        const menu=node('select');menu.setAttribute('aria-label',t.id+' 優先度與順位');
+        for(const val of [0,1,2,3,'up','down']){const opt=node('option',val==='up'?'向上移動':val==='down'?'向下移動':'P'+val);opt.value=val;menu.append(opt)}
+        menu.value=p;menu.onchange=run(async()=>{const val=menu.value;menu.value=p;const i=group.indexOf(t);
+          if(val==='up'&&i>0)await reorder(t,p,group[i-1].id);
+          else if(val==='down'&&i<group.length-1)await reorder(t,p,group[i+2]?.id??null);
+          else if(!isNaN(val))await reorder(t,Number(val),null,'priority')});
+        controls.append(menu,button(t.paused?'恢復':'暫停',()=>pause(t)));
+      }
+      card.append(controls);
       drop(card,p,t.id);lane.append(card);
     }
-    const end=node('div','放至欄末','end');drop(end,p,null);lane.append(end);work.append(lane);
+    const end=node('div','拖曳至此移至欄末','end');drop(end,p,null);lane.append(end);work.append(lane);
   }
 }
 function drop(el,p,before){
-  el.ondragover=e=>{if(dragged){e.preventDefault();el.classList.add('over')}};
+  el.ondragover=e=>{if(dragged){e.preventDefault();e.dataTransfer.dropEffect='move';el.classList.add('over')}};
   el.ondragleave=()=>el.classList.remove('over');
-  el.ondrop=run(async e=>{e.preventDefault();el.classList.remove('over');if(dragged&&dragged!==before)await reorder(task(dragged),p,before)});
+  el.ondrop=run(async e=>{e.preventDefault();const id=dragged;clearDragState();if(id&&id!==before)await reorder(task(id),p,before)});
 }
 async function reorder(t,p,before,action='move'){
   const group=tasks.filter(x=>x.priority===t.priority),next=group[group.findIndex(x=>x.id===t.id)+1]?.id??null;
@@ -99,14 +532,37 @@ async function reorder(t,p,before,action='move'){
   });
 }
 async function pause(t){await write(t,t.paused?'resume':'pause');await refresh();notice(t.paused?'已恢復':'已暫停')}
-function clear(){if(drill)return go(view==='board'?'board':'list');change({...defaults,view:filters.view})}
+function clear(){if(drill||routeState().group)return go(view==='board'?'board':'list',{keepProject:false});change({...defaults,view:filters.view})}
 async function open(id,tab='detail'){
   await flush();const t=await api(url(id));selected=opened=id;draft=null;editing=false;pendingSave=null;models=null;$('routing').hidden=true;
   $('key').textContent=t.id+'　/　'+t.project;$('title').textContent=t.title;$('draft').disabled=!t.draft_status;
-  $('detail').hidden=false;$('editor').hidden=true;$('scopeEditor').hidden=true;$('scopeTab').setAttribute('aria-pressed','false');$('drawer').className='';$('issues').replaceChildren();
-  const dl=node('dl');for(const [label,value] of Object.entries({'狀態':stateNames[t.state]+(t.paused?'　Ⅱ 已暫停':''),'優先度':'P'+t.priority,'負責人':t.driver,'終端':t.term,'等待條件':t.wait_for,'下一步':t.next_action,'最後動作':t.last_action,'台北時間':time(t.last_at),'草稿':t.draft_status?'有草稿':'無草稿'})){
+  $('detail').hidden=false;$('editor').hidden=true;$('scopeEditor').hidden=true;markDrawerTab('details');$('drawer').className='';applyDialogShell($('drawer'));$('issues').replaceChildren();
+  const extras=renderDrawerExtras(t,{onOpenGroup:gid=>run(async()=>{await closeDrawer();router.drilldown({group:gid})})()},document);
+  const parts=[];
+  if(extras.groupCard)parts.push(extras.groupCard);
+  if(extras.metricsCard)parts.push(extras.metricsCard);
+  if(t.state!=='closed'){
+    const act=node('div',null,'grp-drawer-actions');
+    const prio=node('select');prio.setAttribute('aria-label',t.id+' 優先度');
+    for(const v of [0,1,2,3]){const o=node('option','P'+v+' '+['緊急','優先','一般','低'][v]);o.value=v;prio.append(o)}
+    prio.value=String(t.priority);
+    prio.onchange=run(async()=>{await reorder(t,Number(prio.value),null,'priority');if(opened===t.id)await open(t.id)});
+    const pBtn=button(t.paused?'恢復任務':'暫停任務',async()=>{await pause(t);if(opened===t.id)await open(t.id)});
+    act.append(prio,pBtn);
+    if(t.live_state==='stalled'||t.live_state==='starved'||t.pr_ci==='fail'||t.pr_ci==='conflict'||t.state==='blocked'){
+      act.append(makeNudgeBtn(t));
+    }
+    parts.push(act);
+  }
+  const senseFields={};
+  if(t.live_state&&t.live_state!=='idle')senseFields['即時感知']=(LIVE_STATE_ZH[t.live_state]||t.live_state)+(t.live_worker?' · '+t.live_worker:'');
+  if(t.stall_reason&&t.stall_reason!=='none')senseFields['停滯原因']=(STALL_REASON_ZH[t.stall_reason]||t.stall_reason)+(t.idle_mins>0?'（'+t.idle_mins+'m）':'');
+  if(t.pr_ci)senseFields['PR CI']=PR_CI_ZH[t.pr_ci]||t.pr_ci;
+  if(Array.isArray(t.unmet_deps)&&t.unmet_deps.length)senseFields['未達成前置']=t.unmet_deps.join('、');
+  const dl=node('dl');for(const [label,value] of Object.entries({'狀態':stateNames[t.state]+(t.paused?'　已暫停':''),...senseFields,'優先度':'P'+t.priority,'負責人':t.driver,'終端':t.term,'等待條件':t.wait_for,'下一步':t.next_action,'最後動作':t.last_action,'台北時間':time(t.last_at),'草稿':t.draft_status?'有草稿':'無草稿'})){
     dl.append(node('dt',label),node('dd',value||'—'))}
-  $('detail').replaceChildren(dl,node('h3','前置與後繼'));
+  parts.push(dl,node('h3','前置與後繼'));
+  $('detail').replaceChildren(...parts);
   for(const d of t.dependencies)$('detail').append(node('p',(id===d.child?'前置 '+d.parent:'後繼 '+d.child)+' · '+d.needs+' / '+d.scope+' · '+(d.met?'已達成':'未達成')));
   if(!t.dependencies.length)$('detail').append(node('p','無依賴'));
   $('detail').append(node('h3','最近事件'));for(const ev of t.events)$('detail').append(node('p',time(ev.happened_at)+'　'+ev.kind+' · '+ev.source+(ev.summary?'　'+ev.summary:'')));
@@ -117,7 +573,7 @@ async function open(id,tab='detail'){
 }
 async function showDraft(){
   await flush();draft=await api(url(opened)+'/draft');$('drawer').classList.add('wide');models=null;
-  $('detail').hidden=true;$('routing').hidden=true;$('scopeEditor').hidden=true;$('scopeTab').setAttribute('aria-pressed','false');$('editor').hidden=false;$('body').value=draft.body;editing=draft.status==='editing';
+  $('detail').hidden=true;$('routing').hidden=true;$('scopeEditor').hidden=true;markDrawerTab('draft');$('editor').hidden=false;$('body').value=draft.body;editing=draft.status==='editing';
   markdown($('preview'),draft.body);editorState();
 }
 function editorState(){
@@ -160,26 +616,91 @@ $('ready').onclick=run(async()=>{
     }));throw e
   }
 });
-async function closeDrawer(){await flush();$('drawer').close();draft=null;opened=null;models=null}
+// 使用者關閉面板（關閉鈕、Esc）時把網址上的 task 一併拿掉；由路由觸發的關閉（上一頁、切視圖）網址已經對了，不再動它。
+async function closeDrawer(opts){
+  await flush();$('drawer').close();draft=null;opened=null;models=null;
+  if(!(opts&&opts.fromRoute===true)&&router&&router.get().task)await router.closeTask();
+}
+// 任務詳情一律走路由：網址帶 task=（草稿／模型分頁再帶 tab=），可分享、可用上一頁關閉。回傳的 promise 等面板真的開好。
+const ROUTE_TABS={draft:'draft',models:'models'};
+let routeWork=Promise.resolve();
+function openTask(id,tab='detail'){
+  if(!router)return open(id,tab);
+  const s=router.get(),routeTab=ROUTE_TABS[tab]||null;
+  if(s.task===id&&(s.tab||null)===routeTab)return open(id,tab);  // 網址已經是這筆：直接重開（例如面板被關掉後再點同一筆）
+  router.openTask(id,routeTab);
+  return routeWork;
+}
+// 深色遊戲舞台（魔導公會、夜間照明的辦公室）上彈出的對話框套深色外殼；列表、看板、總覽、實況與日間辦公室維持跟隨全站主題。
+function gameShell(){
+  if(view==='rpg')return 'dark';
+  if(view==='office')return document.querySelector('#officeView .of-root')?.dataset.ofTheme==='day'?'':'dark';
+  return '';
+}
+function applyDialogShell(dialog){
+  const shell=gameShell();
+  if(shell)dialog.dataset.shell=shell;else delete dialog.dataset.shell;
+}
+async function syncTaskDrawer(s){
+  if(s.task){
+    if(opened===s.task&&$('drawer').open)return;
+    try{await open(s.task,ROUTE_TABS[s.tab]||'detail')}
+    catch(e){if(router.get().task===s.task)router.navigate({task:null,tab:null},{replace:true});throw e}  // 開不起來（例如任務不存在）就不留一個壞連結
+    // 讀取任務期間使用者已按上一頁：網址沒有 task 了，面板不能留著
+    if(router.get().task!==s.task&&$('drawer').open)await closeDrawer({fromRoute:true});
+  }else if($('drawer').open){
+    try{await closeDrawer({fromRoute:true})}
+    catch(e){if(opened&&$('drawer').open&&!router.get().task)router.navigate({task:opened,tab:null},{replace:true});throw e}  // 存檔失敗面板還開著：網址跟回面板
+  }
+}
+let shownRoute=null;
+async function onRoute(s){
+  const prev=shownRoute;shownRoute=s;
+  // 只有 task／tab 變動時不重跑整個視圖，場景與鏡頭原封不動；辦公室內只換聚焦專案也一樣，把新專案交給辦公室就好
+  if(prev&&prev.view==='office'&&s.view==='office'&&prev.project!==s.project&&sameScreen({...prev,project:s.project},s))drawOffice();
+  else if(!sameScreen(prev,s))await show(s);
+  const now=router.get();
+  if(now.task===s.task&&now.tab===s.tab)await syncTaskDrawer(s);
+}
 $('drawer').oncancel=e=>{e.preventDefault();run(closeDrawer)()};
 $('close').onclick=run(closeDrawer);$('details').onclick=run(()=>open(opened));$('draft').onclick=run(showDraft);$('models').onclick=run(()=>showModels());
 $('previewToggle').onclick=()=>$('editor').classList.toggle('previewing');
-async function newDraft(){await flush();newRoutes.reset();$('new').showModal();await newRoutes.load('')}
+async function newDraft(){await flush();newRoutes.reset();applyDialogShell($('new'));$('new').showModal();await newRoutes.load('')}
 $('newform').onsubmit=run(async e=>{
   e.preventDefault();const form=e.target,values=Object.fromEntries(new FormData(form));
   const routes=newRoutes.value();
   const d=await api('/api/drafts',{project:values.project,title:values.title,request_id:crypto.randomUUID(),...(routes?{routes}:{})});
-  $('new').close();form.reset();await refresh();await open(d.id,'draft')
+  $('new').close();form.reset();await refresh();await openTask(d.id,'draft')
 });
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=()=>b.closest('dialog').close();
-const commands=[['切換總覽',()=>go('dashboard')],['切換列表',()=>go('list')],['切換看板',()=>go('board')],['新增草稿　N',newDraft],['搜尋任務　/',()=>$('search').focus()],['暫停／恢復　空白',()=>pause(task(selected))],['編輯草稿　E',()=>open(selected,'draft')],['編輯模型　M',()=>open(selected,'models')],['選取上一筆／下一筆　K / J',()=>{}],['設定優先度　0–3',()=>{}],['關閉面板　Esc',()=>{}]];
+const commands=[['切換總覽',()=>go('dashboard')],['前往工坊實況',()=>go('studio')],['前往公司辦公室',()=>go('office')],['前往魔導公會',()=>go('rpg')],['立即感測即時狀態',runSenseNow],['切換列表',()=>go('list')],['切換看板',()=>go('board')],['切換淺色／深色主題',toggleTheme],['新增草稿　N',newDraft],['搜尋任務　/',()=>$('search').focus()],['暫停／恢復　空白',()=>pause(task(selected))],['編輯草稿　E',()=>openTask(selected,'draft')],['編輯模型　M',()=>openTask(selected,'models')],['選取上一筆／下一筆　K / J',()=>{}],['設定優先度　0–3',()=>{}],['關閉面板　Esc',()=>{}]];
+// 視圖掛載時可以向指令面板註冊自己的動詞（辦公室：前往專案、派工給 Bot、切日夜、切樓層），卸載時傳 null 移除。
+// 註冊的是「現在有哪些指令」的函式，每次開面板或打字才問一次，所以專案、Bot、樓層數永遠是當下的。
+const paletteSources=new Map();
+function registerPaletteCommands(source,provider){
+  if(typeof provider==='function')paletteSources.set(source,provider);else paletteSources.delete(source);
+}
+function paletteEntries(){
+  const dynamic=[];
+  for(const provider of paletteSources.values()){
+    let list=[];
+    try{list=provider()||[]}catch{list=[]}
+    for(const c of list)if(c&&typeof c.label==='string'&&c.label&&typeof c.run==='function')dynamic.push([c.label,c.run,c.group||'']);
+  }
+  return [...dynamic,...commands];
+}
 function palette(){
-  $('find').value='';commandsView();$('palette').showModal()
+  $('find').value='';applyDialogShell($('palette'));commandsView();$('palette').showModal()
 }
 function commandsView(){
-  $('commands').replaceChildren(...commands.filter(([s])=>s.toLowerCase().includes($('find').value.toLowerCase())).map(([s,fn])=>button(s,()=>{$('palette').close();return fn()})))
+  const q=$('find').value.trim().toLowerCase();
+  $('commands').replaceChildren(...paletteEntries().filter(([s])=>s.toLowerCase().includes(q)).map(([s,fn,group])=>{
+    const b=button(s,()=>{$('palette').close();return fn()});
+    if(group)b.dataset.group=group;
+    return b;
+  }))
 }
-$('find').oninput=commandsView;$('command').onclick=palette;$('create').onclick=run(newDraft);
+$('find').oninput=commandsView;$('command').onclick=palette;$('create').onclick=run(newDraft);$('themeToggle')?.addEventListener('click',toggleTheme);
 $('search').oninput=()=>change({search:$('search').value});$('clear').onclick=clear;
 for(const v of ['list','board'])$(v).onclick=()=>go(v);
 $('refresh').onclick=run(refresh);
@@ -187,17 +708,24 @@ document.addEventListener('keydown',run(async e=>{
   if(e.isComposing||e.repeat)return;
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();if(!$('palette').open)palette();return}
   if(e.ctrlKey||e.metaKey||e.altKey||document.querySelector('dialog[open]')||e.target.closest('input,textarea,select,[contenteditable=true]'))return;
-  if(parallelOn||view==='dashboard'){if(e.key==='?')palette();return}  // list/board keys must not act on tasks hidden behind a tab
-  const t=task(selected);
-  if(e.key==='/'||e.key===' '){e.preventDefault()}
-  if(e.key==='/')$('search').focus();else if(e.key==='n')await newDraft();else if(e.key==='?')palette();
-  else if(t && ['j','k'].includes(e.key)){
+  if(e.target.closest('[role=listbox],[role=option],[data-office-select]'))return;  // 自訂下拉選單開著時，字母鍵是它的
+  // 全站鍵位表（各視圖一致）：`/` 快速搜尋、N 新增草稿、? 指令面板。
+  // 列表／看板的 `/` 聚焦搜尋框；其餘視圖沒有搜尋框，改開指令面板（同一個「打字找東西」的入口）。
+  const offList=parallelOn||view==='dashboard'||view==='studio'||view==='office'||view==='rpg';
+  if(e.key==='/'){e.preventDefault();if(offList)palette();else $('search').focus();return}
+  if(e.key==='n'){await newDraft();return}
+  if(e.key==='?'){palette();return}
+  if(offList)return;  // list/board keys must not act on tasks hidden behind a tab
+  // j／k 從隱含選取起步（把焦點帶到任務上）；其餘任務鍵只認鍵盤焦點所在的任務，焦點在 body 時不寫入、也不攔空白鍵捲頁。
+  const t=task(selected),ft=task(keyTaskId(e.target)),onButton=Boolean(e.target.closest('button'));
+  if(t && ['j','k'].includes(e.key)){
     selected=visible[Math.min(visible.length-1,Math.max(0,visible.indexOf(t)+(e.key==='j'?1:-1)))].id;
     document.querySelector('[data-id="'+CSS.escape(selected)+'"]')?.focus()
-  }else if(t && /^[0-3]$/.test(e.key))await reorder(t,+e.key,null,'priority');
-  else if(t && e.key===' ')await pause(t);
-  else if(t && e.key==='m')await open(t.id,'models');
-  else if(t && (e.key==='e'||(e.key==='Enter'&&!e.target.closest('button'))))await open(t.id,e.key==='e'?'draft':'detail')
+  }else if(!ft||(onButton&&(e.key===' '||e.key==='Enter')))return;  // 卡內按鈕上的空白／Enter 交還按鈕本身
+  else if(/^[0-3]$/.test(e.key))await reorder(ft,+e.key,null,'priority');
+  else if(e.key===' '){e.preventDefault();await pause(ft)}
+  else if(e.key==='m')await openTask(ft.id,'models');
+  else if(e.key==='e'||e.key==='Enter')await openTask(ft.id,e.key==='e'?'draft':'detail')
 }));
 window.addEventListener('beforeunload',e=>{if(inflight||pendingSave||(draft&&$('body').value!==draft.body)){e.preventDefault();e.returnValue=''}});
 async function poll(){
@@ -208,7 +736,7 @@ async function poll(){
     if(opened===id&&draft?.status==='ready'){draft=latest;editing=draft.status==='editing';$('body').value=draft.body;markdown($('preview'),draft.body);editorState()}
   }
 }
-setInterval(run(poll),10000);window.addEventListener('focus',run(async()=>{await refresh();await poll()}));
+setInterval(run(poll),10000);window.addEventListener('focus',run(async()=>{if(!((view==='studio'||view==='office'||view==='rpg')&&typing()))await refresh();await poll()}));
 
 
 // ---- 模型（§6）----
@@ -243,32 +771,25 @@ function reason(cat,code,h,m,e){
     no_valid_default:'無有效預設',catalog_missing:'模型目錄不存在',catalog_invalid:'模型目錄格式錯誤',catalog_permission:'模型目錄權限不符',
     unavailable:'暫停使用'}[code]||code;
 }
-const lockIcon=()=>{const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('width','10');svg.setAttribute('height','12');
-  svg.setAttribute('viewBox','0 0 10 12');svg.setAttribute('aria-hidden','true');svg.innerHTML='<path fill="currentColor" d="M2 5V3.5a3 3 0 0 1 6 0V5h1v7H1V5zm1.5 0h3V3.5a1.5 1.5 0 0 0-3 0z"/>';return svg};
 function chips(t){
-  const row=node('div',null,'routes'),current=t.segment||'dev';
+  const row=node('div',null,'routes');
+  if(t.state==='closed')return row;
+  // De-noising (§4.4): omit unset model chips and parallel tags on list/board; surface only alerts/fallbacks.
   for(const seg of SEGS){
     const r=t.routes?.[seg];if(!r)continue;
-    const fb=t.route_fallback?.[seg],locked=r.locked&&r.snapshot,shown=(locked||(fb&&r.snapshot))?r.snapshot.label:r.label;
-    const warn=r.claim_error||r.selectable===false,chip=node('span',null,'chip');
-    if(seg===current)chip.setAttribute('aria-current','step');
-    if(locked){chip.classList.add('locked');chip.append(lockIcon(),node('span','已鎖定','sr'))}
-    if(fb){chip.classList.add('fallback');const mark=node('span',fb.needs_manual?'?':'↪');mark.setAttribute('aria-hidden','true');
-      chip.append(mark,node('span',fb.needs_manual?'額度需人工確認':'已改用備援','sr'))}
-    if(!r.harness&&!locked)chip.classList.add('unset');
-    if(warn)chip.classList.add('warn');
-    chip.append((warn?'⚠ ':'')+segNames[seg]+' '+shown);
+    const fb=t.route_fallback?.[seg],warn=r.claim_error||r.selectable===false;
+    if(!warn&&!fb)continue;
+    const chip=node('span',null,'chip'+(warn?' warn':'')+(fb?' fallback':''));
+    const label=fb?(fb.needs_manual?'備援需人工確認':'已切備援'):'模型受阻';
+    chip.textContent=segNames[seg]+' '+label;
     const titles=[];
     if(fb)titles.push(fallbackTitle(fb));
-    if(locked&&r.harness&&r.label!==r.snapshot.label)titles.push('下次：'+r.label);
     if(r.claim_error)titles.push('領取受阻：'+reason(globalCatalog,r.claim_error,r.harness,r.model,r.effort));
     if(r.selectable===false)titles.push(reason(globalCatalog,r.blocked_code,r.harness,r.model,r.effort));
-    const dep=deprecation(globalCatalog,r.harness,r.model);
-    if(titles.length||dep)chip.title=titles.join('；')+(dep?'（已棄用 → 改用 '+dep.replaced_by+'）':'');
+    if(titles.length)chip.title=titles.join('；');
     row.append(chip);
+    break;
   }
-  const p=t.parallel?.[current];
-  if(p){const par=node('span',parName(p.value),'par');par.title=parText(p);row.append(par)}
   return row;
 }
 const dirty=()=>models&&(Object.values(models.edits).some(x=>x.changed)||Object.values(models.chains||{}).some(x=>x.changed||x.add.h));
@@ -301,7 +822,7 @@ async function showModels(t=null,focus=false,quiet=false){
   if(!models||models.t.id!==t.id)models={edits:{},chains:{}};
   models.t=t;models.cat=cat;draft=null;editing=false;
   for(const seg of Object.keys(models.chains))if(!models.chains[seg].changed&&!models.chains[seg].error&&!models.chains[seg].add.h)delete models.chains[seg];
-  $('drawer').className='';$('detail').hidden=true;$('editor').hidden=true;$('scopeEditor').hidden=true;$('scopeTab').setAttribute('aria-pressed','false');$('routing').hidden=false;
+  $('drawer').className='';$('detail').hidden=true;$('editor').hidden=true;$('scopeEditor').hidden=true;markDrawerTab('models');$('routing').hidden=false;
   renderModels();
   if(focus){const seg=t.segment||'dev';document.querySelector('#routing fieldset[data-seg="'+seg+'"] select')?.focus()}
 }
@@ -378,7 +899,8 @@ async function saveSegment(seg,params,action,status,request){
     models.edits[seg]=undefined;delete models.edits[seg];await refresh();await showModels(d);
     notice('已更新'+segNames[seg]+'段模型',async()=>{
       const latest=await api(url(t.id));
-      const undo=before.origin==='default'||!before.harness?['model/reset',{segment:seg}]:['model/set',{segment:seg,harness:before.harness,model:before.model,effort:before.effort}];
+      // default_rule is set only on stored-default rows (a retargeted one reads origin cli): undo resets those.
+      const undo=before.origin==='default'||before.default_rule||!before.harness?['model/reset',{segment:seg}]:['model/set',{segment:seg,harness:before.harness,model:before.model,effort:before.effort}];
       const back=await write(latest,undo[0],undo[1],latest.ui_rev);await refresh();
       if(models&&models.t.id===t.id){delete models.edits[seg];await showModels(back)}notice('已復原'+segNames[seg]+'段模型')});
   }catch(e){
@@ -568,9 +1090,10 @@ const poolNames={gemini:'Gemini','claude-gpt':'Claude-GPT'};
 const poolRank=p=>{const i=['default','gemini','claude-gpt'].indexOf(p);return i<0?9:i};
 async function loadQuota(){
   const bar=$('quota');
-  let data;try{data=await api('/api/quota')}catch(e){bar.replaceChildren('額度：無法讀取（'+(e.message||'網路錯誤')+'）');return}
+  let data;try{data=await api('/api/quota')}catch(e){bar.replaceChildren('額度：無法讀取（'+(e.message||'網路錯誤')+'）');bar.classList.add('is-empty');return}
   quotaData=data;if(view==='dashboard'&&dash)renderDash();
-  if(!data.entries.length){bar.replaceChildren('額度：尚未查詢',node('small','　以 track quota check 更新'));return}
+  if(!data.entries.length){bar.replaceChildren('額度：尚未查詢',node('small','　以 track quota check 更新'));bar.classList.add('is-empty');return}
+  bar.classList.remove('is-empty');
   const pick={};
   for(const e of data.entries){const k=e.harness+'\u0000'+e.pool,old=pick[k];
     const rank=x=>(x.stale?0:2)+(x.origin==='manual'?1:0);if(!old||rank(e)>rank(old))pick[k]=e}
@@ -591,12 +1114,9 @@ async function loadQuota(){
   bar.append('（'+hm(checked)+' 查，'+Math.round(data.ttl_seconds/60)+' 分鐘內有效）',node('small','　以 track quota check 更新'));
 }
 setInterval(run(loadQuota),60000);
-run(async()=>{await refresh();await loadQuota()})();
 
-// ---- 平行分頁（tt-parallel Stage E，spec §6）----
-// Shown only when GET /api/parallel/capabilities answers task_parallel:true. A 404, a network error or any
-// other answer means "not installed": the static files are re-read per request, so this script may be newer
-// than the running server. The gate is shown read-only; releasing it stays on the command line.
+// ---- 平行分頁（已退役，導覽頁籤下架，?view=parallel 重導至 studio）----
+// Backend /api/parallel/* routes stay dormant for compatibility; startup no longer probes capabilities.
 let parallelOn=false,parallelData=null,parallelAt=0,scopeState=null;
 const PAR_KEY='gg.tracking.parallel.v1';
 const fieldNames={depends_on:'依賴',touches:'會動到的範圍',resources:'資源'};
@@ -653,18 +1173,14 @@ function remember(taskId,requestId){
   const all=remembered();all[taskId]=[requestId,...(Array.isArray(all[taskId])?all[taskId]:[]).filter(x=>x!==requestId)].slice(0,3);
   try{localStorage.setItem(PAR_KEY,JSON.stringify(all))}catch{}
 }
-async function parallelCapable(){
-  try{const r=await fetch('/api/parallel/capabilities');if(!r.ok)return false;return (await r.json()).task_parallel===true}catch{return false}
-}
 function leaveParallel(){
   if(!parallelOn)return;parallelOn=false;
   $('parallelView').hidden=true;document.querySelector('main .tools').hidden=false;$('work').hidden=false;
-  $('navParallel').setAttribute('aria-pressed','false');
 }
 async function showParallel(){
   parallelOn=true;
   document.querySelector('main .tools').hidden=true;$('work').hidden=true;$('parallelView').hidden=false;
-  for(const v of ['list','board'])$(v).setAttribute('aria-pressed','false');$('navParallel').setAttribute('aria-pressed','true');
+  for(const v of ['list','board'])$(v).setAttribute('aria-pressed','false');
   if(!parallelData)$('parallelView').replaceChildren(node('p','正在讀取平行狀態…','loading'));
   await loadParallel();
   $('parallelTitle')?.focus();
@@ -848,7 +1364,7 @@ async function showScope(){
   await flush();const id=opened;
   const scope=await api('/api/parallel/tasks/'+encodeURIComponent(id)+'/scope');
   scopeState={id,base:scope,edit:fromScope(scope),latest:null,error:null};
-  $('drawer').className='';$('detail').hidden=true;$('editor').hidden=true;$('routing').hidden=true;$('scopeEditor').hidden=false;$('scopeTab').setAttribute('aria-pressed','true');
+  $('drawer').className='';$('detail').hidden=true;$('editor').hidden=true;$('routing').hidden=true;$('scopeEditor').hidden=false;markDrawerTab('scopeTab');
   renderScopeEditor();$('scopeEditor').querySelector('input,select,button')?.focus();
 }
 function fromScope(s){
@@ -881,7 +1397,7 @@ function renderScopeEditor(){
     add.append(p,n,s,button('加入依賴',()=>{if(!p.value.trim())return p.focus();e.edges.push({parent:p.value.trim(),needs:n.value,scope:s.value.trim(),met:null});renderScopeEditor()}));
     fd.append(add);
   }
-  fieldError('add_edges',fd);fieldError('depends_known',fd);
+  fieldError('add_edges',fd);fieldError('depends_known',fd);fieldError('remove_edges',fd);
   // 會動到的範圍
   const ft=node('fieldset');ft.dataset.field='touches';ft.append(node('legend','會動到的範圍'));
   ft.append(triState('touch','會動到的範圍',e.touches,v=>{e.touches=v;renderScopeEditor()}));
@@ -916,7 +1432,7 @@ function renderScopeEditor(){
     fr.append(add);
   }
   fieldError('resources',fr);
-  if(st.error&&!['add_edges','depends_known','touches','resources'].includes(st.error.field)){const p=node('p',st.error.message,'perr');p.setAttribute('role','alert');form.append(p)}
+  if(st.error&&!['add_edges','depends_known','remove_edges','touches','resources'].includes(st.error.field)){const p=node('p',st.error.message,'perr');p.setAttribute('role','alert');form.append(p)}
   form.append(fd,ft,fr);
   if(st.latest){
     const cmp=node('section',null,'platest');cmp.setAttribute('role','alert');
@@ -929,7 +1445,7 @@ function renderScopeEditor(){
       button('改用最新內容',()=>{st.edit=fromScope(st.latest);st.base=st.latest;st.latest=null;renderScopeEditor()}));
     form.append(cmp);
   }
-  const onField=st.error&&['add_edges','depends_known','touches','resources'].includes(st.error.field);
+  const onField=st.error&&['add_edges','depends_known','remove_edges','touches','resources'].includes(st.error.field);
   const foot=node('footer');const status=node('span',onField?'沒有儲存：請看上面標示的欄位':st.status||'',st.error?'perr':'pmeta');status.id='scopeStatus';status.setAttribute('aria-live','polite');
   const save=node('button','儲存工作範圍','primary');save.type='submit';
   foot.append(status,node('div',null,'spacer'),save);form.append(foot);
@@ -950,7 +1466,7 @@ async function renderScopeSave(){
   const empty=[['add_edges',e.depends,e.edges,'依賴'],['touches',e.touches,e.touchList,'會動到的範圍'],['resources',e.resources,e.resList,'資源']]
     .find(([,state,list])=>state==='set'&&!list.length);
   if(empty){st.error={field:empty[0],message:'沒有儲存：「'+empty[3]+'」選了有內容，但還沒按加入；或改選「已確認沒有」'};st.status=st.error.message;
-    renderScopeEditor();$('scopeEditor').querySelector('fieldset[data-field="'+empty[0]+'"] .padd input')?.focus();return}
+    renderScopeEditor();focusScopeField(empty[0]);return}
   st.status='儲存中…';st.error=null;renderScopeEditor();
   try{
     const out=await api('/api/parallel/tasks/'+encodeURIComponent(st.id)+'/inputs',{request_id:crypto.randomUUID(),expected_ui_rev:b.ui_rev,scope});
@@ -962,32 +1478,364 @@ async function renderScopeSave(){
       st.latest=latest;st.base=dict(latest,latest.ui_rev);st.status='沒有儲存：資料已被更新';st.error=null;
     }else{st.error={field:err.field||'',message:'沒有儲存：'+(err.message||'網路錯誤')};st.status=st.error.message}
     renderScopeEditor();
-    const target=st.error&&$('scopeEditor').querySelector('fieldset[data-field="'+(st.error.field==='depends_known'?'add_edges':st.error.field)+'"] input');target?.focus();
+    if(st.error)focusScopeField(['depends_known','remove_edges'].includes(st.error.field)?'add_edges':st.error.field);
   }
+}
+// A refused save puts focus where the fix is typed (the field's add-row input), else on the field's legend; never on
+// the state radios, whose first option is not the one you chose. No field, or one without a fieldset: the form's message.
+function focusScopeField(field){
+  const box=$('scopeEditor'),fs=field&&box.querySelector('fieldset[data-field="'+CSS.escape(field)+'"]');
+  const input=fs&&fs.querySelector('.padd input');if(input)return input.focus();
+  const target=fs?fs.querySelector('legend'):box.querySelector('form>.perr');if(target){target.tabIndex=-1;target.focus()}
 }
 const dict=(scope,ui_rev)=>({...scope,ui_rev});
 $('scopeTab').onclick=run(()=>showScope());
-$('navParallel').onclick=run(()=>parallelOn?loadParallel():go('parallel'));
-const parallelReady=(async()=>{
-  if(!await parallelCapable())return false;  // not installed: tab and drawer tab stay hidden, nothing else changes
-  $('navParallel').hidden=false;$('navParallel').setAttribute('aria-pressed','false');$('scopeTab').hidden=false;
-  commands.splice(3,0,['切換平行',()=>go('parallel')]);
-  return true;
-})();
 
 // ---- 總覽與畫面切換（UI Stage 2b）----
 // The URL decides the screen (router.js). One function owns the four containers and the tab state; the overview
 // modules render into #dashboardView. Live updates (SSE, 15-second polling when the server is full) only report a
 // change; each screen refreshes itself and never closes an open dialog or clears what you are typing.
-let quotaData=null,dash=null;
+let quotaData=null,dash=null,studioTimer=null,studioEvents=[];
+let officePrefs=null,officePacks=null,officeHandoffCursor=0,officeHandoffsInit=false,officeDash=null,officeDashDays=7;
+let rpgViewInstance=null,latestAssetVer='';
+const officeUi={pipelineId:'software-factory'};
+let pipelinesData={version:1,default_pipeline:'software-factory',pipelines:[],project_bindings:{},builtin_ids:['software-factory','content-studio','ops-desk']};
+const studioUi={pipelineId:'software-factory',pipeEditorOpen:false,stage:null,project:null,devFloor:0,demo:false,theater:false,dispatchOpen:false,dispatchStage:'dev',dispatchProject:null,openShelf:null,openEmpProject:null,rosterOpen:false,rosterQuery:'',sfx:null};
 const PRESET_NAMES={owner:'等你決定',blocked:'受阻',overdue:'逾期',idle:'閒置終端',ready_unblocked:'可派工',closed_window:'近期完成'};
+const STUDIO_TRANSITION_ZH={waiting:'已將任務移至待命',ready:'已將任務放上貨架',running:'已切回進行中',review:'已送交首席架構師審查',closed:'已標記交付！'};
+async function loadPipelines(){
+  try{
+    const res=await api('/api/pipelines');
+    if(res&&Array.isArray(res.pipelines)){
+      pipelinesData={
+        version:res.version||1,
+        default_pipeline:res.default_pipeline||'software-factory',
+        pipelines:res.pipelines,
+        project_bindings:(res.project_bindings&&typeof res.project_bindings==='object')?res.project_bindings:{},
+        builtin_ids:Array.isArray(res.builtin_ids)?res.builtin_ids:['software-factory','content-studio','ops-desk'],
+      };
+      if(studioUi.pipelineId&&!pipelinesData.pipelines.some(p=>p.id===studioUi.pipelineId)){
+        studioUi.pipelineId=pipelinesData.default_pipeline||'software-factory';
+        studioUi.stage=null;studioUi.project=null;studioUi.devFloor=0;studioUi.openShelf=null;studioUi.openEmpProject=null;
+      }
+      if(officeUi.pipelineId&&!pipelinesData.pipelines.some(p=>p.id===officeUi.pipelineId)){
+        officeUi.pipelineId=pipelinesData.default_pipeline||'software-factory';
+      }
+    }
+  }catch{pipelinesData=pipelinesData||{version:1,default_pipeline:'software-factory',pipelines:[],project_bindings:{},builtin_ids:[]}}
+  return pipelinesData;
+}
+async function mutatePipelines(payload,successMsg){
+  const body={request_id:crypto.randomUUID(),...payload};
+  const res=await api('/api/pipelines',body);
+  if(res&&Array.isArray(res.pipelines)){
+    pipelinesData={
+      version:res.version||1,
+      default_pipeline:res.default_pipeline||'software-factory',
+      pipelines:res.pipelines,
+      project_bindings:(res.project_bindings&&typeof res.project_bindings==='object')?res.project_bindings:{},
+      builtin_ids:Array.isArray(res.builtin_ids)?res.builtin_ids:['software-factory','content-studio','ops-desk'],
+    };
+  }
+  if(payload.action==='upsert_pipeline'&&payload.pipeline?.id){
+    studioUi.pipelineId=payload.pipeline.id;
+    studioUi.pipeEditorOpen=false;
+    studioUi.stage=null;studioUi.project=null;studioUi.devFloor=0;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.dispatchStage=null;
+  }else if(payload.action==='delete_pipeline'){
+    const delId=payload.id||payload.pipeline_id;
+    if(studioUi.pipelineId===delId){
+      studioUi.pipelineId=pipelinesData.default_pipeline||'software-factory';
+      studioUi.stage=null;studioUi.project=null;studioUi.devFloor=0;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.dispatchStage=null;
+    }
+  }
+  await Promise.all([loadPipelines(),refresh()]);
+  if(successMsg)notice(successMsg);
+  scheduleAssetReloadCheck();
+  return res;
+}
+async function loadStudioEvents(){
+  try{const res=await api('/api/studio/events');studioEvents=Array.isArray(res?.events)?res.events:[]}catch{studioEvents=studioEvents||[]}
+}
+async function quickDispatchStudio({project,title,priority,stage}){
+  const isNative=stage==='spec'||stage==='dev';
+  const dispatchStage=isNative?stage:(['plan','intake','research','brief'].includes(stage)?'spec':'dev');
+  const res=await api('/api/studio/dispatch',{request_id:crypto.randomUUID(),project,title,priority,stage:dispatchStage,wake:true});
+  if(res?.id&&stage&&!isNative){
+    await api('/api/studio/task-state',{request_id:crypto.randomUUID(),task_id:res.id,state:'ready',stage});
+  }
+  await Promise.all([refresh(),loadStudioEvents()]);
+  const relay=res?.relay||{};
+  if(relay.relay_status==='dispatched'){
+    notice(`已上架並通知對應 Bot（${res.id} → ${relay.target_bot}）`);
+  }else if(relay.reason==='project_busy'){
+    notice(`已上架並排入貨架（${res.id}，該專案目前忙碌中）`);
+  }else{
+    notice(`已上架並通知對應 Bot（${res.id}）`);
+  }
+  return res;
+}
+async function transitionStudioTaskState(t,nextState,opts={}){
+  if(!t||!t.id)return null;
+  const btn=opts.btn||null;
+  if(btn)btn.disabled=true;
+  try{
+    const prevStage=(typeof t.stage==='string'&&t.stage.trim())?t.stage.trim():(opts.fromStage||'');
+    const body={request_id:crypto.randomUUID(),task_id:t.id,state:nextState};
+    if(opts.note)body.note=opts.note;
+    if(opts.wait_for!=null)body.wait_for=opts.wait_for;
+    if(opts.stage)body.stage=opts.stage;
+    const res=await api('/api/studio/task-state',body);
+    await Promise.all([refresh(),loadStudioEvents()]);
+    const prev=res.prev_state||t.state;
+    const undoStage=res.prev_stage||prevStage;
+    const targetStage=opts.stage||'';
+    const canUndo=Boolean((prev&&prev!==nextState)||(targetStage&&undoStage&&undoStage!==targetStage));
+    const label=opts.toastText||STUDIO_TRANSITION_ZH[nextState]||'已更新任務狀態';
+    const parentNote=res.auto_closed_parent?`，已自動結案母單 ${res.auto_closed_parent}`:'';
+    notice(`${label}（${t.id}${parentNote}）`,canUndo?async()=>{
+      const undoBody={request_id:crypto.randomUUID(),task_id:t.id,state:prev||t.state};
+      if(undoStage)undoBody.stage=undoStage;
+      await api('/api/studio/task-state',undoBody);
+      await Promise.all([refresh(),loadStudioEvents()]);
+      notice(`已復原任務狀態（${t.id} → ${stateNames[prev]||prev}${undoStage?' / '+undoStage:''}）`);
+    }:null);
+    return res;
+  }finally{
+    if(btn&&btn.isConnected)btn.disabled=false;
+  }
+}
+async function updateStudioProject(payload,opts={}){
+  const body={request_id:crypto.randomUUID(),...payload};
+  const res=await api('/api/studio/project-update',body);
+  const proj=res?.project||{id:payload.id,label:payload.label||payload.id,archived:Boolean(payload.archived)};
+  if(proj.archived&&studioUi.openEmpProject===proj.id)studioUi.openEmpProject=null;
+  await Promise.all([refresh(),loadStudioEvents()]);
+  if(opts.action==='archive'||payload.archived===true){
+    notice(`已將 ${proj.label||proj.id} 移至下班隱藏`,async()=>{
+      await api('/api/studio/project-update',{request_id:crypto.randomUUID(),id:proj.id,archived:false});
+      await Promise.all([refresh(),loadStudioEvents()]);
+      notice(`已恢復 ${proj.label||proj.id} 上班執勤`);
+    });
+  }else if(opts.action==='restore'||payload.archived===false){
+    notice(`已恢復 ${proj.label||proj.id} 上班執勤`,async()=>{
+      await api('/api/studio/project-update',{request_id:crypto.randomUUID(),id:proj.id,archived:true});
+      await Promise.all([refresh(),loadStudioEvents()]);
+      notice(`已將 ${proj.label||proj.id} 移回下班隱藏`);
+    });
+  }else if(opts.action==='create'||payload.create){
+    notice(`已新增專案員工「${proj.label||proj.id}」並加入產線`);
+  }else{
+    notice(`已更新 ${proj.id} 顯示名稱為「${proj.label||proj.id}」`);
+  }
+  return res;
+}
+async function promoteTaskP0(t){
+  if(!t||t.state==='closed'||t.priority===0)return;
+  await write(t,'priority',{priority:0});
+  await refresh();
+  notice(`已升為 P0 插隊（${t.id}）`);
+}
+const NAV_IDS={dashboard:'navDashboard',studio:'navStudio',office:'navOffice',rpg:'navRpg',list:'list',board:'board'};
 function markNav(){
-  const on={dashboard:'navDashboard',list:'list',board:'board',drafts:'navDrafts',parallel:'navParallel'}[parallelOn?'parallel':view];
-  for(const id of ['navDashboard','list','board','navDrafts','navParallel']){
+  const on=NAV_IDS[navViewFor(view)];  // 舊的草稿視圖沒有自己的分頁，亮「列表」
+  for(const id of Object.values(NAV_IDS)){
     $(id).setAttribute('aria-pressed',id===on);if(id===on)$(id).setAttribute('aria-current','page');else $(id).removeAttribute('aria-current');
   }
 }
-function go(v){return router.navigate({...ROUTE_DEFAULTS,days:router.get().days,view:v})}
+function stopStudioTicker(){if(studioTimer){clearInterval(studioTimer);studioTimer=null}}
+function startStudioTicker(){
+  stopStudioTicker();
+  studioTimer=setInterval(()=>{if(view==='studio'&&!document.hidden)viewModules.studio?.tickStudioTimers($('studioView'))},1000);
+}
+function drawStudio(){
+  markNav();
+  renderSenseBar();
+  if(!viewModules.studio)return;  // 模組還在下載：show() 等它到齊後會補畫
+  viewModules.studio.renderStudio($('studioView'),tasks,{
+    ...studioUi,
+    pipelines:pipelinesData.pipelines,
+    projectBindings:pipelinesData.project_bindings,
+    defaultPipeline:pipelinesData.default_pipeline,
+    nudgedIds,events:studioEvents,senseData,archivedProjects,projectMeta,
+  },{
+    onOpenTask:id=>run(()=>openTask(id,'detail'))(),
+    onSelectPipeline:pid=>{
+      studioUi.pipelineId=pid||pipelinesData.default_pipeline||'software-factory';
+      studioUi.stage=null;studioUi.project=null;studioUi.devFloor=0;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.dispatchStage=null;
+      drawStudio();
+    },
+    onTogglePipeEditor:openFlag=>{
+      studioUi.pipeEditorOpen=Boolean(openFlag);
+      if(!openFlag)scheduleAssetReloadCheck();
+    },
+    onMutatePipelines:(payload,msg)=>mutatePipelines(payload,msg),
+    onFilterStage:st=>{studioUi.stage=st;drawStudio()},
+    onFilterProject:(p,floor)=>{studioUi.project=p;if(floor!=null)studioUi.devFloor=Math.max(0,Math.floor(Number(floor)||0));drawStudio()},
+    onChangeFloor:f=>{studioUi.devFloor=Math.max(0,Math.floor(Number(f)||0));studioUi.openEmpProject=null;drawStudio()},
+    onLocateProject:(proj,floor)=>{
+      studioUi.rosterOpen=false;studioUi.rosterQuery='';studioUi.openShelf=null;
+      if(floor!=null){
+        studioUi.devFloor=Math.max(0,Math.floor(Number(floor)||0));
+        if(studioUi.project&&studioUi.project!==proj)studioUi.project=null;
+        studioUi.openEmpProject=proj;
+      }else{
+        studioUi.project=proj;studioUi.openEmpProject=null;
+      }
+      drawStudio();
+      scheduleAssetReloadCheck();
+    },
+    onRosterQuery:q=>{studioUi.rosterQuery=String(q||'')},
+    onClearFilters:()=>{studioUi.stage=null;studioUi.project=null;drawStudio()},
+    onToggleDemo:next=>{studioUi.demo=Boolean(next);studioUi.stage=null;studioUi.project=null;studioUi.devFloor=0;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.rosterOpen=false;studioUi.rosterQuery='';studioUi.pipeEditorOpen=false;drawStudio()},
+    onToggleTheater:next=>{studioUi.theater=Boolean(next);drawStudio()},
+    onToggleDispatch:(openFlag,stage,proj)=>{studioUi.dispatchOpen=Boolean(openFlag);if(stage)studioUi.dispatchStage=stage;if(proj!=null)studioUi.dispatchProject=proj;if(!openFlag)scheduleAssetReloadCheck()},
+    onSelectShelf:idx=>{studioUi.openShelf=idx;if(idx==null)scheduleAssetReloadCheck()},
+    onSelectEmp:proj=>{studioUi.openEmpProject=proj;if(proj==null)scheduleAssetReloadCheck()},
+    onToggleRoster:openFlag=>{studioUi.rosterOpen=Boolean(openFlag);if(!openFlag){studioUi.rosterQuery='';scheduleAssetReloadCheck()}},
+    onToggleSfx:next=>{studioUi.sfx=Boolean(next);drawStudio()},
+    onQuickDispatch:payload=>quickDispatchStudio(payload),
+    onTaskState:(t,st,opts)=>run(()=>transitionStudioTaskState(t,st,opts))(),
+    onUpdateProject:(payload,opts)=>updateStudioProject(payload,opts),
+    onPromoteP0:t=>run(()=>promoteTaskP0(t))(),
+    onTogglePause:t=>run(()=>pause(t))(),
+    onNotice:msg=>notice(msg),
+    onRefresh:()=>run(refresh)(),
+    onNewDraft:()=>run(newDraft)(),
+    onNudgeTask:(t,btn)=>run(()=>nudgeTask(t,btn))(),
+  });
+}
+async function loadOfficePrefs(){
+  try{officePrefs=await api('/api/office/prefs')}catch{officePrefs=officePrefs||null}
+  return officePrefs;
+}
+async function loadOfficePacks(){
+  try{
+    const res=await api('/api/office/packs');
+    if(res&&Array.isArray(res.packs))officePacks=res.packs;
+  }catch{officePacks=officePacks||null}
+  return officePacks;
+}
+async function loadOfficeDecisions(params={}){
+  const qs=new URLSearchParams();
+  if(params.q)qs.set('q',String(params.q));
+  if(params.category)qs.set('category',String(params.category));
+  if(params.scope)qs.set('scope',String(params.scope));
+  if(params.status)qs.set('status',String(params.status));
+  if(params.limit)qs.set('limit',String(params.limit));
+  const suffix=qs.toString()?'?'+qs.toString():'';
+  return api('/api/office/decisions'+suffix);
+}
+async function postOfficeBotTalk(payload){
+  return api('/api/office/bot-talk',{request_id:crypto.randomUUID(),...payload});
+}
+async function saveOfficePrefs(patch){
+  const res=await api('/api/office/prefs',{request_id:crypto.randomUUID(),...patch});
+  if(res&&res.ok)officePrefs=res;
+  return res;
+}
+async function loadOfficeHandoffs(initial=false){
+  try{
+    if(initial||!officeHandoffsInit){
+      const res=await api('/api/office/handoffs?limit=30');
+      officeHandoffCursor=Number(res?.latest_id)||0;
+      officeHandoffsInit=true;
+      return [];
+    }
+    const res=await api('/api/office/handoffs?since='+officeHandoffCursor+'&limit=30');
+    const latest=Number(res?.latest_id)||0;
+    if(latest>officeHandoffCursor)officeHandoffCursor=latest;
+    return Array.isArray(res?.handoffs)?res.handoffs:[];
+  }catch{
+    return [];
+  }
+}
+async function loadOfficeDashboard(days=officeDashDays){
+  const d=[7,14,30].includes(Number(days))?Number(days):7;
+  officeDashDays=d;
+  try{officeDash=await api('/api/dashboard?days='+d)}catch{officeDash=officeDash||null}
+  return officeDash;
+}
+function drawOffice(newHandoffs=[]){
+  markNav();
+  renderSenseBar();
+  // 模組還在下載時先把交接事件存著，游標已經前進，丟掉就再也拿不回來
+  if(Array.isArray(newHandoffs)&&newHandoffs.length)officePendingHandoffs.push(...newHandoffs);
+  if(!viewModules.office)return;
+  newHandoffs=officePendingHandoffs.splice(0);
+  viewModules.office.renderOffice($('officeView'),tasks,{
+    pipelines:pipelinesData.pipelines,
+    projectBindings:pipelinesData.project_bindings,
+    defaultPipeline:pipelinesData.default_pipeline,
+    pipelineId:officeUi.pipelineId,
+    nudgedIds,
+    senseData,
+    archivedProjects,
+    projectMeta,
+    prefs:officePrefs,
+    officePacks,
+    handoffs:Array.isArray(newHandoffs)?newHandoffs:[],
+    dashboard:officeDash,
+    dashboardDays:officeDashDays,
+    groupsData,
+    focusProject:routeState().project||null,  // 網址帶 project 時鏡頭飛到該專案工位
+  },{
+    onSavePrefs:patch=>saveOfficePrefs(patch),
+    onLoadDecisions:params=>loadOfficeDecisions(params),
+    onBotTalk:payload=>postOfficeBotTalk(payload),
+    onDispatch:payload=>quickDispatchStudio(payload),
+    onTaskState:(t,st,opts)=>run(()=>transitionStudioTaskState(t,st,opts))(),
+    onNudge:(t,btn)=>run(()=>nudgeTask(t,btn))(),
+    onOpenTask:id=>run(()=>openTask(id,'detail'))(),
+    onLoadDashboard:async d=>{await loadOfficeDashboard(d);if(view==='office')drawOffice()},
+    onSelectPipeline:pid=>{
+      officeUi.pipelineId=pid||pipelinesData.default_pipeline||'software-factory';
+      drawOffice();
+    },
+    onRefresh:()=>run(refresh)(),
+    onNotice:msg=>notice(msg),
+    onRegisterCommands:provider=>registerPaletteCommands('office',provider),
+    // 在辦公室「前往」某專案後，該專案就是跨視圖帶著走的上下文：寫進網址（不新增歷史紀錄）
+    onFocusProject:pid=>{if(view==='office'&&router.get().project!==pid)router.navigate({project:pid},{replace:true})},
+  });
+}
+function ensureRpgCss(){
+  let link=$('rpgCssLink');
+  if(!link){
+    link=document.createElement('link');
+    link.id='rpgCssLink';
+    link.rel='stylesheet';
+    link.href=latestAssetVer?'/static/rpg/rpg.css?v='+encodeURIComponent(latestAssetVer):'/static/rpg/rpg.css';
+    document.head.append(link);
+  }else if(latestAssetVer&&!link.getAttribute('href')?.includes('?v=')){
+    link.href='/static/rpg/rpg.css?v='+encodeURIComponent(latestAssetVer);
+  }
+}
+function unmountRpg(){
+  if(rpgViewInstance){
+    rpgViewInstance.unmount();
+    rpgViewInstance=null;
+  }
+}
+function drawRpg(){
+  markNav();
+  renderSenseBar();
+  ensureRpgCss();
+  if(!viewModules.rpg)return;
+  if(!rpgViewInstance){
+    rpgViewInstance=viewModules.rpg.createRpgView({
+      container:$('rpgView'),
+      api,
+      getTasks:()=>tasks,
+      getSense:()=>senseData,
+      onOpenTask:id=>run(()=>openTask(id,'detail'))(),
+      assetBase:'/static/assets/rpg',
+    });
+    rpgViewInstance.mount();
+  }
+  rpgViewInstance.updateData(tasks,senseData);
+}
+// 切視圖：篩選全部還原，但目前聚焦的專案（project）跟著走；「清除篩選」走 keepProject:false，連專案一起清掉。
+function go(v,opts){return router.switchView(v,opts)}
 async function drillFor(s){
   if(s.view==='drafts')return {label:'草稿',test:t=>t.state==='draft'};
   const parts=[],tests=[];
@@ -1003,48 +1851,180 @@ async function drillFor(s){
 }
 const dashHandlers={
   onDrilldown:params=>router.drilldown(params),
-  onOpenTask:id=>run(()=>open(id,'detail'))(),
+  onOpenGroup:gid=>router.drilldown(gid?{group:gid}:{}),
+  onOpenTask:id=>run(()=>openTask(id,'detail'))(),
   onWindowChange:days=>router.navigate({days},{replace:true}),
   onNewProject:trigger=>projectModal.open({existingIds:(dash?.projects||[]).map(p=>p.id),projectsTable:dash?.capabilities?.projects_table!==false,trigger}),
   onNewDraft:()=>run(newDraft)(),
 };
-async function loadDashboard(){
+async function loadDashboard(live=false){
   const box=$('dashboardView'),days=router.get().days;
   if(!dash)renderDashboardSkeleton(box);
   try{dash=await api('/api/dashboard?days='+days)}catch{if(view==='dashboard')renderDashboardError(box,()=>run(loadDashboard)());return}
-  if(view==='dashboard')renderDash();
+  if(view!=='dashboard')return;
+  if(sameAsDrawn('dashboard|'+days,dataFingerprint(dash),live===true))return;
+  renderDash();
 }
-function renderDash(){renderDashboard($('dashboardView'),dash,{...dashHandlers,quotaNode:quotaData?formatQuotaNodes(quotaData,globalCatalog):null})}
+function renderDash(){renderDashboard($('dashboardView'),dash,{...dashHandlers,quotaNode:quotaData?.entries?.length?formatQuotaNodes(quotaData,globalCatalog):null})}
+let showSeq=0;
 async function show(s){
   let v=s.view;
-  if(v==='parallel'&&!await parallelReady){router.navigate({view:'dashboard'},{replace:true});return}
+  if(v==='parallel'){router.navigate({view:'studio'},{replace:true});return}
   view=v;
-  $('dashboardView').hidden=v!=='dashboard';$('quota').hidden=v==='dashboard';
-  if(v==='parallel'){if(!parallelOn)await showParallel();markNav();return}
+  // 快速切換視圖時，只有最後一次 show() 可以在模組或資料到齊後掛畫面
+  const seq=++showSeq,current=()=>seq===showSeq&&view===v;
+  $('dashboardView').hidden=v!=='dashboard';$('studioView').hidden=v!=='studio';$('officeView').hidden=v!=='office';$('rpgView').hidden=v!=='rpg';$('quota').hidden=v==='dashboard'||v==='studio'||v==='office'||v==='rpg';
+  document.body.classList.toggle('is-office-view',v==='office');
+  document.body.classList.toggle('is-rpg-view',v==='rpg');
+  if(v!=='studio'){studioUi.theater=false;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.rosterOpen=false;studioUi.rosterQuery='';studioUi.pipeEditorOpen=false;stopStudioTicker();viewModules.studio?.destroyStudio($('studioView'))}
+  if(v!=='office'){viewModules.office?.destroyOffice($('officeView'));registerPaletteCommands('office',null)}
+  if(v!=='rpg'){unmountRpg()}
   leaveParallel();
+  renderSenseBar();
   if(v==='dashboard'){
     document.querySelector('main .tools').hidden=true;$('work').hidden=true;markNav();
     await loadDashboard();return;
   }
+  if(v==='studio'){
+    document.querySelector('main .tools').hidden=true;$('work').hidden=true;markNav();
+    startStudioTicker();
+    const studioReady=Boolean(viewModules.studio),studioModule=loadViewModule('studio');
+    if(!tasksFull){
+      await Promise.all([studioModule,refresh()]);
+      if(!studioReady&&current())drawStudio();  // refresh() 畫的那次模組還沒到，這裡補上
+    }else{
+      await Promise.all([studioModule,loadStudioEvents(),loadPipelines()]);
+      if(current())drawStudio();
+    }
+    return;
+  }
+  if(v==='office'){
+    document.querySelector('main .tools').hidden=true;$('work').hidden=true;markNav();
+    const initTasks=!tasksFull?apiTasks().then(data=>{
+      if(data&&typeof data.asset_ver==='string')assetReload.handleAssetVersion(data.asset_ver);
+      tasks=data.tasks;archivedProjects=Array.isArray(data.archived_projects)?data.archived_projects:[];
+      projectMeta=(data.project_meta&&typeof data.project_meta==='object')?data.project_meta:{};
+      tasksFull=true;
+      const knownProjs=[...new Set([...(data.projects||[]),...Object.keys(projectMeta).filter(k=>!projectMeta[k]?.archived)])].sort();
+      $('projects').replaceChildren(...knownProjs.map(p=>node('option',p)));
+    }):Promise.resolve();
+    const [,,,handoffs]=await Promise.all([
+      initTasks,
+      loadOfficePrefs(),
+      loadPipelines(),
+      loadOfficeHandoffs(!officeHandoffsInit),
+      loadOfficePacks(),
+      loadOfficeDashboard(officeDashDays),
+      groupsLoaded?Promise.resolve():loadGroups(),
+      loadSense(),
+      loadViewModule('office'),
+    ]);
+    if(current())drawOffice(Array.isArray(handoffs)?handoffs:[]);
+    return;
+  }
+  if(v==='rpg'){
+    document.querySelector('main .tools').hidden=true;$('work').hidden=true;markNav();
+    const initTasks=!tasksFull?apiTasks().then(data=>{
+      if(data&&typeof data.asset_ver==='string'){latestAssetVer=data.asset_ver;assetReload.handleAssetVersion(data.asset_ver)}
+      tasks=data.tasks;archivedProjects=Array.isArray(data.archived_projects)?data.archived_projects:[];
+      projectMeta=(data.project_meta&&typeof data.project_meta==='object')?data.project_meta:{};
+      tasksFull=true;
+      const knownProjs=[...new Set([...(data.projects||[]),...Object.keys(projectMeta).filter(k=>!projectMeta[k]?.archived)])].sort();
+      $('projects').replaceChildren(...knownProjs.map(p=>node('option',p)));
+    }):Promise.resolve();
+    await Promise.all([initTasks,loadSense(),loadViewModule('rpg')]);
+    if(current())drawRpg();
+    return;
+  }
   document.querySelector('main .tools').hidden=false;$('work').hidden=false;
+  if(s.group)groupUi.expandedGroups.add(s.group);
   drill=await drillFor(s);
   const layout=v==='board'?'board':'list';
-  if(drill||v==='drafts'){filters.view=layout;draw()}else change({view:layout});  // a drill-down is not saved as your list filter
+  if(drill||v==='drafts'||s.group)filters.view=layout;else{filters.view=layout;try{localStorage.setItem(key,JSON.stringify(filters))}catch{}}
+  const wantGroups=v==='list'&&s.layout!=='flat';
+  if((wantGroups&&(!groupsLoaded||groupsUrl()!==lastGroupsUrl))||(!wantGroups&&!tasksFull)){
+    await refresh();
+  }else{
+    draw();
+  }
 }
 const projectModal=createProjectModal({dialogEl:$('projectDialog'),apiPost:api,onCreated:()=>run(loadDashboard)(),onNotice:notice});
-const router=createRouter({win:window,storage:localStorage,onChange:s=>run(()=>show(s))()});
-$('navDashboard').onclick=()=>go('dashboard');$('navDrafts').onclick=()=>go('drafts');
-$('drillClear').onclick=()=>go(view==='board'?'board':'list');
-const typing=()=>document.querySelector('dialog[open]')||document.activeElement?.closest('input,textarea,select,[contenteditable=true]');
+groupModal=createGroupModal({dialogEl:$('groupDialog'),apiPost:api,onCreated:created=>run(async()=>{if(created?.id)groupUi.expandedGroups.add(created.id);await refresh()})(),onNotice:notice});
+router=createRouter({win:window,storage:localStorage,onChange:s=>{routeWork=run(()=>onRoute(s))()}});
+$('navDashboard').onclick=()=>go('dashboard');$('navStudio').onclick=()=>go('studio');$('navOffice').onclick=()=>go('office');$('navRpg').onclick=()=>go('rpg');
+$('drillClear').onclick=()=>go(view==='board'?'board':'list',{keepProject:false});
+$('layoutGroups').onclick=()=>router.navigate({layout:null});
+$('layoutFlat').onclick=()=>router.navigate({layout:'flat'});
+$('toggleExpandAll').onclick=()=>{
+  const allOpen=lastGroupIds.length>0&&lastGroupIds.every(id=>groupUi.expandedGroups.has(id));
+  for(const id of lastGroupIds){if(allOpen)groupUi.expandedGroups.delete(id);else groupUi.expandedGroups.add(id)}
+  draw();
+};
+$('toggleClosed').onclick=run(async()=>{showClosed=!showClosed;if(isGroupView())await refresh();else draw()});
+$('newGroupBtn').onclick=()=>groupModal.open({defaultProject:filters.project[0]||routeState().project||'',trigger:$('newGroupBtn')});
+const hasVisibleStudioOverlay=()=>[...document.querySelectorAll('.st-emp-popover, .st-roster-modal, .st-shelf-popover, .st-pipe-modal, .st-dispatch-bar')].some(el=>!el.closest('[hidden]'));
+const typing=()=>Boolean(
+  document.querySelector('dialog[open]')
+  ||hasVisibleStudioOverlay()
+  ||inflight||pendingSave||(draft&&$('body').value!==draft.body)
+  ||document.activeElement?.closest('input,textarea,select,[contenteditable=true]')
+);
+let assetFlushTimer=null;
+const assetReload=createAssetReloadGuard({
+  isBusy:typing,
+  onNotice:msg=>notice(msg),
+  onPendingChange:pending=>{
+    const pill=$('assetUpdatePill');
+    if(pill)pill.hidden=!pending;
+  },
+  reload:()=>window.location.reload(),
+});
+function scheduleAssetReloadCheck(){
+  if(!assetReload.getState().pendingAssetReload)return;
+  if(assetFlushTimer)clearTimeout(assetFlushTimer);
+  assetFlushTimer=setTimeout(()=>{
+    assetFlushTimer=null;
+    assetReload.flushIfIdle();
+  },80);
+}
+if($('assetUpdatePill'))$('assetUpdatePill').onclick=()=>assetReload.applyNow();
+document.addEventListener('focusout',scheduleAssetReloadCheck);
+for(const dlg of document.querySelectorAll('dialog'))dlg.addEventListener('close',scheduleAssetReloadCheck);
 const liveClient=createLiveClient({
   streamUrl:'/api/events',pollUrl:'/api/events/poll',EventSourceCtor:window.EventSource,fetchImpl:window.fetch.bind(window),
-  doc:document,win:window,getLastRev:()=>dash?.data_rev??null,
+  doc:document,win:window,getLastRev:()=>(view==='dashboard'?dash?.data_rev:groupsData?.data_rev)??dash?.data_rev??groupsData?.data_rev??null,
+  onAssetVersion:ver=>{if(typeof ver==='string')latestAssetVer=ver;assetReload.handleAssetVersion(ver)},
+  // live.js 已把連續變更合併成一次、且同時只跑一個；這裡的 refresh 帶 live 旗標，資料沒變就不重畫
   onChanged:run(async()=>{
-    if(view==='dashboard')await loadDashboard();  // the new-project dialog lives outside the overview and stays open
-    else if(view==='parallel')await loadParallel(true,true);
-    else if(!typing()){if(drill&&router.get().preset)dash=null;drill=await drillFor(router.get());await refresh()}  // preset ids are a snapshot
+    if(view==='studio'){
+      if(!typing())await refresh({live:true});
+      else await loadSense();
+      return;
+    }
+    if(view==='office'){
+      await refresh({live:true});
+      return;
+    }
+    if(view==='rpg'){
+      if(!typing())await refresh({live:true});
+      else await loadSense();
+      return;
+    }
+    await loadSense();
+    if(view==='dashboard')await loadDashboard(true);  // the new-project dialog lives outside the overview and stays open
+    else if(!typing()){
+      // preset ids are a snapshot: refetch them, and always redraw since the set can move without any task changing
+      const presetDrill=Boolean(drill&&router.get().preset);
+      if(presetDrill)dash=null;
+      drill=await drillFor(router.get());
+      await refresh({live:!presetDrill});
+    }
   }),
+  // 純心跳：只重抓 /api/sense，絕不重抓任務（見 senseBeat）
+  onSense:run(senseBeat),
   onStatus:st=>renderLiveChrome({pillEl:$('livePill'),bannerEl:$('liveBanner'),state:st,onRetry:()=>liveClient.reconnectNow()}),
 });
-run(()=>show(router.get()))();
+setInterval(()=>{const el=$('senseAgeText');if(el&&!$('senseBar')?.hidden&&senseData){el.textContent=formatSenseAgeText(senseData)}},5000);
+setInterval(()=>{if(!document.hidden&&(view==='board'||view==='list'||view==='studio'||view==='office'||view==='rpg'))run(()=>loadSense(true))()},10000);
+run(async()=>{await Promise.all([loadPipelines(),onRoute(router.get()),loadSense()]);if(!tasks.length&&!groupsLoaded)await refresh();await loadQuota()})();
 liveClient.start();

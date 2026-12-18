@@ -1,0 +1,5 @@
+# Grok CLI thin stateless guardrail example (~/.grok/config.toml)
+# Uses native ask policy for risky shell/file mutations without local worklog state.
+[guardrails]
+default_policy = "ask"
+decisions = ["allow", "ask", "deny"]

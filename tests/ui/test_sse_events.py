@@ -275,6 +275,49 @@ class EventTests(unittest.TestCase):
         w.close()
         self.assertNotIn(events['data_rev'](db), seen)
 
+    def test_compute_asset_ver_and_versioned_events(self):
+        from pathlib import Path
+        compute = events['compute_asset_ver']
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertEqual(compute(root), '0')
+            self.assertEqual(compute(root / 'missing'), '0')
+            (root / 'notes.txt').write_text('ignored', encoding='utf-8')
+            self.assertEqual(compute(root), '0')
+            (root / 'index.html').write_text('<html></html>', encoding='utf-8')
+            (root / 'app.js').write_text('console.log(1);\n', encoding='utf-8')
+            (root / 'fonts').mkdir()
+            (root / 'fonts' / 'sample.woff2').write_bytes(b'wOF2data')
+            v1 = compute(root)
+            self.assertRegex(v1, r'^[0-9a-f]{12}$')
+            self.assertEqual(compute(root), v1)
+            (root / 'app.js').write_text('console.log(2);\n', encoding='utf-8')
+            v2 = compute(root)
+            self.assertRegex(v2, r'^[0-9a-f]{12}$')
+            self.assertNotEqual(v1, v2)
+
+        # Two hubs with distinct injected asset_ver emit distinct asset_ver in hello, changed, and poll.
+        srv1 = Server(self, self.path, tick=.05, heartbeat=60, asset_ver='aaa111222333')
+        srv2 = Server(self, self.path, tick=.05, heartbeat=60, asset_ver='bbb444555666')
+        c1 = self.client(srv1)
+        c2 = self.client(srv2)
+        h1 = json.loads(c1.frame()[2][len('data: '):])
+        h2 = json.loads(c2.frame()[2][len('data: '):])
+        self.assertEqual(h1['asset_ver'], 'aaa111222333')
+        self.assertEqual(h2['asset_ver'], 'bbb444555666')
+        self.assertNotEqual(h1['asset_ver'], h2['asset_ver'])
+
+        p1 = srv1.hub.since(h1['rev'])
+        p2 = srv2.hub.since(h2['rev'])
+        self.assertEqual(p1['asset_ver'], 'aaa111222333')
+        self.assertEqual(p2['asset_ver'], 'bbb444555666')
+
+        touch(self.path, 42)
+        ch1 = json.loads(c1.frame()[1][len('data: '):])
+        ch2 = json.loads(c2.frame()[1][len('data: '):])
+        self.assertEqual(ch1['asset_ver'], 'aaa111222333')
+        self.assertEqual(ch2['asset_ver'], 'bbb444555666')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,1310 @@
+// ---------------- Room & Document Stack Inspector Drawer
+// Office World (?view=office): the two panels docked on the right. The project / department room drawer (role
+// cards, task buckets, inline ask cards, dispatch / inspect actions) and the Boss Command Deck (KPI strip, the
+// asks waiting on the owner, decision memory search, project health, quick dispatch), with the rules that open,
+// close and toggle them.
+// Feature module of office-view.js: createOfficePanels(ctx) is built once per controller and closes over ctx.
+
+import {
+  SPECIAL_CHARACTERS,
+  getSpecialCharacter,
+  composeAvatar,
+} from './office-avatar.js';
+import {
+  getRoomPackMeta,
+  getCounterLabels,
+} from './office-packs.js';
+import {
+  renderRoomModularCards,
+} from './office-cards.js';
+import {
+  formatDurationZh,
+  formatRelativeZh,
+} from '../dashboard.js';
+import {
+  DECISION_CAT_ZH,
+  DECISION_AUTH_ZH,
+  VALID_CHARACTER_ID_SET,
+  HEALTH_ZH,
+  ATTN_CAT_ZH,
+  PR_CI_ZH,
+  STATE_ZH,
+  el,
+  makeIcon,
+  isTypingTarget,
+  resolveBlueprint,
+  buildProjectCatalog,
+  extractUnmetParents,
+  nextStageActionFor,
+  buildAgentPortraitEl,
+  DECK_ATTENTION_PREVIEW,
+  unifyStatusTerms,
+  formatDecisionSummary,
+  resolveBossHudToggle,
+  createOfficeSelect,
+} from './office-chrome-defs.js';
+
+export function createOfficePanels(ctx) {
+  const {
+    state, doc, win, decisionsState, deckFoldOpen, selectManager, sim, camera, audio, getCurrentOfficePack,
+    fetchDecisions, persistPrefs, showFloorToast, drawerEl, bossHudEl, syncOverlayVisibility, flyCameraToRoom,
+    roomDisplayLabel, findRoomHoldingTaskId,
+  } = ctx;
+
+  // Owned by sibling modules. The modules call each other in cycles, so these are bound by link() once all exist.
+  let fetchBlockedAsks, ensureBlockedAsksFresh, renderDeckAsks, renderDrawerAsks, buildTaskReplyControls,
+    closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openTvPopover, seatBossAtDesk,
+    closeBotDialogue, openBotDialogue, cancelPendingTalk;
+
+  let bossHudTab = 'overview';
+  let drawerRoomId = null;
+  let drawerTab = 'working'; // 'working' | 'queued' | 'blocked'
+  const bossDispatchDraft = { project: '', priority: '1', stage: 'spec' };
+  let bossHudAutoOpened = false;
+
+  // State this module owns and its siblings also use, published on the shared state object
+  Object.defineProperties(state, {
+    bossHudTab: { get: () => bossHudTab },
+    drawerRoomId: { get: () => drawerRoomId },
+    drawerTab: { get: () => drawerTab },
+    bossHudAutoOpened: { get: () => bossHudAutoOpened },
+  });
+
+  // Public surface first: every function below is a hoisted declaration
+  return {
+    link() {
+      ({
+        fetchBlockedAsks, ensureBlockedAsksFresh, renderDeckAsks, renderDrawerAsks, buildTaskReplyControls,
+        closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openTvPopover, seatBossAtDesk,
+        closeBotDialogue, openBotDialogue, cancelPendingTalk,
+      } = ctx);
+    },
+    api: {
+      openRoomDrawer, closeRoomDrawer, renderRoomDrawer, openBossHud, closeBossHud, bossOnWayToSeat,
+      pendingOwnerDecisions, resolveSceneStats, toggleBossHud, decisionSummaryText, updateBossDecisionResults,
+      renderBossHud,
+    },
+  };
+
+  // ---------------- Room & Document Stack Inspector Drawer
+
+  function openRoomDrawer(roomId, preferredTab = null) {
+    if (!roomId || !sim.state.floorplan?.roomsById?.[roomId]) return;
+    drawerRoomId = roomId;
+    state.selectedRoomId = roomId;
+    if (preferredTab && ['working', 'queued', 'blocked'].includes(preferredTab)) {
+      drawerTab = preferredTab;
+    } else {
+      // Same order as the task list itself: stuck, then moving, then waiting
+      const info = sim.getRoomInspectData(roomId);
+      if (info && info.blockedTasks.length > 0) drawerTab = 'blocked';
+      else if (info && info.workingTasks.length > 0) drawerTab = 'working';
+      else if (info && info.queuedTasks.length > 0) drawerTab = 'queued';
+      else drawerTab = 'working';
+    }
+    // The drawer and the Command Deck share the right edge; the drawer also takes over from a picked character
+    state.bossHudOpen = false;
+    bossHudAutoOpened = false;
+    state.selectedAgentId = null;
+    cancelPendingTalk();
+    closeBotDialogue();
+    renderRoomDrawer();
+    syncOverlayVisibility();
+    const roomObj = sim.state.floorplan?.roomsById?.[roomId];
+    const meta = getRoomPackMeta(getCurrentOfficePack(), roomObj);
+    if (!decisionsState.loaded && meta.cards.some((c) => c.type === 'decision_feed')) {
+      fetchDecisions().catch(() => {});
+    }
+    ensureBlockedAsksFresh();
+  }
+
+  function closeRoomDrawer() {
+    drawerRoomId = null;
+    state.selectedRoomId = null;
+    syncOverlayVisibility();
+  }
+
+  function triggerInstantDispatchCourier(project, stageKey, title, priority, taskId = null) {
+    if (sim.state.demoMode) return;
+    const targetStage = stageKey || 'dev';
+    sim.ingestHandoffs([
+      {
+        id: `local-dispatch:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`,
+        task_id: taskId || `disp-${Date.now()}`,
+        project: project || '',
+        title: title || '',
+        priority: Number(priority) || 2,
+        from_stage: 'boss',
+        to_stage: targetStage,
+        direction: 'dispatch',
+      },
+    ]);
+  }
+
+  function renderRoomDrawer() {
+    if (!drawerRoomId) return;
+    const info = sim.getRoomInspectData(drawerRoomId);
+    if (!info) {
+      closeRoomDrawer();
+      return;
+    }
+    const blueprint = resolveBlueprint(state.options);
+    const isDemo = Boolean(sim.state.demoMode);
+    const activePack = getCurrentOfficePack();
+    const roomObj = sim.state.floorplan?.roomsById?.[drawerRoomId] || null;
+    const roomMeta = getRoomPackMeta(activePack, roomObj || { roomId: info.roomId, kind: info.kind, wing: info.wing, roomType: info.roomType });
+    const drawerTitle = info.kind === 'project' ? info.label : (roomMeta.label || info.label);
+
+    drawerEl.replaceChildren();
+    drawerEl.dataset.roomId = info.roomId;
+    drawerEl.dataset.officeType = activePack.id;
+    drawerEl.dataset.roomRole = roomMeta.role || 'dev';
+
+    // Header
+    const head = el(doc, 'div', 'of-drawer-head');
+    const titleWrap = el(doc, 'div', 'of-drawer-title-wrap');
+    const badgeText = info.blockedCount > 0 ? '有卡住' : info.activeCount > 0 ? '運作中' : info.isLit ? '亮燈待命' : '暗燈閒置';
+    const badgeCls = info.blockedCount > 0 ? 'is-block' : info.activeCount > 0 ? 'is-work' : 'is-idle';
+    titleWrap.append(
+      el(doc, 'h2', 'of-drawer-title', drawerTitle),
+      el(doc, 'span', `of-pill ${badgeCls}`, badgeText),
+    );
+    if (roomMeta.subtitle) {
+      titleWrap.append(el(doc, 'span', 'of-drawer-sub', roomMeta.subtitle));
+    }
+    const closeBtn = el(doc, 'button', 'of-icon-btn');
+    closeBtn.type = 'button';
+    closeBtn.dataset.action = 'close-drawer';
+    closeBtn.setAttribute('aria-label', '關閉房間檢視器');
+    closeBtn.append(makeIcon(doc, 'close', 14));
+    closeBtn.addEventListener('click', closeRoomDrawer);
+    head.append(titleWrap, closeBtn);
+
+    // Quick room navigation buttons
+    const quickBar = el(doc, 'div', 'of-drawer-quick');
+    const focusCamBtn = el(doc, 'button', 'of-btn of-btn-xs');
+    focusCamBtn.type = 'button';
+    focusCamBtn.append(makeIcon(doc, 'compass', 12), el(doc, 'span', null, '鏡頭對焦'));
+    focusCamBtn.addEventListener('click', () => flyCameraToRoom(info.roomId, 1.25));
+
+    const walkHereBtn = el(doc, 'button', 'of-btn of-btn-xs');
+    walkHereBtn.type = 'button';
+    walkHereBtn.append(makeIcon(doc, 'walk', 12), el(doc, 'span', null, '派老闆過來'));
+    walkHereBtn.addEventListener('click', () => {
+      sim.commandBossToRoom(info.roomId);
+      camera.followBoss = true;
+    });
+    quickBar.append(focusCamBtn, walkHereBtn);
+
+    if (info.roomId === 'boss') {
+      const openExecBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '開啟老闆指令台');
+      openExecBtn.type = 'button';
+      openExecBtn.addEventListener('click', () => openBossHud());
+      quickBar.append(openExecBtn);
+    }
+
+    // Paper-Doll Portrait(s) + RPG real-status quote + Special Character Picker
+    const rosterBox = el(doc, 'div', 'of-drawer-roster');
+    if (info.roomId === 'boss') {
+      const card = el(doc, 'div', 'of-agent-card');
+      card.append(buildAgentPortraitEl(doc, sim.state.boss.avatar, sim.state.boss.pose, true, 56, 0.76));
+      const meta = el(doc, 'div', 'of-agent-meta');
+      const bossSp = getSpecialCharacter(sim.state.boss.avatar?.characterId);
+      meta.append(
+        el(doc, 'strong', null, bossSp ? `老闆 · ${bossSp.label}` : '老闆 (BOSS)'),
+        el(doc, 'span', 'of-agent-loc', sim.state.boss.inBossSuite ? '老闆室坐鎮中' : '開放辦公區巡視中'),
+        el(doc, 'p', 'of-agent-quote', `「全公司運作中 ${info.summary?.totalWorking || 0}、待辦 ${info.summary?.totalQueued || 0}、卡住 ${info.summary?.totalBlocked || 0}」`),
+      );
+      card.append(meta);
+      rosterBox.append(card);
+    } else {
+      const list = info.roomId === 'lounge' ? info.presentAgents : info.agents;
+      rosterBox.classList.toggle('is-scrollable', list.length > 3);
+      if (list.length === 0) {
+        rosterBox.append(el(doc, 'p', 'of-muted', info.roomId === 'lounge' ? '目前無人在中庭休息。' : '本空間尚無常駐人員。'));
+      } else {
+        const charOptions = [
+          { value: '', label: '預設員工' },
+          ...SPECIAL_CHARACTERS.map((c) => ({ value: c.id, label: `${c.label} (${c.series})` })),
+        ];
+        for (const a of list) {
+          const liveEntity = sim.state.agents.find((x) => x.id === a.id);
+          const av = liveEntity?.avatar || composeAvatar(a.id, { role: a.role || 'dev', overrides: { characterId: a.characterId || '' } });
+          const card = el(doc, 'div', 'of-agent-card');
+          card.dataset.agentId = a.id;
+          card.append(buildAgentPortraitEl(doc, av, a.pose, false, 52, 0.72));
+          const meta = el(doc, 'div', 'of-agent-meta');
+          const loc = a.inLounge ? '中庭休息區' : '在辦公室座位';
+          const quote = a.speechBubble ? `「${a.speechBubble}」` : `「${a.activityLabel || '待命中'}」`;
+          const charRow = el(doc, 'div', 'of-agent-char-row');
+          charRow.append(el(doc, 'span', 'of-agent-char-label', '角色'));
+          const safeAid = String(a.id).replace(/[^A-Za-z0-9_-]/g, '_');
+          const charSel = createOfficeSelect({
+            id: `of-agent-char-${safeAid}`,
+            name: `agent_char_${safeAid}`,
+            ariaLabel: `${a.label} 角色選擇`,
+            options: charOptions,
+            value: av.characterId || '',
+            compact: true,
+            dropUp: false,
+            className: 'of-agent-char-select',
+            dataset: { agentCharSelect: a.id },
+            doc,
+            manager: selectManager,
+            onChange(nextVal) {
+              const cid = typeof nextVal === 'string' && VALID_CHARACTER_ID_SET.has(nextVal) ? nextVal : '';
+              sim.setAgentCharacter(a.id, cid);
+              const nextMap = { ...(state.prefs.agent_characters || {}) };
+              if (cid) nextMap[a.id] = cid;
+              else delete nextMap[a.id];
+              state.prefs.agent_characters = nextMap;
+              persistPrefs({ agent_characters: { [a.id]: cid } });
+              renderRoomDrawer();
+              const pickedSp = getSpecialCharacter(cid);
+              if (state.handlers.onNotice) {
+                state.handlers.onNotice(pickedSp ? `已將 ${a.label} 切換為 ${pickedSp.label}` : `已將 ${a.label} 恢復為預設員工`);
+              }
+            },
+          });
+          charRow.append(charSel.el);
+          const talkAgentBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '交代任務');
+          talkAgentBtn.type = 'button';
+          talkAgentBtn.dataset.action = 'drawer-bot-talk';
+          talkAgentBtn.addEventListener('click', () => {
+            openBotDialogue({
+              id: a.id,
+              name: a.label,
+              project: info.projectId || 'general',
+              role: a.role || roomMeta.role || 'dev',
+              roomId: info.roomId,
+              homeRoomId: a.homeRoomId || info.roomId,
+            });
+          });
+          charRow.append(talkAgentBtn);
+          meta.append(
+            el(doc, 'strong', null, a.label),
+            el(doc, 'span', 'of-agent-loc', `${loc} · ${a.activityLabel || '待命中'}`),
+            el(doc, 'p', 'of-agent-quote', quote),
+            charRow,
+          );
+          card.append(meta);
+          rosterBox.append(card);
+        }
+      }
+    }
+
+    // Declarative Modular Role Cards Section (powered by active Office Pack!)
+    const mcardsWrap = el(doc, 'div', 'of-drawer-mcards');
+    mcardsWrap.dataset.role = 'modular-cards';
+    const fpRooms = Array.isArray(sim.state.floorplan?.rooms) ? sim.state.floorplan.rooms : [];
+    const allRoomsCtx = fpRooms.map((r) => {
+      const rm = sim.state.roomMetrics[r.id] || {};
+      return {
+        id: r.id,
+        roomId: r.id,
+        kind: r.kind,
+        label: r.label,
+        displayLabel: roomDisplayLabel(r),
+        activeCount: rm.activeCount || 0,
+        queuedCount: rm.queuedCount || 0,
+        blockedCount: rm.blockedCount || 0,
+      };
+    });
+    const projectsCtx = fpRooms
+      .filter((r) => r.kind === 'project')
+      .map((r) => {
+        const rm = sim.state.roomMetrics[r.id] || {};
+        return {
+          id: r.projectId || r.id,
+          roomId: r.id,
+          label: r.label || r.projectId,
+          displayLabel: r.label || r.projectId,
+          activeCount: rm.activeCount || 0,
+          queuedCount: rm.queuedCount || 0,
+          blockedCount: rm.blockedCount || 0,
+        };
+      });
+    const catalog = buildProjectCatalog(state.tasks, state.options);
+    if (info.projectId && !catalog.some((p) => p.id === info.projectId)) {
+      catalog.unshift({ id: info.projectId, label: info.projectId });
+    }
+    if (catalog.length === 0) {
+      catalog.push({ id: 'general', label: 'general' });
+    }
+
+    renderRoomModularCards(mcardsWrap, roomObj || { id: info.roomId, kind: info.kind, wing: info.wing, roomType: info.roomType, projectId: info.projectId }, activePack, {
+      doc,
+      inspectData: info,
+      focusBucket: drawerTab,
+      companySummary: sim.getRoomInspectData('boss')?.summary || {},
+      activeCouriers: sim.state.couriers.filter((c) => c.phase !== 'idle').length,
+      allRooms: allRoomsCtx,
+      projects: projectsCtx,
+      projectCatalog: catalog,
+      decisions: decisionsState.decisions,
+      decisionsAvailable: decisionsState.available,
+      recentEvents: state.recentHandoffHistory,
+      isDemo,
+      createSelect(selCfg) {
+        return createOfficeSelect({
+          ...selCfg,
+          doc,
+          manager: selectManager,
+        });
+      },
+      async onDispatch({ project, title, priority, stage }) {
+        audio.unlock();
+        audio.playSfx('stamp');
+        if (typeof state.handlers.onDispatch === 'function') {
+          await state.handlers.onDispatch({ project, title, priority, stage });
+        } else {
+          triggerInstantDispatchCourier(project, stage, title, priority, null);
+        }
+      },
+      onOpenTask: typeof state.handlers.onOpenTask === 'function' ? state.handlers.onOpenTask : null,
+      onTaskState: typeof state.handlers.onTaskState === 'function' ? state.handlers.onTaskState : null,
+      buildTaskReply: isDemo ? null : (task) => buildTaskReplyControls(task?.id),
+      onFocusRoom(targetRoomId) {
+        if (sim.state.floorplan?.roomsById?.[targetRoomId]) {
+          openRoomDrawer(targetRoomId);
+          flyCameraToRoom(targetRoomId, 1.25);
+        }
+      },
+      onAction(actionId) {
+        audio.unlock();
+        if (actionId === 'focus_camera') {
+          flyCameraToRoom(info.roomId, 1.25);
+        } else if (actionId === 'send_boss') {
+          sim.commandBossToRoom(info.roomId);
+          camera.followBoss = true;
+        } else if (actionId === 'open_boss_hud') {
+          openBossHud('overview');
+        } else if (actionId === 'open_decisions') {
+          openBossHud('decisions');
+        } else if (actionId === 'open_tv') {
+          closeRoomDrawer();
+          openTvPopover();
+        }
+      },
+    });
+
+    // Agent questions that belong to this project sit right under the header: answer without leaving the room
+    const drawerAsks = el(doc, 'section', 'of-drawer-asks');
+    drawerAsks.dataset.role = 'drawer-asks';
+    drawerAsks.dataset.projectId = info.kind === 'project' ? String(info.projectId || '') : '';
+    drawerAsks.hidden = true;
+    const drawerAsksHead = el(doc, 'div', 'of-drawer-asks-head');
+    const drawerAsksCount = el(doc, 'span', 'of-exec-sec-count', '');
+    drawerAsksCount.dataset.role = 'drawer-asks-count';
+    drawerAsksHead.append(el(doc, 'span', 'of-pill is-cat-owner', '有待答問題'), drawerAsksCount);
+    const drawerAskList = el(doc, 'div', 'of-ask-list');
+    drawerAskList.dataset.role = 'ask-list';
+    drawerAsks.append(drawerAsksHead, drawerAskList);
+
+    drawerEl.append(head, quickBar, drawerAsks, rosterBox, mcardsWrap);
+    renderDrawerAsks();
+  }
+
+  function buildDrawerTaskItem(t, bucket, blueprint, isDemo) {
+    const item = el(doc, 'div', `of-task-card is-${bucket}`);
+    item.dataset.taskId = String(t.id || '');
+    const isSynthetic = Boolean(t._untrackedLive) || String(t.id || '').startsWith('__live__:');
+
+    const top = el(doc, 'div', 'of-task-top');
+    const prio = Number.isFinite(Number(t.priority)) ? Number(t.priority) : 2;
+    top.append(
+      el(doc, 'span', `of-prio p${prio}`, `P${prio}`),
+      el(doc, 'strong', 'of-task-title', t.title || t.id),
+    );
+
+    const meta = el(doc, 'div', 'of-task-meta');
+    if (t.project) meta.append(el(doc, 'span', 'of-chip', t.project));
+    if (t.state) meta.append(el(doc, 'span', 'of-chip', STATE_ZH[t.state] || t.state));
+    if (t.live_worker) meta.append(el(doc, 'span', 'of-chip is-work', t.live_worker));
+    if (t.pr_ci && PR_CI_ZH[t.pr_ci]) {
+      const bad = t.pr_ci === 'fail' || t.pr_ci === 'conflict';
+      meta.append(el(doc, 'span', 'of-chip' + (bad ? ' is-block' : ' is-work'), PR_CI_ZH[t.pr_ci]));
+    }
+    if (Number.isFinite(Number(t.idle_mins)) && Number(t.idle_mins) > 0) {
+      meta.append(el(doc, 'span', 'of-chip', `靜默 ${t.idle_mins}m`));
+    } else if (Number.isFinite(Number(t.last_at)) && Number(t.last_at) > 0) {
+      meta.append(el(doc, 'span', 'of-chip', formatRelativeZh(Number(t.last_at))));
+    }
+
+    item.append(top, meta);
+
+    // Explicit clickable blocking parent task IDs -> fly camera to blocking parent room!
+    if (bucket === 'blocked') {
+      const parents = extractUnmetParents(t);
+      if (parents.length > 0) {
+        const depRow = el(doc, 'div', 'of-dep-row');
+        depRow.append(makeIcon(doc, 'lock', 12), el(doc, 'span', 'of-dep-label', '等前置：'));
+        for (const pid of parents) {
+          const pill = el(doc, 'button', 'of-dep-pill', pid);
+          pill.type = 'button';
+          pill.dataset.parentTask = pid;
+          pill.title = `點擊鏡頭飛往前置任務 ${pid} 所在房間`;
+          pill.addEventListener('click', () => {
+            const parentRoom = findRoomHoldingTaskId(pid);
+            if (parentRoom) {
+              flyCameraToRoom(parentRoom.id, 1.25);
+              openRoomDrawer(parentRoom.id);
+              if (state.handlers.onNotice) state.handlers.onNotice(`鏡頭已定位至前置任務 ${pid}（${roomDisplayLabel(parentRoom)}）`);
+            } else if (!isDemo && typeof state.handlers.onOpenTask === 'function') {
+              state.handlers.onOpenTask(pid);
+            }
+          });
+          depRow.append(pill);
+        }
+        item.append(depRow);
+      } else if (t.wait_for) {
+        item.append(el(doc, 'p', 'of-task-note', `等待：${t.wait_for}`));
+      }
+    } else if (t.next_action) {
+      item.append(el(doc, 'p', 'of-task-note', String(t.next_action)));
+    }
+
+    // Quick Action Row
+    if (!isSynthetic) {
+      const actions = el(doc, 'div', 'of-task-actions');
+      if (!isDemo && typeof state.handlers.onOpenTask === 'function') {
+        const detailBtn = el(doc, 'button', 'of-btn of-btn-xs', '開詳情');
+        detailBtn.type = 'button';
+        detailBtn.addEventListener('click', () => state.handlers.onOpenTask(t.id));
+        actions.append(detailBtn);
+      }
+
+      if (bucket === 'working' && !isDemo) {
+        if (typeof state.handlers.onNudge === 'function') {
+          const nudged = state.options.nudgedIds && state.options.nudgedIds.has(t.id);
+          const nudgeBtn = el(doc, 'button', 'of-btn of-btn-xs' + (nudged ? ' is-done' : ''), nudged ? '已催辦' : '催辦');
+          nudgeBtn.type = 'button';
+          nudgeBtn.disabled = Boolean(nudged);
+          nudgeBtn.addEventListener('click', () => state.handlers.onNudge(t, nudgeBtn));
+          actions.append(nudgeBtn);
+        }
+        if (typeof state.handlers.onTaskState === 'function') {
+          const stepInfo = nextStageActionFor(t, blueprint);
+          const advBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-accent', stepInfo.label);
+          advBtn.type = 'button';
+          advBtn.addEventListener('click', () => {
+            state.handlers.onTaskState(t, stepInfo.nextState, { stage: stepInfo.nextStage, btn: advBtn });
+          });
+          actions.append(advBtn);
+        }
+      } else if (bucket === 'queued' && !isDemo && typeof state.handlers.onTaskState === 'function') {
+        const startBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-accent', '開工');
+        startBtn.type = 'button';
+        startBtn.addEventListener('click', () => state.handlers.onTaskState(t, 'running', { btn: startBtn }));
+        actions.append(startBtn);
+      } else if (bucket === 'blocked' && !isDemo && typeof state.handlers.onNudge === 'function') {
+        const nudged = state.options.nudgedIds && state.options.nudgedIds.has(t.id);
+        const nudgeBtn = el(doc, 'button', 'of-btn of-btn-xs', nudged ? '已催辦' : '催辦');
+        nudgeBtn.type = 'button';
+        nudgeBtn.disabled = Boolean(nudged);
+        nudgeBtn.addEventListener('click', () => state.handlers.onNudge(t, nudgeBtn));
+        actions.append(nudgeBtn);
+      }
+
+      if (actions.childNodes.length > 0) item.append(actions);
+    }
+
+    return item;
+  }
+
+  // ---------------- Boss Command Deck: right-docked, full-height, same shell as the room drawer
+
+  function openBossHud(initialTab = null, { auto = false } = {}) {
+    if (initialTab === 'overview' || initialTab === 'decisions') {
+      bossHudTab = initialTab;
+    }
+    state.bossHudOpen = true;
+    bossHudAutoOpened = auto;
+    // The deck and the room drawer share the right edge: opening one folds the other
+    if (drawerRoomId) {
+      drawerRoomId = null;
+      state.selectedRoomId = null;
+    }
+    closeBotDialogue();
+    closeCustomizerPopover({ revert: true });
+    closeSignPopover({ revert: true });
+    closeTvPopover({ revert: true });
+    closeTheaterLightbox();
+    state.audioPopoverOpen = false;
+    state.scenePopoverOpen = false;
+    renderBossHud();
+    syncOverlayVisibility();
+    if (!state.options.dashboard && typeof state.handlers.onLoadDashboard === 'function') {
+      Promise.resolve(state.handlers.onLoadDashboard(state.dashboardDays)).catch(() => {});
+    }
+    if (!decisionsState.loaded || bossHudTab === 'decisions') {
+      fetchDecisions().catch(() => {});
+    }
+    ensureBlockedAsksFresh();
+  }
+
+  function closeBossHud() {
+    state.bossHudOpen = false;
+    bossHudAutoOpened = false;
+    state.hudDismissedOnWayToSeat = bossOnWayToSeat();
+    syncOverlayVisibility();
+  }
+
+  function bossOnWayToSeat() {
+    const boss = sim.state.boss;
+    return boss.interactStationId === 'boss_desk' && !boss.inChair && boss.interactPhase !== 'EXITING';
+  }
+
+  function pendingOwnerDecisions() {
+    return Number(state.options.dashboard?.summary?.needs_owner) || 0;
+  }
+
+  // Live counts for the War Room wall display, from the same summary the Command Deck KPIs read so the two always
+  // agree. Without a summary (or in the scripted demo) only the pending count is passed and the display totals the
+  // rooms on screen.
+  function resolveSceneStats() {
+    const summary = state.options.dashboard?.summary;
+    const pending = pendingOwnerDecisions();
+    if (!summary || sim.state.demoMode) return { pending };
+    return {
+      active: Number(summary.running) || 0,
+      queued: Number(summary.ready_unblocked) || 0,
+      blocked: Number(summary.blocked_total) || 0,
+      review: Number(summary.review) || 0,
+      pending,
+    };
+  }
+
+  function toggleBossHud() {
+    const boss = sim.state.boss;
+    const next = resolveBossHudToggle({ hudOpen: state.bossHudOpen, inBossSuite: boss.inBossSuite, inChair: boss.inChair });
+    if (!next.open) {
+      closeBossHud();
+      return;
+    }
+    openBossHud();
+    if (next.sit) seatBossAtDesk();
+  }
+
+  // Shown / total of the decision memory. The total is the unfiltered one: it does not move while a search narrows the list.
+  function decisionSummaryText() {
+    return formatDecisionSummary(decisionsState.decisions.length, decisionsState.totalAll ?? decisionsState.total);
+  }
+
+  function syncDecisionCounters() {
+    const totalAll = decisionsState.totalAll ?? decisionsState.total;
+    const badge = bossHudEl.querySelector('[data-role="decisions-badge"]');
+    if (badge) badge.textContent = decisionsState.loaded ? String(totalAll) : '…';
+    const digest = bossHudEl.querySelector('[data-role="decisions-digest"]');
+    if (digest) {
+      digest.textContent = decisionsState.available
+        ? `決策記憶 ${decisionsState.loaded ? decisionSummaryText() : '…'}`
+        : '決策記憶未掛載';
+    }
+    const countLabel = bossHudEl.querySelector('[data-role="decisions-summary"]');
+    if (countLabel) {
+      countLabel.textContent = decisionsState.available
+        ? `顯示 ${decisionSummaryText()} 條決策規則`
+        : '尚未掛載決策資料庫';
+    }
+  }
+
+  function updateBossDecisionResults() {
+    const listWrap = bossHudEl.querySelector('[data-role="decisions-list"]');
+    syncDecisionCounters();
+    if (!listWrap) return;
+    listWrap.replaceChildren();
+
+    if (decisionsState.loading && !decisionsState.loaded) {
+      listWrap.append(el(doc, 'p', 'of-muted', '正在讀取決策記憶庫…'));
+      return;
+    }
+    if (!decisionsState.available) {
+      const hintBox = el(doc, 'div', 'of-dec-unmounted');
+      hintBox.append(
+        el(doc, 'strong', null, '尚未掛載決策資料庫'),
+        el(doc, 'p', 'of-muted', '可設定 TT_HUB_DB 環境變數或在 factory.toml 指定 SQLite 路徑以啟用唯讀決策記憶檢視（純選用、零鎖定）。'),
+      );
+      listWrap.append(hintBox);
+      return;
+    }
+    if (decisionsState.decisions.length === 0) {
+      listWrap.append(el(doc, 'p', 'of-muted', '沒有符合目前篩選條件的決策紀錄。'));
+      return;
+    }
+    for (const d of decisionsState.decisions) {
+      const card = el(doc, 'article', 'of-dec-card');
+      card.dataset.decisionId = String(d.id || '');
+      if (d.policy_code) card.dataset.policyCode = d.policy_code;
+
+      const top = el(doc, 'div', 'of-dec-card-top');
+      const leftMeta = el(doc, 'div', 'of-dec-badges');
+      if (d.policy_code) {
+        leftMeta.append(el(doc, 'span', 'of-dec-code', d.policy_code));
+      }
+      leftMeta.append(
+        el(doc, 'span', 'of-chip', DECISION_CAT_ZH[d.category] || d.category || '通用'),
+        el(doc, 'span', 'of-chip', d.scope || 'global'),
+      );
+      const rightMeta = el(doc, 'div', 'of-dec-right');
+      if (d.authority) {
+        rightMeta.append(el(doc, 'span', `of-dec-auth is-${d.authority}`, DECISION_AUTH_ZH[d.authority] || d.authority));
+      }
+      rightMeta.append(el(doc, 'span', 'of-dec-hits', `命中 ${d.hit_count || 0}`));
+      top.append(leftMeta, rightMeta);
+
+      const topicEl = el(doc, 'h4', 'of-dec-topic', d.topic || d.id || '未命名決策');
+      card.append(top, topicEl);
+
+      const fields = el(doc, 'div', 'of-dec-fields');
+      if (d.when_trigger) {
+        const row = el(doc, 'div', 'of-dec-field');
+        row.append(el(doc, 'span', 'of-dec-flbl', '觸發條件'), el(doc, 'span', 'of-dec-fval', d.when_trigger));
+        fields.append(row);
+      }
+      if (d.principle) {
+        const row = el(doc, 'div', 'of-dec-field');
+        row.append(el(doc, 'span', 'of-dec-flbl', '核心原則'), el(doc, 'span', 'of-dec-fval', d.principle));
+        fields.append(row);
+      }
+      if (d.default_action) {
+        const row = el(doc, 'div', 'of-dec-field');
+        row.append(el(doc, 'span', 'of-dec-flbl', '預設動作'), el(doc, 'span', 'of-dec-fval', d.default_action));
+        fields.append(row);
+      }
+      if (!d.when_trigger && !d.principle && !d.default_action && d.decision) {
+        const row = el(doc, 'div', 'of-dec-field');
+        row.append(el(doc, 'span', 'of-dec-flbl', '決策內容'), el(doc, 'span', 'of-dec-fval', d.decision));
+        fields.append(row);
+      }
+      card.append(fields);
+      listWrap.append(card);
+    }
+  }
+
+  // Fly to a project from the deck. The deck stays open: it is the place the Boss keeps issuing from.
+  function flyToProjectFromDeck(projectId, label) {
+    const targetRoom = sim.state.floorplan.rooms.find((r) => r.kind === 'project' && r.projectId === projectId);
+    if (targetRoom) {
+      flyCameraToRoom(targetRoom.id, 1.25);
+      return true;
+    }
+    if (state.handlers.onNotice) {
+      const podLabel = getRoomPackMeta(getCurrentOfficePack(), { kind: 'project' }).label;
+      state.handlers.onNotice(`專案 ${label || projectId} 目前沒有${podLabel}（可能已篩選隱藏）`);
+    }
+    return false;
+  }
+
+  function renderBossHud() {
+    if (!state.bossHudOpen) return;
+    // Never wipe form if user is actively typing or picking from a dropdown inside the deck!
+    if ((bossHudEl.contains(doc.activeElement) && isTypingTarget(doc.activeElement)) || selectManager.hasOpenInside(bossHudEl)) {
+      return;
+    }
+
+    const dash = state.options.dashboard;
+    const summary = dash?.summary || {};
+    const throughput = dash?.throughput || {};
+    const dashProjects = Array.isArray(dash?.projects) ? dash.projects : [];
+    const attention = Array.isArray(dash?.attention) ? dash.attention : [];
+    const activeGroups = Array.isArray(dash?.active_groups_preview) && dash.active_groups_preview.length > 0
+      ? dash.active_groups_preview
+      : (Array.isArray(state.options.groupsData?.groups) ? state.options.groupsData.groups.slice(0, 6) : []);
+    const isDemo = Boolean(sim.state.demoMode);
+    const activePack = getCurrentOfficePack();
+    const packLabels = getCounterLabels(activePack);
+
+    // Host refreshes re-render the deck: keep the reader's place in the scrolling middle
+    const prevScroll = bossHudEl.querySelector('.of-exec-grid, .of-dec-list-wrap');
+    const keepScrollTop = prevScroll ? prevScroll.scrollTop : 0;
+
+    bossHudEl.replaceChildren();
+    bossHudEl.dataset.bossTab = bossHudTab;
+
+    // Header
+    const head = el(doc, 'div', 'of-exec-head');
+    const titleBox = el(doc, 'div', 'of-exec-title-box');
+    const h2 = el(doc, 'h2', 'of-exec-title');
+    h2.append(makeIcon(doc, 'crown', 16), el(doc, 'span', null, '老闆指令台'));
+    titleBox.append(h2);
+
+    const controls = el(doc, 'div', 'of-exec-controls');
+    if (bossHudTab === 'overview') {
+      const winSeg = el(doc, 'div', 'of-seg');
+      winSeg.setAttribute('role', 'group');
+      winSeg.setAttribute('aria-label', '統計天數');
+      for (const d of [7, 14, 30]) {
+        const b = el(doc, 'button', 'of-seg-btn', `${d} 天`);
+        b.type = 'button';
+        b.dataset.days = String(d);
+        b.setAttribute('aria-pressed', String(state.dashboardDays === d));
+        b.addEventListener('click', () => {
+          if (state.dashboardDays === d) return;
+          state.dashboardDays = d;
+          if (typeof state.handlers.onLoadDashboard === 'function') {
+            Promise.resolve(state.handlers.onLoadDashboard(d)).catch(() => {});
+          }
+          renderBossHud();
+        });
+        winSeg.append(b);
+      }
+      controls.append(winSeg);
+    }
+
+    const refBtn = el(doc, 'button', 'of-btn of-btn-xs');
+    refBtn.type = 'button';
+    refBtn.title = bossHudTab === 'decisions' ? '重新整理決策記憶庫' : '重新整理指令台';
+    refBtn.append(makeIcon(doc, 'refresh', 12), el(doc, 'span', null, '重整'));
+    refBtn.addEventListener('click', () => {
+      if (bossHudTab === 'decisions') {
+        fetchDecisions().catch(() => {});
+      } else {
+        if (typeof state.handlers.onLoadDashboard === 'function') state.handlers.onLoadDashboard(state.dashboardDays);
+        if (typeof state.handlers.onRefresh === 'function') state.handlers.onRefresh();
+        if (!isDemo) fetchBlockedAsks({ refresh: true }).catch(() => {});
+      }
+    });
+
+    const closeBtn = el(doc, 'button', 'of-icon-btn');
+    closeBtn.type = 'button';
+    closeBtn.dataset.action = 'close-boss-hud';
+    closeBtn.setAttribute('aria-label', '收合老闆指令台');
+    closeBtn.append(makeIcon(doc, 'close', 14));
+    closeBtn.addEventListener('click', closeBossHud);
+
+    controls.append(refBtn, closeBtn);
+    head.append(titleBox, controls);
+
+    // 2-Tab Navigation Bar: 指令台 | 決策記憶庫
+    const tabBar = el(doc, 'div', 'of-exec-tabs');
+    tabBar.setAttribute('role', 'tablist');
+
+    const overviewTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'overview' ? ' is-active' : ''}`, '指令台');
+    overviewTabBtn.type = 'button';
+    overviewTabBtn.dataset.bossTab = 'overview';
+    overviewTabBtn.setAttribute('aria-pressed', String(bossHudTab === 'overview'));
+    overviewTabBtn.addEventListener('click', () => {
+      if (bossHudTab === 'overview') return;
+      bossHudTab = 'overview';
+      renderBossHud();
+    });
+
+    const openDecisionsTab = () => {
+      if (bossHudTab === 'decisions') return;
+      bossHudTab = 'decisions';
+      renderBossHud();
+      fetchDecisions().catch(() => {});
+    };
+    const decTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'decisions' ? ' is-active' : ''}`);
+    decTabBtn.type = 'button';
+    decTabBtn.dataset.bossTab = 'decisions';
+    decTabBtn.setAttribute('aria-pressed', String(bossHudTab === 'decisions'));
+    const decBadge = el(doc, 'span', 'of-exec-tab-badge', '0');
+    decBadge.dataset.role = 'decisions-badge';
+    decTabBtn.append(el(doc, 'span', null, '決策記憶庫'), decBadge);
+    decTabBtn.addEventListener('click', openDecisionsTab);
+
+    tabBar.append(overviewTabBtn, decTabBtn);
+
+    if (bossHudTab === 'decisions') {
+      const decBody = el(doc, 'div', 'of-dec-panel');
+      const searchRow = el(doc, 'div', 'of-dec-search-row');
+      const searchInp = el(doc, 'input', 'of-input of-input-grow');
+      searchInp.type = 'search';
+      searchInp.name = 'decision_q';
+      searchInp.dataset.role = 'decision-search';
+      searchInp.value = decisionsState.q;
+      searchInp.placeholder = '搜尋代碼、主題、原則…';
+      let searchTimer = null;
+      searchInp.addEventListener('input', () => {
+        const val = searchInp.value;
+        if (searchTimer) win.clearTimeout(searchTimer);
+        searchTimer = win.setTimeout(() => {
+          fetchDecisions({ q: val, category: decisionsState.category }).catch(() => {});
+        }, 120);
+      });
+      const sumLbl = el(doc, 'span', 'of-dec-summary', '');
+      sumLbl.dataset.role = 'decisions-summary';
+      searchRow.append(searchInp, sumLbl);
+
+      const chipRow = el(doc, 'div', 'of-dec-chips');
+      const cats = ['', ...(decisionsState.categories.length > 0
+        ? decisionsState.categories
+        : ['arch', 'test_review', 'delivery', 'ui_product', 'ops_cost', 'security_redline', 'general'])];
+      for (const catKey of cats) {
+        const cBtn = el(
+          doc,
+          'button',
+          `of-dec-chip${decisionsState.category === catKey ? ' is-active' : ''}`,
+          catKey ? (DECISION_CAT_ZH[catKey] || catKey) : '全部',
+        );
+        cBtn.type = 'button';
+        cBtn.dataset.decCategory = catKey;
+        cBtn.setAttribute('aria-pressed', String(decisionsState.category === catKey));
+        cBtn.addEventListener('click', () => {
+          decisionsState.category = catKey;
+          for (const sib of chipRow.querySelectorAll('.of-dec-chip')) {
+            const active = sib.dataset.decCategory === catKey;
+            sib.classList.toggle('is-active', active);
+            sib.setAttribute('aria-pressed', String(active));
+          }
+          fetchDecisions({ q: searchInp.value, category: catKey }).catch(() => {});
+        });
+        chipRow.append(cBtn);
+      }
+
+      const listWrap = el(doc, 'div', 'of-dec-list-wrap');
+      listWrap.dataset.role = 'decisions-list';
+      decBody.append(searchRow, chipRow, listWrap);
+      bossHudEl.append(head, tabBar, decBody);
+      updateBossDecisionResults();
+      listWrap.scrollTop = keepScrollTop;
+      return;
+    }
+
+    // KPI strip: five numbers on one row; the longer reading of each sits in its tooltip
+    const kpiStrip = el(doc, 'div', 'of-exec-kpis');
+    const kpiDefs = [
+      {
+        key: 'needs_owner',
+        label: '等你決定',
+        val: String(summary.needs_owner ?? 0),
+        hint: (summary.needs_owner || 0) > 0
+          ? (summary.overdue_cards ? `${summary.overdue_cards} 卡逾期` : `${summary.needs_owner} 項待決定`)
+          : '沒有待決定',
+        tone: (summary.needs_owner || 0) > 0 ? 'is-gold' : '',
+      },
+      {
+        key: 'blocked_total',
+        label: '卡住',
+        val: String(summary.blocked_total ?? 0),
+        hint: (summary.blocked_total || 0) > 0
+          ? `卡住 ${summary.blocked ?? 0} · 等前置 ${summary.waiting_dep ?? 0}`
+          : '流程皆暢通',
+        tone: (summary.blocked_total || 0) > 0 ? 'is-danger' : '',
+      },
+      {
+        key: 'open_tasks',
+        label: '未結',
+        val: String(summary.open_tasks ?? state.tasks.filter((t) => t.state !== 'closed').length),
+        hint: `執行中 ${summary.running ?? 0} 項`,
+        tone: '',
+      },
+      {
+        key: 'closed_count',
+        label: `${state.dashboardDays} 天交付`,
+        val: String(throughput.closed_count ?? 0),
+        hint: `已合併 ${throughput.merged_count ?? 0} 項`,
+        tone: 'is-ok',
+      },
+      {
+        key: 'avg_dwell',
+        label: '停留',
+        val: formatDurationZh(throughput.avg_open_dwell_sec),
+        hint: throughput.avg_lead_sec != null ? `平均交付 ${formatDurationZh(throughput.avg_lead_sec)}` : '進行中任務平均停留',
+        tone: '',
+      },
+    ];
+    for (const k of kpiDefs) {
+      const card = el(doc, 'div', `of-kpi-card ${k.tone}`.trim());
+      card.dataset.kpi = k.key;
+      card.dataset.hint = k.hint;
+      card.title = `${k.label}：${k.val}（${k.hint}）`;
+      card.append(
+        el(doc, 'span', 'of-kpi-label', k.label),
+        el(doc, 'strong', 'of-kpi-val', k.val),
+      );
+      kpiStrip.append(card);
+    }
+
+    // Scrolling middle: 等你決定 -> 專案健康 -> two fold-away rows (需求群組, 科室負荷)
+    const scrollWrap = el(doc, 'div', 'of-exec-scroll');
+    const grid = el(doc, 'div', 'of-exec-grid');
+    grid.dataset.role = 'deck-scroll';
+
+    const makeSection = (key, titleText, countText) => {
+      const panel = el(doc, 'section', 'of-exec-panel');
+      panel.dataset.deckSection = key;
+      const headRow = el(doc, 'div', 'of-exec-sec-head');
+      headRow.append(el(doc, 'h3', 'of-exec-sec-title', titleText));
+      if (countText) headRow.append(el(doc, 'span', 'of-exec-sec-count', countText));
+      panel.append(headRow);
+      return { panel, headRow };
+    };
+
+    // Section 1: 等你決定 (nudge or open details right here)
+    const attnTotal = Number(dash?.attention_total ?? attention.length) || 0;
+    const decide = makeSection('decide', '等你決定', `待處理 ${attnTotal} 項`);
+    const digestBtn = el(doc, 'button', 'of-exec-digest', '');
+    digestBtn.type = 'button';
+    digestBtn.dataset.role = 'decisions-digest';
+    digestBtn.title = '開啟決策記憶庫';
+    digestBtn.addEventListener('click', openDecisionsTab);
+    const asksCount = el(doc, 'span', 'of-exec-sec-count', '');
+    asksCount.dataset.role = 'asks-count';
+    asksCount.hidden = true;
+    decide.headRow.append(asksCount, digestBtn);
+    // Agent questions that can be answered right here lead the section; empty, the zone takes no room at all
+    const askZone = el(doc, 'div', 'of-ask-zone');
+    askZone.dataset.role = 'deck-asks';
+    askZone.hidden = true;
+    const askList = el(doc, 'div', 'of-ask-list');
+    askList.dataset.role = 'ask-list';
+    const askMoreBtn = el(doc, 'button', 'of-exec-more', '');
+    askMoreBtn.type = 'button';
+    askMoreBtn.dataset.action = 'deck-asks-more';
+    askMoreBtn.hidden = true;
+    askMoreBtn.addEventListener('click', () => {
+      deckFoldOpen.asks = !deckFoldOpen.asks;
+      renderDeckAsks();
+    });
+    askZone.append(askList, askMoreBtn);
+    decide.panel.append(askZone);
+    if (attention.length === 0) {
+      const emptyNote = el(doc, 'p', 'of-muted', dash ? '目前沒有需要你決定的事。' : '正在同步資料…');
+      emptyNote.dataset.role = 'decide-empty';
+      decide.panel.append(emptyNote);
+    } else {
+      // Four rows by default so 專案健康 stays in view under it; the rest opens in place
+      const shown = deckFoldOpen.attn ? attention : attention.slice(0, DECK_ATTENTION_PREVIEW);
+      const list = el(doc, 'ul', 'of-attn-list');
+      for (const a of shown) {
+        const li = el(doc, 'li', 'of-attn-item');
+        li.dataset.attnTask = String(a.task_id || '');
+        const info = el(doc, 'div', 'of-attn-info');
+        const top = el(doc, 'div', 'of-attn-top');
+        top.append(
+          el(doc, 'span', `of-pill is-cat-${a.category || 'owner'}`, ATTN_CAT_ZH[a.category] || '關注'),
+          el(doc, 'strong', 'of-attn-title', a.title || a.task_id),
+        );
+        const metaBits = [a.project, unifyStatusTerms(a.reason || ''), formatRelativeZh(a.since_at)].filter(Boolean);
+        info.append(top, el(doc, 'span', 'of-attn-meta', metaBits.join(' · ')));
+        const acts = el(doc, 'div', 'of-attn-actions');
+        if (!isDemo && typeof state.handlers.onNudge === 'function') {
+          const taskObj = state.tasks.find((x) => x.id === a.task_id) || { id: a.task_id, state: a.state };
+          const nudged = state.options.nudgedIds && state.options.nudgedIds.has(a.task_id);
+          const nBtn = el(doc, 'button', 'of-btn of-btn-xs', nudged ? '已催辦' : '催辦');
+          nBtn.type = 'button';
+          nBtn.disabled = Boolean(nudged);
+          nBtn.addEventListener('click', () => state.handlers.onNudge(taskObj, nBtn));
+          acts.append(nBtn);
+        }
+        if (!isDemo && typeof state.handlers.onOpenTask === 'function') {
+          const dBtn = el(doc, 'button', 'of-btn of-btn-xs', '詳情');
+          dBtn.type = 'button';
+          dBtn.addEventListener('click', () => state.handlers.onOpenTask(a.task_id));
+          acts.append(dBtn);
+        }
+        const reply = isDemo ? null : buildTaskReplyControls(a.task_id);
+        if (reply) acts.append(reply.button);
+        li.append(info, acts);
+        list.append(li);
+        if (reply) {
+          const replyRow = el(doc, 'li', 'of-attn-ask');
+          replyRow.dataset.attnAskFor = String(a.task_id || '');
+          replyRow.append(reply.panel);
+          list.append(replyRow);
+        }
+      }
+      decide.panel.append(list);
+      const beyondPreview = Math.max(attnTotal, attention.length) - DECK_ATTENTION_PREVIEW;
+      if (beyondPreview > 0) {
+        const moreBtn = el(doc, 'button', 'of-exec-more', deckFoldOpen.attn ? '收合' : `還有 ${beyondPreview} 項`);
+        moreBtn.type = 'button';
+        moreBtn.dataset.action = 'deck-attn-more';
+        moreBtn.setAttribute('aria-expanded', String(Boolean(deckFoldOpen.attn)));
+        moreBtn.addEventListener('click', () => {
+          deckFoldOpen.attn = !deckFoldOpen.attn;
+          renderBossHud();
+        });
+        decide.panel.append(moreBtn);
+      }
+    }
+
+    // Section 2: 專案健康 (click = fly there and select; the deck stays open)
+    const health = makeSection('health', '專案健康', dashProjects.length > 0 ? `${dashProjects.length} 個` : '');
+    if (dashProjects.length === 0) {
+      health.panel.append(el(doc, 'p', 'of-muted', '目前尚無專案統計資料。'));
+    } else {
+      const matrixGrid = el(doc, 'div', 'of-proj-matrix');
+      for (const p of dashProjects) {
+        const healthKey = p.health || 'normal';
+        const btn = el(doc, 'button', `of-proj-card is-${healthKey}`);
+        btn.type = 'button';
+        btn.dataset.execProject = p.id;
+        const c = p.counts || {};
+        const top = el(doc, 'div', 'of-proj-top');
+        top.append(
+          el(doc, 'strong', 'of-proj-name', p.label || p.id),
+          el(doc, 'span', `of-health-pill is-${healthKey}`, HEALTH_ZH[healthKey] || '正常'),
+        );
+        const stats = el(
+          doc,
+          'div',
+          'of-proj-stats',
+          `卡住 ${c.blocked || 0} · 進行 ${c.running || 0} · 未結 ${c.open || 0}`,
+        );
+        btn.append(top, stats);
+        if (p.health_reason) {
+          btn.append(el(doc, 'span', 'of-proj-reason', unifyStatusTerms(p.health_reason)));
+        }
+        btn.title = `鏡頭飛往 ${p.label || p.id}（近 ${state.dashboardDays} 天交付 ${c.closed_window || 0}）`;
+        btn.addEventListener('click', () => flyToProjectFromDeck(p.id, p.label));
+        matrixGrid.append(btn);
+      }
+      health.panel.append(matrixGrid);
+    }
+
+    // Fold-away rows: closed they are one line each, so the three main blocks keep the room
+    const makeFold = (key, titleText, countText, buildBody) => {
+      const wrap = el(doc, 'section', 'of-exec-fold');
+      wrap.dataset.deckFold = key;
+      const toggle = el(doc, 'button', 'of-exec-fold-toggle');
+      toggle.type = 'button';
+      toggle.dataset.action = `deck-fold-${key}`;
+      const body = el(doc, 'div', 'of-exec-fold-body');
+      body.id = `of-deck-fold-${key}`;
+      toggle.setAttribute('aria-controls', body.id);
+      const caret = el(doc, 'span', 'of-exec-fold-caret', '');
+      toggle.append(caret, el(doc, 'span', 'of-exec-fold-title', titleText), el(doc, 'span', 'of-exec-sec-count', countText));
+      const apply = () => {
+        const open = Boolean(deckFoldOpen[key]);
+        toggle.setAttribute('aria-expanded', String(open));
+        wrap.classList.toggle('is-open', open);
+        caret.textContent = open ? '\u2212' : '\uFF0B';
+        body.hidden = !open;
+        if (open && body.childNodes.length === 0) buildBody(body);
+      };
+      toggle.addEventListener('click', () => {
+        deckFoldOpen[key] = !deckFoldOpen[key];
+        apply();
+      });
+      wrap.append(toggle, body);
+      apply();
+      return wrap;
+    };
+
+    const groupFold = makeFold('groups', '需求群組', `${activeGroups.length} 組`, (body) => {
+      if (activeGroups.length === 0) {
+        body.append(el(doc, 'p', 'of-muted', '目前沒有進行中的需求群組。'));
+        return;
+      }
+      const gList = el(doc, 'div', 'of-grp-list');
+      for (const g of activeGroups) {
+        const prog = g.progress || { total: 0, merged: 0 };
+        const total = Number(prog.total) || 0;
+        const merged = Number(prog.merged) || 0;
+        const pct = total > 0 ? Math.round((merged / total) * 100) : 0;
+        const row = el(doc, 'button', 'of-grp-item');
+        row.type = 'button';
+        row.dataset.execGroup = g.id;
+        const headRow = el(doc, 'div', 'of-grp-top');
+        headRow.append(
+          el(doc, 'span', `of-prio p${g.priority ?? 2}`, `P${g.priority ?? 2}`),
+          el(doc, 'strong', 'of-grp-title', g.title || g.id),
+          el(doc, 'span', 'of-chip', g.project || ''),
+        );
+        const barWrap = el(doc, 'div', 'of-grp-prog');
+        const bar = el(doc, 'span', 'of-prog-bar');
+        const fill = el(doc, 'span', 'of-prog-fill');
+        fill.style.width = `${pct}%`;
+        bar.append(fill);
+        barWrap.append(bar, el(doc, 'span', 'of-grp-pct', `${merged}/${total} PR (${pct}%)`));
+        const bnText = g.bottleneck?.reason_zh
+          ? `瓶頸：${unifyStatusTerms(g.bottleneck.reason_zh)}`
+          : unifyStatusTerms(g.bottleneck_summary || '目前進度正常');
+        row.append(headRow, barWrap, el(doc, 'span', 'of-grp-bn' + (g.bottleneck ? ' is-warn' : ''), bnText));
+        row.addEventListener('click', () => {
+          const found = sim.state.floorplan.rooms.some((r) => r.kind === 'project' && r.projectId === g.project);
+          if (found) {
+            flyToProjectFromDeck(g.project, g.project);
+          } else if (g.bottleneck?.task_id && typeof state.handlers.onOpenTask === 'function') {
+            state.handlers.onOpenTask(g.bottleneck.task_id);
+          }
+        });
+        gList.append(row);
+      }
+      body.append(gList);
+    });
+
+    const loadRooms = sim.state.floorplan.rooms.filter((r) => r.kind !== 'boss' && r.kind !== 'lounge');
+    const loadFold = makeFold('load', '科室負荷', `${packLabels[0]} / ${packLabels[1]} / ${packLabels[2]}`, (body) => {
+      const loadList = el(doc, 'div', 'of-load-list');
+      let maxLoad = 1;
+      for (const r of loadRooms) {
+        const m = sim.state.roomMetrics[r.id];
+        const total = (m?.activeCount || 0) + (m?.queuedCount || 0) + (m?.blockedCount || 0);
+        if (total > maxLoad) maxLoad = total;
+      }
+      for (const r of loadRooms) {
+        const m = sim.state.roomMetrics[r.id] || { activeCount: 0, queuedCount: 0, blockedCount: 0 };
+        const row = el(doc, 'button', 'of-load-row');
+        row.type = 'button';
+        row.dataset.loadRoom = r.id;
+        row.append(el(doc, 'span', 'of-load-name', roomDisplayLabel(r)));
+        const track = el(doc, 'span', 'of-load-track');
+        for (const [cls, count] of [['is-work', m.activeCount], ['is-queue', m.queuedCount], ['is-block', m.blockedCount]]) {
+          if (count > 0) {
+            const seg = el(doc, 'span', `of-load-seg ${cls}`);
+            seg.style.width = `${Math.round((count / maxLoad) * 100)}%`;
+            track.append(seg);
+          }
+        }
+        row.append(track, el(doc, 'span', 'of-load-nums', `${m.activeCount}/${m.queuedCount}/${m.blockedCount}`));
+        row.addEventListener('click', () => flyCameraToRoom(r.id, 1.25));
+        loadList.append(row);
+      }
+      body.append(loadList);
+    });
+
+    grid.append(decide.panel, health.panel, groupFold, loadFold);
+    scrollWrap.append(grid);
+
+    // Section 3 (pinned at the bottom): 快速開單
+    const dispatchForm = el(doc, 'form', 'of-exec-dispatch');
+    dispatchForm.dataset.form = 'boss-dispatch';
+    dispatchForm.dataset.deckSection = 'dispatch';
+    dispatchForm.noValidate = true;
+    const dispHead = el(doc, 'div', 'of-exec-disp-head');
+    const dLabel = el(doc, 'span', 'of-exec-disp-label');
+    dLabel.append(makeIcon(doc, 'bolt', 13), el(doc, 'span', null, '快速開單'));
+    dispHead.append(dLabel);
+
+    const catalog = buildProjectCatalog(state.tasks, state.options);
+    if (catalog.length === 0) catalog.push({ id: 'general', label: 'general' });
+    const initialProj = catalog.some((p) => p.id === bossDispatchDraft.project)
+      ? bossDispatchDraft.project
+      : catalog[0].id;
+    bossDispatchDraft.project = initialProj;
+
+    const pSel = createOfficeSelect({
+      id: 'of-boss-dispatch-project',
+      name: 'project',
+      ariaLabel: '專案',
+      options: catalog.map((p) => ({
+        value: p.id,
+        label: p.label && p.label !== p.id ? `${p.label} (${p.id})` : p.id,
+      })),
+      value: initialProj,
+      compact: true,
+      dropUp: true,
+      className: 'of-cselect-proj',
+      dataset: { selectField: 'project' },
+      doc,
+      manager: selectManager,
+      onChange(val) {
+        bossDispatchDraft.project = val;
+      },
+    });
+
+    const prioSel = createOfficeSelect({
+      id: 'of-boss-dispatch-priority',
+      name: 'priority',
+      ariaLabel: '優先度',
+      options: [
+        { value: '0', label: 'P0 緊急' },
+        { value: '1', label: 'P1 優先' },
+        { value: '2', label: 'P2 一般' },
+        { value: '3', label: 'P3 低' },
+      ],
+      value: bossDispatchDraft.priority || '1',
+      compact: true,
+      dropUp: true,
+      className: 'of-cselect-prio',
+      dataset: { selectField: 'priority' },
+      doc,
+      manager: selectManager,
+      onChange(val) {
+        bossDispatchDraft.priority = val;
+      },
+    });
+
+    // Destination names come from the active office type, never from the pipeline's default room names
+    const specRoomLabel = getRoomPackMeta(activePack, { kind: 'dept', wing: 'top_left', stageKey: 'spec' }).label;
+    const podRoomLabel = getRoomPackMeta(activePack, { kind: 'project' }).label;
+    const destSel = createOfficeSelect({
+      id: 'of-boss-dispatch-stage',
+      name: 'stage',
+      ariaLabel: '派單目標',
+      options: [
+        { value: 'spec', label: `送${specRoomLabel}（規劃）` },
+        { value: 'dev', label: `直送${podRoomLabel}（開發）` },
+      ],
+      value: bossDispatchDraft.stage || 'spec',
+      compact: true,
+      dropUp: true,
+      className: 'of-cselect-stage',
+      dataset: { selectField: 'stage' },
+      doc,
+      manager: selectManager,
+      onChange(val) {
+        bossDispatchDraft.stage = val;
+      },
+    });
+
+    const dispSelects = el(doc, 'div', 'of-exec-disp-selects');
+    dispSelects.append(pSel.el, prioSel.el, destSel.el);
+
+    const titleInp = el(doc, 'input', 'of-input of-input-grow');
+    titleInp.name = 'title';
+    titleInp.type = 'text';
+    titleInp.maxLength = 120;
+    titleInp.placeholder = '任務標題…';
+    titleInp.setAttribute('aria-label', '任務標題');
+
+    const sendBtn = el(doc, 'button', 'of-btn of-btn-gold', '簽核派發');
+    sendBtn.type = 'submit';
+    sendBtn.disabled = isDemo;
+
+    const dispInputRow = el(doc, 'div', 'of-exec-disp-input');
+    dispInputRow.append(titleInp, sendBtn);
+    const dispErr = el(doc, 'p', 'of-bot-dlg-err', '');
+    dispErr.dataset.role = 'boss-dispatch-error';
+    dispErr.setAttribute('role', 'alert');
+    dispErr.hidden = true;
+    titleInp.addEventListener('input', () => {
+      dispErr.hidden = true;
+    });
+
+    dispatchForm.append(dispHead, dispSelects, dispInputRow, dispErr);
+    dispatchForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (isDemo) return;
+      const title = titleInp.value.trim();
+      const project = pSel.getValue().trim();
+      const priority = Number(prioSel.getValue());
+      const stage = destSel.getValue() || 'spec';
+      if (!title || !project) {
+        dispErr.textContent = '請先輸入任務標題';
+        dispErr.hidden = false;
+        titleInp.focus({ preventScroll: true });
+        return;
+      }
+      sendBtn.disabled = true;
+      try {
+        audio.unlock();
+        audio.playSfx('stamp');
+        if (typeof state.handlers.onDispatch === 'function') {
+          await state.handlers.onDispatch({ project, title, priority, stage });
+        } else {
+          triggerInstantDispatchCourier(project, stage, title, priority, null);
+        }
+        sim.celebrateBossSuccess();
+        titleInp.value = '';
+        // The deck stays open after a sign-off: the next order is one line away
+        showFloorToast(`已簽核派發：${title}`);
+      } catch (err) {
+        dispErr.textContent = err?.message || '開單失敗，請再試一次';
+        dispErr.hidden = false;
+      } finally {
+        if (sendBtn.isConnected) sendBtn.disabled = false;
+      }
+    });
+
+    bossHudEl.append(head, tabBar, kpiStrip, scrollWrap, dispatchForm);
+    syncDecisionCounters();
+    renderDeckAsks();
+    grid.scrollTop = keepScrollTop;
+  }
+}

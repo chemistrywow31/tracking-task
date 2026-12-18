@@ -4,7 +4,8 @@ import json
 import math
 from pathlib import Path
 import re
-from .. import catalog as catalog_module, migrate, paths, task_parallel as scope_module
+from .. import catalog as catalog_module, metrics, migrate, paths, task_parallel as scope_module
+from . import dbconn, sense
 import sqlite3
 import time
 import unicodedata
@@ -50,26 +51,39 @@ def digest(value):
     return hashlib.sha256(value.encode('utf-8')).hexdigest()
 
 
+SHORT_HEX = r'(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}'
+HEX_ID = r'[0-9a-f]{40}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+SLUG = r'(?=[\w-]*[A-Za-z])(?:[a-z]+|[A-Z]+|\d+)(?:[-_](?:[a-z]+|[A-Z]+|\d+)){2,}'
+PHONE_SAFE = re.compile(r'(?<![\w-])(?:' + HEX_ID + '|' + SHORT_HEX + r')(?![\w-])')
+TOKEN_SAFE = re.compile(r'(?<![\w-])(?:' + HEX_ID + '|' + SLUG + r')(?![\w-])')
+EMAIL = re.compile(r"[\w.!#$%&'*+/=?^_\x60{|}~-]+@[\w.-]+\.[A-Za-z]{2,}")
+NOT_MAIL = re.compile(r'\.(?:png|jpe?g|gif|svg|webp)$', re.I)
+PHONE = re.compile(r'(?<!\d)(?:\+(?:[ ()-]*\d){8,15}|0(?:[ ()-]*\d){8,9})(?!\d)')
+KEY = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-|ghp_|github_pat_)[\w-]{12,}'
+                 r'|(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-]){0,3}(?:token|secret|password|passwd|api[_-]?key)["\']?\s*[:=]\s*\S', re.I)
+BEARER = re.compile(r'\b(?i:bearer|basic)\s+(?=[A-Za-z0-9._~+/-][A-Za-z0-9._~+/-]*[0-9A-Z])[A-Za-z0-9._~+/-]{12,}')
+URL_KEY = re.compile(r'token(?!s)|secret|password|passwd|api_?key|^(?:key|sig|signature|auth)$')
+
+
 def scan(value):
     issues = []
     for line, s in enumerate(value.splitlines(), 1):
         kinds = []
-        if re.search(r"[\w.!#$%&'*+/=?^_\x60{|}~-]+@[\w.-]+\.[A-Za-z]{2,}", s):
+        if any(not ((re.search(r'(?<![\w.%+-])git@', m.group()) and re.match(r':[A-Za-z0-9._~-]*/', s[m.end():])) or NOT_MAIL.search(m.group())) for m in EMAIL.finditer(s)):
             kinds.append('email')
-        if re.search(r'(?<!\d)(?:\+(?:[ ()-]*\d){8,15}|0(?:[ ()-]*\d){8,9})(?!\d)', s):
+        if PHONE.search(PHONE_SAFE.sub(lambda m: ' ' * len(m.group()), s)):
             kinds.append('電話')
-        if (re.search(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-|ghp_|github_pat_)[\w-]{12,}|\b(?:token|secret|api_key|password)\s*[:=]\s*\S', s, re.I)
-                or any(re.search('[a-zA-Z]', word) and re.search('[0-9]', word)
-                       for word in re.findall(r'[a-zA-Z0-9_-]{32,}', s))):
+        masked = TOKEN_SAFE.sub(lambda m: ' ' * len(m.group()), s)
+        if KEY.search(s) or BEARER.search(s) or any(
+                re.search('[a-zA-Z]', m.group()) and re.search('[0-9]', m.group())
+                and not re.match(r'\.md(?![\w.])', s[m.end():])  # a file name such as x-20261211.md
+                for m in re.finditer(r'[a-zA-Z0-9_-]{32,}', masked)):
             kinds.append('金鑰／長 token')
         for url in re.findall(r'https?://[^\s<>]+', s, re.I):
             try:
                 parts = urlsplit(url)
                 params = parse_qsl(parts.query) + parse_qsl(parts.fragment)
-                if parts.username is not None or any(
-                    k.lower() in ('token','access_token','api_key','key','sig','signature','secret','password') and v
-                    for k,v in params
-                ):
+                if parts.username is not None or any(URL_KEY.search(k.lower().replace('-', '_')) and v for k, v in params):
                     kinds.append('帶憑證 URL')
                     break
             except ValueError:
@@ -79,9 +93,11 @@ def scan(value):
 
 
 def connection(path, readonly=False):
-    mode = 'ro' if readonly else 'rw'
-    db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=' + mode, uri=True,
-                         isolation_level=None, timeout=.25)
+    if readonly:
+        db = dbconn.reader(path, isolation_level=None)  # never mode=ro beside in-process writers: see dbconn
+    else:
+        db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=rw', uri=True,
+                             isolation_level=None, timeout=.25)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys=ON')
     return db
@@ -119,38 +135,139 @@ def snapshot_view(cat, c):
                 cli_model=c['cli_model'], catalog_version=c['catalog_version'], locked_at=c['locked_at'], run_id=c['run_id'])
 
 
-def segment_locked(db, task, segment, snap):
+def segment_locked(db, task, segment, snap, leased_wakes=None):
     """§4.7: leased and not yet dispatched, or the dispatched run is still this segment's live run."""
     if snap is None:
         return False
     if snap['run_id'] is None:
+        if leased_wakes is not None:
+            return (snap['task_id'], snap['reason'], snap['condition_key']) in leased_wakes
         return bool(db.execute("""SELECT 1 FROM wake WHERE task_id=? AND reason=? AND condition_key=? AND delivery='leased'""",
                                (snap['task_id'], snap['reason'], snap['condition_key'])).fetchone())
     return (snap['run_id'] == task['run_id'] and task['state'] != 'closed'
             and (task['segment'] or 'dev') == segment)
 
 
-def routes(db, task, cat, now, history=False):
+def _preload_task_context(db, key):
+    """Batch-load routing, claim, wake, parallel, and dependency counts in O(1) SQL queries."""
+    args = (key,) if key else ()
+    w_tid = ' WHERE task_id=?' if key else ''
+    and_tid = ' AND task_id=?' if key else ''
+    model_settings = {}
+    for r in db.execute('SELECT * FROM task_model' + w_tid, args):
+        model_settings.setdefault(r['task_id'], {})[r['segment']] = r
+    locked_claims = {}
+    for r in db.execute(
+        "SELECT * FROM (SELECT *, row_number() OVER ("
+        "PARTITION BY task_id, segment ORDER BY locked_at DESC, rowid DESC) AS _rn "
+        "FROM model_claim WHERE status='locked'" + and_tid + ") WHERE _rn=1",
+        args,
+    ):
+        locked_claims[(r['task_id'], r['segment'])] = r
+    blocked_claims = {}
+    for r in db.execute(
+        "SELECT task_id, segment, error_code FROM ("
+        "SELECT c.task_id, c.segment, c.error_code, row_number() OVER ("
+        "PARTITION BY c.task_id, c.segment ORDER BY c.claimed_at DESC, c.rowid DESC) AS _rn "
+        "FROM model_claim c JOIN wake w USING (task_id, reason, condition_key) "
+        "WHERE c.status='blocked' AND w.delivery='leased'" + (' AND c.task_id=?' if key else '') +
+        ") WHERE _rn=1",
+        args,
+    ):
+        blocked_claims[(r['task_id'], r['segment'])] = r['error_code']
+    leased_wakes = (
+        {(r[0], r[1], r[2]) for r in db.execute(
+            "SELECT task_id, reason, condition_key FROM wake WHERE delivery='leased'" + and_tid,
+            args,
+        )}
+        if any(s['run_id'] is None for s in locked_claims.values()) else set()
+    )
+    seg_parallel = {
+        (r[0], r[1]): r[2]
+        for r in db.execute('SELECT task_id, segment, mode FROM task_parallel' + w_tid, args)
+    }
+    dep_total = dict(db.execute(
+        'SELECT child, count(*) FROM dep' + (' WHERE child=?' if key else '') + ' GROUP BY child',
+        args,
+    ))
+    return dict(
+        model_settings=model_settings,
+        locked_claims=locked_claims,
+        blocked_claims=blocked_claims,
+        leased_wakes=leased_wakes,
+        seg_parallel=seg_parallel,
+        dep_total=dep_total,
+        selectable_cache={},
+    )
+
+
+def _parallel_effective_batch(task, cat, seg_parallel, dep_total, unmet_count):
+    """Batched equivalent of parallel_effective() using preloaded maps (0 SQL)."""
+    raw = (catalog['_raw_routing'](cat) if isinstance(cat, dict) else {}).get('parallel') or {}
+    tid, task_mode = task['id'], task['parallel_mode']
+    out = {}
+    for seg in SEGMENTS:
+        seg_mode = seg_parallel.get((tid, seg))
+        if seg_mode is not None:
+            mode, source = seg_mode, 'segment'
+        elif task_mode is not None:
+            mode, source = task_mode, 'task'
+        elif raw.get(seg) is not None:
+            mode, source = raw[seg], 'catalog'
+        else:
+            mode, source = catalog['BUILTIN_PARALLEL'][seg], 'builtin'
+        if mode == 'auto':
+            value, reason = ('serial', 'auto_has_depends_on') if dep_total > 0 else ('parallel', 'auto_no_depends_on')
+        else:
+            value, reason = mode, 'explicit'
+        out[seg] = dict(value=value, mode=mode, source=source, reason=reason,
+                        depends_on=dict(total=dep_total, unmet=unmet_count))
+    return out
+
+
+def routes(db, task, cat, now, history=False, ctx=None):
     """The 12-key route object per segment (§5.3) for one task row (id, project, state, run_id, segment)."""
-    settings = {r['segment']: r for r in db.execute('SELECT * FROM task_model WHERE task_id=?', (task['id'],))}
+    tid = task['id']
+    if ctx is None:
+        settings = {r['segment']: r for r in db.execute('SELECT * FROM task_model WHERE task_id=?', (tid,))}
+        leased_wakes = None
+        sel_cache = None
+    else:
+        settings = ctx['model_settings'].get(tid, {})
+        leased_wakes = ctx['leased_wakes']
+        sel_cache = ctx['selectable_cache']
     out = {}
     for seg in SEGMENTS:
         r = settings.get(seg)
-        snap = db.execute("""SELECT * FROM model_claim WHERE task_id=? AND segment=? AND status='locked'
-            ORDER BY locked_at DESC, rowid DESC LIMIT 1""", (task['id'], seg)).fetchone()
-        blocked = db.execute("""SELECT c.error_code FROM model_claim c JOIN wake w USING (task_id,reason,condition_key)
-            WHERE c.task_id=? AND c.segment=? AND c.status='blocked' AND w.delivery='leased'
-            ORDER BY c.claimed_at DESC, c.rowid DESC LIMIT 1""", (task['id'], seg)).fetchone()
+        if ctx is None:
+            snap = db.execute("""SELECT * FROM model_claim WHERE task_id=? AND segment=? AND status='locked'
+                ORDER BY locked_at DESC, rowid DESC LIMIT 1""", (tid, seg)).fetchone()
+            blocked = db.execute("""SELECT c.error_code FROM model_claim c JOIN wake w USING (task_id,reason,condition_key)
+                WHERE c.task_id=? AND c.segment=? AND c.status='blocked' AND w.delivery='leased'
+                ORDER BY c.claimed_at DESC, c.rowid DESC LIMIT 1""", (tid, seg)).fetchone()
+            claim_error = blocked[0] if blocked else None
+        else:
+            snap = ctx['locked_claims'].get((tid, seg))
+            claim_error = ctx['blocked_claims'].get((tid, seg))
         view = dict.fromkeys(ROUTE_KEYS)
-        view.update(label='未設定', locked=segment_locked(db, task, seg, snap),
-                    snapshot=snapshot_view(cat, snap) if snap else None, claim_error=blocked[0] if blocked else None)
+        view.update(label='未設定', locked=segment_locked(db, task, seg, snap, leased_wakes=leased_wakes),
+                    snapshot=snapshot_view(cat, snap) if snap else None, claim_error=claim_error)
         if r:
-            view.update(harness=r['harness'], model=r['model'], effort=r['effort'], origin=r['origin'],
+            view.update(harness=r['harness'], model=r['model'], effort=r['effort'], origin=catalog['effective_origin'](r),
                         default_rule=r['default_rule'], updated_at=r['updated_at'],
                         label=label(cat, r['harness'], r['model'], r['effort']))
             if isinstance(cat, dict):
-                check = catalog['selectable'](cat, r['harness'], r['model'], r['effort'], task['project'], now)
-                view.update(selectable=check['selectable'], blocked_code=check['code'])
+                if sel_cache is not None:
+                    sk = (r['harness'], r['model'], r['effort'], task['project'])
+                    pair = sel_cache.get(sk)
+                    if pair is None:
+                        check = catalog['selectable'](cat, r['harness'], r['model'], r['effort'], task['project'], now)
+                        pair = (check['selectable'], check['code'])
+                        sel_cache[sk] = pair
+                    view.update(selectable=pair[0], blocked_code=pair[1])
+                else:
+                    check = catalog['selectable'](cat, r['harness'], r['model'], r['effort'], task['project'], now)
+                    view.update(selectable=check['selectable'], blocked_code=check['code'])
         if history:
             view['history'] = [dict(status=c['status'], reason=c['reason'], condition_key=c['condition_key'],
                                     harness=c['harness'], model=c['model'], effort=c['effort'],
@@ -158,9 +275,39 @@ def routes(db, task, cat, now, history=False):
                                     cli_model=c['cli_model'], catalog_version=c['catalog_version'], error_code=c['error_code'],
                                     claimed_at=c['claimed_at'], locked_at=c['locked_at'], run_id=c['run_id'])
                                for c in db.execute("""SELECT * FROM model_claim WHERE task_id=? AND segment=?
-                                   ORDER BY claimed_at DESC, rowid DESC LIMIT 5""", (task['id'], seg))]
+                                   ORDER BY claimed_at DESC, rowid DESC LIMIT 5""", (tid, seg))]
         out[seg] = view
     return out
+
+
+def _project_roster(db, task_projects=(), has_project=None):
+    if has_project is None:
+        has_project = db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project'"
+        ).fetchone() is not None
+    archived = []
+    meta = {}
+    if has_project:
+        for r in db.execute('SELECT id, label, description, archived FROM project ORDER BY id'):
+            pid = r['id']
+            is_arch = bool(r['archived'])
+            if is_arch:
+                archived.append(pid)
+            lbl = (r['label'] or '').strip()
+            meta[pid] = dict(
+                id=pid,
+                label=lbl or pid,
+                description=r['description'] or '',
+                archived=is_arch,
+            )
+    for pid in sorted({p for p in task_projects if p}):
+        if pid not in meta:
+            meta[pid] = dict(id=pid, label=pid, description='', archived=False)
+    return archived, {k: meta[k] for k in sorted(meta)}
+
+
+def _archived_projects(db, has_project=None):
+    return _project_roster(db, (), has_project)[0]
 
 
 def read(db, key=None, view='tasks', catalog_path=None, now=None):
@@ -175,23 +322,72 @@ def read(db, key=None, view='tasks', catalog_path=None, now=None):
         return dict(row, body_hash=digest(row['body']))
     now = int(time.time()) if now is None else now
     tasks = rows(db, SUMMARY + (' WHERE t.id=?' if key else '') + ' ORDER BY priority,sort_key,t.id', (key,) if key else ())
+    if not tasks:
+        if key is None:
+            archived_projects, project_meta = _project_roster(db)
+            return dict(tasks=[], projects=[], archived_projects=archived_projects, project_meta=project_meta)
+        require(tasks,404,'missing','找不到任務')
     unmet = {}
     for u in db.execute('SELECT * FROM unmet' + (' WHERE child=?' if key else ''), (key,) if key else ()):
         unmet.setdefault(u['child'], []).append(dict(u))
-    cat = load_catalog(catalog_path) if tasks else None
-    live = {r['id']: r for r in db.execute('SELECT id,project,state,run_id,segment FROM task' + (' WHERE id=?' if key else ''),
-                                           (key,) if key else ())}
+    cat = load_catalog(catalog_path)
+    live = {r['id']: r for r in db.execute(
+        'SELECT id,project,state,run_id,segment,paused,handoff_ref,parallel_mode,runner,last_at,term FROM task' + (' WHERE id=?' if key else ''),
+        (key,) if key else ())}
+    opt_tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('req_group','req_group_task','harness_session','project')"
+    )}
+    has_groups = {'req_group', 'req_group_task'} <= opt_tables
+    has_hs = 'harness_session' in opt_tables
+    gmap = ({r['task_id']: dict(r) for r in db.execute(
+        """SELECT r.task_id, r.group_id, g.title AS group_title, g.project AS group_project,
+                  g.status AS group_status, g.priority AS group_priority, g.rev AS group_rev,
+                  g.refined_spec, g.original_quote, g.split_criteria,
+                  r.split_rationale, r.pr_order, r.role, r.attached_at
+           FROM req_group_task r JOIN req_group g ON g.id=r.group_id""" + (' WHERE r.task_id=?' if key else ''),
+        (key,) if key else ())} if has_groups else {})
+    ctx = _preload_task_context(db, key)
+    sctx = sense.preload_sense_context(db, key, has_harness_session=has_hs)
+    all_states = {r_id: r['state'] for r_id, r in live.items()} if key is None else None
     for t in tasks:
-        t['unmet'] = unmet.get(t['id'], [])
-        t['routes'] = routes(db, live[t['id']], cat, now, history=key is not None)
+        tid = t['id']
+        u_list = unmet.get(tid, [])
+        t['unmet'] = u_list
+        t['routes'] = routes(db, live[tid], cat, now, history=key is not None, ctx=ctx)
         # Stage C (§5.3): new keys beside `routes`; the 12-key segment views stay unchanged.
-        t['parallel'] = parallel_effective(db, t['id'], cat)
-        t['route_fallback'] = {seg: route_fallback(cat, latest_locked(db, t['id'], seg)) for seg in SEGMENTS}
+        t['parallel'] = _parallel_effective_batch(live[tid], cat, ctx['seg_parallel'], ctx['dep_total'].get(tid, 0), len(u_list))
+        t['route_fallback'] = {seg: route_fallback(cat, ctx['locked_claims'].get((tid, seg))) for seg in SEGMENTS}
+        t.update(sense.enrich_task(
+            live[tid], now,
+            dep_unmet=sctx['dep_unmet'].get(tid, ()),
+            session=sctx['sessions'].get(tid),
+            task_states=all_states,
+            db=None if key is None else db,
+        ))
+        if has_groups:
+            g = gmap.get(tid)
+            t['group_id'] = g['group_id'] if g else None
+            t['group_title'] = g['group_title'] if g else None
+            t['split_rationale'] = g['split_rationale'] if g else ''
+            t['pr_order'] = g['pr_order'] if g else None
     if key is None:
-        return dict(tasks=tasks, projects=sorted({t['project'] for t in tasks}))
-    require(tasks,404,'missing','找不到任務')
+        task_projects = sorted({t['project'] for t in tasks})
+        archived_projects, project_meta = _project_roster(db, task_projects, 'project' in opt_tables)
+        return dict(
+            tasks=tasks,
+            projects=task_projects,
+            archived_projects=archived_projects,
+            project_meta=project_meta,
+        )
     ok = isinstance(cat, dict)
     summarized = ('ui', 'track-ui', *paths.source_aliases('tt-default'), *paths.source_aliases('tt-model-fallback'))
+    g = gmap.get(key) if has_groups else None
+    group_info = (dict(id=g['group_id'], project=g['group_project'], title=g['group_title'], status=g['group_status'],
+                       priority=g['group_priority'], rev=g['group_rev'], refined_spec=g['refined_spec'],
+                       original_quote=g['original_quote'], split_criteria=g['split_criteria'],
+                       split_rationale=g['split_rationale'], pr_order=g['pr_order'], role=g['role'],
+                       attached_at=g['attached_at']) if g else None)
+    task_metrics = metrics.task_metrics_view(db, dict(live[key]), now=now) if metrics.supported(db) else None
     return dict(tasks[0], dependencies=rows(db, """SELECT d.*, m.name IS NOT NULL AS met FROM dep d
         LEFT JOIN milestone m ON (m.task_id,m.name,m.scope)=(d.parent,d.needs,d.scope)
         WHERE d.parent=? OR d.child=?""", (key,key)), events=rows(db, """SELECT source,kind,happened_at,
@@ -200,7 +396,8 @@ def read(db, key=None, view='tasks', catalog_path=None, now=None):
         catalog_status='ok' if ok else cat.code,
         catalog_message=None if ok else cat.message,
         route_defaults={seg: catalog['default_view'](cat, tasks[0]['project'], seg, now) for seg in SEGMENTS} if ok else None,
-        parallel_settings=parallel_settings(db, key), fallback=fallback_detail(db, live[key], cat, now))
+        parallel_settings=parallel_settings(db, key), fallback=fallback_detail(db, live[key], cat, now),
+        group=group_info, metrics=task_metrics)
 
 
 def move(db, task, priority, before, action):
@@ -265,14 +462,16 @@ def register(db, key, d, version, now):
     if db.execute("SELECT 1 FROM event WHERE task_id=? AND kind='ui_draft_register' AND evidence_ref=?",
                   (key, evidence)).fetchone():
         return None
-    state = db.execute('SELECT state FROM task WHERE id=?', (key,)).fetchone()[0]
-    require(state == 'draft', 409, 'register_invalid', '任務不在草稿狀態')
+    row = db.execute('SELECT state, paused FROM task WHERE id=?', (key,)).fetchone()
+    require(row['state'] == 'draft', 409, 'register_invalid', '任務不在草稿狀態')
     require(d['status'] == 'consumed' and d['ready_hash'] == d['body_hash'], 409, 'not_consumed', '草稿尚未由派工者確認領取')
     require(version == d['ready_version'], 409, 'version', '版本不符')
     require(not db.execute('SELECT 1 FROM unmet WHERE child=?', (key,)).fetchone(), 409, 'unmet_dependency', '尚有未達成的前置依賴')
     require(db.execute("""UPDATE task SET state='ready', segment='spec', rev=rev+1, wait_for=NULL,
         next_action='派工規格段', last_action='draft-register', last_at=?, check_at=? WHERE id=? AND state='draft'""",
                        (now, now, key)).rowcount == 1, 409, 'register_invalid', '任務不在草稿狀態')
+    metrics.on_transition(db, key, event_kind='ui_draft_register', prev_state='draft', new_state='ready',
+                          prev_paused=row['paused'], new_paused=row['paused'], now=now)
     return evidence
 
 
@@ -382,7 +581,8 @@ def model_action(db, task, action, data, source, now, cat):
         require(all(isinstance(data[k], str) and data[k] for k in ('harness','model','effort')))
     c = ready_catalog(cat)
     current = {r['segment']: r for r in db.execute('SELECT * FROM task_model WHERE task_id=?', (key,))}
-    old = lambda seg: label(c, current[seg]['harness'], current[seg]['model'], current[seg]['effort']) if seg in current else None
+    def old(seg):
+        return label(c, current[seg]['harness'], current[seg]['model'], current[seg]['effort']) if seg in current else None
     src = SRC.get(source, source)
     if action == 'model/set':
         seg = data['segment']
@@ -668,14 +868,16 @@ def scope_write(db, task, data, now):
     if adds or removes:
         require(task['state'] not in ('claiming', 'running', 'saved'), 409, 'scope_active', '任務已領取或執行中，不能改依賴')
     old = (bool(row['depends_known']), row['pending_parents'], row['touches'], row['resources']) if row else (False, '[]', None, None)
-    text = lambda name, index: (old[index] if name not in change else
-                                None if change[name] is None else scope_module.canonical(change[name]))
+    def text(name, index):
+        return (old[index] if name not in change else
+                None if change[name] is None else scope_module.canonical(change[name]))
     new = (change.get('depends_known', old[0]), text('pending_parents', 1), text('touches', 2), text('resources', 3))
     require(not (new[0] and new[1] != '[]'), 422, 'scope_invalid', '還有待補的前置任務，不能標成依賴已確認',
             field='depends_known')
     if new == old and not adds and not removes:
         return None
-    blocked = lambda: bool(db.execute('SELECT 1 FROM unmet WHERE child=?', (key,)).fetchone())
+    def blocked():
+        return bool(db.execute('SELECT 1 FROM unmet WHERE child=?', (key,)).fetchone())
     before = blocked()
     for e in removes:
         db.execute('DELETE FROM dep WHERE child=? AND parent=? AND needs=? AND scope=?', (key, e['parent'], e['needs'], e['scope']))
@@ -693,6 +895,8 @@ def scope_write(db, task, data, now):
             wait_for=CASE WHEN ? THEN NULL ELSE wait_for END,check_at=CASE WHEN ? THEN ? ELSE check_at END
             WHERE id=? AND rev=?""", (state or task['state'], now, ready, ready, now, key, task['rev'])).rowcount
         require(moved == 1, 409, 'revision', CONFLICT)
+        metrics.on_transition(db, key, event_kind='ui_parallel_scope', prev_state=task['state'],
+                              new_state=state or task['state'], prev_paused=task['paused'], new_paused=task['paused'], now=now)
     db.execute("""INSERT INTO task_work_scope(task_id,depends_known,pending_parents,touches,resources,revision,updated_at)
         VALUES (?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET depends_known=excluded.depends_known,
         pending_parents=excluded.pending_parents,touches=excluded.touches,resources=excluded.resources,
@@ -746,16 +950,16 @@ def mutate(db, key, action, data, source, now, catalog_path=None):
         if not loaded:
             loaded.append(load_catalog(catalog_path))
         return loaded[0]
-    def snapshot():
+    def snapshot(snap_now=None):
         if action=='create' or action.startswith('draft/'):
             return dict(read(db,key,'draft'),id=key)
-        return read(db,key,catalog_path=catalog_path,now=now)
+        return read(db,key,catalog_path=catalog_path,now=now if snap_now is None else snap_now)
     aliases = paths.source_aliases(source)
-    previous = db.execute(f"SELECT run_id FROM event WHERE source IN ({','.join('?'*len(aliases))}) AND event_key=?",
+    previous = db.execute(f"SELECT run_id, happened_at FROM event WHERE source IN ({','.join('?'*len(aliases))}) AND event_key=?",
                           (*aliases,request)).fetchone()
     if previous:
         require(previous[0]==signature,409,'request_reused','操作識別碼已使用')
-        return snapshot()
+        return snapshot(previous[1])
     if action=='create':
         project,title = data['project'],data['title']
         require(isinstance(project,str) and isinstance(title,str))
@@ -768,6 +972,8 @@ def mutate(db, key, action, data, source, now, catalog_path=None):
             VALUES (?,?,?,'draft',?,'等待草稿完成','建立草稿',?,?,'spec')""",(key,project,title,paths.driver,now,now))
         db.execute("""INSERT INTO task_draft(task_id,body,status,draft_rev,updated_at)
             VALUES (?,?,'editing',1,?)""",(key,TEMPLATE,now))
+        metrics.on_transition(db,key,event_kind='ui_draft_create',prev_state=None,new_state='draft',
+                              prev_paused=0,new_paused=0,now=now)
         evidence = 'editing v1'
     else:
         task = db.execute('SELECT * FROM task WHERE id=?',(key,)).fetchone()
@@ -793,6 +999,8 @@ def mutate(db, key, action, data, source, now, catalog_path=None):
                 return snapshot()
             db.execute("""UPDATE task SET paused=?,paused_at=?,check_at=CASE WHEN ?=0 THEN ? ELSE check_at END
                 WHERE id=?""",(paused,now if paused else None,paused,now,key))
+            metrics.on_transition(db,key,event_kind='ui_'+action,prev_state=task['state'],new_state=task['state'],
+                                  prev_paused=task['paused'],new_paused=paused,now=now)
             evidence = f'{1-paused} → {paused}'
         else:
             evidence = draft_action(db,key,action,data,now)
@@ -820,7 +1028,7 @@ def write(path, key, action, data, source='ui', catalog_path=None, after=None):
             db.commit()
             return result
         except sqlite3.OperationalError as exc:
-            if getattr(exc,'sqlite_errorcode',0) & 255 not in (5,6) and str(exc) not in ('database is locked','database table is locked'):
+            if not dbconn.busy(exc):
                 raise
         finally:
             db.close()

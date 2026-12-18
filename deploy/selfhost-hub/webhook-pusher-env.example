@@ -1,0 +1,53 @@
+# Self-Hosted Hub Outbound HTTPS Webhook Pusher Configuration Template
+#
+# Copy to ~/.config/tt-hub/webhook-pusher.env and restrict permissions:
+#   chmod 600 ~/.config/tt-hub/webhook-pusher.env
+#
+# NEVER commit populated webhook configuration or secrets to Git.
+
+# Safe default: 0 = dry-run (0 outbound HTTP requests, pushed_at stays NULL).
+# Set to 1 (or true/yes) ONLY after verifying WEBHOOK_URL, WEBHOOK_KEY, and WEBHOOK_RECIPIENTS.
+WEBHOOK_ENABLED=0
+
+# Outbound HTTPS endpoint URL (must start with https://).
+WEBHOOK_URL=
+
+# Shared authentication credential (NEVER logged, printed, or sent in payload).
+WEBHOOK_KEY=
+
+# Authentication header mode:
+#   bearer      -> Authorization: Bearer <WEBHOOK_KEY>
+#   hmac-sha256 -> X-Hub-Signature-256: sha256=<hmac_sha256_hex>
+WEBHOOK_AUTH_MODE=bearer
+
+# Comma-separated Hub mailbox recipients eligible for outbound dispatch (fail-closed if empty).
+# Example: WEBHOOK_RECIPIENTS=sre:worker,sre:primary
+WEBHOOK_RECIPIENTS=
+
+# Coalescing batch window in seconds (recommended: 15-30).
+WEBHOOK_BATCH_WINDOW_SEC=20
+
+# Idle Hub DB poll interval in seconds (recommended: 2-5).
+WEBHOOK_POLL_INTERVAL_SEC=3
+
+# Optional repush-once timeout in seconds (0 = disabled).
+# When > 0, repushes a pushed task at most once if no start/update/block/done or claimed/acked
+# activity is observed in the Hub mailbox after pushed_at.
+WEBHOOK_REPUSH_TIMEOUT_SEC=0
+
+# Initial first-boot lookback window in seconds (prevents blasting old historical mail).
+WEBHOOK_INITIAL_LOOKBACK_SEC=60
+
+# Comma-separated machine-local forbidden project/scope/task/text tokens (case-insensitive).
+# Matching items are quarantined as blocked_redline across all 3 defense layers.
+# FAIL-CLOSED L1 GUARD: In live mode (WEBHOOK_ENABLED=1 without --dry-run), if no hub_lib
+# module loads (HUB_LIB_MODULE / sibling hub_lib / tt.hub) AND WEBHOOK_FORBIDDEN_PATTERNS
+# is empty, the pusher refuses to send (ConfigError) so standalone deployments cannot
+# silently lose L1 confidential/project red-line protection.
+# Example: WEBHOOK_FORBIDDEN_PATTERNS=private-finance,internal-audit
+WEBHOOK_FORBIDDEN_PATTERNS=
+
+# Optional Python module name to try importing first for hub red-line helpers
+# (defaults to trying sibling `hub_lib`, then `tt.hub.hub_lib` / `tt.hub`).
+# Can also be passed via CLI `--hub-lib-module <module>`.
+HUB_LIB_MODULE=

@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "default_pipeline": "software-factory",
+  "pipelines": [
+    {
+      "id": "software-lite",
+      "name": "精簡快修產線",
+      "description": "Lightweight 4-stage software workshop (spec -> dev -> review -> done) for fast prototypes",
+      "theme": "factory",
+      "sensing": {
+        "worktree_roles": true,
+        "pr_ci": true
+      },
+      "fast_tracks": ["C0", "C1"],
+      "stages": [
+        {
+          "key": "spec",
+          "label": "規格規劃",
+          "short_label": "規劃",
+          "room": "exec_suite",
+          "staffing": "singleton",
+          "state_hint": "running",
+          "shelf_label": "待規劃貨架",
+          "short_shelf_label": "待規劃",
+          "keywords": ["spec", "plan", "dispatch", "triage", "規格", "規劃"]
+        },
+        {
+          "key": "dev",
+          "label": "實作開發",
+          "short_label": "開發",
+          "room": "multi_desk",
+          "staffing": "per_project",
+          "state_hint": "running",
+          "shelf_label": "待開發貨架",
+          "short_shelf_label": "待開發",
+          "keywords": ["dev", "code", "fix", "build", "test", "開發", "實作"]
+        },
+        {
+          "key": "review",
+          "label": "獨立審查",
+          "short_label": "審查",
+          "room": "review_gallery",
+          "staffing": "singleton",
+          "state_hint": "review",
+          "shelf_label": "待審查貨架",
+          "short_shelf_label": "待審查",
+          "keywords": ["review", "audit", "verify", "審查", "驗證"]
+        },
+        {
+          "key": "done",
+          "label": "交付出口",
+          "short_label": "交付",
+          "room": "publish_gate",
+          "staffing": "terminal",
+          "state_hint": "closed",
+          "shelf_label": "",
+          "short_shelf_label": "",
+          "keywords": []
+        }
+      ]
+    }
+  ],
+  "project_bindings": {}
+}

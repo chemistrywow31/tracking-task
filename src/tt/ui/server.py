@@ -1,6 +1,9 @@
 import argparse
 import contextlib
+from email.utils import formatdate
+import errno
 import fcntl
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -17,33 +20,92 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 SCRIPT = Path(__file__).resolve()
 UI = SCRIPT.parent
+STATIC = UI/'static'
 SRC = UI.parents[1]
 FIXTURES = SRC.parent/'fixtures'
 # Direct script entry (bin/serve runs this file with -IB): trust only our own src tree.
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 from tt import paths, migrate  # noqa: E402
+from tt.harnesses import hooks as hook_ingress, spi as hook_spi, transports as hook_transports  # noqa: E402
 from tt.ui import store as store_module, parallel_api  # noqa: E402
-from tt.ui import dashboard as dashboard_module, events as events_module, projects as projects_module  # noqa: E402
+from tt.ui import blocked_asks as blocked_asks_module, dashboard as dashboard_module, dbconn, events as events_module, groups_api, office as office_module, pipelines as pipelines_module, projects as projects_module, rpg as rpg_module, sense as sense_module  # noqa: E402
 store = vars(store_module)
 Error = store['Error']
 require = store['require']
 RESOURCES = {'/': ('index.html','text/html'), '/app.css': ('app.css','text/css'),
              '/app.js': ('app.js','text/javascript'), '/md.js': ('md.js','text/javascript'),
              '/dashboard.css': ('dashboard.css','text/css'), '/dashboard.js': ('dashboard.js','text/javascript'),
+             '/groups.css': ('groups.css','text/css'), '/groups.js': ('groups.js','text/javascript'),
+             '/studio.css': ('studio.css','text/css'), '/studio.js': ('studio.js','text/javascript'),
+             '/studio-scene.js': ('studio-scene.js','text/javascript'),
              '/router.js': ('router.js','text/javascript'), '/live.js': ('live.js','text/javascript'),
-             '/projects.js': ('projects.js','text/javascript')}
+             '/projects.js': ('projects.js','text/javascript'),
+             '/favicon.svg': ('favicon.svg','image/svg+xml'),
+             '/fonts/Cubic_11.woff2': ('fonts/Cubic_11.woff2','font/woff2')}
+STATIC_SUBDIRS = (
+    ('/office/', ('office',), {
+        '.js': 'text/javascript',
+        '.css': 'text/css',
+    }),
+    ('/assets/office/', ('assets', 'office'), {
+        '.png': 'image/png',
+        '.webp': 'image/webp',
+        '.svg': 'image/svg+xml',
+        '.ogg': 'audio/ogg',
+        '.mp3': 'audio/mpeg',
+        '.wav': 'audio/wav',
+        '.json': 'application/json',
+    }),
+    ('/static/rpg/', ('rpg',), {
+        '.js': 'text/javascript',
+        '.css': 'text/css',
+    }),
+    ('/static/assets/rpg/', ('assets', 'rpg'), {
+        '.png': 'image/png',
+        '.webp': 'image/webp',
+        '.svg': 'image/svg+xml',
+        '.ogg': 'audio/ogg',
+        '.mp3': 'audio/mpeg',
+        '.wav': 'audio/wav',
+        '.json': 'application/json',
+    }),
+    ('/rpg/', ('rpg',), {
+        '.js': 'text/javascript',
+        '.css': 'text/css',
+    }),
+    ('/assets/rpg/', ('assets', 'rpg'), {
+        '.png': 'image/png',
+        '.webp': 'image/webp',
+        '.svg': 'image/svg+xml',
+        '.ogg': 'audio/ogg',
+        '.mp3': 'audio/mpeg',
+        '.wav': 'audio/wav',
+        '.json': 'application/json',
+    }),
+)
+_RPG_STATIC_PREFIXES = frozenset({'/static/rpg/', '/static/assets/rpg/', '/rpg/', '/assets/rpg/'})
+_ASSET_VER_QUERY_RE = re.compile(r'v=[A-Za-z0-9_-]{1,32}')
+_FORBIDDEN_ENCODED_RE = re.compile(r'%(?:00|2[ef]|5c)', re.I)
 # Overview routes (Stage 2b), dispatched to _handle_v2 before the task routes.
 V2 = {'/api/dashboard','/api/projects','/api/events','/api/events/poll'}
 _live_lock = threading.Lock()
 # Stage E POST routes under /api/parallel/tasks/<id>/ → store.mutate action (gate-resolve: CLI only).
 PARALLEL_POST = {'inputs': 'parallel/scope', 'judge': 'parallel/judge', 'retry': 'parallel/retry',
                  'manual': 'parallel/manual', 'spec-ready': 'spec/ready', 'gate-resolve': None}
-CSP = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+# Static files may be kept by the browser but must be revalidated on every use (If-None-Match or
+# If-Modified-Since -> 304, see static_validators), so an edited file is picked up at once. Every /api/* response and the page itself (it carries the CSRF
+# token) stay no-store.
+STATIC_CACHE = 'no-cache'
+# Longest a serialized /api/tasks body is reused when nothing was written: the body holds figures that move
+# with the clock alone (idle minutes, a quota cooldown ending), so it may lag by at most this many seconds.
+TASKS_CACHE_TTL = 2
+CSP = "default-src 'self'; frame-src https://www.youtube-nocookie.com https://www.youtube.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 BANNED = {6379,8570,8571,8590,8599,27017,27018}
 
 
@@ -55,19 +117,52 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(5)
 
-    def reply(self,status,value,mime='application/json',headers=()):
+    def reply(self,status,value,mime='application/json',headers=(),content_length=None,cache='no-store'):
         body = value if isinstance(value,bytes) else json.dumps(value,ensure_ascii=False).encode()
         self.send_response(status)
         for name,val in headers:
             self.send_header(name,val)
         self.send_header('Content-Security-Policy',CSP)
         self.send_header('X-Content-Type-Options','nosniff')
-        self.send_header('Cache-Control','no-store')
-        self.send_header('Content-Type',mime+'; charset=utf-8')
-        self.send_header('Content-Length',str(len(body)))
+        self.send_header('Cache-Control',cache)
+        ctype = mime + '; charset=utf-8' if (mime.startswith('text/') or mime == 'application/json') else mime
+        self.send_header('Content-Type', ctype)
+        clen = len(body) if content_length is None else int(content_length)
+        self.send_header('Content-Length',str(clen))
         self.end_headers()
         if self.command!='HEAD':
             self.wfile.write(body)
+
+    def not_modified(self,headers,cache='no-store'):
+        """304 for a conditional request whose validator still matches: no body, so no Content-Type or
+        Content-Length either. ``headers`` carries the validators; the cache rule and the security headers
+        are repeated."""
+        self.send_response(304)
+        for name,val in headers:
+            self.send_header(name,val)
+        self.send_header('Content-Security-Policy',CSP)
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('Cache-Control',cache)
+        self.end_headers()
+
+    def etag_matches(self,etag):
+        """If-None-Match against our validator: ``*`` or any listed tag, compared weakly (a W/ prefix is ignored)."""
+        for value in self.headers.get_all('If-None-Match',[]):
+            for item in value.split(','):
+                tag = item.strip()
+                if tag=='*' or (tag[2:] if tag.startswith('W/') else tag)==etag:
+                    return True
+        return False
+
+    def static_unchanged(self,validators):
+        """Does the client already hold this static file? If-None-Match decides alone when it is sent;
+        otherwise If-Modified-Since must repeat our Last-Modified exactly (it is compared as a token, not
+        as a date, so a file restored with an older time is never taken for unchanged)."""
+        known = dict(validators)
+        if self.headers.get('If-None-Match') is not None:
+            return self.etag_matches(known['ETag'])
+        since = self.headers.get('If-Modified-Since')
+        return since is not None and since.strip()==known.get('Last-Modified')
 
     def send_error(self,code,message=None,explain=None):
         self.reply(code,dict(code='http_error',message='請求格式或方法錯誤'))
@@ -76,17 +171,48 @@ class Handler(BaseHTTPRequestHandler):
         vals = self.headers.get_all(name,[])
         return vals[0] if len(vals)==1 else ''
 
+    def _poke_events(self):
+        hub = getattr(self.server, 'events_hub', None)
+        if hub is not None:
+            hub.poke()
+
     def handle_request(self):
         port = self.server.server_port
         host = self.header('Host')
-        require(host in (f'127.0.0.1:{port}',f'localhost:{port}'),403,'host','主機不符')
         parts = urlsplit(self.path)
+        if self.path.startswith('/api/v1/hooks/') or parts.path.startswith('/api/v1/hooks/'):
+            return self._handle_hook(parts, host)
+        require(host in (f'127.0.0.1:{port}',f'localhost:{port}'),403,'host','主機不符')
         if self.path.startswith('/api/parallel/'):
             return self._handle_parallel(parts)
+        if parts.path == '/api/groups' or parts.path.startswith('/api/groups/'):
+            return self._handle_groups(parts, host)
+        if parts.path in ('/api/sense', '/api/sense/run'):
+            return self._handle_sense(parts, host)
+        if parts.path == '/api/pipelines':
+            return self._handle_pipelines(parts, host)
+        if parts.path == '/api/office' or parts.path.startswith('/api/office/'):
+            return self._handle_office(parts, host)
+        if parts.path.startswith('/api/rpg/'):
+            return self._handle_rpg(parts, host)
+        if parts.path in ('/api/studio/dispatch', '/api/studio/events', '/api/studio/task-state', '/api/studio/project-update'):
+            return self._handle_studio(parts, host)
         if parts.path in V2:
             return self._handle_v2(parts,host)
         if self.command=='POST':
             data = self.json_body(host)
+            m_nudge = re.fullmatch(r'/api/tasks/([^/?#]+)/nudge', parts.path)
+            if m_nudge and not parts.query and '?' not in self.path and '#' not in self.path:
+                self.connection.settimeout(20)
+                status, payload = sense_module.nudge_task(
+                    self.server.database,
+                    unquote(m_nudge[1]),
+                    data,
+                    hub_path=getattr(self.server, 'hub_db', None),
+                )
+                if status == 200:
+                    self._poke_events()
+                return self.reply(status, payload)
             if self.path=='/api/drafts':
                 key,action = None,'create'
             else:
@@ -94,15 +220,25 @@ class Handler(BaseHTTPRequestHandler):
                 require(m,404,'missing','找不到操作')
                 key,action = unquote(m[1]),m[2]
             result = store['write'](self.server.database,key,action,data,catalog_path=self.server.catalog_path)
+            self._poke_events()
             return self.reply(201 if action=='create' else 200,result)
         # Static files keep exact paths; only "/" may carry a query (the overview keeps its state in the URL).
         page = self.path if self.path in RESOURCES else '/' if parts.path=='/' and '#' not in self.path else None
         if page:
             filename,mime = RESOURCES[page]
-            raw = (UI/'static'/filename).read_bytes()
             if page=='/':
+                raw = (UI/'static'/filename).read_bytes()
                 raw = raw.replace(b'__CSRF__',self.server.csrf.encode())
-            return self.reply(200,raw,mime)
+                raw = raw.replace(b'__ASSET_VER__',_server_asset_ver(self.server).encode())
+                return self.reply(200,raw,mime)  # no-store: the page carries the per-start CSRF token
+            with open(UI/'static'/filename,'rb') as fh:
+                validators = static_validators(os.fstat(fh.fileno()))
+                if self.static_unchanged(validators):
+                    return self.not_modified(validators,cache=STATIC_CACHE)
+                raw = fh.read()
+            return self.reply(200,raw,mime,headers=validators,cache=STATIC_CACHE)
+        if any(parts.path.startswith(prefix) for prefix, _, _ in STATIC_SUBDIRS):
+            return self._serve_static_subdir(parts)
         if parts.path=='/api/quota':
             # Stage C: cached rows only; no adapters and no child processes in the request path.
             require(not parts.query and '?' not in self.path)
@@ -121,11 +257,92 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,store['catalog']['payload'](cat,project,int(time.time())))
         route = re.fullmatch(r'/api/tasks(?:/([^/?#]+)(/draft)?)?',self.path)
         require(route,404,'missing','找不到頁面')
+        if route[1] is None:
+            # The whole list: serialized once per state of the data and reused (see TasksCache). Still no-store;
+            # the ETag only lets a client that kept its own copy ask "has this changed?" and get an empty 304.
+            etag,body = tasks_cache(self.server).get(self.server)
+            if self.etag_matches(etag):
+                return self.not_modified((('ETag',etag),))
+            return self.reply(200,body,headers=(('ETag',etag),))
         with contextlib.closing(store['connection'](self.server.database,True)) as db:
             db.execute('BEGIN')
-            result = store['read'](db,unquote(route[1]) if route[1] else None,'draft' if route[2] else 'tasks',
+            result = store['read'](db,unquote(route[1]),'draft' if route[2] else 'tasks',
                                    catalog_path=self.server.catalog_path)
         self.reply(200,result)
+
+    def _handle_hook(self, parts, host):
+        """Optional loopback POST /api/v1/hooks/<harness>/<event> (disabled by default).
+
+        Enforces strict 127.0.0.1:<port> Host, no Origin header, O_NOFOLLOW 0600 bearer token file,
+        bounded <= 64 KiB strict JSON (no duplicate keys), and zero secret echo in errors/logs.
+        """
+        port = self.server.server_port
+        require(host == f'127.0.0.1:{port}', 403, 'host', 'Host must be 127.0.0.1:<port>.')
+        require('Origin' not in self.headers, 403, 'origin', 'Cross-origin requests are not allowed on hook endpoint.')
+        enabled = bool(getattr(self.server, 'hook_enabled', False))
+        token_path = getattr(self.server, 'hook_token_path', None)
+        if not enabled or not token_path:
+            return self.reply(404, dict(ok=False, code='hook_disabled', message='Hook HTTP endpoint is disabled.'))
+        if self.command != 'POST':
+            return self.reply(405, dict(ok=False, code='method_not_allowed', message='Only POST is allowed.'))
+        try:
+            expected_token = hook_transports.load_hook_token(token_path)
+        except hook_spi.SpiError:
+            return self.reply(503, dict(ok=False, code='hook_token_unavailable',
+                                        message='Hook token configuration is unavailable or unsafe.'))
+
+        auth_vals = self.headers.get_all('Authorization', [])
+        hook_vals = self.headers.get_all('X-TT-Hook-Token', [])
+        if len(auth_vals) > 1 or len(hook_vals) > 1:
+            return self.reply(401, dict(ok=False, code='unauthorized', message='Invalid or missing hook token.'))
+        if not hook_transports.verify_hook_token(
+            expected_token,
+            auth_header=auth_vals[0] if auth_vals else '',
+            hook_header=hook_vals[0] if hook_vals else '',
+        ):
+            return self.reply(401, dict(ok=False, code='unauthorized', message='Invalid or missing hook token.'))
+
+        if parts.query or '?' in self.path or '#' in self.path:
+            return self.reply(400, dict(ok=False, code='invalid_input', message='Query strings and fragments are not allowed.'))
+        m = re.fullmatch(r'/api/v1/hooks/([^/?#]+)/([^/?#]+)', parts.path)
+        if not m:
+            return self.reply(404, dict(ok=False, code='missing', message='Unknown hook path.'))
+        raw_harness, raw_event = unquote(m[1]), unquote(m[2])
+        if '/' in raw_harness or '/' in raw_event or '..' in raw_harness or '..' in raw_event:
+            return self.reply(400, dict(ok=False, code='invalid_input', message='Invalid hook route segment.'))
+        try:
+            harness_id = hook_spi.check_identifier(raw_harness, 'harness', hook_spi.HARNESS_ID)
+            event_name = hook_spi.check_text(raw_event, 128, 'raw_event')
+        except hook_spi.SpiError as exc:
+            return self.reply(exc.http_status, dict(ok=False, code=exc.code, message=exc.safe_message()))
+
+        if self.header('Content-Type').lower().replace(' ', '') not in ('application/json', 'application/json;charset=utf-8'):
+            return self.reply(415, dict(ok=False, code='mime', message='Content-Type must be application/json.'))
+        if 'Transfer-Encoding' in self.headers:
+            return self.reply(400, dict(ok=False, code='invalid_input', message='Transfer-Encoding is not allowed.'))
+        if 'Content-Length' not in self.headers:
+            return self.reply(411, dict(ok=False, code='length', message='Content-Length is required.'))
+        length = self.header('Content-Length')
+        if not re.fullmatch('[0-9]{1,18}', length):
+            return self.reply(400, dict(ok=False, code='invalid_input', message='Invalid Content-Length.'))
+        max_bytes = int(getattr(self.server, 'hook_max_bytes', hook_transports.MAX_HOOK_BYTES))
+        size = int(length)
+        if size > max_bytes:
+            return self.reply(413, dict(ok=False, code='too_large', message='Hook payload exceeds size limit.'))
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            return self.reply(400, dict(ok=False, code='invalid_input', message='Incomplete request body.'))
+        try:
+            data = hook_transports.parse_strict_json_bytes(raw, max_bytes=max_bytes)
+            with contextlib.closing(store['connection'](self.server.database, False)) as db:
+                result = hook_ingress.ingest_hook(
+                    db, harness_id, event_name, data,
+                    registry=getattr(self.server, 'hook_registry', None),
+                )
+            self._poke_events()
+            return self.reply(200, result)
+        except hook_spi.SpiError as exc:
+            return self.reply(exc.http_status, dict(ok=False, code=exc.code, message=exc.safe_message()))
 
     def json_body(self, host):
         """Shared POST checks (Origin, per-start CSRF token, JSON type, explicit bounded length)."""
@@ -199,7 +416,419 @@ class Handler(BaseHTTPRequestHandler):
                 out.update(api.echoed(db,data.get('request_id')))
             return out
         result = store['write'](self.server.database,key,action,data,catalog_path=self.server.catalog_path,after=after)
+        self._poke_events()
         return self.reply(200,result)
+
+    def _handle_sense(self, parts, host):
+        """GET /api/sense (read-only hub snapshot) and POST /api/sense/run (CSRF-protected manual sense)."""
+        require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
+        hub_db = getattr(self.server, 'hub_db', None)
+        if parts.path == '/api/sense':
+            require(self.command == 'GET', 404, 'missing', '找不到操作')
+            return self.reply(200, sense_module.read_hub_sense(hub_db, tt_db_path=self.server.database))
+        require(self.command == 'POST', 404, 'missing', '找不到操作')
+        self.json_body(host)
+        self.connection.settimeout(20)
+        status, payload = sense_module.run_sense(self.server.database, hub_path=hub_db)
+        if status == 200:
+            self._poke_events()
+        return self.reply(status, payload)
+
+    def _handle_pipelines(self, parts, host):
+        """GET /api/pipelines (presets + custom + bindings) and POST /api/pipelines (CSRF-protected CRUD)."""
+        require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
+        p_path = pipelines_module.default_pipelines_path(getattr(self.server, 'pipelines_path', None))
+        if self.command == 'GET':
+            return self.reply(200, pipelines_module.load_pipelines(p_path))
+        require(self.command == 'POST', 404, 'missing', '找不到操作')
+        data = self.json_body(host)
+        result = pipelines_module.mutate_pipelines(p_path, data)
+        if not result.get('replayed'):
+            self._poke_events()
+        return self.reply(200, result)
+
+    def _serve_static_subdir(self, parts):
+        """Serve whitelisted static assets under /office/*, /assets/office/*, /static/rpg/*, and /static/assets/rpg/* with strict path hardening."""
+        require(self.command in ('GET', 'HEAD'), 405, 'method_not_allowed', '不支援的方法')
+        require(not parts.fragment and '#' not in self.path, 400, 'invalid', '靜態資源不允許片段')
+        matched = None
+        for prefix, subdir_parts, mime_map in STATIC_SUBDIRS:
+            if parts.path.startswith(prefix):
+                matched = (prefix, subdir_parts, mime_map)
+                break
+        require(matched is not None, 404, 'missing', '找不到頁面')
+        prefix, subdir_parts, mime_map = matched
+        if prefix in _RPG_STATIC_PREFIXES:
+            if '?' in self.path or parts.query:
+                require(
+                    self.path.count('?') == 1 and bool(_ASSET_VER_QUERY_RE.fullmatch(parts.query)),
+                    400, 'invalid', '靜態資源僅允許版本查詢參數',
+                )
+        else:
+            require(
+                not parts.query and '?' not in self.path,
+                400, 'invalid', '靜態資源不允許查詢參數或片段',
+            )
+        rel_raw = parts.path[len(prefix):]
+        require(bool(rel_raw), 404, 'missing', '找不到頁面')
+        require(
+            '\\' not in rel_raw and '\x00' not in rel_raw and not _FORBIDDEN_ENCODED_RE.search(rel_raw),
+            400, 'invalid', '不合法的資源路徑',
+        )
+        rel = unquote(rel_raw)
+        require(
+            bool(rel) and '\\' not in rel and '\x00' not in rel and '..' not in rel
+            and not rel.startswith('/') and not rel.endswith('/') and '//' not in rel,
+            400, 'invalid', '不合法的資源路徑',
+        )
+        segments = rel.split('/')
+        for seg in segments:
+            require(
+                bool(seg) and seg not in ('.', '..') and '/' not in seg and '\\' not in seg
+                and not any(ord(ch) < 32 or ord(ch) == 127 for ch in seg),
+                400, 'invalid', '不合法的資源路徑',
+            )
+            require(not seg.startswith('.'), 403, 'forbidden', '禁止存取隱藏檔案')
+
+        suffix = Path(segments[-1]).suffix.lower()
+        mime = mime_map.get(suffix)
+        require(mime is not None, 403, 'forbidden', '不支援的資源格式')
+
+        cur = Path(getattr(self.server, 'static_dir', None) or STATIC)
+        for part in subdir_parts:
+            cur = cur / part
+            require(not cur.is_symlink(), 403, 'forbidden', '禁止存取連結路徑')
+            if not cur.exists() or not cur.is_dir():
+                raise Error(404, 'missing', '找不到頁面')
+        base_resolved = cur.resolve(strict=True)
+
+        for seg in segments:
+            cur = cur / seg
+            require(not cur.is_symlink(), 403, 'forbidden', '禁止存取連結路徑')
+
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                raise Error(404, 'missing', '找不到頁面')
+            raise
+        require(not stat.S_ISLNK(st.st_mode), 403, 'forbidden', '禁止存取連結路徑')
+        if not stat.S_ISREG(st.st_mode):
+            raise Error(404, 'missing', '找不到頁面')
+
+        resolved = cur.resolve(strict=True)
+        require(resolved.is_relative_to(base_resolved), 403, 'forbidden', '禁止存取路徑')
+
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            fd = os.open(str(cur), flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EACCES, errno.EPERM):
+                raise Error(403, 'forbidden', '禁止存取連結路徑')
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                raise Error(404, 'missing', '找不到頁面')
+            raise
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise Error(404, 'missing', '找不到頁面')
+            # The validators come from the descriptor that passed every check above, and a match answers
+            # before a single byte of the file is read.
+            asset_headers = (('X-Asset-Version', _server_asset_ver(self.server)),) + static_validators(fst)
+            if self.static_unchanged(asset_headers):
+                return self.not_modified(asset_headers, cache=STATIC_CACHE)
+            if self.command == 'HEAD':
+                return self.reply(200, b'', mime, headers=asset_headers, content_length=fst.st_size, cache=STATIC_CACHE)
+            with os.fdopen(fd, 'rb') as fh:
+                fd = -1
+                data = fh.read()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return self.reply(200, data, mime, headers=asset_headers, cache=STATIC_CACHE)
+
+    def _serve_office_pack_asset(self, parts):
+        """GET|HEAD /api/office/pack-asset/<pack_id>/<rel_path> with strict traversal & symlink guards."""
+        require(self.command in ('GET', 'HEAD'), 405, 'method_not_allowed', '不支援的方法')
+        require(not parts.fragment and '#' not in self.path, 400, 'invalid', '靜態資源不允許片段')
+        if '?' in self.path or parts.query:
+            require(
+                self.path.count('?') == 1 and bool(_ASSET_VER_QUERY_RE.fullmatch(parts.query)),
+                400, 'invalid', '資源僅允許版本查詢參數',
+            )
+        prefix = '/api/office/pack-asset/'
+        tail_raw = parts.path[len(prefix):]
+        require(bool(tail_raw), 404, 'missing', '找不到資源')
+        require(
+            '\\' not in tail_raw and '\x00' not in tail_raw and not _FORBIDDEN_ENCODED_RE.search(tail_raw),
+            400, 'invalid', '不合法的資源路徑',
+        )
+        require('/' in tail_raw, 400, 'invalid', '不合法的資源路徑')
+        pack_raw, rel_raw = tail_raw.split('/', 1)
+        pack_id = unquote(pack_raw)
+        rel_path = unquote(rel_raw)
+        data, mime = office_module.resolve_pack_asset(
+            pack_id,
+            rel_path,
+            packs_dir=getattr(self.server, 'office_packs_dir', None),
+        )
+        if self.command == 'HEAD':
+            return self.reply(200, b'', mime, content_length=len(data))
+        return self.reply(200, data, mime)
+
+    def _handle_office(self, parts, host):
+        """Office World API: prefs, handoffs, packs, pack-asset, decisions, bot-talk, and blocked asks."""
+        packs_dir = getattr(self.server, 'office_packs_dir', None)
+        if parts.path == '/api/office/blocked-asks':
+            # On-demand and cached: never part of the first paint (/api/tasks, /api/dashboard)
+            require(self.command == 'GET', 405, 'method_not_allowed', '不支援的方法')
+            require('#' not in self.path, 400, 'invalid', '查詢參數格式錯誤')
+            require(not ('?' in self.path and not parts.query), 400, 'invalid', '查詢參數格式錯誤')
+            params = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query))
+            require(params in ([], [('refresh', '1')]), 400, 'invalid', '查詢參數格式錯誤')
+            return self.reply(200, blocked_asks_module.list_blocked_asks(
+                self.server.database,
+                refresh=bool(params),
+                owner_aliases=_owner_aliases(),
+                runner=getattr(self.server, 'blocked_asks_runner', None),
+            ))
+
+        if parts.path == '/api/office/blocked-asks/answer':
+            require(self.command == 'POST', 405, 'method_not_allowed', '不支援的方法')
+            require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
+            data = self.json_body(host)
+            self.connection.settimeout(20)
+            status, payload = blocked_asks_module.answer_blocked_ask(
+                self.server.database,
+                data,
+                hub_path=getattr(self.server, 'hub_db', None),
+                relay_config_path=getattr(self.server, 'office_relay_path', None),
+                runner=getattr(self.server, 'blocked_asks_runner', None),
+            )
+            if status == 200 and payload.get('kind') == 'tt_task' and not payload.get('replayed'):
+                self._poke_events()
+            return self.reply(status, payload)
+
+        if parts.path == '/api/office/prefs':
+            require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
+            prefs_path = office_module.default_prefs_path(getattr(self.server, 'office_prefs_path', None))
+            if self.command == 'GET':
+                return self.reply(200, office_module.load_prefs(prefs_path, packs_dir=packs_dir))
+            require(self.command == 'POST', 404, 'missing', '找不到操作')
+            data = self.json_body(host)
+            result = office_module.update_prefs(prefs_path, data, packs_dir=packs_dir)
+            if not result.get('replayed'):
+                self._poke_events()
+            return self.reply(200, result)
+
+        if parts.path == '/api/office/packs':
+            require(self.command == 'GET', 405, 'method_not_allowed', '不支援的方法')
+            require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
+            return self.reply(200, office_module.list_office_packs(packs_dir=packs_dir))
+
+        if parts.path.startswith('/api/office/pack-asset/'):
+            return self._serve_office_pack_asset(parts)
+
+        if parts.path == '/api/office/decisions':
+            require(self.command == 'GET', 405, 'method_not_allowed', '不支援的方法')
+            require('#' not in self.path, 400, 'invalid', '查詢參數格式錯誤')
+            require(not ('?' in self.path and not parts.query), 400, 'invalid', '查詢參數格式錯誤')
+            params = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query))
+            q_val = ''
+            cat_val = ''
+            scope_val = ''
+            status_val = 'active'
+            limit_val = office_module.DEFAULT_DECISION_LIMIT
+            seen_keys = set()
+            for k, v in params:
+                require(k in ('q', 'category', 'scope', 'status', 'limit') and k not in seen_keys, 400, 'invalid', '查詢參數格式錯誤')
+                seen_keys.add(k)
+                if k == 'q':
+                    require(len(v) <= 120, 400, 'invalid', '搜尋關鍵字過長')
+                    q_val = v
+                elif k == 'category':
+                    require(len(v) <= 48, 400, 'invalid', 'category 格式錯誤')
+                    cat_val = v
+                elif k == 'scope':
+                    require(len(v) <= 64, 400, 'invalid', 'scope 格式錯誤')
+                    scope_val = v
+                elif k == 'status':
+                    require(v in office_module.VALID_DECISION_STATUSES, 400, 'invalid', 'status 參數錯誤')
+                    status_val = v
+                else:
+                    require(bool(re.fullmatch(r'[0-9]{1,4}', v)), 400, 'invalid', 'limit 格式錯誤')
+                    limit_val = int(v)
+                    require(1 <= limit_val <= office_module.MAX_DECISION_LIMIT, 400, 'invalid', 'limit 超出範圍')
+            return self.reply(
+                200,
+                office_module.list_decisions(
+                    hub_path=getattr(self.server, 'hub_db', None),
+                    q=q_val,
+                    category=cat_val,
+                    scope=scope_val,
+                    status=status_val,
+                    limit=limit_val,
+                ),
+            )
+
+        if parts.path == '/api/office/bot-talk':
+            require(self.command == 'POST', 405, 'method_not_allowed', '不支援的方法')
+            require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
+            data = self.json_body(host)
+            status, payload = office_module.dispatch_bot_talk(
+                self.server.database,
+                data,
+                hub_path=getattr(self.server, 'hub_db', None),
+                relay_config_path=getattr(self.server, 'office_relay_path', None),
+            )
+            if status == 201:
+                self._poke_events()
+            return self.reply(status, payload)
+
+        if parts.path == '/api/office/handoffs':
+            require(self.command == 'GET', 404, 'missing', '找不到操作')
+            require('#' not in self.path, 400, 'invalid', '查詢參數格式錯誤')
+            require(not ('?' in self.path and not parts.query), 400, 'invalid', '查詢參數格式錯誤')
+            params = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query))
+            since = 0
+            limit = office_module.DEFAULT_HANDOFF_LIMIT
+            seen_keys = set()
+            for k, v in params:
+                require(k in ('since', 'limit') and k not in seen_keys, 400, 'invalid', '查詢參數格式錯誤')
+                seen_keys.add(k)
+                require(bool(re.fullmatch(r'[0-9]{1,12}', v)), 400, 'invalid', '查詢參數格式錯誤')
+                num = int(v)
+                if k == 'since':
+                    since = num
+                else:
+                    require(1 <= num <= office_module.MAX_HANDOFF_LIMIT, 400, 'invalid', 'limit 須介於 1 至 100 之間')
+                    limit = num
+            return self.reply(200, office_module.list_handoffs(self.server.database, since=since, limit=limit))
+
+        require(False, 404, 'missing', '找不到頁面')
+
+    def _load_rpg_tasks(self, db):
+        """Load enriched tasks for RPG state/sync routes, falling back cleanly on minimal DBs."""
+        try:
+            snap = store['read'](db, None, 'tasks', catalog_path=self.server.catalog_path)
+            task_list = list(snap.get('tasks', [])) if isinstance(snap, dict) else []
+            if task_list:
+                cols = {r[1] for r in db.execute('PRAGMA table_info(task)').fetchall()}
+                if 'handoff_ref' in cols:
+                    hrefs = {r[0]: r[1] for r in db.execute('SELECT id, handoff_ref FROM task').fetchall()}
+                    for t in task_list:
+                        if 'handoff_ref' not in t and t.get('id') in hrefs:
+                            t['handoff_ref'] = hrefs[t['id']]
+            return task_list
+        except (sqlite3.OperationalError, KeyError, TypeError):
+            return None
+
+    def _handle_rpg(self, parts, host):
+        """GET|POST /api/rpg/* routes dispatched to rpg.py handlers with CSRF/Host protection."""
+        require('#' not in self.path, 400, 'invalid', '查詢參數格式錯誤')
+        skills_cfg = getattr(self.server, 'rpg_skills_path', None)
+        if self.command == 'GET':
+            with contextlib.closing(store['connection'](self.server.database, True)) as db:
+                tasks_list = None
+                if parts.path.rstrip('/') == '/api/rpg/state':
+                    db.execute('BEGIN')
+                    tasks_list = self._load_rpg_tasks(db)
+                status, payload = rpg_module.handle_rpg_get(
+                    parts.path, parts.query, db, tasks=tasks_list, config_dir=skills_cfg,
+                )
+            return self.reply(status, payload)
+
+        require(self.command == 'POST', 405, 'method_not_allowed', '不支援的方法')
+        require(not parts.query and '?' not in self.path, 404, 'missing', '找不到頁面')
+        data = self.json_body(host)
+        tasks_list = None
+        if parts.path.rstrip('/') == '/api/rpg/sync-history':
+            with contextlib.closing(store['connection'](self.server.database, True)) as ro_db:
+                ro_db.execute('BEGIN')
+                tasks_list = self._load_rpg_tasks(ro_db)
+        with contextlib.closing(store['connection'](self.server.database, False)) as db:
+            status, payload = rpg_module.handle_rpg_post(
+                parts.path, data, db, tasks=tasks_list, config_dir=skills_cfg,
+            )
+        if 200 <= status < 300:
+            self._poke_events()
+        return self.reply(status, payload)
+
+    def _handle_studio(self, parts, host):
+        """Studio routes: GET /api/studio/events, POST /api/studio/dispatch|task-state|project-update."""
+        require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
+        if parts.path == '/api/studio/events':
+            require(self.command == 'GET', 404, 'missing', '找不到操作')
+            return self.reply(200, sense_module.list_studio_events(self.server.database, limit=15))
+        require(self.command == 'POST', 404, 'missing', '找不到操作')
+        data = self.json_body(host)
+        if parts.path == '/api/studio/task-state':
+            status, payload = sense_module.update_studio_task_state(self.server.database, data)
+            if status == 200 and not payload.get('replayed'):
+                self._poke_events()
+                if payload.get('state') in ('ready', 'closed'):
+                    payload['relay'] = sense_module.trigger_instant_relay(
+                        self.server.database,
+                        getattr(self.server, 'hub_db', None),
+                        payload['task_id'],
+                    )
+            return self.reply(status, payload)
+        if parts.path == '/api/studio/project-update':
+            status, payload = sense_module.update_studio_project(self.server.database, data)
+            if status == 200 and not payload.get('replayed'):
+                self._poke_events()
+            return self.reply(status, payload)
+        status, payload = sense_module.dispatch_studio_task(self.server.database, data)
+        if status == 201:
+            self._poke_events()
+            wake = bool(payload.pop('_wake', True))
+            if wake:
+                payload['relay'] = sense_module.trigger_instant_relay(
+                    self.server.database,
+                    getattr(self.server, 'hub_db', None),
+                    payload['id'],
+                )
+            else:
+                payload['relay'] = dict(relay_status='skipped', reason='wake_disabled')
+        return self.reply(status, payload)
+
+    def _handle_groups(self, parts, host):
+        """/api/groups/*: O(1) group tree, single group detail, and CSRF-protected writes (spec §5.3)."""
+        require('#' not in self.path, 404, 'missing', '找不到頁面')
+        m = re.fullmatch(r'/api/groups(?:/([^/?#]+)(?:/(update|attach|detach|reorder))?)?', parts.path)
+        require(m, 404, 'missing', '找不到操作' if self.command == 'POST' else '找不到頁面')
+        gid, action = (unquote(m[1]) if m[1] else None), m[2]
+        aliases = _owner_aliases()
+        if self.command == 'POST':
+            require(not parts.query and '?' not in self.path, 404, 'missing', '找不到操作')
+            require((gid is None and action is None) or (gid is not None and action is not None), 404, 'missing', '找不到操作')
+            data = self.json_body(host)
+            if gid is None:
+                result = groups_api.create_group(self.server.database, data, owner_aliases=aliases)
+                self._poke_events()
+                return self.reply(200 if result.get('replayed') else 201, result)
+            if action == 'update':
+                result = groups_api.update_group(self.server.database, gid, data, owner_aliases=aliases)
+            elif action == 'attach':
+                result = groups_api.attach_task(self.server.database, gid, data, owner_aliases=aliases)
+            elif action == 'detach':
+                result = groups_api.detach_task(self.server.database, gid, data)
+            else:
+                result = groups_api.reorder_tasks(self.server.database, gid, data, owner_aliases=aliases)
+            self._poke_events()
+            return self.reply(200, result)
+        require(self.command == 'GET' and action is None, 404, 'missing', '找不到頁面')
+        if gid is not None:
+            require(not parts.query and '?' not in self.path, 404, 'missing', '找不到頁面')
+            with contextlib.closing(store['connection'](self.server.database, True)) as db:
+                db.execute('BEGIN')
+                result = groups_api.get_group(db, gid, owner_aliases=aliases)
+            return self.reply(200, result)
+        params = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query))
+        with contextlib.closing(store['connection'](self.server.database, True)) as db:
+            db.execute('BEGIN')
+            result = groups_api.list_tree(db, params, owner_aliases=aliases)
+        return self.reply(200, result)
 
     def _handle_v2(self, parts, host):
         """Overview routes: GET /api/dashboard, GET|POST /api/projects, GET /api/events (SSE), GET /api/events/poll.
@@ -213,6 +842,7 @@ class Handler(BaseHTTPRequestHandler):
             require(not parts.query,404,'missing','找不到操作')
             data = self.json_body(host)
             result = projects_module.create_project(self.server.database,data)
+            self._poke_events()
             return self.reply(200 if result.get('replayed') else 201,result)
         require(self.command=='GET',404,'missing','找不到操作')
         if parts.path=='/api/dashboard':
@@ -247,16 +877,23 @@ class Handler(BaseHTTPRequestHandler):
         hub.serve(self.wfile,begin)
 
     def do_HEAD(self):
-        """Only /api/events: 200 when a stream slot is free, 503 when full; takes no slot, sends no body."""
+        """Supports /api/events slot probe and safe static subdir assets (/office/*, /static/rpg/*, /static/assets/rpg/*)."""
         try:
             port = self.server.server_port
             require(self.header('Host') in (f'127.0.0.1:{port}',f'localhost:{port}'),403,'host','主機不符')
+            parts = urlsplit(self.path)
+            if any(parts.path.startswith(prefix) for prefix, _, _ in STATIC_SUBDIRS):
+                return self._serve_static_subdir(parts)
+            if parts.path.startswith('/api/office/pack-asset/'):
+                return self._serve_office_pack_asset(parts)
             require(self.path=='/api/events',404,'missing','找不到頁面')
             hub = live(self.server)[0]
             full = hub.limiter.active>=hub.limiter.limit
             self.reply(503 if full else 200,b'','text/plain',headers=(('Retry-After','5'),) if full else ())
         except Error as exc:
             self.reply(exc.status,b'','text/plain')
+        except (UnicodeError, ValueError):
+            self.reply(400,b'','text/plain')
         except (BrokenPipeError,ConnectionResetError):
             pass
 
@@ -264,27 +901,173 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.handle_request()
         except Error as exc:
-            self.reply(exc.status,exc.payload)
+            headers = (('Retry-After', '1'),) if exc.status == 503 and exc.payload.get('code') == 'busy' else ()
+            self.reply(exc.status,exc.payload,headers=headers)
         except (UnicodeError, ValueError, RecursionError, socket.timeout):
             self.reply(400,dict(code='invalid',message='請求格式錯誤'))
         except (BrokenPipeError,ConnectionResetError):
             pass
+        except sqlite3.OperationalError as exc:
+            # The DB journal is delete-mode and reads wait only .25 s: a writer committing or holding
+            # PENDING/EXCLUSIVE is transient contention, not a server fault (same code as projects.create_project).
+            if not db_busy(exc):
+                return self._internal_error()
+            safe_path = hook_spi.scrub_log_text(self.path, limit=200)
+            print(f'tt ui: 503 busy {self.command} {safe_path!r}: {exc}',file=sys.stderr,flush=True)  # ui.err: one line per lock collision
+            self.reply(503,dict(code='busy',message='資料庫忙碌，請重試'),headers=(('Retry-After','1'),))
         except Exception:
+            self._internal_error()
+
+    def _internal_error(self):
+        tb = traceback.format_exc()
+        safe_tb = '\n'.join(hook_spi.scrub_log_text(line, limit=500) for line in tb.splitlines())
+        sys.stderr.write(safe_tb + '\n')
+        sys.stderr.flush()
+        try:
             self.reply(500,dict(code='internal',message='操作失敗，請重新整理'))
+        except (BrokenPipeError,ConnectionResetError):
+            pass
+
+    internal = _internal_error
 
     do_POST = do_GET
+
+
+db_busy = dbconn.busy  # SQLITE_BUSY / SQLITE_LOCKED / SQLITE_IOERR_LOCK: transient lock contention -> 503, never 500
+
+
+def static_validators(st, now=None):
+    """Validator headers for a static file, from its stat alone.
+
+    ETag: strong, from the size and the nanosecond mtime, so any rewrite changes it. Last-Modified: the same
+    mtime to the second. Both are needed: this server answers in HTTP/1.0, and a browser revalidates an
+    HTTP/1.0 response with If-Modified-Since only (it ignores the ETag), while other clients send If-None-Match.
+    A whole second cannot tell two writes inside it apart, so Last-Modified is left out until the second of
+    the last write is over; until then the file is fetched in full.
+    """
+    etag = ('ETag', '"%x-%x"' % (st.st_size, st.st_mtime_ns))
+    second = st.st_mtime_ns // 1_000_000_000
+    if second >= int(time.time() if now is None else now):
+        return (etag,)
+    return (etag, ('Last-Modified', formatdate(second, usegmt=True)))
+
+
+def _file_sig(path):
+    """(inode, size, mtime_ns) by stat alone, None when the file is missing. Never open()/close() the database
+    file here: closing any descriptor of it would drop the locks SQLite holds on it in this process."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+class TasksCache:
+    """The serialized GET /api/tasks body, built once per state of its inputs and shared by every request.
+
+    Building it (reading every task, three routes each, then ~1 MB of JSON) is the slow part, and eight
+    requests arriving together used to do it eight times under one GIL. Now one request builds and the others
+    wait for its bytes. The key is everything the body is made from:
+
+      - the database: its file signature (a commit rewrites the file, or its -wal), the content revision and
+        the liveness revision (live_seen_at comes from heartbeats);
+      - the model catalog file signature and the asset version;
+      - a TASKS_CACHE_TTL-second time bucket, because a few figures move with the clock alone.
+
+    The ETag is a SHA-256 of the body, so it changes exactly when the bytes do. Errors are never stored.
+    """
+
+    def __init__(self, ttl=TASKS_CACHE_TTL, clock=time.time):
+        self.ttl, self.clock = ttl, clock
+        self.lock = threading.Lock()   # guards entry and the counters
+        self.fill = threading.Lock()   # one builder at a time
+        self.entry = None              # (key, etag, body)
+        self.hits = self.misses = 0
+
+    def _inputs(self, http):
+        """File signatures, taken before the snapshot they are stored with: a write landing in between can only
+        make the stored body newer than its key (one extra rebuild), never older."""
+        database = str(http.database)
+        return (_file_sig(database), _file_sig(database + '-wal'),
+                _file_sig(store['catalog']['locate'](http.catalog_path)), _server_asset_ver(http))
+
+    def _lookup(self, key):
+        with self.lock:
+            if self.entry is not None and self.entry[0] == key:
+                self.hits += 1
+                return self.entry[1], self.entry[2]
+        return None
+
+    def get(self, http):
+        """(etag, body) for the current state. Raises what the read raises (a busy database stays a 503)."""
+        now = int(self.clock())
+        inputs = self._inputs(http)
+        with contextlib.closing(store['connection'](http.database, True)) as db:
+            db.execute('BEGIN')
+            tables = events_module.table_names(db)
+            key = (inputs, events_module.data_rev(db, tables), events_module.sense_rev(db, tables), now // self.ttl)
+        found = self._lookup(key)
+        if found:
+            return found
+        with self.fill:
+            found = self._lookup(key)  # built by the request we waited behind
+            if found:
+                return found
+            inputs = self._inputs(http)
+            with contextlib.closing(store['connection'](http.database, True)) as db:
+                db.execute('BEGIN')  # one snapshot for the revisions and the list
+                tables = events_module.table_names(db)
+                key = (inputs, events_module.data_rev(db, tables), events_module.sense_rev(db, tables), now // self.ttl)
+                result = store['read'](db, None, 'tasks', catalog_path=http.catalog_path, now=now)
+            if isinstance(result, dict):
+                result = dict(result, asset_ver=_server_asset_ver(http))
+            body = json.dumps(result, ensure_ascii=False).encode()
+            etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+            with self.lock:
+                self.misses += 1
+                self.entry = (key, etag, body)
+            return etag, body
+
+
+def tasks_cache(http):
+    with _live_lock:
+        cache = getattr(http, 'tasks_cache', None)
+        if cache is None:
+            cache = http.tasks_cache = TasksCache()
+        return cache
+
+
+def _owner_aliases():
+    aliases = paths.profile.get('owner_aliases') if isinstance(paths.profile,dict) else None
+    ok = isinstance(aliases,list) and aliases and all(isinstance(a,str) for a in aliases)
+    return tuple(aliases) if ok else dashboard_module.OWNER_ALIASES
+
+
+def _server_asset_ver(http):
+    ver = getattr(http,'asset_ver',None)
+    if ver is None:
+        ver = events_module.compute_asset_ver(STATIC)
+        http.asset_ver = ver
+    return ver
 
 
 def live(http):
     """(events hub, dashboard) for this server, created on first use so bind()-only callers get them too."""
     with _live_lock:
+        ver = _server_asset_ver(http)
         if getattr(http,'events_hub',None) is None:
             http.stop_event = getattr(http,'stop_event',None) or threading.Event()
-            http.events_hub = events_module.Hub(http.database,http.stop_event).start()
+            hub_db = sense_module.hub_db_path(getattr(http, 'hub_db', None))
+            p_path = pipelines_module.default_pipelines_path(getattr(http, 'pipelines_path', None))
+            o_path = office_module.default_prefs_path(getattr(http, 'office_prefs_path', None))
+            http.events_hub = events_module.Hub(
+                http.database, http.stop_event, hub_db=hub_db,
+                asset_ver=ver, pipelines_path=p_path, office_prefs_path=o_path,
+            ).start()
+        elif getattr(http.events_hub,'asset_ver',None) is None:
+            http.events_hub.asset_ver = ver
         if getattr(http,'dashboard',None) is None:
-            aliases = paths.profile.get('owner_aliases') if isinstance(paths.profile,dict) else None
-            ok = isinstance(aliases,list) and aliases and all(isinstance(a,str) for a in aliases)
-            http.dashboard = dashboard_module.Dashboard(http.database,tuple(aliases) if ok else dashboard_module.OWNER_ALIASES)
+            http.dashboard = dashboard_module.Dashboard(http.database,_owner_aliases())
         return http.events_hub,http.dashboard
 
 
@@ -297,15 +1080,26 @@ def stop_live(http):
         hub.stop()
 
 
-def bind(port=0):
+class _Server(ThreadingHTTPServer):
+    """Loopback HTTP server with an expanded listen backlog for concurrent browser bursts."""
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def bind(port=0, asset_ver=None):
+    ver = asset_ver if asset_ver is not None else events_module.compute_asset_ver(STATIC)
     if port:
         # Fixed port (managed launcher): validate, never fall back to a random or wider address.
         if not 1024 <= port <= 65535 or port in BANNED:
             raise ValueError('port not allowed')
-        return ThreadingHTTPServer(('127.0.0.1',port),Handler)
+        http = _Server(('127.0.0.1',port),Handler)
+        http.asset_ver = ver
+        return http
     while True:
-        http = ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        http = _Server(('127.0.0.1',0),Handler)
         if http.server_port not in BANNED:
+            http.asset_ver = ver
             return http
         http.server_close()
 
@@ -359,6 +1153,8 @@ def run(args):
         mode = 'fixtures' if args.fixtures else 'production'
         with tempfile.TemporaryDirectory(prefix='tracker-ui-') as folder, bind(0 if args.fixtures else args.port) as http, socket.socket(socket.AF_UNIX) as listener:
             http.catalog_path = args.catalog
+            http.hook_token_path = getattr(args, 'hook_token_file', None)
+            http.hook_enabled = bool(http.hook_token_path)
             if args.fixtures:
                 fixture = runpy.run_path(str(FIXTURES/'make_fixture_db.py'))
                 http.database = fixture['make_fixture_db'](folder)
@@ -422,6 +1218,7 @@ if __name__=='__main__':
     parser.add_argument('--state-root',default=paths.state)
     parser.add_argument('--port',type=int,default=0,help='fixed loopback port for a managed launcher (default: random)')
     parser.add_argument('--catalog',help='model catalog path (fixture mode defaults to fixtures/catalog.sample.json)')
+    parser.add_argument('--hook-token-file',help='optional 0600 bearer token file to enable POST /api/v1/hooks/<h>/<e>')
     try:
         run(parser.parse_args())
     except (Error,OSError,ValueError,KeyError,sqlite3.Error):

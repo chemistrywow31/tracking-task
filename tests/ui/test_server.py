@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import re
-import runpy
 import subprocess
 import tempfile
 import unittest
@@ -90,11 +89,45 @@ class HTTPTests(unittest.TestCase):
         self.start()
         self.assertNotIn(token.encode(),self.request('GET','/',[('Host',f'localhost:{self.port}')])[1])
 
+    def test_font_woff2_asset_serving(self):
+        host = '127.0.0.1:' + str(self.port)
+        client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
+        try:
+            client.putrequest('GET', '/fonts/Cubic_11.woff2', skip_host=True)
+            client.putheader('Host', host)
+            client.endheaders()
+            r = client.getresponse()
+            raw = r.read()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.getheader('Content-Type'), 'font/woff2')
+            self.assertNotIn('charset', (r.getheader('Content-Type') or '').lower())
+            self.assertEqual(r.getheader('X-Content-Type-Options'), 'nosniff')
+            self.assertEqual(r.getheader('Cache-Control'), 'no-cache')  # static: kept, revalidated by ETag (PR-4b)
+            self.assertRegex(r.getheader('ETag'), r'^"[0-9a-f]+-[0-9a-f]+"$')
+            self.assertEqual(r.getheader('Content-Security-Policy'), SERVER['CSP'])
+            self.assertTrue(raw.startswith(b'wOF2'))
+        finally:
+            client.close()
+        self.assertEqual(self.request('GET', '/fonts/Cubic_11.woff2?v=1', [('Host', host)])[0], 404)
+        client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
+        try:
+            client.putrequest('GET', '/favicon.svg', skip_host=True)
+            client.putheader('Host', host)
+            client.endheaders()
+            r = client.getresponse()
+            raw = r.read()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.getheader('Content-Type'), 'image/svg+xml')
+            self.assertEqual(r.getheader('Content-Security-Policy'), SERVER['CSP'])
+            self.assertIn(b'<svg', raw)
+        finally:
+            client.close()
+
     def test_forbidden_port_retry(self):
         first,second = Mock(server_port=6379),Mock(server_port=42000)
         bind = SERVER['bind']
-        with patch.dict(bind.__globals__,ThreadingHTTPServer=Mock(side_effect=[first,second]) ) as namespace:
+        with patch.dict(bind.__globals__,_Server=Mock(side_effect=[first,second]) ) as namespace:
             self.assertIs(bind(),second)
-            for call in namespace['ThreadingHTTPServer'].call_args_list:
+            for call in namespace['_Server'].call_args_list:
                 self.assertEqual(call.args[0],('127.0.0.1',0))
         first.server_close.assert_called_once()

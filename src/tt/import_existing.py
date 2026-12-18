@@ -94,7 +94,7 @@ class Inventory:
 
     def read(self, path):
         src = self.sources.key(path)
-        body = path.read_text()
+        body = path.read_text(encoding='utf-8', errors='replace')
         self.files[src] = fingerprint(body)
         return body
 

@@ -6,8 +6,17 @@ from pathlib import Path
 import stat
 
 
+def env_get(*names):
+    """First non-empty environment variable value among names, or None."""
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None
+
+
 def load_profile():
-    explicit = os.environ.get('GG_TRACKING_PROFILE')
+    explicit = env_get('TT_PROFILE', 'GG_TRACKING_PROFILE')
     path = Path(explicit or Path.home()/'.config/tt/local.json').expanduser()
     try:
         info = path.lstat()
@@ -25,17 +34,18 @@ profile = load_profile()
 
 
 def location(key, default, env=None):
-    value = (os.environ.get(env) if env else None) or profile.get(key) or default
+    envs = (env,) if isinstance(env, str) else tuple(env or ())
+    value = env_get(*envs) or profile.get(key) or default
     result = Path(value).expanduser()
     if not result.is_absolute():
         raise ValueError('absolute path required')
     return result
 
 
-state = location('state', Path.home()/'.local/state/tt', 'GG_TRACKING_STATE_ROOT')
-database = location('database', state/'tasks.sqlite3', 'GG_TRACKING_DB')
-watch = location('watch', state/'watch', 'GG_TRACKING_WATCH')
-catalog = location('catalog', Path.home()/'.config/tt/model-catalog.json', 'GG_TRACKING_MODEL_CATALOG')
+state = location('state', Path.home()/'.local/state/tt', ('TT_STATE_ROOT', 'GG_TRACKING_STATE_ROOT'))
+database = location('database', state/'tasks.sqlite3', ('TT_DB', 'GG_TRACKING_DB'))
+watch = location('watch', state/'watch', ('TT_WATCH', 'GG_TRACKING_WATCH'))
+catalog = location('catalog', Path.home()/'.config/tt/model-catalog.json', ('TT_MODEL_CATALOG', 'GG_TRACKING_MODEL_CATALOG'))
 source_root = location('source_root', state/'sources')
 shadow = state/'shadow'
 driver = profile.get('driver', 'dispatcher')
@@ -50,6 +60,70 @@ def source_aliases(name):
     """The current event source name followed by any former names configured in the profile."""
     old = legacy_sources.get(name, ()) if isinstance(legacy_sources, dict) else ()
     return (name, *[s for s in old if isinstance(s, str) and s and s != name])
+
+
+# Per-project integration target (spec §2.5, NM1.8). A legacy string entry stays valid: with
+# merge_refs[project] = refs/heads/<b> it is a local target, otherwise origin/main. A structured entry
+# {path, target_kind: local|remote|artifact, target_branch, remote, push_policy, briefs_root} may point at
+# a working tree or a .git dir. Errors never carry the configured location.
+TARGET_KINDS = ('local', 'remote', 'artifact')
+PUSH_POLICIES = ('never', 'owner-gated')  # anything else (a typo such as "Never") is refused, never read as "check"
+_LEGACY_TOKEN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+
+
+def push_policies(source=None):
+    """Canonical push policies plus optional legacy aliases configured in profile['legacy_push_policies']."""
+    src = profile if source is None else source
+    extra = src.get('legacy_push_policies', ()) if isinstance(src, dict) else ()
+    if not isinstance(extra, (list, tuple)):
+        extra = ()
+    return (*PUSH_POLICIES, *[p for p in extra if isinstance(p, str) and _LEGACY_TOKEN.fullmatch(p) and p not in PUSH_POLICIES])
+
+
+def legacy_close_reasons(source=None):
+    """Optional legacy close-reason aliases treated as owner-decided, configured in profile['legacy_close_reasons']."""
+    src = profile if source is None else source
+    extra = src.get('legacy_close_reasons', ()) if isinstance(src, dict) else ()
+    if not isinstance(extra, (list, tuple)):
+        return ()
+    return tuple(dict.fromkeys(r for r in extra if isinstance(r, str) and _LEGACY_TOKEN.fullmatch(r)))
+_REFPART = re.compile(r'[A-Za-z0-9._/-]{1,200}')
+
+
+def _refpart(value):
+    if not (isinstance(value, str) and _REFPART.fullmatch(value) and '..' not in value
+            and not value.startswith('/') and not value.endswith('/')):
+        raise ValueError('invalid repository entry for this project')
+    return value
+
+
+def repository(project, source=None):
+    """Normalized repository entry for project, None when not configured; ValueError when malformed."""
+    source = profile if source is None else source
+    repos = source.get('repositories', {})
+    entry = repos.get(project) if isinstance(repos, dict) else None
+    if entry is None:
+        return None
+    if isinstance(entry, str):
+        refs = source.get('merge_refs', {})
+        ref = refs.get(project) if isinstance(refs, dict) else None
+        kind, remote, branch = 'remote', 'origin', 'main'
+        if isinstance(ref, str) and ref.startswith('refs/heads/'):
+            kind, branch = 'local', ref[len('refs/heads/'):]
+        elif isinstance(ref, str) and ref.startswith('refs/remotes/') and ref.count('/') >= 3:
+            remote, branch = ref[len('refs/remotes/'):].split('/', 1)
+        entry = dict(path=entry, target_kind=kind, target_branch=branch, remote=remote)
+    if not isinstance(entry, dict) or entry.get('target_kind') not in TARGET_KINDS:
+        raise ValueError('invalid repository entry for this project')
+    root, briefs = entry.get('path'), entry.get('briefs_root')
+    if not (isinstance(root, str) and root and Path(root).is_absolute()):
+        raise ValueError('invalid repository entry for this project')
+    policy = entry.get('push_policy')
+    if policy is not None and policy not in push_policies(source) or briefs is not None and not isinstance(briefs, str):
+        raise ValueError('invalid repository entry for this project')
+    return dict(path=root, target_kind=entry['target_kind'],
+                target_branch=_refpart(entry.get('target_branch', 'main')), remote=_refpart(entry.get('remote', 'origin')),
+                push_policy=policy, briefs_root=briefs)
 
 
 # task-parallel work scope (spec §2): logical domains, named areas, shared resources and the global cap.

@@ -149,8 +149,8 @@ async function main() {
     await shot(`full-parallel-${tag}.png`);
     await cdp.send('Page.navigate', { url: url + '?view=parallel' });
     check(`${tag}: /?view=parallel opens the tab on load`, await waitFor("!document.getElementById('parallelView').hidden && !!document.getElementById('parallelTitle') && document.getElementById('dashboardView').hidden"));
-    await click('#navDrafts');
-    check(`${tag}: drafts tab lists drafts only`, await waitFor("location.search.includes('view=drafts') && document.getElementById('drillText').textContent.includes('草稿')"));
+    await cdp.send('Page.navigate', { url: url + '?view=drafts' }); // PR-5a: 草稿 left the top bar, the address still works
+    check(`${tag}: ?view=drafts lists drafts only`, await waitFor("location.search.includes('view=drafts') && document.getElementById('drillText').textContent.includes('草稿')"));
   }
 
   // Full server: hold every stream slot, reload, expect polling; release the slots and expect live streaming again.

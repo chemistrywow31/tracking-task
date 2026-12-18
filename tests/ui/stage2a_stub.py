@@ -29,6 +29,7 @@ FILES = {
     '/': (HERE / 'stage2a_preview.html', 'text/html; charset=utf-8'),
     '/stage2a_preview.js': (HERE / 'stage2a_preview.js', 'text/javascript; charset=utf-8'),
     '/dashboard.css': (STATIC / 'dashboard.css', 'text/css; charset=utf-8'),
+    '/fonts/Cubic_11.woff2': (STATIC / 'fonts' / 'Cubic_11.woff2', 'font/woff2'),
 }
 for name in ('router.js', 'live.js', 'dashboard.js', 'projects.js'):
     FILES['/' + name] = (STATIC / name, 'text/javascript; charset=utf-8')

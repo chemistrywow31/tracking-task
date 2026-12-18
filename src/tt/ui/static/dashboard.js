@@ -3,24 +3,24 @@
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = {
-  warn: 'M8 2.5 14 13.5H2L8 2.5ZM8 6.5v3M8 11.5v.01',
-  lock: 'M4.5 7.5h7v6h-7zM6 7.5V5.5a2 2 0 0 1 4 0v2',
-  shield: 'M8 2 13 4v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4l5-2Z',
-  check: 'M3 8.5 6.5 12 13 4.5',
-  arrowRight: 'M3 8h10M9 4l4 4-4 4',
-  copy: 'M5.5 5.5h7v8h-7zM3.5 10.5v-8h7',
-  reconnect: 'M13 3v3.5H9.5M13 6.5A5 5 0 1 0 13.4 10',
-  project: 'M2.5 4.5h4l1.5 1.5h5.5v7h-11z',
-  draft: 'M3.5 12.5 4 10l6.5-6.5 2 2L6 12l-2.5.5ZM9.5 4.5l2 2',
+  warn: 'M7 2h2v2H7zM6 4h4v2H6zM5 6h6v2H5zM4 8h8v2H4zM3 10h10v2H3zM2 12h12v2H2zM7 6v3h2V6H7zM7 10v2h2v-2H7z',
+  lock: 'M5 3h6v2H5zM4 5h2v3H4zM10 5h2v3h-2zM3 8h10v6H3zM7 10h2v3H7z',
+  shield: 'M3 2h10v6H3zM4 8h8v2H4zM5 10h6v2H5zM6 12h4v2H6zM5 4v4h6V4H5z',
+  check: 'M2 8h2v2H2zM4 10h2v2H4zM6 11h2v2H6zM8 9h2v2H8zM10 7h2v2h-2zM12 4h2v3h-2z',
+  arrowRight: 'M2 7h9v2H2zM9 4h2v2H9zM11 6h2v4h-2zM9 10h2v2H9z',
+  copy: 'M2 2h8v2H4v6H2zM6 5h8v9H6zM8 7v5h4V7H8z',
+  reconnect: 'M5 3h5v2H5zM10 2h2v4h-2zM12 3h2v2h-2zM3 5h2v6H3zM5 11h6v2H5zM11 9h2v2h-2z',
+  project: 'M2 3h5v2h7v8H2zM4 7v4h8V7H4z',
+  draft: 'M2 12h3v2H2zM3 10h3v2H3zM5 8h3v2H5zM7 6h3v2H7zM9 4h3v2H9zM11 2h3v2h-3z',
 };
 
 export function svgIcon(name, doc = globalThis.document) {
   const svg = doc.createElementNS(SVG_NS, 'svg');
   for (const [k, v] of [['viewBox', '0 0 16 16'], ['width', '16'], ['height', '16'], ['aria-hidden', 'true'],
-    ['class', 'tt-icon']]) svg.setAttribute(k, v);
+    ['shape-rendering', 'crispEdges'], ['class', 'tt-icon']]) svg.setAttribute(k, v);
   const path = doc.createElementNS(SVG_NS, 'path');
-  for (const [k, v] of [['d', ICONS[name] || ICONS.arrowRight], ['fill', 'none'], ['stroke', 'currentColor'],
-    ['stroke-width', '1.5'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) path.setAttribute(k, v);
+  for (const [k, v] of [['d', ICONS[name] || ICONS.arrowRight], ['fill', 'currentColor'],
+    ['fill-rule', 'evenodd']]) path.setAttribute(k, v);
   svg.append(path);
   return svg;
 }
@@ -146,7 +146,7 @@ function focusLine(data) {
   if (s.needs_owner) parts.push(`${s.needs_owner} 項等你決定`);
   if (s.blocked_total) parts.push(`${s.blocked_total} 項受阻`);
   if (s.idle_sessions) parts.push(`${s.idle_sessions} 個終端閒置`);
-  if (!parts.length) return s.open_tasks ? `一切順利：${s.open_tasks} 項進行中，沒有需要你介入的事。` : '目前沒有進行中的任務。';
+  if (!parts.length) return s.open_tasks ? `一切順利：${s.open_tasks} 項未結（執行中 ${s.running || 0} 項），沒有需要你介入的事。` : '目前沒有未結任務。';
   return '現在：' + parts.join('、') + '。';
 }
 
@@ -275,14 +275,78 @@ function throughput(doc, data) {
   chart.setAttribute('aria-label', `近 ${t.window_days} 天每日完成數`);
   for (const d of t.daily) {
     const li = el(doc, 'li', 'tt-bar');
+    li.dataset.count = String(d.closed);
     const fill = el(doc, 'span', 'tt-bar-fill');
     fill.style.height = `${Math.round((d.closed / max) * 100)}%`;
     li.title = `${d.date.slice(5).replace('-', '/')} 完成 ${d.closed}、合併 ${d.merged}`;
     li.append(fill, el(doc, 'span', 'tt-bar-day', d.date.slice(8)));
     chart.append(li);
   }
-  const foot = el(doc, 'p', 'tt-muted', `${data.hints.dwell} · 平均交付 ${formatDurationZh(t.avg_lead_sec)} · 進行中 ${t.wip_count} 項`);
+  const foot = el(doc, 'p', 'tt-muted', `${data.hints.dwell} · 平均交付 ${formatDurationZh(t.avg_lead_sec)} · 執行中 ${data.summary.running || 0} 項 · 未結 ${data.summary.open_tasks || 0} 項`);
   section.append(chart, foot);
+  const extra = [];
+  if (t.avg_queue_sec != null) extra.push(`平均排隊 ${formatDurationZh(t.avg_queue_sec)}`);
+  if (t.avg_active_run_sec != null) extra.push(`平均執行 ${formatDurationZh(t.avg_active_run_sec)}`);
+  if (t.avg_blocked_ratio != null) extra.push(`受阻佔比 ${Math.round(t.avg_blocked_ratio * 100)}%`);
+  if (data.summary && data.summary.stale_tasks > 0) extra.push(`停滯逾 2 小時 ${data.summary.stale_tasks} 項`);
+  if (extra.length) section.append(el(doc, 'p', 'tt-muted tt-metric-foot', extra.join(' · ')));
+  return section;
+}
+
+function activeGroupsPreview(doc, data, handlers) {
+  const groups = Array.isArray(data.active_groups_preview) ? data.active_groups_preview : [];
+  if (!groups.length) return null;
+  const s = data.summary || {};
+  const section = el(doc, 'section', 'tt-panel tt-groups-preview');
+  section.setAttribute('aria-labelledby', 'ttGroupsPreviewTitle');
+  const bar = el(doc, 'div', 'tt-panel-bar');
+  const title = el(doc, 'h2', null, '活躍需求進度');
+  title.id = 'ttGroupsPreviewTitle';
+  const countText = `活躍 ${s.active_groups ?? groups.length} 組`
+    + (s.ungrouped_open != null ? ` · 未歸組 ${s.ungrouped_open} 項` : '');
+  const allBtn = el(doc, 'button', 'tt-btn', '查看全部需求');
+  allBtn.type = 'button';
+  allBtn.addEventListener('click', () => (handlers.onOpenGroup
+    ? handlers.onOpenGroup(null)
+    : handlers.onDrilldown && handlers.onDrilldown({})));
+  bar.append(title, el(doc, 'span', 'tt-muted', countText), el(doc, 'span', 'tt-spacer'), allBtn);
+  section.append(bar);
+
+  const list = el(doc, 'ul', 'tt-grp-prev-list');
+  for (const g of groups) {
+    const li = el(doc, 'li');
+    const item = el(doc, 'button', 'tt-grp-prev-item');
+    item.type = 'button';
+    item.dataset.groupId = g.id;
+    const top = el(doc, 'div', 'tt-grp-prev-top');
+    top.append(
+      el(doc, 'span', `grp-prio p${g.priority ?? 2}`, `P${g.priority ?? 2}`),
+      el(doc, 'span', 'tt-grp-prev-title', g.title || g.id),
+      el(doc, 'span', 'grp-proj', g.project || ''),
+    );
+    const prog = g.progress || { total: 0, merged: 0, closed: 0 };
+    const pct = prog.total ? Math.round((prog.merged / prog.total) * 100) : 0;
+    const meta = el(doc, 'div', 'tt-grp-prev-meta');
+    const barEl = el(doc, 'span', 'grp-bar');
+    barEl.setAttribute('aria-hidden', 'true');
+    const fill = el(doc, 'span', 'grp-bar-fill');
+    fill.style.width = `${pct}%`;
+    barEl.append(fill);
+    meta.append(barEl, el(doc, 'span', null, `已合併 ${prog.merged} / ${prog.total} PR`));
+    if (g.total_active_run_sec != null && g.active_run_display && g.active_run_display !== '—') {
+      meta.append(el(doc, 'span', null, `執行 ${g.active_run_display}`));
+    }
+    const bnText = g.bottleneck && g.bottleneck.reason_zh
+      ? `瓶頸：${g.bottleneck.reason_zh}`
+      : (g.bottleneck_summary || '目前進度正常');
+    item.append(top, meta, el(doc, 'span', 'tt-grp-prev-bn' + (g.bottleneck ? '' : ' is-ok'), bnText));
+    item.addEventListener('click', () => (handlers.onOpenGroup
+      ? handlers.onOpenGroup(g.id)
+      : handlers.onDrilldown && handlers.onDrilldown({ group: g.id })));
+    li.append(item);
+    list.append(li);
+  }
+  section.append(list);
   return section;
 }
 
@@ -301,13 +365,14 @@ export function renderDashboard(container, data, handlers = {}, now = Date.now()
     { kind: 'needs_owner', label: '等你決定', value: s.needs_owner, hint: data.hints.needs_owner, icon: 'warn', hero: true },
     { kind: 'blocked_total', label: '受阻', value: s.blocked_total, hint: data.hints.blocked_total, icon: 'lock' },
     { kind: 'idle_sessions', label: '閒置終端', value: s.idle_sessions, hint: data.hints.idle_sessions, icon: 'reconnect' },
-    { kind: 'open_tasks', label: '進行中', value: s.open_tasks, hint: data.hints.open_tasks, icon: 'draft' },
+    { kind: 'open_tasks', label: '未結任務', value: s.open_tasks, hint: data.hints.open_tasks, icon: 'draft' },
     { kind: 'closed_window', label: `近 ${days} 天完成`, value: data.throughput.closed_count, hint: `合併 ${data.throughput.merged_count} 項`, icon: 'check' },
   ]) figures.append(kpi(doc, spec, handlers.onDrilldown, days));
   // The trend sits under the matrix in the left column, so a short project list leaves no empty space there.
   const grid = el(doc, 'div', 'tt-grid');
   grid.append(matrix(doc, data, handlers), attention(doc, data, handlers, now), throughput(doc, data));
-  root.append(top, figures, grid);
+  const grpPreview = activeGroupsPreview(doc, data, handlers);
+  root.append(top, figures, ...(grpPreview ? [grpPreview] : []), grid);
   container.replaceChildren(root);
   container.setAttribute('aria-busy', 'false');
   return root;

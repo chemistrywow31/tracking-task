@@ -11,10 +11,13 @@ from urllib.parse import urlsplit
 from . import paths
 
 
+WEBHOOK_KEYS = ('TT_WEBHOOK_URL', 'TT_WEBHOOK_SECRET', 'GG_TRACKING_WEBHOOK_URL', 'GG_TRACKING_WEBHOOK_SECRET')
+
+
 def settings(path=None):
     if path is None:
-        # Resolved per call: explicit env, then the private profile, then the neutral default.
-        path = (os.environ.get('GG_TRACKING_WEBHOOK_CONFIG') or paths.profile.get('webhook')
+        # Resolved per call: explicit env (TT_* preferred, GG_TRACKING_* fallback), profile, neutral default.
+        path = (paths.env_get('TT_WEBHOOK_CONFIG', 'GG_TRACKING_WEBHOOK_CONFIG') or paths.profile.get('webhook')
                 or Path.home()/'.config/tt/webhook.env')
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
         st = os.fstat(stream.fileno())
@@ -23,16 +26,20 @@ def settings(path=None):
         keys = {}
         for line in stream:
             name, sep, value = line.rstrip('\r\n').partition('=')
-            if sep and name in ('GG_TRACKING_WEBHOOK_URL', 'GG_TRACKING_WEBHOOK_SECRET'):
+            if sep and name in WEBHOOK_KEYS:
                 if name in keys or not value:
                     raise ValueError('invalid configuration')
                 keys[name] = value
-    url = urlsplit(keys['GG_TRACKING_WEBHOOK_URL'])
+    raw_url = keys.get('TT_WEBHOOK_URL') or keys.get('GG_TRACKING_WEBHOOK_URL')
+    raw_secret = keys.get('TT_WEBHOOK_SECRET') or keys.get('GG_TRACKING_WEBHOOK_SECRET')
+    if not raw_url or not raw_secret:
+        raise KeyError('TT_WEBHOOK_URL' if not raw_url else 'TT_WEBHOOK_SECRET')
+    url = urlsplit(raw_url)
     if not url.hostname or url.username or url.password or url.fragment or not (
         url.scheme == 'https' or (url.scheme == 'http' and url.hostname == '127.0.0.1')
     ):
         raise ValueError('invalid destination')
-    return url, keys['GG_TRACKING_WEBHOOK_SECRET'].encode()
+    return url, raw_secret.encode()
 
 
 def post(db, core, config, now, route=False, catalog=None, extended=False):

@@ -59,11 +59,14 @@ class MergedReceipt(unittest.TestCase):
             demo=str(self.repo), gone=str(self.root/'missing.git'), noref=str(self.bare_noref)))))
         self.profile.chmod(0o600)
 
-    def run_merged(self, task, evidence):
+    def run_track(self, *args):
         env = dict(os.environ, GG_TRACKING_PROFILE=str(self.profile))
         return subprocess.run([str(BIN/'track'), '--db', str(self.db_path), '--watch', str(self.root/'watch'),
-                               'merged', '--task', task, '--expect-rev', '1', '--scope', task+'-r1',
-                               '--branch', 'main', '--evidence', evidence], capture_output=True, text=True, env=env)
+                               *args], capture_output=True, text=True, env=env)
+
+    def run_merged(self, task, evidence):
+        return self.run_track('merged', '--task', task, '--expect-rev', '1', '--scope', task+'-r1',
+                              '--branch', 'main', '--evidence', evidence)
 
     def snapshot(self, task):
         with sqlite3.connect(self.db_path) as db:
@@ -112,6 +115,108 @@ class MergedReceipt(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'ambiguous'):
                 merge['verify_merge']('demo', 'abcdef1', {'demo': str(self.repo)})
             merge['verify_merge']('demo', 'abcdef10', {'demo': str(self.repo)})
+
+    def test_direct_task_note_progress_and_merged(self):
+        added = self.run_track('add', '--task', 't-direct', '--project', 'demo', '--title', 'direct task',
+                               '--state', 'ready', '--next-action', 'work directly', '--segment', 'dev')
+        self.assertEqual(added.returncode, 0, added.stderr)
+        with sqlite3.connect(self.db_path) as db:
+            row = db.execute('SELECT driver,term,state,rev,run_id FROM task WHERE id=?', ('t-direct',)).fetchone()
+        self.assertEqual(row, (core['paths'].driver, None, 'ready', 1, 't-direct-r1'))
+        noted = self.run_track('note', '--task', 't-direct', '--expect-rev', '1', '--kind', 'reported',
+                               '--evidence', 'note-1')
+        self.assertEqual(noted.returncode, 0, noted.stderr)
+        self.assertEqual(self.snapshot('t-direct'), (('ready', 1), 2, 0))
+        progressed = self.run_track('progress', '--task', 't-direct', '--expect-rev', '1',
+                                    '--request', 't-direct-r1', '--evidence', 'prog-1')
+        self.assertEqual(progressed.returncode, 0, progressed.stderr)
+        self.assertEqual(self.snapshot('t-direct'), (('ready', 2), 3, 0))
+        before = self.snapshot('t-direct')
+        for args in (
+            ('note', '--task', 't-direct', '--expect-rev', '1', '--kind', 'reviewed', '--evidence', 'note-stale'),
+            ('progress', '--task', 't-direct', '--expect-rev', '1', '--request', 't-direct-r1', '--evidence', 'prog-stale'),
+            ('merged', '--task', 't-direct', '--expect-rev', '1', '--scope', 't-direct-r1', '--branch', 'main',
+             '--evidence', self.merge_sha[:7]),
+        ):
+            stale = self.run_track(*args)
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn('task revision changed', stale.stderr)
+            self.assertEqual(self.snapshot('t-direct'), before)
+        merged = self.run_track('merged', '--task', 't-direct', '--expect-rev', '2', '--scope', 't-direct-r1',
+                                '--branch', 'main', '--evidence', self.merge_sha[:7])
+        self.assertEqual(merged.returncode, 0, merged.stderr)
+        self.assertEqual(self.snapshot('t-direct'), (('closed', 3), 4, 1))
+        replay = self.run_track('merged', '--task', 't-direct', '--expect-rev', '2', '--scope', 't-direct-r1',
+                                '--branch', 'main', '--evidence', self.merge_sha[:7])
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(self.snapshot('t-direct'), (('closed', 3), 4, 1))
+
+    def task_term(self, task):
+        with sqlite3.connect(self.db_path) as db:
+            return db.execute('SELECT term FROM task WHERE id=?', (task,)).fetchone()[0]
+
+    def insert_task(self, task, state, term, driver=None):
+        db = core['connect'](self.db_path)
+        with core['transaction'](db):
+            db.execute("""INSERT INTO task(id,project,title,state,driver,term,run_id,next_action,last_action,
+                last_at,check_at) VALUES (?,'demo',?,?,?,?,?,?,'fixture',100,100)""",
+                       (task, task, state, driver or core['paths'].driver, term, task+'-r1', '確認'))
+        db.close()
+
+    def test_residual_term_on_waiting_blocked_ready_can_merge_and_clears_term(self):
+        for state in ('waiting', 'blocked', 'ready'):
+            for driver in (core['paths'].driver, 'cc'):
+                with self.subTest(state=state, driver=driver):
+                    self.setUp()
+                    self.insert_task('t-res', state, 'term_deadbeef', driver=driver)
+                    res = self.run_merged('t-res', self.merge_sha[:7])
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(self.snapshot('t-res'), (('closed', 2), 1, 1))
+                    self.assertIsNone(self.task_term('t-res'))
+                    replay = self.run_merged('t-res', self.merge_sha[:7])
+                    self.assertEqual(replay.returncode, 0, replay.stderr)
+                    self.assertEqual(self.snapshot('t-res'), (('closed', 2), 1, 1))
+                    self.assertIsNone(self.task_term('t-res'))
+
+    def test_merged_clears_term_on_running_and_review(self):
+        for state in ('running', 'review'):
+            with self.subTest(state=state):
+                self.setUp()
+                self.insert_task('t-act', state, 'term_deadbeef', driver='cc')
+                res = self.run_merged('t-act', self.merge_sha[:7])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(self.snapshot('t-act'), (('closed', 2), 1, 1))
+                self.assertIsNone(self.task_term('t-act'))
+
+    def test_merged_still_refuses_claiming_saved_draft_and_decision(self):
+        for state in ('claiming', 'saved', 'draft', 'decision'):
+            for term in (None, 'term_deadbeef'):
+                with self.subTest(state=state, term=term):
+                    self.setUp()
+                    self.insert_task('t-no', state, term)
+                    self.refused('t-no', self.merge_sha[:7], 'merge scope, target or state mismatch')
+
+    def test_set_state_then_merged_unblocked(self):
+        self.insert_task('t-parent', 'ready', None)
+        for target in ('blocked', 'waiting'):
+            with self.subTest(target=target):
+                self.setUp()
+                self.insert_task('t-parent', 'ready', None)
+                self.insert_task('t-flow', 'ready', 'term_deadbeef', driver='cc')
+                if target == 'waiting':
+                    db = core['connect'](self.db_path)
+                    with core['transaction'](db):
+                        db.execute("INSERT INTO dep VALUES ('t-flow','t-parent','MERGED','t-parent-r1')")
+                    db.close()
+                moved = self.run_track('set-state', '--task', 't-flow', '--expect-rev', '1',
+                                       '--state', target, '--reason', 'hold before merge')
+                self.assertEqual(moved.returncode, 0, moved.stderr)
+                self.assertIsNone(self.task_term('t-flow'))
+                merged = self.run_track('merged', '--task', 't-flow', '--expect-rev', '2',
+                                        '--scope', 't-flow-r1', '--branch', 'main', '--evidence', self.merge_sha[:7])
+                self.assertEqual(merged.returncode, 0, merged.stderr)
+                self.assertEqual(self.snapshot('t-flow'), (('closed', 3), 2, 1))
+                self.assertIsNone(self.task_term('t-flow'))
 
 
 if __name__ == '__main__':

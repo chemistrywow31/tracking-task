@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# install-cli — Idempotent CLI, config-example, and portable-skill installer for tracking-task (tt).
+#
+# Links `tt`, hyphenated factory CLIs (`tt-sync`, `tt-sense`, `tt-hook-ping`, `tt-sre`,
+# `tt-verify-merge`, `tt-gc`, `tt-mem`, `tt-mail`, `tt-mcp`, `tt-hub-mcp`, `tt-hubd`,
+# `tt-hub-sync`, `tt-serve`, `tt-track`, `tt-hook-ping.sh`, `tt-hub-webhook-pusher`) into
+# <prefix>/bin (default: $HOME/.local/bin), optionally initializes 0600 generic configs in
+# ~/.config/tt/ (NEVER overwriting existing files), and optionally symlinks portable skills.
+# NEVER modifies or overwrites existing user hook JSON/TOML files.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/install-cli [OPTIONS]
+
+Options:
+  --dry-run       Show planned actions without modifying any files
+  --prefix DIR    Install CLI symlinks into DIR/bin (default: $HOME/.local)
+  --force         Replace existing symlinks pointing to a different target (prints previous target)
+  --init-config   Copy generic factory.toml / local.json / pipelines.json into ~/.config/tt/
+                  only when absent (chmod 600; NEVER overwrites existing files)
+  --with-skills   Symlink skills/pipeline-builder into $HOME/.agents/skills/
+  --with-claude   Also symlink skills into $HOME/.claude/skills/
+  --with-codex    Also symlink skills into $HOME/.codex/skills/
+  --with-grok     Also symlink skills into $HOME/.grok/skills/
+  -h, --help      Show this help message
+EOF
+}
+
+DRY_RUN=0
+PREFIX="${HOME}/.local"
+FORCE=0
+INIT_CONFIG=0
+WITH_SKILLS=0
+WITH_CLAUDE=0
+WITH_CODEX=0
+WITH_GROK=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --prefix)
+      [ $# -ge 2 ] || { echo "ERROR: --prefix requires a directory argument" >&2; exit 2; }
+      PREFIX="$2"; shift 2
+      ;;
+    --force) FORCE=1; shift ;;
+    --init-config) INIT_CONFIG=1; shift ;;
+    --with-skills) WITH_SKILLS=1; shift ;;
+    --with-claude) WITH_CLAUDE=1; WITH_SKILLS=1; shift ;;
+    --with-codex) WITH_CODEX=1; WITH_SKILLS=1; shift ;;
+    --with-grok) WITH_GROK=1; WITH_SKILLS=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+BIN_DIR="${PREFIX}/bin"
+CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/tt"
+STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/tt"
+
+run_step() {
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] $*"
+  else
+    "$@"
+  fi
+}
+
+is_fteam_pipeline_builder_target() {
+  case "$1" in
+    */F-Team/skills/pipeline-builder|*/f-team/skills/pipeline-builder|*/F-Team/*/skills/pipeline-builder|*/f-team/*/skills/pipeline-builder)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+link_item() {
+  local src="$1"
+  local dst="$2"
+  local allow_fteam_upgrade="${3:-0}"
+  if [ ! -e "$src" ]; then
+    echo "  [error] missing source: $src" >&2
+    return 1
+  fi
+  if [ -L "$dst" ]; then
+    local cur
+    cur="$(readlink "$dst")"
+    if [ "$cur" = "$src" ]; then
+      echo "  [ok] $dst -> $src"
+      return 0
+    fi
+    if [ "$allow_fteam_upgrade" = "1" ] && is_fteam_pipeline_builder_target "$cur"; then
+      if [ "$DRY_RUN" = "1" ]; then
+        echo "  [dry-run] upgrade F-Team skill symlink $dst (was -> $cur) -> $src"
+      else
+        ln -sfn "$src" "$dst"
+        echo "  [upgrade] $dst (was -> $cur) -> $src"
+      fi
+      return 0
+    fi
+    if [ "$FORCE" != "1" ]; then
+      echo "  [skip] $dst already links to $cur (refusing to replace foreign symlink; pass --force to replace with $src)" >&2
+      return 0
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+      echo "  [dry-run] replace symlink $dst (was -> $cur) -> $src"
+    else
+      ln -sfn "$src" "$dst"
+      echo "  [replaced] $dst (was -> $cur) -> $src"
+    fi
+  elif [ -e "$dst" ]; then
+    echo "  [skip] $dst already exists as a regular file/dir (refusing to overwrite)" >&2
+  else
+    if [ "$DRY_RUN" = "1" ]; then
+      echo "  [dry-run] ln -s $src $dst"
+    else
+      ln -s "$src" "$dst"
+      echo "  [linked] $dst -> $src"
+    fi
+  fi
+}
+
+copy_if_missing_0600() {
+  local src="$1"
+  local dst="$2"
+  if [ -e "$dst" ]; then
+    echo "  [keep] $dst already exists (not overwritten)"
+    return 0
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "  [dry-run] install -m 0600 $src $dst"
+  else
+    (
+      umask 077
+      cp "$src" "$dst"
+    )
+    chmod 600 "$dst"
+    echo "  [created] $dst (mode 0600)"
+  fi
+}
+
+echo "=== tracking-task (tt) CLI Installer (mode: $([ "$DRY_RUN" = "1" ] && echo "dry-run" || echo "apply")) ==="
+echo "Repo root : $REPO_ROOT"
+echo "Bin target: $BIN_DIR"
+echo "Config dir: $CONFIG_DIR"
+echo ""
+
+echo "[1/4] Linking generic CLIs & wrappers into $BIN_DIR"
+run_step mkdir -p "$BIN_DIR"
+
+TT_BIN="${REPO_ROOT}/bin/tt"
+for exe in "$TT_BIN" "${REPO_ROOT}/bin/serve" "${REPO_ROOT}/bin/track" \
+           "${REPO_ROOT}/hooks/tt-hook-ping.sh" \
+           "${REPO_ROOT}/deploy/selfhost-hub/hub-webhook-pusher"; do
+  if [ "$DRY_RUN" = "0" ] && [ -f "$exe" ] && [ ! -x "$exe" ]; then
+    chmod +x "$exe"
+  fi
+done
+
+for cmd in tt tt-sync tt-sense tt-sre tt-verify-merge tt-gc \
+           tt-mem tt-mail tt-mcp tt-hub-mcp tt-hubd tt-hub-sync tt-serve; do
+  link_item "$TT_BIN" "${BIN_DIR}/${cmd}"
+done
+
+link_item "${REPO_ROOT}/bin/track" "${BIN_DIR}/tt-track"
+link_item "${REPO_ROOT}/hooks/tt-hook-ping.sh" "${BIN_DIR}/tt-hook-ping"
+link_item "${REPO_ROOT}/hooks/tt-hook-ping.sh" "${BIN_DIR}/tt-hook-ping.sh"
+link_item "${REPO_ROOT}/deploy/selfhost-hub/hub-webhook-pusher" "${BIN_DIR}/tt-hub-webhook-pusher"
+echo ""
+
+echo "[2/4] Externalized Configs (~/.config/tt/)"
+if [ "$INIT_CONFIG" = "1" ]; then
+  run_step mkdir -p "$CONFIG_DIR" "$STATE_DIR"
+  if [ "$DRY_RUN" = "0" ]; then
+    chmod 700 "$CONFIG_DIR" "$STATE_DIR"
+  fi
+  copy_if_missing_0600 "${REPO_ROOT}/examples/factory.toml.example" "${CONFIG_DIR}/factory.toml"
+  copy_if_missing_0600 "${REPO_ROOT}/examples/local.json.example" "${CONFIG_DIR}/local.json"
+  copy_if_missing_0600 "${REPO_ROOT}/examples/pipelines.json.example" "${CONFIG_DIR}/pipelines.json"
+else
+  echo "  [skip] Re-run with --init-config to initialize 0600 ~/.config/tt/{factory.toml,local.json,pipelines.json}."
+fi
+echo ""
+
+echo "[3/4] Portable Skills (skills/pipeline-builder)"
+if [ "$WITH_SKILLS" = "1" ]; then
+  PB_SRC="${REPO_ROOT}/skills/pipeline-builder"
+  run_step mkdir -p "${HOME}/.agents/skills"
+  link_item "$PB_SRC" "${HOME}/.agents/skills/pipeline-builder" 1
+  if [ "$WITH_CLAUDE" = "1" ]; then
+    run_step mkdir -p "${HOME}/.claude/skills"
+    link_item "$PB_SRC" "${HOME}/.claude/skills/pipeline-builder" 1
+  fi
+  if [ "$WITH_CODEX" = "1" ]; then
+    run_step mkdir -p "${HOME}/.codex/skills"
+    link_item "$PB_SRC" "${HOME}/.codex/skills/pipeline-builder" 1
+  fi
+  if [ "$WITH_GROK" = "1" ]; then
+    run_step mkdir -p "${HOME}/.grok/skills"
+    link_item "$PB_SRC" "${HOME}/.grok/skills/pipeline-builder" 1
+  fi
+else
+  echo "  [skip] Re-run with --with-skills (plus optional --with-claude / --with-codex / --with-grok) to link pipeline-builder."
+fi
+echo ""
+
+echo "[4/4] Runtime Heartbeat Hooks & MCP (NEVER auto-overwritten)"
+echo "Merge heartbeat hook snippets manually from: ${REPO_ROOT}/hooks/"
+echo "See pairing guide (with F-Team):             ${REPO_ROOT}/docs/PAIRING-WITH-F-TEAM.md"
+echo "See 9-tool Hub MCP client snippets:          ${REPO_ROOT}/examples/hub-mcp-client-configs.json"
+echo ""
+
+case ":${PATH}:" in
+  *":${BIN_DIR}:"*) ;;
+  *)
+    echo "NOTE: ${BIN_DIR} is not in your current PATH."
+    echo "Add this line to ~/.zshrc or ~/.bashrc:"
+    echo "  export PATH=\"${BIN_DIR}:\$PATH\""
+    echo ""
+    ;;
+esac
+
+echo "Done! Quick verification:"
+echo "  tt --help"
+echo "  tt-sync board"
+echo "  tt-sync pipelines list"
+echo "  tt-serve --fixtures"

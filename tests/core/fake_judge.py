@@ -1,8 +1,10 @@
 """Offline fake adapter for tests: argv = [python, this file, mode, dump_dir]. Never touches the network.
 It records stdin, argv and environment to dump_dir, then answers per mode:
-can = every target can_parallel with every other alias; serial = must_serial alone; unknown; sleep; bad."""
+can = every target can_parallel with every other alias; serial = must_serial alone; unknown; sleep; bad;
+grandchild = leave a `sleep 5` holding stdout (its PID goes to dump_dir/grandchild.pid), then sleep."""
 import json
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -12,6 +14,11 @@ raw = sys.stdin.read()
 with open(os.path.join(dump, uuid.uuid4().hex + '.json'), 'w') as f:
     json.dump(dict(stdin=raw, argv=sys.argv, env=dict(os.environ), cwd=os.getcwd()), f)
 req = json.loads(raw)
+if mode == 'grandchild':
+    child = subprocess.Popen(['/bin/sleep', '5'])  # inherits stdout, outlives this process if not killed
+    with open(os.path.join(dump, 'grandchild.pid'), 'w') as f:
+        f.write(str(child.pid))
+    time.sleep(30)
 if mode == 'sleep':
     time.sleep(30)
 if mode == 'bad':

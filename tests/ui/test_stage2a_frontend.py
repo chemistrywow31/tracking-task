@@ -42,14 +42,18 @@ class StaticTests(unittest.TestCase):
                         self.assertNotRegex(literal, TECH)
                         self.assertNotRegex(literal, EN_UNITS)
 
-    def test_css_has_tokens_reduced_motion_and_no_theme_switch(self):
-        css = (STATIC / 'dashboard.css').read_text(encoding='utf-8')
-        for token in ('--bg-canvas: #111214', '--text-primary: #f0f0ee', '--accent: #8ec5f8'):
-            self.assertIn(token, css)
-        self.assertIn('prefers-reduced-motion: reduce', css)
+    def test_css_has_bauhaus_pixel_tokens_themes_and_reduced_motion(self):
+        for css_name in ('dashboard.css', 'app.css'):
+            css = (STATIC / css_name).read_text(encoding='utf-8')
+            with self.subTest(file=css_name):
+                for token in ('--bg-canvas', '--font-pix', 'Cubic 11', 'bauhaus-light', 'bauhaus-dark'):
+                    self.assertIn(token, css)
+                self.assertIn('prefers-reduced-motion: reduce', css)
+        html = (STATIC / 'index.html').read_text(encoding='utf-8')
+        self.assertIn('id="themeToggle"', html)
+        self.assertIn('data-theme="bauhaus-light"', html)
         for name in NEW:
             text = (STATIC / name).read_text(encoding='utf-8')
-            self.assertNotIn('theme', text.lower())
             self.assertNotIn('平行', text)
 
 
@@ -69,12 +73,16 @@ class StubFlowTests(unittest.TestCase):
         return r, r.read()
 
     def test_pages_and_modules_are_served_with_csp(self):
-        for path in ('/', '/dashboard.css', '/router.js', '/live.js', '/dashboard.js', '/projects.js', '/stage2a_preview.js'):
+        for path in ('/', '/dashboard.css', '/router.js', '/live.js', '/dashboard.js', '/projects.js',
+                     '/stage2a_preview.js', '/fonts/Cubic_11.woff2'):
             with self.subTest(path=path):
                 r, raw = self.request('GET', path)
                 self.assertEqual(r.status, 200)
                 self.assertIn("default-src 'self'", r.getheader('Content-Security-Policy'))
                 self.assertTrue(raw)
+                if path.endswith('.woff2'):
+                    self.assertEqual(r.getheader('Content-Type'), 'font/woff2')
+                    self.assertTrue(raw.startswith(b'wOF2'))
 
     def test_create_project_shows_on_overview(self):
         r, raw = self.request('GET', '/api/dashboard?days=7')

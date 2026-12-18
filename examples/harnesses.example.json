@@ -1,0 +1,118 @@
+{
+  "schema": "tracking-task.harnesses/1",
+  "dispatch_mode": "propose",
+  "default_substrate": "local-process",
+  "role_policies": {
+    "author": {
+      "prefer_segment": "dev"
+    },
+    "reviewer": {
+      "distinct_from_roles": ["author"],
+      "preferred_harnesses": ["codex", "agy", "claude-code"],
+      "readonly_hint": true,
+      "allow_single_harness_fallback": true
+    },
+    "spec": {
+      "prefer_segment": "spec"
+    },
+    "fixer": {
+      "prefer_segment": "dev"
+    }
+  },
+  "slot_pools": {
+    "global_max": 8,
+    "pools": {
+      "dev": {"cap": 4},
+      "spec": {"cap": 3},
+      "review": {"cap": 4, "reserved": true},
+      "ship": {"cap": 2}
+    }
+  },
+  "adapters": {
+    "claude-code": {
+      "preset": "claude",
+      "enabled": true,
+      "cli_path": null,
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG", "ANTHROPIC_BASE_URL"]
+    },
+    "codex": {
+      "preset": "codex",
+      "enabled": true,
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG", "OPENAI_BASE_URL"]
+    },
+    "agy": {
+      "preset": "agy",
+      "enabled": true,
+      "transports": ["hook_cli", "unix_socket", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"]
+    },
+    "gemini-cli": {
+      "preset": "gemini",
+      "enabled": true,
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"]
+    },
+    "opencode": {
+      "preset": "opencode",
+      "enabled": true,
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"]
+    },
+    "cursor": {
+      "preset": "cursor",
+      "enabled": false,
+      "transports": ["hook_cli", "cli_stdio"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"]
+    },
+    "aider": {
+      "preset": "aider",
+      "enabled": false,
+      "transports": ["cli_stdio", "hook_cli"],
+      "substrate": "local-process",
+      "timeout_sec": 3600,
+      "env_allowlist": ["PATH", "HOME", "LANG"]
+    },
+    "custom-shell": {
+      "preset": "shell",
+      "enabled": false,
+      "argv": ["/usr/local/bin/my-agent", "--json", "--prompt-file", "{handoff_file}"],
+      "resume_argv": ["/usr/local/bin/my-agent", "--resume", "{session_id}", "--prompt-file", "{handoff_file}"],
+      "output_format": "json_last_line",
+      "timeout_sec": 1800,
+      "env_allowlist": ["PATH", "HOME", "LANG"]
+    }
+  },
+  "notifiers": [
+    {"id": "sse", "kind": "sse_broadcast", "enabled": true},
+    {"id": "inbox", "kind": "file_inbox", "enabled": false, "dir": "~/.local/state/tt/outbox-drop"},
+    {"id": "webhook", "kind": "webhook", "enabled": false, "config_env": "TT_WEBHOOK_CONFIG"}
+  ],
+  "hook_http": {
+    "enabled": false,
+    "token_file": null,
+    "max_bytes": 65536
+  },
+  "rules_projection": {
+    "rules_path": "AGENTS.md",
+    "skills_root": ".agents/skills",
+    "copy_to_tool_dirs": false
+  },
+  "guardrails": {
+    "mode": "thin",
+    "decisions": ["allow", "ask", "deny"]
+  }
+}

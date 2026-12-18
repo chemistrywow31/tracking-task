@@ -1,0 +1,29 @@
+{
+  "schema": "agents.hooks/1",
+  "hooks": {
+    "SessionStart": [
+      {
+        "argv": ["tt", "hook", "agy", "SessionStart"]
+      }
+    ],
+    "Stop": [
+      {
+        "argv": ["tt", "hook", "agy", "Stop"]
+      }
+    ],
+    "Notification": [
+      {
+        "argv": ["tt", "hook", "agy", "Notification"]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "argv": ["tt", "hook", "agy", "SessionEnd"]
+      }
+    ]
+  },
+  "guardrails": {
+    "mode": "thin",
+    "decisions": ["allow", "ask", "deny"]
+  }
+}

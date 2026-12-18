@@ -4,7 +4,6 @@ Main flows only. Every server here runs on 127.0.0.1 with a random port and a te
 """
 import http.client
 import json
-import os
 from pathlib import Path
 import shutil
 import signal
@@ -69,8 +68,10 @@ class Routes(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b'csrf-test', html)
         self.assertIn(b'id="dashboardView"', html)
+        self.assertIn(b'id="studioView"', html)
+        self.assertIn(b'id="navStudio"', html)
         self.assertEqual(head['Cache-Control'], 'no-store')
-        for name in ('/dashboard.css', '/dashboard.js', '/router.js', '/live.js', '/projects.js'):
+        for name in ('/dashboard.css', '/dashboard.js', '/studio.css', '/studio.js', '/studio-scene.js', '/router.js', '/live.js', '/projects.js'):
             self.assertEqual(self.call('GET', name)[0], 200, name)
         self.assertEqual(self.call('GET', '/app.js?x=1')[0], 404)
         status, _, body = self.call('GET', '/api/dashboard?days=14')
@@ -117,6 +118,45 @@ class Routes(unittest.TestCase):
             db.close()
             time.sleep(.1)
         self.assertEqual(self.call('HEAD', '/api/events')[0], 200)
+
+    def test_asset_ver_exposed_on_tasks_poll_and_sse(self):
+        expected = self.server.asset_ver
+        self.assertRegex(expected, r'^[0-9a-f]{12}$')
+        status, _, tasks_payload = self.call('GET', '/api/tasks')
+        self.assertEqual(status, 200)
+        self.assertEqual(tasks_payload.get('asset_ver'), expected)
+        status, _, poll_payload = self.call('GET', '/api/events/poll?since=old')
+        self.assertEqual(status, 200)
+        self.assertEqual(poll_payload.get('asset_ver'), expected)
+        c = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=4)
+        self.addCleanup(c.close)
+        c.request('GET', '/api/events', headers={'Host': self.host})
+        r = c.getresponse()
+        self.addCleanup(r.close)
+        self.assertEqual(r.status, 200)
+        lines = [r.readline().decode().strip() for _ in range(3)]
+        self.assertEqual(lines[:2], ['retry: 4000', 'event: hello'])
+        hello_data = json.loads(lines[2][len('data: '):])
+        self.assertEqual(hello_data.get('asset_ver'), expected)
+
+        # Separate server instance injected with a different asset_ver returns its own version.
+        other = SERVER['bind'](asset_ver='fedcba987654')
+        other.database, other.csrf, other.catalog_path = self.server.database, 'csrf-other', None
+        SERVER['live'](other)
+        threading.Thread(target=other.serve_forever, kwargs=dict(poll_interval=.05), daemon=True).start()
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        self.addCleanup(SERVER['stop_live'], other)
+        c2 = http.client.HTTPConnection('127.0.0.1', other.server_port, timeout=4)
+        self.addCleanup(c2.close)
+        host2 = f'127.0.0.1:{other.server_port}'
+        c2.request('GET', '/api/tasks', headers={'Host': host2})
+        t2 = json.loads(c2.getresponse().read())
+        self.assertEqual(t2['asset_ver'], 'fedcba987654')
+        self.assertNotEqual(t2['asset_ver'], expected)
+        c2.request('GET', '/api/events/poll?since=x', headers={'Host': host2})
+        p2 = json.loads(c2.getresponse().read())
+        self.assertEqual(p2['asset_ver'], 'fedcba987654')
 
 
 class Shutdown(unittest.TestCase):
@@ -166,8 +206,11 @@ class MigrateProjectsUI(unittest.TestCase):
     def test_bare_and_opt_in(self):
         with tempfile.TemporaryDirectory() as folder:
             db = str(Path(folder)/'tasks.sqlite3')
-            run = lambda *a: json.loads(subprocess.run([str(BIN/'track'), '--db', db, 'migrate', *a],
-                                                     capture_output=True, text=True, check=True).stdout)
+
+            def run(*a):
+                return json.loads(subprocess.run([str(BIN/'track'), '--db', db, 'migrate', *a],
+                                                 capture_output=True, text=True, check=True).stdout)
+
             self.assertEqual(run()['applied'], ['001_ui_controls', '002_model_routing'])
             out = run('--projects-ui')
             self.assertEqual((out['name'], out['status']), ('004_projects_ui', 'applied'))
@@ -179,8 +222,10 @@ class MigrateProjectsUI(unittest.TestCase):
 class AuditWorktree(unittest.TestCase):
     def test_tree_passes_inside_a_linked_worktree(self):
         with tempfile.TemporaryDirectory() as folder:
-            git = lambda *a, cwd=folder: subprocess.run(['/usr/bin/git', '-c', 'user.name=t', '-c', 'user.email=',
-                                                         *a], cwd=cwd, capture_output=True, text=True, check=True)
+            def git(*a, cwd=folder):
+                return subprocess.run(['/usr/bin/git', '-c', 'user.name=t', '-c', 'user.email=', *a],
+                                      cwd=cwd, capture_output=True, text=True, check=True)
+
             main = Path(folder)/'main'
             (main/'scripts').mkdir(parents=True)
             shutil.copy(REPO/'scripts'/'audit-public', main/'scripts'/'audit-public')

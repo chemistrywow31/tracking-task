@@ -5,38 +5,17 @@
 import {
   WORLD_W,
   WORLD_H,
-  findNearestWalkablePoint,
   getStation,
   loadWalkmaskData,
 } from './rpg-world.js';
 import {
-  CLASS_IDS,
   MODERN_CLASSES,
   MONSTER_AFFIXES,
-  MONSTER_CATALOG,
-  MONSTER_SPECIES_IDS,
   getClassMeta,
   getRankForClass,
   levelFromTotalXp,
 } from './rpg-progression.js';
-import {
-  BOTTOM_COLORS,
-  BOTTOM_STYLES,
-  HAIR_COLORS,
-  HAIR_STYLES,
-  HEADWEAR_STYLES,
-  NEON_ACCENTS,
-  SKIN_TONES,
-  TOP_COLORS,
-  TOP_STYLES,
-  WEAPON_STYLES,
-  normalizePaperdoll,
-} from './rpg-paperdoll.js';
-import {
-  DELIVERY_TYPES,
-  EFFECT_TYPES,
-  validateSkillSpec,
-} from './rpg-skills.js';
+import { normalizePaperdoll } from './rpg-paperdoll.js';
 import { createRpgSim } from './rpg-sim.js';
 import {
   DEFAULT_ASSET_BASE,
@@ -46,12 +25,24 @@ import {
   minimapPointToWorld,
   panCameraBy,
   screenToWorld,
+  stageSegmentsLeft,
   stepCamera,
   zoomCameraAt,
 } from './rpg-render.js';
 import { createRpgAudio } from './rpg-audio.js';
+import {
+  HABITAT_LABELS,
+  createRpgDrawers,
+  createRpgSelect,
+  createSelectManager,
+  el,
+  makeIcon,
+} from './rpg-drawers.js';
+import { canStandAt } from './rpg-physics.js';
+import { createRpgCommand, GUILD_STAGE_LABELS } from './rpg-command.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
+export { createRpgSelect };
+
 const DRAG_THRESHOLD_PX = 6;
 const MINIMAP_W = 224;
 const MINIMAP_H = 140;
@@ -133,87 +124,236 @@ export function createKeyState(onChange = () => {}) {
   };
 }
 
-const HAIR_LABELS = Object.freeze({
-  dreadlocks: '雷鬼髒辮',
-  neon_spiky: '霓虹刺蝟頭',
-  high_ponytail: '高馬尾',
-  sleek_parted: '俐落旁分',
-  messy_bun: '率性丸子頭',
-  bob_cut: '都會鮑伯',
-  undercut: '側削短髮',
-  buzz: '俐落寸頭',
-});
+// ---------------------------------------------------------------- Shift dash (decision D1-B)
+// Shift is also half of other people's chords: Shift+/ opens the command palette, Shift+Tab moves focus. So:
+//   - a movement key is held  -> Shift dashes at once, on keydown (a fight never waits for a key release);
+//   - standing still          -> Shift is only remembered, and dashes when it comes back up, provided no other key
+//                                went down in between. Shift+/ and Shift+Tab therefore never move the hero.
+export const RPG_DASH_CODES = Object.freeze(['ShiftLeft', 'ShiftRight']);
 
-const HEADWEAR_LABELS = Object.freeze({
-  none: '無頭飾',
-  fedora: '都會紳士帽',
-  punk_beanie: '龐克針織帽',
-  cyber_goggles: '賽博護目鏡',
-  headphones: '監聽耳罩',
-  sunglasses: '霓光墨鏡',
-  monocle: '符文單片鏡',
-  mask: '街頭面罩',
-  halo_crown: '星霓光環',
-});
+export function createDashGate() {
+  let pending = false;
+  return {
+    isPending: () => pending,
+    // Shift went down. Returns true when the dash fires right now.
+    shiftDown(moving) {
+      pending = !moving;
+      return Boolean(moving);
+    },
+    // Another key went down while Shift is held: a chord, not a dash
+    otherKeyDown() {
+      pending = false;
+    },
+    // Shift came back up. Returns true when it was a clean tap.
+    shiftUp() {
+      const fire = pending;
+      pending = false;
+      return fire;
+    },
+    cancel() {
+      pending = false;
+    },
+  };
+}
 
-const TOP_LABELS = Object.freeze({
-  black_suit: '訂製黑西裝',
-  punk_leather: '龐克皮衣',
-  rune_trench: '符文長風衣',
-  street_hoodie: '機能連帽衣',
-  denim_vest: '丹寧背心',
-  techwear_parka: '賽博衝鋒衣',
-  sweater_vest: '學院針織背心',
-  awakened_coat: '星穹覺醒大衣',
-});
+// /api/rpg/wild-kill accepts combo 1..99 and answers 400 to anything else. A combo kept alive on a real boss
+// (which never dies) climbs without limit, so the number sent is clamped; the kill itself is always recorded.
+export function clampWildKillCombo(count) {
+  const n = Math.floor(Number(count));
+  return Math.max(1, Math.min(99, Number.isFinite(n) ? n : 1));
+}
 
-const BOTTOM_LABELS = Object.freeze({
-  ripped_jeans_boots: '刷破牛仔與軍靴',
-  suit_slacks_shoes: '西裝長褲與皮鞋',
-  cargo_sneakers: '工裝褲與球鞋',
-  leather_boots: '皮褲與短靴',
-  pleated_boots: '百褶裙與長靴',
-  tactical_pants: '機能戰術長褲',
-});
+// One id per wild kill, sent as `request_id`: the server posts the kill under it, so sending the same kill again
+// (after a 503) is answered `replayed` and never pays twice. A UUID, or the same shape where crypto is missing:
+// the request scanner lets a UUID through, and may take any other long id for a secret.
+export function newRequestId() {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+  const hex = (n) => {
+    let out = '';
+    for (let i = 0; i < n; i += 1) out += Math.floor(Math.random() * 16).toString(16);
+    return out;
+  };
+  return `${hex(8)}-${hex(4)}-4${hex(3)}-${'89ab'[Math.floor(Math.random() * 4)]}${hex(3)}-${hex(12)}`;
+}
 
-const WEAPON_LABELS = Object.freeze({
-  neon_katana: '霓虹武士刀',
-  runic_rapier: '符文細劍',
-  dual_revolvers: '雙魔導左輪',
-  holo_grimoire: '全息魔導書',
-  power_gauntlets: '動能重拳套',
-  plasma_scythe: '電漿戰鐮',
-});
+// A write the server turned away because the database was busy (503 + Retry-After): safe to send again
+export function isBusyApiResult(res) {
+  return Boolean(res) && res.ok === false && (res.status === 503 || res.code === 'busy');
+}
 
-const DELIVERY_LABELS = Object.freeze({
-  melee_arc: '扇形近戰斬擊 (melee_arc)',
-  line_pierce: '直線穿透光束 (line_pierce)',
-  projectile_homing: '追蹤魔導飛彈 (projectile_homing)',
-  chain_jump: '連鎖電弧跳躍 (chain_jump)',
-  aoe_ground: '區域印記爆破 (aoe_ground)',
-  dash_strike: '無敵閃步突刺 (dash_strike)',
-  aura_buff: '戰術光環增益 (aura_buff)',
-  summon_unit: '浮游砲塔召喚 (summon_unit)',
-});
+export const WILD_KILL_MAX_RETRIES = 2;
+const WILD_KILL_RETRY_BASE_MS = 600;
+const WILD_KILL_RETRY_CAP_MS = 3000;
 
-const EFFECT_LABELS = Object.freeze({
-  damage: '傷害',
-  shield_break: '破盾',
-  knockback: '擊退',
-  stun: '暈眩',
-  burn_dot: '灼燒',
-  ally_haste: '全隊加速',
-  boss_mark: '協戰印記 +15%',
-});
+// How long to wait before re-sending a busy wild kill: the server's Retry-After where the caller could read it
+// (the host's api() only hands over the JSON body), a short fixed step otherwise; a little longer each time.
+export function wildKillRetryDelayMs(res, attempt) {
+  const hinted = Number(res?.retryAfterSec);
+  const base = Number.isFinite(hinted) && hinted > 0 ? hinted * 1000 : WILD_KILL_RETRY_BASE_MS;
+  return Math.min(WILD_KILL_RETRY_CAP_MS, base * (Math.max(0, attempt) + 1));
+}
 
-const HABITAT_LABELS = Object.freeze({
-  crystal_grove: '晶光林地 (T1-2)',
-  rune_ruins: '符文遺跡 (T3-4)',
-  rift_bridge: '裂隙大橋 (T5)',
-  obsidian_wastes: '黑曜荒原 (T6-7)',
-  abyssal_altar: '深淵祭壇 (T8)',
-  wild_arena: '荒野試煉場',
-});
+// Everything in the task feed that the server's classification depends on. While this string is unchanged the
+// classifications already fetched still describe the feed, and /api/rpg/state is not asked again.
+export function taskClassificationSignature(tasks) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const parts = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const t = list[i];
+    if (!t || typeof t !== 'object') continue;
+    parts.push([
+      t.id, t.state, t.priority, t.complexity, t.stage, t.live_stage, t.live_state, t.pr_ci, t.wait_for, t.segment,
+      Array.isArray(t.unmet_deps) ? t.unmet_deps.length : '', t.title, t.last_action,
+    ].join('\u0001'));
+  }
+  return parts.join('\u0002');
+}
+
+const STATE_REFRESH_DEBOUNCE_MS = 350;
+
+// /api/rpg/assist takes combo_peak 0..999; the same unbounded combo, the same 400 without this
+export function clampAssistComboPeak(count) {
+  const n = Math.floor(Number(count));
+  return Math.max(1, Math.min(999, Number.isFinite(n) ? n : 1));
+}
+
+// "class · rank title" for the HUD. For some classes the first rank is named after the class itself
+// (the tier-1 Rune Gentleman): say it once.
+export function formatHudRankLine(classNameZh, rankTitleZh) {
+  const cls = String(classNameZh || '').trim();
+  const rank = String(rankTitleZh || '').trim();
+  if (!rank || rank === cls) return cls;
+  if (!cls) return rank;
+  return `${cls} · ${rank}`;
+}
+
+// ---------------------------------------------------------------- Station interaction (E at a landmark)
+// Counts of what the factory is doing right now, read from the live monsters / heroes / airship
+export function summarizeGuildWorld({ monsters = [], heroes = [], airship = null } = {}) {
+  const out = {
+    open: 0,
+    stages: { plan: 0, dev: 0, test: 0, review: 0, c3: 0, deploy: 0 },
+    sealed: 0,
+    cursed: 0,
+    enraged: 0,
+    awaitingDecision: 0,
+    idleHeroes: 0,
+    heroes: 0,
+    stagingCount: Math.max(0, Math.floor(Number(airship?.stagingCount) || 0)),
+    stagingBlocked: Boolean(airship?.stagingBlocked),
+  };
+  for (const m of monsters) {
+    if (!m || m.track !== 'real' || m.alive === false) continue;
+    out.open += 1;
+    if (Object.prototype.hasOwnProperty.call(out.stages, m.stage)) out.stages[m.stage] += 1;
+    const affixes = Array.isArray(m.affixes) ? m.affixes : [];
+    if (affixes.includes('sealed')) out.sealed += 1;
+    if (affixes.includes('cursed')) out.cursed += 1;
+    if (affixes.includes('enraged')) out.enraged += 1;
+    if (m.awaitingDecision) out.awaitingDecision += 1;
+  }
+  for (const h of heroes) {
+    if (!h) continue;
+    out.heroes += 1;
+    if (h.state === 'lounge_idle') out.idleHeroes += 1;
+  }
+  return out;
+}
+
+// The open bounty that most needs a look: waiting on the owner, then failed CI, then stalled, then sealed;
+// the higher tier first among equals.
+export function pickUrgentBounty(monsters = []) {
+  let best = null;
+  let bestScore = -1;
+  for (const m of monsters) {
+    if (!m || m.track !== 'real' || m.alive === false) continue;
+    const affixes = Array.isArray(m.affixes) ? m.affixes : [];
+    const score = (m.awaitingDecision ? 8000 : 0)
+      + (affixes.includes('cursed') ? 4000 : 0)
+      + (affixes.includes('enraged') ? 2000 : 0)
+      + (affixes.includes('sealed') ? 1000 : 0)
+      + (Number(m.tier) || 0);
+    if (score > bestScore) {
+      best = m;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+// What E does at a station. Every landmark answers with what it really holds: the board shows the bounties, the
+// beacon opens the asks that wait on the owner (opening is all E does there; an answer is only ever sent by its
+// own button), the counter opens the ledger, the trial / review / elder / dock stations report the tasks standing at that stage.
+// Returns { drawer, toast, openBounty }: the drawer to open (or null), the line to show, and whether to unroll the
+// most urgent bounty scroll.
+export function resolveStationInteraction(station, summary = summarizeGuildWorld()) {
+  const name = String(station?.nameZh || station?.name || '據點');
+  const sm = summary || summarizeGuildWorld();
+  const stage = sm.stages || {};
+  const tail = [];
+  switch (String(station?.role || '')) {
+    case 'bounty': {
+      if (sm.open <= 0) return { drawer: null, openBounty: false, toast: `${name}：目前沒有開啟的懸賞` };
+      if (sm.awaitingDecision > 0) tail.push(`等你決定 ${sm.awaitingDecision}`);
+      if (sm.cursed > 0) tail.push(`CI 失敗 ${sm.cursed}`);
+      if (sm.enraged > 0) tail.push(`停滯 ${sm.enraged}`);
+      if (sm.sealed > 0) tail.push(`依賴封印 ${sm.sealed}`);
+      return {
+        drawer: null,
+        openBounty: true,
+        toast: `${name}：開啟懸賞 ${sm.open} 張${tail.length > 0 ? `（${tail.join(' · ')}）` : ''}`,
+      };
+    }
+    case 'emergency': {
+      // `pendingAsks` comes from the asks feed, not from the world: the caller adds it to the summary
+      const pending = Math.max(0, Math.floor(Number(sm.pendingAsks) || 0));
+      return {
+        drawer: 'bounty',
+        openBounty: false,
+        toast: pending > 0 ? `${name}：${pending} 件提問等你決定` : `${name}：目前沒有等你決定的提問`,
+      };
+    }
+    case 'ship':
+      return { drawer: 'guild', openBounty: false, toast: `${name}：戰功結算帳本` };
+    case 'lounge':
+      return {
+        drawer: null,
+        openBounty: false,
+        toast: sm.heroes <= 0
+          ? `${name}：尚無冒險者登記`
+          : sm.idleHeroes > 0
+            ? `${name}：${sm.idleHeroes} 名冒險者待命中（共 ${sm.heroes} 名）`
+            : `${name}：${sm.heroes} 名冒險者全員出勤中`,
+      };
+    case 'test':
+      return {
+        drawer: null,
+        openBounty: false,
+        toast: `${name}：${stage.test || 0} 項任務試煉中${sm.cursed > 0 ? ` · CI 失敗 ${sm.cursed} 項` : ''}`,
+      };
+    case 'review':
+      return { drawer: null, openBounty: false, toast: `${name}：${stage.review || 0} 項任務審核中` };
+    case 'c3':
+      return {
+        drawer: null,
+        openBounty: false,
+        toast: `${name}：${stage.c3 || 0} 項任務終審中${sm.awaitingDecision > 0 ? ` · 等你決定 ${sm.awaitingDecision} 項` : ''}`,
+      };
+    case 'deploy':
+      return {
+        drawer: null,
+        openBounty: false,
+        toast: sm.stagingCount > 0
+          ? `${name}：SRE 出航整備 ${sm.stagingCount} 項${sm.stagingBlocked ? '（受阻）' : ''}`
+          : `${name}：目前沒有出航整備`,
+      };
+    case 'spawn':
+      return { drawer: null, openBounty: false, toast: `${name}：已派發 ${sm.open} 張開啟懸賞` };
+    default:
+      return { drawer: null, openBounty: false, toast: `已檢視據點：${name}` };
+  }
+}
 
 const STAGE_STEPS = Object.freeze([
   Object.freeze({ id: 'plan', label: 'Citadel 懸賞' }),
@@ -221,8 +361,62 @@ const STAGE_STEPS = Object.freeze([
   Object.freeze({ id: 'test', label: 'Trial Anvil 試煉' }),
   Object.freeze({ id: 'review', label: 'Appraisal 審核' }),
   Object.freeze({ id: 'c3', label: 'Elder Spire 長老' }),
-  Object.freeze({ id: 'ship', label: 'Ship 結算' }),
+  Object.freeze({ id: 'deploy', label: 'Airship 啟航' }),
 ]);
+
+// Which of the six pipeline steps a real task stands on: the server's stage_index when it is known
+export function stageStepIndex(monster) {
+  const last = STAGE_STEPS.length - 1;
+  if (Number.isFinite(monster?.stageIndex)) return Math.max(0, Math.min(last, Math.floor(monster.stageIndex)));
+  return Math.max(0, STAGE_STEPS.findIndex((st) => st.id === monster?.stage));
+}
+
+// ---------------------------------------------------------------- Idle frame governor (P1-9)
+// The stage draws on every animation frame while something the owner does or watches is going on, and at 30 fps
+// once nothing has been for three seconds. "Something going on" is what the view reports with noteActivity():
+// keyboard or pointer input, the Guild Master moving or in a combo, a camera move, flying bounty scrolls, an
+// airship departure, the demo. A skipped frame steps nothing: the next drawn one covers the whole gap.
+export const RPG_IDLE_AFTER_MS = 3000;
+export const RPG_IDLE_FPS = 30;
+export const RPG_ACTIVE_FPS = 60;
+
+// A projectile, zone or summon the owner's own cast put on the field
+const isOwnEffect = (effect) => effect?.isPlayer === true;
+// Effects that mark something happening to a task, whoever is at the keyboard: a task shipped and its reward, a
+// new bounty pinned, a failed check landing its curse. They play at the full frame rate.
+const STAGE_EVENT_PHASES = new Set(['ship_defeat', 'reward_burst', 'bounty_pinned', 'cursed']);
+
+export function createFrameGovernor({ idleAfterMs = RPG_IDLE_AFTER_MS, idleFps = RPG_IDLE_FPS } = {}) {
+  // a display frame is ~16.7 ms: two of them make one idle frame, with slack for timer jitter
+  const minIdleGapMs = 1000 / idleFps - 4;
+  let lastActiveMs = null;
+  let lastDrawMs = -Infinity;
+  let drawn = 0;
+  let skipped = 0;
+  const isIdle = (nowMs) => lastActiveMs !== null && nowMs - lastActiveMs > idleAfterMs;
+  return {
+    noteActivity(nowMs) {
+      if (Number.isFinite(nowMs)) lastActiveMs = lastActiveMs === null ? nowMs : Math.max(lastActiveMs, nowMs);
+    },
+    isIdle,
+    // Asked once per animation frame: draw this one?
+    shouldDraw(nowMs) {
+      if (lastActiveMs === null) lastActiveMs = nowMs; // the first frame counts as activity
+      if (isIdle(nowMs) && nowMs - lastDrawMs < minIdleGapMs) {
+        skipped += 1;
+        return false;
+      }
+      lastDrawMs = nowMs;
+      drawn += 1;
+      return true;
+    },
+    getStats(nowMs = lastDrawMs) {
+      const idle = isIdle(nowMs);
+      return { mode: idle ? 'idle' : 'active', targetFps: idle ? idleFps : RPG_ACTIVE_FPS, drawn, skipped };
+    },
+  };
+}
+
 
 const HERO_STATE_LABELS = Object.freeze({
   lounge_idle: '工會酒館休憩中',
@@ -233,6 +427,7 @@ const HERO_STATE_LABELS = Object.freeze({
   carry_review: '搬運寶箱前往鑑定台',
   carry_c3: '晉見長老高塔終審',
   claim_reward: '結算領賞慶祝',
+  await_decision: '在緊急懸賞信標前等你決定',
   possessed: '會長附身直控中',
 });
 
@@ -245,372 +440,6 @@ const DEMO_PHASE_LABELS = Object.freeze({
   ship_and_evolution: 'Phase 6/6 — 全員結算 Ship、飛空艇啟航與轉職覺醒光柱',
 });
 
-const SKILL_COLOR_CHIPS = Object.freeze([
-  '#00e5ff',
-  '#f43f5e',
-  '#eab308',
-  '#a855f7',
-  '#10b981',
-  '#f97316',
-  '#38bdf8',
-  '#ec4899',
-]);
-
-// ============================================================================
-// Pure DOM Helpers & Crisp Inline Geometric SVG Icons (Zero Emoji)
-// ============================================================================
-
-function el(doc, tag, cls, text) {
-  const node = doc.createElement(tag);
-  if (cls) node.className = cls;
-  if (text != null) node.textContent = String(text);
-  return node;
-}
-
-const ICON_PATHS = Object.freeze({
-  play: 'M4 3l9 5-9 5V3z',
-  wardrobe: 'M5 2h6l3 3-2 2-1-1v8H5V6L4 7 2 5l3-3z',
-  book: 'M3 2h9a1 1 0 011 1v10a1 1 0 01-1 1H3a1 1 0 01-1-1V3a1 1 0 011-1zm1 2v8h7V4H4zm1 2h5v1H5V6zm0 2h4v1H5V8z',
-  bestiary: 'M8 2l5 3v5l-5 4-5-4V5l5-3zm0 2.2L5 6v3l3 2.4L11 9V6L8 4.2zM6.5 7h1v1h-1V7zm2 0h1v1h-1V7z',
-  trophy: 'M4 2h8v3a4 4 0 01-3 3.87V11h2v2H5v-2h2V8.87A4 4 0 014 5V2zm-2 1h2v2a2 2 0 01-2-2zm12 0a2 2 0 01-2 2V3h2z',
-  soundOn: 'M2 6h3l4-3v10L5 10H2V6zm9.5-.5a4 4 0 010 5M13 3.5a6.5 6.5 0 010 9',
-  soundOff: 'M2 6h3l4-3v10L5 10H2V6zm9 0l4 4m0-4l-4 4',
-  fit: 'M2 6V2h4v1.5H3.5V6H2zm8-4h4v4h-1.5V3.5H10V2zM2 10h1.5v2.5H6V14H2v-4zm10.5 2.5V10H14v4h-4v-1.5h2.5z',
-  follow: 'M8 2v2m0 8v2M2 8h2m8 0h2M8 5a3 3 0 100 6 3 3 0 000-6z',
-  gold: 'M8 2a6 6 0 100 12A6 6 0 008 2zm0 2.5a3.5 3.5 0 110 7 3.5 3.5 0 010-7z',
-  crystal: 'M8 1l5 6-5 8-5-8 5-6zm0 2.4L5.2 7 8 11.8 10.8 7 8 3.4z',
-  close: 'M4 4l8 8m0-8l-8 8',
-  chevron: 'M4 6l4 4 4-4',
-  spark: 'M8 1l1.8 4.5L14.5 7l-4.7 1.5L8 13l-1.8-4.5L1.5 7l4.7-1.5L8 1z',
-});
-
-function makeIcon(doc, name, size = 14) {
-  const svg = doc.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('width', String(size));
-  svg.setAttribute('height', String(size));
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('class', 'rpg-ic');
-  const path = doc.createElementNS(SVG_NS, 'path');
-  const strokeIcons = new Set(['soundOn', 'soundOff', 'close', 'chevron', 'follow']);
-  if (strokeIcons.has(name)) {
-    path.setAttribute('fill', 'none');
-    path.setAttribute('stroke', 'currentColor');
-    path.setAttribute('stroke-width', '1.6');
-    path.setAttribute('stroke-linecap', 'round');
-    path.setAttribute('stroke-linejoin', 'round');
-  } else {
-    path.setAttribute('fill', 'currentColor');
-    path.setAttribute('fill-rule', 'evenodd');
-  }
-  path.setAttribute('d', ICON_PATHS[name] || ICON_PATHS.spark);
-  svg.appendChild(path);
-  return svg;
-}
-
-// ============================================================================
-// Reusable Style C Obsidian-Neon Custom Dropdown (Zero Native Select Control)
-// ============================================================================
-
-let selectSeq = 0;
-
-function createSelectManager(doc) {
-  let active = null;
-  const onDocPointerDown = (ev) => {
-    if (!active) return;
-    if (active.wrap && !active.wrap.contains(ev.target)) {
-      active.close({ restoreFocus: false });
-    }
-  };
-  const onDocKeyDown = (ev) => {
-    if (ev.key === 'Escape' && active) {
-      active.close({ restoreFocus: true });
-      ev.stopPropagation();
-    }
-  };
-  doc.addEventListener('pointerdown', onDocPointerDown, true);
-  doc.addEventListener('keydown', onDocKeyDown, true);
-
-  return {
-    activate(ctrl) {
-      if (active && active !== ctrl) active.close({ restoreFocus: false });
-      active = ctrl;
-    },
-    deactivate(ctrl) {
-      if (active === ctrl) active = null;
-    },
-    closeActive(opts) {
-      if (active) active.close(opts);
-    },
-    dispose() {
-      doc.removeEventListener('pointerdown', onDocPointerDown, true);
-      doc.removeEventListener('keydown', onDocKeyDown, true);
-      active = null;
-    },
-  };
-}
-
-export function createRpgSelect(config = {}) {
-  const doc = config.doc || globalThis.document;
-  const manager = config.manager || null;
-  const onChange = typeof config.onChange === 'function' ? config.onChange : null;
-  const uid = `rpg-cs-${++selectSeq}`;
-
-  let items = [];
-  let currentValue = '';
-  let open = false;
-  let activeIdx = -1;
-  let optionBtns = [];
-
-  const wrap = el(doc, 'div', `rpg-cselect ${config.className || ''}`.trim());
-  const triggerBtn = el(doc, 'button', 'rpg-cselect-trigger');
-  triggerBtn.type = 'button';
-  triggerBtn.setAttribute('aria-haspopup', 'listbox');
-  triggerBtn.setAttribute('aria-expanded', 'false');
-  if (config.ariaLabel) triggerBtn.setAttribute('aria-label', config.ariaLabel);
-
-  const labelSpan = el(doc, 'span', 'rpg-cselect-label', '');
-  const caretSpan = el(doc, 'span', 'rpg-cselect-caret');
-  caretSpan.append(makeIcon(doc, 'chevron', 12));
-  triggerBtn.append(labelSpan, caretSpan);
-
-  const menuEl = el(doc, 'div', 'rpg-cselect-menu');
-  menuEl.setAttribute('role', 'listbox');
-  menuEl.hidden = true;
-
-  wrap.append(triggerBtn, menuEl);
-
-  function syncTrigger() {
-    const matched = items.find((it) => it.value === currentValue) || items[0] || null;
-    labelSpan.textContent = matched ? matched.label : '';
-    wrap.dataset.value = currentValue;
-    for (let i = 0; i < optionBtns.length; i += 1) {
-      const sel = items[i]?.value === currentValue;
-      optionBtns[i].setAttribute('aria-selected', String(sel));
-      optionBtns[i].classList.toggle('is-selected', sel);
-    }
-  }
-
-  function updatePlacement() {
-    menuEl.style.maxHeight = '';
-    const view = doc.defaultView || globalThis;
-    const vh = Number(view.innerHeight) || 900;
-    const rect = triggerBtn.getBoundingClientRect ? triggerBtn.getBoundingClientRect() : { top: 100, bottom: 132 };
-    const spaceBelow = Math.max(0, vh - rect.bottom - 12);
-    const spaceAbove = Math.max(0, rect.top - 12);
-    const estH = Math.min(240, items.length * 32 + 12);
-    const dropUp = spaceBelow < Math.min(estH, 160) && spaceAbove > spaceBelow;
-    wrap.classList.toggle('is-drop-up', dropUp);
-    const avail = dropUp ? spaceAbove : spaceBelow;
-    if (avail >= 72 && avail < 240) menuEl.style.maxHeight = `${Math.floor(avail)}px`;
-  }
-
-  function openMenu() {
-    if (open || items.length === 0) return;
-    if (manager) manager.activate(ctrl);
-    open = true;
-    menuEl.hidden = false;
-    wrap.classList.add('is-open');
-    triggerBtn.setAttribute('aria-expanded', 'true');
-    updatePlacement();
-    const cur = items.findIndex((it) => it.value === currentValue);
-    activeIdx = cur >= 0 ? cur : 0;
-    for (let i = 0; i < optionBtns.length; i += 1) {
-      optionBtns[i].classList.toggle('is-active', i === activeIdx);
-    }
-  }
-
-  function close({ restoreFocus = false } = {}) {
-    if (!open) return;
-    open = false;
-    menuEl.hidden = true;
-    wrap.classList.remove('is-open');
-    triggerBtn.setAttribute('aria-expanded', 'false');
-    if (manager) manager.deactivate(ctrl);
-    if (restoreFocus && triggerBtn.isConnected && typeof triggerBtn.focus === 'function') {
-      triggerBtn.focus();
-    }
-  }
-
-  function pick(val, emit = true) {
-    const str = String(val ?? '');
-    const matched = items.find((it) => it.value === str);
-    if (!matched) {
-      close({ restoreFocus: false });
-      return;
-    }
-    const changed = currentValue !== matched.value;
-    currentValue = matched.value;
-    syncTrigger();
-    close({ restoreFocus: true });
-    if (emit && changed && onChange) onChange(currentValue, matched);
-  }
-
-  function setOptions(nextItems, nextValue = null) {
-    items = (Array.isArray(nextItems) ? nextItems : []).map((it) => (
-      typeof it === 'string'
-        ? { value: it, label: it }
-        : { value: String(it.value ?? ''), label: String(it.label ?? it.value ?? '') }
-    ));
-    menuEl.replaceChildren();
-    optionBtns = [];
-    for (let i = 0; i < items.length; i += 1) {
-      const it = items[i];
-      const btn = el(doc, 'button', 'rpg-cselect-opt', it.label);
-      btn.type = 'button';
-      btn.id = `${uid}-o-${i}`;
-      btn.setAttribute('role', 'option');
-      btn.dataset.value = it.value;
-      btn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        pick(it.value, true);
-      });
-      optionBtns.push(btn);
-      menuEl.append(btn);
-    }
-    const candidate = nextValue != null ? String(nextValue) : currentValue;
-    currentValue = items.some((it) => it.value === candidate)
-      ? candidate
-      : (items[0]?.value || '');
-    syncTrigger();
-  }
-
-  triggerBtn.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    if (open) close({ restoreFocus: false });
-    else openMenu();
-  });
-
-  triggerBtn.addEventListener('keydown', (ev) => {
-    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-      ev.preventDefault();
-      if (!open) {
-        openMenu();
-        return;
-      }
-      const delta = ev.key === 'ArrowDown' ? 1 : -1;
-      activeIdx = (activeIdx + delta + items.length) % Math.max(1, items.length);
-      for (let i = 0; i < optionBtns.length; i += 1) {
-        optionBtns[i].classList.toggle('is-active', i === activeIdx);
-      }
-    } else if (ev.key === 'Enter' || ev.key === ' ') {
-      if (open && activeIdx >= 0 && items[activeIdx]) {
-        ev.preventDefault();
-        pick(items[activeIdx].value, true);
-      }
-    }
-  });
-
-  const ctrl = {
-    wrap,
-    triggerBtn,
-    setOptions,
-    getValue: () => currentValue,
-    setValue: (v) => {
-      const str = String(v ?? '');
-      if (items.some((it) => it.value === str)) {
-        currentValue = str;
-        syncTrigger();
-      }
-    },
-    close,
-  };
-
-  setOptions(config.options || [], config.value ?? null);
-  return ctrl;
-}
-
-// ============================================================================
-// Paper-Doll <-> Backend Snake_Case Payload Mapper
-// ============================================================================
-
-function paperdollToBackendPatch(doll) {
-  const n = normalizePaperdoll(doll);
-  return {
-    skin_color: n.skinTone,
-    hair_style: n.hairStyle,
-    hair_color: n.hairColor,
-    headwear: n.headwear,
-    top_style: n.topStyle,
-    top_color: n.topColor,
-    bottom_style: n.bottomStyle,
-    bottom_color: n.bottomColor,
-    weapon_style: n.weaponStyle,
-    accent_color: n.accentColor,
-  };
-}
-
-function buildBackendCustomSkillPayload(form) {
-  const deliveryType = form.delivery || 'melee_arc';
-  const rangePx = Math.max(24, Math.min(600, Math.round(Number(form.range) || 160)));
-  const cooldownMs = Math.max(400, Math.min(60000, Math.round((Number(form.cooldownSec) || 3.5) * 1000)));
-  const delivery = { type: deliveryType };
-  if (deliveryType === 'melee_arc') {
-    delivery.arc_deg = 135;
-    delivery.radius_px = Math.min(420, rangePx);
-  } else if (deliveryType === 'line_pierce') {
-    delivery.width_px = 36;
-  } else if (deliveryType === 'projectile_homing') {
-    delivery.speed_px_s = 460;
-    delivery.count = 4;
-  } else if (deliveryType === 'chain_jump') {
-    delivery.jumps = 4;
-  } else if (deliveryType === 'aoe_ground') {
-    delivery.radius_px = Math.min(200, Math.max(48, Math.round(rangePx * 0.55)));
-    delivery.duration_ms = 350;
-  } else if (deliveryType === 'dash_strike') {
-    delivery.dash_px = Math.min(340, rangePx);
-    delivery.width_px = 42;
-  } else if (deliveryType === 'aura_buff') {
-    delivery.radius_px = Math.min(280, rangePx);
-    delivery.duration_ms = 6000;
-  } else if (deliveryType === 'summon_unit') {
-    delivery.duration_ms = 8000;
-  }
-
-  const chosenEffects = form.effects.length > 0 ? form.effects : ['damage'];
-  const effects = chosenEffects.slice(0, 6).map((effType) => {
-    if (effType === 'damage') return { type: 'damage', power: 1.5 };
-    if (effType === 'shield_break') return { type: 'shield_break', power: 1.8 };
-    if (effType === 'knockback') return { type: 'knockback', force: 120 };
-    if (effType === 'stun') return { type: 'stun', duration_ms: 850 };
-    if (effType === 'burn_dot') return { type: 'burn_dot', power: 0.5, duration_ms: 3000, ticks: 5 };
-    if (effType === 'ally_haste') return { type: 'ally_haste', power: 1.3, duration_ms: 6000 };
-    if (effType === 'boss_mark') return { type: 'boss_mark', bonus_pct: 15, duration_ms: 15000 };
-    return { type: effType, power: 1.0 };
-  });
-
-  const vfxPresetMap = {
-    melee_arc: 'slash_arc',
-    line_pierce: 'beam',
-    projectile_homing: 'projectile',
-    chain_jump: 'lightning_chain',
-    aoe_ground: 'ground_ring',
-    dash_strike: 'dash_ghost',
-    aura_buff: 'ground_ring',
-    summon_unit: 'projectile',
-  };
-
-  return {
-    id: String(form.id || '').trim().toLowerCase(),
-    name: String(form.name || '').trim(),
-    name_zh: String(form.nameZh || form.name || '').trim(),
-    description: String(form.description || 'Custom Style C Magitech Skill').trim(),
-    class_id: form.classId === 'any' ? 'universal' : (form.classId || 'universal'),
-    unlock_level: 1,
-    slot_hint: form.slotHint || 'Q',
-    cooldown_ms: cooldownMs,
-    range_px: rangePx,
-    delivery,
-    effects,
-    vfx: {
-      preset: vfxPresetMap[deliveryType] || 'slash_arc',
-      color: form.color || '#00e5ff',
-      hit_stop_ms: 45,
-      screen_shake: 4.0,
-    },
-  };
-}
 
 // ============================================================================
 // Main View Factory: createRpgView
@@ -643,18 +472,73 @@ function setHudStyle(node, prop, value) {
   node.style[prop] = value;
 }
 
+const SCENE_KEY = 'tt.rpg.scene.v1';
+
+// Keep a panned camera independent of the controlled actor. A missing hero never moves the master to its spot.
+export function saveRpgScene(win, sim, camera) {
+  const actor = sim.getControlledActor();
+  try {
+    win?.sessionStorage?.setItem(SCENE_KEY, JSON.stringify({
+      x: actor.x, y: actor.y, zoom: camera.zoom, follow: camera.followActive,
+      possessedProjectId: actor.kind === 'hero' ? actor.projectId : null,
+      masterX: sim.player.x, masterY: sim.player.y, cameraX: camera.x, cameraY: camera.y,
+    }));
+  } catch { /* Storage may be disabled or full. */ }
+}
+
+export function restoreRpgScene(win, sim, camera, focusProject) {
+  let scene;
+  try {
+    const raw = win?.sessionStorage?.getItem(SCENE_KEY);
+    win?.sessionStorage?.removeItem(SCENE_KEY);
+    if (raw) scene = JSON.parse(raw);
+  } catch { /* Unavailable or malformed memory leaves the normal spawn. */ }
+  const target = sim.heroes.get(focusProject);
+  if (target) {
+    camera.followActive = false;
+    camera.targetX = target.x;
+    camera.targetY = target.y;
+    return;
+  }
+  if (!scene) return;
+  const pid = scene.possessedProjectId;
+  const actor = pid ? sim.heroes.get(pid) : sim.player;
+  const valid = (a, x, y) => Number.isFinite(x) && Number.isFinite(y) && canStandAt(sim.world, x, y, a.footRadius);
+  if (!actor || !valid(actor, scene.x, scene.y)) return;
+  if (pid) {
+    if (valid(sim.player, scene.masterX, scene.masterY)) Object.assign(sim.player, { x: scene.masterX, y: scene.masterY });
+    sim.possessHero(pid);
+  }
+  Object.assign(actor, { x: scene.x, y: scene.y });
+  const pan = scene.follow === false && Number.isFinite(scene.cameraX) && Number.isFinite(scene.cameraY);
+  Object.assign(camera, createCameraState({
+    x: pan ? scene.cameraX : actor.x, y: pan ? scene.cameraY : actor.y,
+    zoom: Number.isFinite(scene.zoom) && scene.zoom > 0 ? scene.zoom : camera.zoom,
+    followActive: scene.follow !== false,
+  }));
+}
+
 export function createRpgView({
   container,
   api = null,
   getTasks = null,
   getSense = null,
   onOpenTask = null,
+  focusProject = null,
+  onBotTalk = null,
+  onBriefSent = null,
+  onOpenProject = null,
+  onRegisterCommands = null,
   assetBase = DEFAULT_ASSET_BASE,
 } = {}) {
   const doc = container?.ownerDocument || globalThis.document;
   let mounted = false;
   let rafId = 0;
   let lastTs = 0;
+  let frameClockMs = 0; // the timestamp of the latest animation frame: the one clock the frame governor runs on
+  const governor = createFrameGovernor();
+  const noteInput = () => governor.noteActivity(frameClockMs);
+  let drawerInsetPx = 0; // how much of the stage's right side the open drawer covers
 
   // Core simulation, renderer, camera & procedural Web Audio
   const sim = createRpgSim({ enableWildSpawner: true });
@@ -664,9 +548,7 @@ export function createRpgView({
 
   // Cached backend data for drawers
   let backendState = null;
-  let backendBestiary = null;
-  let backendLeaderboard = null;
-  let backendSkillIds = new Set();
+  const backendSkillIds = new Set();
   let lastTasks = [];
   let lastSense = null;
   let initialTasksHydrated = false;
@@ -675,9 +557,14 @@ export function createRpgView({
   const initialClosedIds = new Set();
   let liveShipSyncInflight = false;
   let lastLiveShipSyncAt = 0;
+  // Signature of the task feed the server classifications in the sim were fetched for (null: none fetched yet)
+  let classificationSig = null;
+  let stateRefreshTimer = 0;
+  let stateRefreshInflight = false;
+  const pendingWaits = new Map(); // timer id -> () => void, so unmount can release every sleeper at once
 
   // Interactive UI state
-  let activeDrawer = null; // null | 'wardrobe' | 'skills' | 'bestiary' | 'guild'
+  let activeDrawer = null; // null | 'project' | 'bounty' | 'wardrobe' | 'skills' | 'bestiary' | 'guild'
   let questPopoverMonster = null;
   let hoveredTarget = null;
   let pointerStageX = 0;
@@ -691,26 +578,14 @@ export function createRpgView({
 
   // Keyboard movement: held keys feed the sim, and every change (press, release, release-all) goes through here
   const keyState = createKeyState((move) => sim.setPlayerInput(move));
+  const dashGate = createDashGate();
 
-  // Wardrobe & Skill Book UI state
-  let wardrobeTarget = 'player'; // 'player' | projectId
-  let wardrobePose = 'idle';
-  let skillFilterClass = 'all';
-  let skillFilterDelivery = 'all';
-  let skillBuilderOpen = false;
-  let guildStatusMsg = '';
-  const customSkillForm = {
-    id: '',
-    name: '',
-    nameZh: '',
-    classId: 'universal',
-    delivery: 'line_pierce',
-    effects: ['damage', 'shield_break'],
-    cooldownSec: 4.0,
-    range: 240,
-    slotHint: 'Q',
-    color: '#00e5ff',
-  };
+  // The painted walkmask arrives a moment after mount. Until that load has settled (the painted world adopted, or
+  // the procedural one kept), a mounted view neither feeds tasks to the sim nor draws a frame: every actor and
+  // every bounty scroll is born on the map that will actually be shown.
+  let worldSettled = false;
+  let sceneReady = false;
+
 
   // DOM refs populated on mount
   let rootEl = null;
@@ -721,8 +596,6 @@ export function createRpgView({
   let minimapCtx = null;
   let portraitCanvas = null;
   let portraitCtx = null;
-  let wardrobePreviewCanvas = null;
-  let wardrobePreviewCtx = null;
 
   let hudNameEl = null;
   let hudRankEl = null;
@@ -730,8 +603,11 @@ export function createRpgView({
   let hudXpFillEl = null;
   let hudGoldEl = null;
   let hudCrystalsEl = null;
-  let controlSelect = null;
+  let possessionBtn = null;
+  let scrollProject = null;
   let sfxBtn = null;
+  let bountyBtn = null;
+  let bountyCountEl = null;
   let demoBannerEl = null;
   let demoBannerTextEl = null;
   let comboBadgeEl = null;
@@ -748,6 +624,70 @@ export function createRpgView({
   let selectManager = null;
   let resizeObserver = null;
   const stageSize = { dpr: 1, w: 0, h: 0 };
+
+  // The four drawer bodies (wardrobe, skill book, bestiary, guild hall) live in rpg-drawers.js. They read the
+  // view's own variables through these getters, so a value replaced after mount is always the current one.
+  const drawers = createRpgDrawers({
+    doc,
+    sim,
+    renderer,
+    assetBase,
+    slotKeycaps: RPG_SLOT_KEYCAPS,
+    backendSkillIds,
+    state: Object.defineProperties({}, {
+      selectManager: { get: () => selectManager },
+      lastTasks: { get: () => lastTasks },
+      backendState: { get: () => backendState },
+      activeDrawer: { get: () => activeDrawer },
+    }),
+    callApi,
+    showToast,
+    syncHud,
+    applyBackendState,
+    renderDrawerBody,
+  });
+
+  // Emergency Bounty: the asks that wait on the owner (beacon, toolbar badge, answer drawer) and the palette verbs
+  const command = createRpgCommand({
+    doc,
+    sim,
+    callApi,
+    showToast,
+    getTasks: () => lastTasks,
+    getProject,
+    onBotTalk,
+    onBriefSent,
+    onOpenTask,
+    onOpenProject,
+    onChange: () => syncBountyButton(),
+    actions: {
+      showBounty: () => {
+        showDrawer('bounty');
+        focusStation('emergency_beacon', { quiet: true });
+      },
+      focusHero(projectId) {
+        if (focusHero(projectId)) openProject(projectId);
+      },
+      focusTask(taskId) {
+        const m = sim.monsters.get(sim.realTaskToMonsterId.get(String(taskId)));
+        if (m) focusCameraOn(m.x, m.y);
+      },
+      possess(projectId) {
+        if (!sim.possessHero(projectId).ok) return;
+        camera.followActive = true;
+        syncHud();
+        command.renderScroll();
+      },
+      openWardrobe(projectId) {
+        drawers.setWardrobeTarget(projectId);
+        showDrawer('wardrobe');
+      },
+      focusStation,
+      showDrawer,
+      fitMap: () => fitWholeMap(),
+      backToMaster,
+    },
+  });
 
   // --------------------------------------------------------------------------
   // Unified Safe API Caller (works with app.js api(path, body), object, or fetch)
@@ -781,19 +721,46 @@ export function createRpgView({
         if (!res) return null;
         const data = await res.json();
         if (!res.ok) {
-          return { ok: false, status: res.status, message: data?.message || `HTTP ${res.status}`, ...data };
+          const retryAfter = Number(res.headers?.get?.('Retry-After'));
+          return {
+            ok: false,
+            status: res.status,
+            message: data?.message || `HTTP ${res.status}`,
+            ...data,
+            ...(Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfterSec: retryAfter } : {}),
+          };
         }
         return data;
       }
     } catch (err) {
-      return { ok: false, offline: true, message: err?.message || 'offline' };
+      // The host's api() throws the server's JSON body as the error: its `code` tells a busy database from a
+      // real failure.
+      const failure = { ok: false, offline: true, message: err?.message || 'offline' };
+      if (typeof err?.code === 'string') failure.code = err.code;
+      return failure;
     }
     return { ok: false, offline: true, message: 'no_api' };
+  }
+
+  // A sleep that unmount() cuts short
+  function wait(ms) {
+    return new Promise((resolve) => {
+      if (typeof globalThis.setTimeout !== 'function') {
+        resolve();
+        return;
+      }
+      const id = globalThis.setTimeout(() => {
+        pendingWaits.delete(id);
+        resolve();
+      }, ms);
+      pendingWaits.set(id, resolve);
+    });
   }
 
   function showToast(msg, durationSec = 3.2) {
     toastText = String(msg || '');
     toastTimer = durationSec;
+    if (toastText) noteInput(); // something worth telling the owner happened: full frame rate
     if (toastEl) {
       toastEl.textContent = toastText;
       toastEl.hidden = !toastText;
@@ -801,88 +768,18 @@ export function createRpgView({
   }
 
   // --------------------------------------------------------------------------
-  // Walkmask & Sim Landmark Alignment Bridge
+  // World Bootstrap (painted walkmask -> sim) & Backend State Hydration
   // --------------------------------------------------------------------------
 
-  function alignActorsToWalkmask(world) {
-    if (!world || world.source !== 'walkmask_json') return;
-    const recClear = world.recommendedFootClearance || 6;
-    sim.world = world;
-    sim.player.footRadius = recClear;
-
-    const board = getStation(world, 'bounty_board');
-    if (board) {
-      const p = findNearestWalkablePoint(world, board.standX, board.standY + 24, recClear) || board;
-      sim.player.x = p.x;
-      sim.player.y = p.y;
-      camera.x = p.x;
-      camera.y = p.y;
-      camera.targetX = p.x;
-      camera.targetY = p.y;
-    }
-
-    const stationByRole = {
-      overlord: 'citadel_portal',
-      clerk: 'reward_counter',
-      smith: 'trial_anvil',
-      appraiser: 'appraisal_desk',
-      elder: 'elder_spire',
-    };
-    for (let i = 0; i < sim.npcs.length; i += 1) {
-      const npc = sim.npcs[i];
-      const st = getStation(world, stationByRole[npc.role]);
-      if (st) {
-        npc.x = st.x;
-        npc.y = npc.role === 'overlord' ? st.y - 26 : st.y;
-      }
-    }
-
-    const dock = getStation(world, 'airship_dock');
-    if (dock && sim.airship) {
-      sim.airship.x = dock.x;
-      sim.airship.y = dock.y;
-    }
-
-    // Re-seat heroes & wild monsters onto verified walkmask coordinates
-    const lounge = getStation(world, 'campfire_lounge');
-    let hIdx = 0;
-    for (const hero of sim.heroes.values()) {
-      hero.footRadius = recClear;
-      if (lounge) {
-        const spots = lounge.loungeSpots || [{ x: lounge.x, y: lounge.y }];
-        const spotIdx = hIdx % spots.length;
-        const sp = spots[spotIdx];
-        const pt = findNearestWalkablePoint(world, sp.x, sp.y, recClear) || sp;
-        hero.x = pt.x;
-        hero.y = pt.y;
-        hero.loungeSpotIdx = spotIdx;
-        hero.loungeActivity = sp.activity || hero.loungeActivity;
-        hero.path = [];
-      }
-      hIdx += 1;
-    }
-
-    realignMonstersToWalkmaskHabitats(world);
-  }
-
-  function realignMonstersToWalkmaskHabitats(world) {
-    if (!world || world.source !== 'walkmask_json' || !world.habitats) return;
-    const habIdxMap = new Map();
-    for (const m of sim.monsters.values()) {
-      if (!m.alive) continue;
-      const hab = world.habitats[m.habitat];
-      if (!hab || !Array.isArray(hab.spawnPoints) || hab.spawnPoints.length === 0) continue;
-      const distFromHab = Math.hypot(m.x - hab.cx, m.y - hab.cy);
-      if (distFromHab > (hab.radius || 110) * 1.35) {
-        const idx = habIdxMap.get(m.habitat) || 0;
-        habIdxMap.set(m.habitat, idx + 1);
-        const sp = hab.spawnPoints[idx % hab.spawnPoints.length];
-        m.x = sp.x;
-        m.y = sp.y;
-        m.homeX = sp.x;
-        m.homeY = sp.y;
-      }
-    }
+  // Hand the painted world to the simulation, which re-seats everything on it, and put the camera on the hero
+  function adoptWorld(world) {
+    if (!world || world.source !== 'walkmask_json') return false;
+    if (!sim.setWorld(world)) return false;
+    camera.x = sim.player.x;
+    camera.y = sim.player.y;
+    camera.targetX = sim.player.x;
+    camera.targetY = sim.player.y;
+    return true;
   }
 
   async function bootstrapWorldAndState() {
@@ -895,13 +792,14 @@ export function createRpgView({
         const res = await globalThis.fetch(`${cleanBase}/walkmask.json`);
         if (res && res.ok) {
           const wmJson = await res.json();
-          const world = loadWalkmaskData(wmJson);
-          alignActorsToWalkmask(world);
+          adoptWorld(loadWalkmaskData(wmJson));
         }
       } catch {
         // Keep procedural world seamlessly
       }
     }
+    if (!mounted) return;
+    worldSettled = true;
 
     // 2. Hydrate persisted RPG state & skills catalog from backend
     const [stateRes, skillsRes] = await Promise.all([
@@ -909,8 +807,10 @@ export function createRpgView({
       callApi('/api/rpg/skills'),
     ]);
 
+    if (!mounted) return;
     if (skillsRes && skillsRes.ok && Array.isArray(skillsRes.skills)) {
-      backendSkillIds = new Set(skillsRes.skills.map((s) => s.id));
+      backendSkillIds.clear();
+      for (const s of skillsRes.skills) backendSkillIds.add(s.id);
       sim.registerSkills(skillsRes.skills.map((s) => ({ ...s, isPlugin: s.source === 'custom' })));
     }
 
@@ -921,7 +821,11 @@ export function createRpgView({
     // 3. Initial task sync from host callbacks
     const initTasks = typeof getTasks === 'function' ? getTasks() : lastTasks;
     const initSense = typeof getSense === 'function' ? getSense() : lastSense;
+    if (stateRes && stateRes.ok) classificationSig = taskClassificationSignature(initTasks);
     updateData(initTasks, initSense);
+    restoreRpgScene(doc.defaultView || globalThis, sim, camera, focusProject);
+    sceneReady = true;
+    syncHud();
   }
 
   function parseTaskShippedSec(task) {
@@ -990,9 +894,47 @@ export function createRpgView({
     }
   }
 
+  // The task feed changed in a way the server classifies on: fetch its classifications again, once, shortly.
+  // Until they arrive a monster keeps the record it has, and a task with none shows the local guess.
+  function scheduleClassificationRefresh() {
+    if (!mounted || !backendState || sim.demo.active || stateRefreshTimer || stateRefreshInflight) return;
+    if (taskClassificationSignature(lastTasks) === classificationSig) return;
+    if (typeof globalThis.setTimeout !== 'function') return;
+    stateRefreshTimer = globalThis.setTimeout(refreshClassifications, STATE_REFRESH_DEBOUNCE_MS);
+  }
+
+  async function refreshClassifications() {
+    stateRefreshTimer = 0;
+    if (!mounted) return;
+    const sig = taskClassificationSignature(lastTasks);
+    stateRefreshInflight = true;
+    let fetched = false;
+    try {
+      const st = await callApi('/api/rpg/state');
+      if (!mounted) return;
+      if (st && st.ok && Array.isArray(st.world_summary?.active_monsters)) {
+        fetched = true;
+        classificationSig = sig;
+        sim.setTaskClassifications(st.world_summary.active_monsters);
+        if (!sim.demo.active) {
+          sim.syncTasks(lastTasks, lastSense);
+          if (activeDrawer === 'project') command.renderScroll();
+          syncHud();
+        }
+      }
+    } finally {
+      stateRefreshInflight = false;
+    }
+    // The feed moved on while this was in flight. After a failed fetch the next feed update asks again.
+    if (fetched) scheduleClassificationRefresh();
+  }
+
   function applyBackendState(st, { authoritativeReset = false, emitLevelUpVfx = false } = {}) {
     if (!st || typeof st !== 'object') return;
     backendState = st;
+    if (Array.isArray(st.world_summary?.active_monsters)) {
+      classificationSig = taskClassificationSignature(lastTasks);
+    }
     const rawActTs = st.prefs?.activated_at_ts ?? st.player?.prefs?.activated_at_ts;
     const rawActIso = st.prefs?.activated_at ?? st.player?.prefs?.activated_at;
     if (Number.isFinite(Number(rawActTs))) {
@@ -1001,12 +943,12 @@ export function createRpgView({
       const parsedAct = Date.parse(rawActIso);
       if (Number.isFinite(parsedAct)) activatedAtSec = parsedAct / 1000;
     }
-    if (st.bestiary) backendBestiary = st.bestiary;
+    if (st.bestiary) drawers.setBestiary(st.bestiary);
     if (Array.isArray(st.leaderboard)) {
-      backendLeaderboard = {
+      drawers.setLeaderboard({
         adventurers: st.leaderboard,
         recent_ledger: st.recent_ledger || [],
-      };
+      });
     }
 
     const syncActorXp = (actor, xpVal) => {
@@ -1075,12 +1017,10 @@ export function createRpgView({
       bestiary: st.bestiary?.species
         ? Object.fromEntries(st.bestiary.species.map((s) => [s.species_id, s.kill_count || 0]))
         : null,
+      // The server's classification of every open task: the sim shows these, not its own guess
+      classifications: Array.isArray(st.world_summary?.active_monsters) ? st.world_summary.active_monsters : null,
     };
     sim.syncTasks(lastTasks, lastSense, mappedState);
-    if (sim.world.source === 'walkmask_json') {
-      for (const h of sim.heroes.values()) h.footRadius = sim.world.recommendedFootClearance || 6;
-    }
-    syncControlSelectOptions();
     syncHud();
     if (activeDrawer) renderDrawerBody();
   }
@@ -1089,25 +1029,42 @@ export function createRpgView({
   // Wire Simulation Callbacks (Wild Kill, Assist Mark, Level Up, Interact)
   // --------------------------------------------------------------------------
 
+  // Post one wild kill. A busy database (503) is not a lost reward: the very same body, request_id included,
+  // is sent again after a short wait, at most WILD_KILL_MAX_RETRIES times. The id makes a repeat harmless.
+  async function postWildKill(body) {
+    let res = null;
+    for (let attempt = 0; ; attempt += 1) {
+      res = await callApi('/api/rpg/wild-kill', body);
+      if (!isBusyApiResult(res) || attempt >= WILD_KILL_MAX_RETRIES) break;
+      await wait(wildKillRetryDelayMs(res, attempt));
+      if (!mounted) break;
+    }
+    if (res && res.ok && activeDrawer === 'bestiary') {
+      drawers.refreshBestiaryDrawer();
+    }
+    return res;
+  }
+
   sim.callbacks.onWildKill = (ev) => {
     showToast(`討伐荒野魔物 +${ev.xp} XP · +${ev.crystals} 水晶 · +${ev.gold} 金幣`, 2.8);
-    callApi('/api/rpg/wild-kill', {
+    postWildKill({
       species_id: ev.speciesId,
       tier: ev.tier,
-      combo: Math.max(1, sim.combo.count || 1),
-    }).then((res) => {
-      if (res && res.ok && activeDrawer === 'bestiary') {
-        refreshBestiaryDrawer();
-      }
+      combo: clampWildKillCombo(sim.combo.count),
+      request_id: newRequestId(),
     });
   };
 
   sim.callbacks.onBossMark = (ev) => {
-    showToast(`協戰印記已標記！任務 Ship 時額外獲得 +${ev.bonusPct || 15}% 戰功獎勵`, 3.2);
+    showToast(`護盾擊破！協戰印記已標記，任務 Ship 時額外獲得 +${ev.bonusPct || 15}% 戰功獎勵`, 3.2);
+    // Only a task the tracker really has takes a mark: the demo's bosses are not tasks, and the server answers
+    // 404 / 409 for a task it does not know or has closed.
+    const markedId = String(ev.taskId ?? '');
+    if (sim.demo.active || !lastTasks.some((t) => String(t?.id ?? '') === markedId)) return;
     callApi('/api/rpg/assist', {
       task_id: ev.taskId,
-      combo_peak: Math.max(1, sim.combo.maxCombo || 1),
-      shield_broken: sim.stats.shieldsBroken > 0,
+      combo_peak: clampAssistComboPeak(sim.combo.maxCombo),
+      shield_broken: true, // D5-A: the mark is only ever stamped by the break itself
     });
   };
 
@@ -1126,30 +1083,27 @@ export function createRpgView({
       if (liveMon) openQuestPopover(liveMon);
       return;
     }
+    if (payload.kind === 'banner' || payload.kind === 'hero') {
+      openProject(payload.projectId);
+      return;
+    }
     if (payload.kind === 'station') {
-      if (payload.role === 'bounty') openDrawer('skills');
-      else if (payload.role === 'ship') openDrawer('guild');
-      else if (payload.role === 'lounge') openDrawer('wardrobe');
-      else showToast(`已檢視據點：${payload.nameZh || payload.name}`, 2.4);
+      const live = { monsters: [...sim.monsters.values()], heroes: [...sim.heroes.values()], airship: sim.airship };
+      const answer = resolveStationInteraction(payload, { ...summarizeGuildWorld(live), pendingAsks: command.getCount() });
+      // E at the beacon always leaves the bounty drawer open (a second E never closes it under the owner's hands)
+      if (answer.drawer === 'bounty') showDrawer('bounty');
+      else if (answer.drawer) openDrawer(answer.drawer);
+      if (answer.openBounty) {
+        const urgent = pickUrgentBounty(live.monsters);
+        if (urgent) openQuestPopover(urgent);
+      }
+      showToast(answer.toast, 3.0);
     }
   };
 
   // --------------------------------------------------------------------------
   // HUD, Action Bar, Smart Floating Hover Card & Quest Scroll Popover
   // --------------------------------------------------------------------------
-
-  function syncControlSelectOptions() {
-    if (!controlSelect) return;
-    const opts = [{ value: 'player', label: `會長 · ${sim.player.name || 'Guild Master'}` }];
-    for (const [pid, hero] of sim.heroes.entries()) {
-      const cls = getClassMeta(hero.classId);
-      opts.push({
-        value: pid,
-        label: `附身 · ${hero.name || pid} (Lv.${hero.level} ${cls.nameZh})`,
-      });
-    }
-    controlSelect.setOptions(opts, sim.controlledId);
-  }
 
   function syncHud() {
     if (!mounted) return;
@@ -1158,12 +1112,12 @@ export function createRpgView({
     const rank = getRankForClass(actor.classId, actor.level);
     const prog = levelFromTotalXp(actor.totalXp || 0);
 
-    if (hudNameEl) {
-      setHudText(hudNameEl, actor.kind === 'player'
-        ? (actor.name || 'Guild Master')
-        : `${actor.name || actor.projectId} [附身]`);
+    if (hudNameEl) setHudText(hudNameEl, actor.name || actor.projectId || 'Guild Master');
+    if (possessionBtn) {
+      setHudHidden(possessionBtn, actor.kind !== 'hero');
+      if (actor.kind === 'hero') setHudText(possessionBtn, `附身：${actor.projectId}｜切回會長`);
     }
-    if (hudRankEl) setHudText(hudRankEl, `${cls.nameZh} · ${rank.titleZh}`);
+    if (hudRankEl) setHudText(hudRankEl, formatHudRankLine(cls.nameZh, rank.titleZh));
     if (hudLvEl) {
       setHudText(hudLvEl, actor.paragon > 0
         ? `Lv.${actor.level} +P${actor.paragon}`
@@ -1229,6 +1183,54 @@ export function createRpgView({
     }
   }
 
+  // The toolbar's Emergency Bounty button: amber with a count while asks wait on the owner
+  function syncBountyButton() {
+    if (!bountyBtn || !bountyCountEl) return;
+    const count = command.getCount();
+    setHudHidden(bountyCountEl, count <= 0);
+    setHudText(bountyCountEl, String(Math.min(99, count)));
+    setHudClass(bountyBtn, 'has-asks', count > 0);
+    const label = count > 0 ? `緊急懸賞：${count} 件提問等你決定` : '緊急懸賞：目前沒有等你決定的提問';
+    setHudTitle(bountyBtn, label);
+    if (bountyBtn.getAttribute('aria-label') !== label) bountyBtn.setAttribute('aria-label', label);
+  }
+
+  // Camera moves used by the palette verbs: a look at a place, not a walk there
+  function focusCameraOn(x, y) {
+    camera.followActive = false;
+    camera.targetX = x;
+    camera.targetY = y;
+    camera.targetZoom = Math.max(1, Number(camera.targetZoom) || Number(camera.zoom) || 1);
+  }
+
+  function focusStation(stationId, { quiet = false } = {}) {
+    const st = getStation(sim.world, stationId);
+    if (!st) return false;
+    // The beacon is a tall tower: look a little above its base
+    focusCameraOn(st.x, stationId === 'emergency_beacon' ? st.y - 36 : st.y);
+    if (!quiet) showToast(`鏡頭前往：${st.nameZh || st.name || stationId}`, 2.0);
+    return true;
+  }
+
+  function focusHero(projectId) {
+    const hero = sim.heroes.get(projectId);
+    if (!hero) {
+      showToast(`${projectId} 的冒險者尚未登記`, 2.2);
+      return false;
+    }
+    focusCameraOn(hero.x, hero.y);
+    showToast(`鏡頭前往：${hero.name || projectId}（${HERO_STATE_LABELS[hero.state] || '待命巡邏'}）`, 2.2);
+    return true;
+  }
+
+  function backToMaster() {
+    sim.possessHero('player');
+    camera.followActive = true;
+    syncHud();
+    command.renderScroll();
+    showToast('已切回會長操控', 2.2);
+  }
+
   function updateHoverCard() {
     if (!hoverCardEl || !stageEl) return;
     if (!hoveredTarget || isDragging || activeDrawer) {
@@ -1268,11 +1270,14 @@ export function createRpgView({
         ));
       }
 
+      const shieldLine = `護盾 ${Math.round(m.shieldHp || 0)} / ${Math.round(m.maxShieldHp || 0)}`;
       hoverCardEl.append(el(
         doc,
         'div',
         'rpg-hc-bars',
-        `HP ${Math.round(m.hp)} / ${Math.round(m.maxHp)}   ·   護盾 ${Math.round(m.shieldHp || 0)} / ${Math.round(m.maxShieldHp || 0)}`,
+        m.track === 'real'
+          ? `階段 ${stageStepIndex(m) + 1} / ${STAGE_STEPS.length}（剩 ${stageSegmentsLeft(m)} 段）   ·   ${shieldLine}`
+          : `HP ${Math.round(m.hp)} / ${Math.round(m.maxHp)}   ·   ${shieldLine}`,
       ));
 
       const chips = el(doc, 'div', 'rpg-hc-chips');
@@ -1281,10 +1286,56 @@ export function createRpgView({
         const meta = MONSTER_AFFIXES[affixes[i]];
         if (meta) chips.append(el(doc, 'span', `rpg-affix-chip is-${meta.id}`, meta.labelZh));
       }
+      if (m.awaitingDecision) {
+        chips.append(el(doc, 'span', 'rpg-affix-chip is-assist', '等你決定'));
+      }
       if (m.bossMark) {
         chips.append(el(doc, 'span', 'rpg-affix-chip is-assist', '協戰印記 +15%'));
       }
       if (chips.childNodes.length > 0) hoverCardEl.append(chips);
+    } else if (hoveredTarget.kind === 'banner') {
+      const b = hoveredTarget.entity;
+      const tasks = Array.isArray(b.tasks) ? b.tasks : [];
+      const head = el(doc, 'div', 'rpg-hc-head');
+      const swatch = el(doc, 'span', 'rpg-banner-swatch');
+      swatch.style.background = b.color || '';
+      head.append(
+        swatch,
+        el(doc, 'span', 'rpg-hc-title', `${b.projectId} 專案戰旗`),
+        el(doc, 'span', 'rpg-hc-tag is-hero', `\u00d7${b.count}`),
+      );
+      hoverCardEl.append(
+        head,
+        el(doc, 'div', 'rpg-hc-sub', `${b.count} 件一般任務 · ${HABITAT_LABELS[b.habitat] || b.habitat}`),
+      );
+      const list = el(doc, 'div', 'rpg-hc-list');
+      const shown = Math.min(4, tasks.length);
+      for (let i = 0; i < shown; i += 1) {
+        const tk = tasks[i];
+        const row = el(doc, 'div', 'rpg-hc-row');
+        row.append(
+          el(doc, 'span', `rpg-tier-badge is-t${tk.tier || 1}`, `T${tk.tier || 1}`),
+          el(doc, 'span', 'rpg-hc-row-stage', GUILD_STAGE_LABELS[tk.stage] || tk.stage || ''),
+          el(doc, 'span', 'rpg-hc-row-title', tk.title || tk.taskId),
+        );
+        list.append(row);
+      }
+      hoverCardEl.append(list);
+      if (tasks.length > shown) hoverCardEl.append(el(doc, 'div', 'rpg-hc-meta', `還有 ${tasks.length - shown} 件`));
+      hoverCardEl.append(el(doc, 'div', 'rpg-hc-meta', '點擊戰旗，或走近後按 E，展開這個專案的任務'));
+    } else if (hoveredTarget.kind === 'beacon') {
+      const count = command.getCount();
+      const head = el(doc, 'div', 'rpg-hc-head');
+      head.append(
+        el(doc, 'span', 'rpg-tier-badge is-hero', count > 0 ? String(Math.min(99, count)) : '0'),
+        el(doc, 'span', 'rpg-hc-title', '緊急懸賞信標'),
+        el(doc, 'span', `rpg-hc-tag ${count > 0 ? 'is-real' : 'is-hero'}`, count > 0 ? '等你決定' : '待命'),
+      );
+      hoverCardEl.append(
+        head,
+        el(doc, 'div', 'rpg-hc-sub', count > 0 ? `${count} 件提問等你決定` : '目前沒有等你決定的提問'),
+        el(doc, 'div', 'rpg-hc-meta', '點擊信標，或走近後按 E，開啟緊急懸賞'),
+      );
     } else {
       const a = hoveredTarget.entity;
       const cls = getClassMeta(a.classId);
@@ -1300,6 +1351,13 @@ export function createRpgView({
         el(doc, 'div', 'rpg-hc-sub', `稱號：${rank.titleZh} (${rank.title})`),
         el(doc, 'div', 'rpg-hc-meta', `狀態：${HERO_STATE_LABELS[a.state] || '待命巡邏'} · XP ${a.totalXp || 0}`),
       );
+      if (hoveredTarget.kind === 'hero') hoverCardEl.append(el(doc, 'div', 'rpg-hc-meta', '點擊或走近按 E 開啟專案捲軸'));
+      if (a.awaitingAsk) {
+        const waiting = command.asksOfProject(a.projectId).length;
+        const chips = el(doc, 'div', 'rpg-hc-chips');
+        chips.append(el(doc, 'span', 'rpg-affix-chip is-assist', waiting > 0 ? `等你決定 ${waiting} 件` : '等你決定'));
+        hoverCardEl.append(chips);
+      }
     }
 
     hoverCardEl.hidden = false;
@@ -1308,7 +1366,7 @@ export function createRpgView({
     const sw = stageEl.clientWidth || 1000;
     const sh = stageEl.clientHeight || 600;
     const cardW = Math.min(300, hoverCardEl.offsetWidth || 260);
-    const cardH = Math.min(200, hoverCardEl.offsetHeight || 116);
+    const cardH = Math.min(300, hoverCardEl.offsetHeight || 116);
     const margin = 14;
 
     let left = pointerStageX + 18;
@@ -1360,7 +1418,7 @@ export function createRpgView({
 
     // 6-stage PR Pipeline Progress Stepper
     if (monster.track === 'real') {
-      const stageIdx = Math.max(0, STAGE_STEPS.findIndex((s) => s.id === monster.stage));
+      const stageIdx = stageStepIndex(monster);
       const stepper = el(doc, 'div', 'rpg-qp-stepper');
       for (let i = 0; i < STAGE_STEPS.length; i += 1) {
         const st = STAGE_STEPS[i];
@@ -1377,11 +1435,14 @@ export function createRpgView({
       const am = MONSTER_AFFIXES[affixes[i]];
       if (am) chipRow.append(el(doc, 'span', `rpg-affix-chip is-${am.id}`, am.labelZh));
     }
+    if (monster.awaitingDecision) {
+      chipRow.append(el(doc, 'span', 'rpg-affix-chip is-assist', '等你決定'));
+    }
     chipRow.append(el(
       doc,
       'span',
       `rpg-affix-chip ${monster.bossMark ? 'is-assist' : 'is-muted'}`,
-      monster.bossMark ? '協戰印記已生效 (+15% Ship 獎勵)' : '施放技能命中可附加 +15% 協戰獎勵',
+      monster.bossMark ? '協戰印記已生效 (+15% Ship 獎勵)' : '擊破護盾可獲得 +15% 協戰印記',
     ));
     body.append(chipRow);
 
@@ -1390,20 +1451,23 @@ export function createRpgView({
         doc,
         'div',
         'rpg-qp-note',
-        '雙軌安全保護：會長攻擊可破除雜訊護盾與累積協戰加成，但真實 PR 僅在工廠完成 Ship 後才會正式擊殺結算。',
+        '雙軌安全保護：血條是後端回報的真實階段進度，攻擊只會削減雜訊護盾並累積連擊；擊破護盾可獲協戰印記，真實 PR 僅在工廠完成 Ship 後才會正式擊殺結算。',
       ));
     }
 
     const actions = el(doc, 'div', 'rpg-qp-actions');
-    const strikeBtn = el(doc, 'button', 'rpg-btn is-accent', '發動連斬協戰');
-    strikeBtn.type = 'button';
-    strikeBtn.addEventListener('click', () => {
-      audio.unlock();
-      sim.setPlayerInput({ aimX: monster.x, aimY: monster.y });
-      sim.triggerPrimaryAttack();
-      closeQuestPopover();
-    });
-    actions.append(strikeBtn);
+    // A task counted on its project's banner has no body on the field to strike
+    if (!monster.aggregated) {
+      const strikeBtn = el(doc, 'button', 'rpg-btn is-accent', '發動連斬協戰');
+      strikeBtn.type = 'button';
+      strikeBtn.addEventListener('click', () => {
+        audio.unlock();
+        sim.setPlayerInput({ aimX: monster.x, aimY: monster.y });
+        sim.triggerPrimaryAttack();
+        closeQuestPopover();
+      });
+      actions.append(strikeBtn);
+    }
 
     if (monster.track === 'real' && monster.taskId && typeof onOpenTask === 'function') {
       const openBtn = el(doc, 'button', 'rpg-btn is-gold', '開啟任務詳情');
@@ -1423,9 +1487,31 @@ export function createRpgView({
     if (questPopEl) questPopEl.hidden = true;
   }
 
-  // --------------------------------------------------------------------------
-  // 4 Style C Dark-Obsidian Neon Glass Drawers
-  // --------------------------------------------------------------------------
+  function getProject(projectId) {
+    const hero = sim.heroes.get(projectId);
+    if (!hero) return null;
+    const tasks = [];
+    for (const m of sim.monsters.values()) {
+      if (m.track !== 'real' || !m.alive || m.projectId !== projectId) continue;
+      const flags = m.askPending || m.awaitingDecision ? ['decision', ...m.affixes] : [...m.affixes];
+      tasks.push({ taskId: m.taskId, title: m.title || m.taskId, stage: m.stage, tier: m.tier, flags });
+    }
+    const banner = sim.banners.get(projectId);
+    return {
+      projectId, tasks, leadTaskId: sim.projectLeadTask(projectId), possessed: sim.controlledId === projectId,
+      level: hero.level, classLabel: getClassMeta(hero.classId).nameZh, color: hero.bannerColor,
+      stateLabel: HERO_STATE_LABELS[hero.state] || '待命巡邏',
+      banner: banner && { projectId, habitat: banner.habitat, taskIds: banner.tasks.map((t) => t.taskId) },
+    };
+  }
+
+  function openProject(projectId) {
+    if (!sim.heroes.has(projectId)) return;
+    scrollProject = projectId;
+    closeQuestPopover();
+    if (activeDrawer === 'project') renderDrawerBody();
+    else showDrawer('project');
+  }
 
   function openDrawer(kind) {
     if (activeDrawer === kind) {
@@ -1438,12 +1524,21 @@ export function createRpgView({
     for (const [k, btn] of toolbarBtns.entries()) {
       btn.classList.toggle('is-active', k === kind);
     }
-    if (drawerEl) drawerEl.hidden = false;
+    if (drawerEl) {
+      drawerEl.hidden = false;
+      drawerEl.classList.toggle('is-bounty', kind === 'bounty');
+    }
     rootEl?.classList.add('has-drawer');
+    measureDrawerInset();
     renderDrawerBody();
 
-    if (kind === 'bestiary') refreshBestiaryDrawer();
-    if (kind === 'guild') refreshGuildDrawer();
+    if (kind === 'bestiary') drawers.refreshBestiaryDrawer();
+    if (kind === 'guild') drawers.refreshGuildDrawer();
+  }
+
+  // Open a drawer and leave it open: unlike the toolbar buttons, asking twice never closes it
+  function showDrawer(kind) {
+    if (activeDrawer !== kind) openDrawer(kind);
   }
 
   function closeDrawer() {
@@ -1452,653 +1547,47 @@ export function createRpgView({
     for (const btn of toolbarBtns.values()) btn.classList.remove('is-active');
     if (drawerEl) drawerEl.hidden = true;
     rootEl?.classList.remove('has-drawer');
-    wardrobePreviewCanvas = null;
-    wardrobePreviewCtx = null;
+    drawerInsetPx = 0;
+    drawers.dropWardrobePreview();
+  }
+
+  // P1-8: the camera frames the stage the open drawer leaves free (a layout read, on open and on resize only)
+  function measureDrawerInset() {
+    drawerInsetPx = activeDrawer && drawerEl && !drawerEl.hidden ? Math.max(0, Number(drawerEl.offsetWidth) || 0) : 0;
   }
 
   function renderDrawerBody() {
     if (!drawerEl || !drawerTitleEl || !drawerBodyEl || !activeDrawer) return;
     if (selectManager) selectManager.closeActive({ restoreFocus: false });
+    if (activeDrawer === 'project') {
+      drawerTitleEl.textContent = '專案捲軸';
+      drawers.dropWardrobePreview();
+      command.mountScroll(drawerBodyEl, scrollProject);
+      return;
+    }
+    if (activeDrawer === 'bounty') {
+      // The bounty list is reconciled in place by ask id: a re-render while the owner types keeps the text box
+      // and its focus, so this body is never emptied and rebuilt the way the other four are.
+      drawerTitleEl.textContent = '緊急懸賞 · 等你決定的提問';
+      drawers.dropWardrobePreview();
+      command.mountDrawer(drawerBodyEl);
+      return;
+    }
     drawerBodyEl.replaceChildren();
-    wardrobePreviewCanvas = null;
-    wardrobePreviewCtx = null;
+    drawers.dropWardrobePreview();
 
     if (activeDrawer === 'wardrobe') {
       drawerTitleEl.textContent = '公會更衣室 · 7 層都會紙娃娃';
-      buildWardrobeDrawer(drawerBodyEl);
+      drawers.buildWardrobeDrawer(drawerBodyEl);
     } else if (activeDrawer === 'skills') {
       drawerTitleEl.textContent = '技能書與外掛工坊 (Schema v1)';
-      buildSkillBookDrawer(drawerBodyEl);
+      drawers.buildSkillBookDrawer(drawerBodyEl);
     } else if (activeDrawer === 'bestiary') {
       drawerTitleEl.textContent = '8 階魔物圖鑑 · 16 物種名錄';
-      buildBestiaryDrawer(drawerBodyEl);
+      drawers.buildBestiaryDrawer(drawerBodyEl);
     } else if (activeDrawer === 'guild') {
       drawerTitleEl.textContent = '公會戰功榜與歷史追認';
-      buildGuildDrawer(drawerBodyEl);
-    }
-  }
-
-  // --- Drawer 1: Wardrobe (7-Layer Paper-Doll) ---
-  function getWardrobeActor() {
-    if (wardrobeTarget !== 'player' && sim.heroes.has(wardrobeTarget)) {
-      return sim.heroes.get(wardrobeTarget);
-    }
-    wardrobeTarget = 'player';
-    return sim.player;
-  }
-
-  function buildWardrobeDrawer(host) {
-    const actor = getWardrobeActor();
-
-    // Target switcher
-    const targetOpts = [{ value: 'player', label: `工會會長 · ${sim.player.name || 'Guild Master'}` }];
-    for (const [pid, hero] of sim.heroes.entries()) {
-      targetOpts.push({ value: pid, label: `專案冒險者 · ${hero.name || pid}` });
-    }
-    const targetRow = el(doc, 'div', 'rpg-field');
-    targetRow.append(el(doc, 'label', 'rpg-field-label', '換裝對象'));
-    const targetSel = createRpgSelect({
-      doc,
-      manager: selectManager,
-      ariaLabel: '換裝對象',
-      options: targetOpts,
-      value: wardrobeTarget,
-      onChange: (val) => {
-        wardrobeTarget = val;
-        renderDrawerBody();
-      },
-    });
-    targetRow.append(targetSel.wrap);
-    host.append(targetRow);
-
-    // Enlarged HD Live Preview Canvas + Pose Switcher
-    const previewWrap = el(doc, 'div', 'rpg-wardrobe-preview');
-    wardrobePreviewCanvas = el(doc, 'canvas', 'rpg-wardrobe-canvas');
-    wardrobePreviewCanvas.width = 220;
-    wardrobePreviewCanvas.height = 220;
-    wardrobePreviewCtx = wardrobePreviewCanvas.getContext('2d');
-    const poseBar = el(doc, 'div', 'rpg-pose-bar');
-    for (const p of ['idle', 'walk', 'attack', 'cast']) {
-      const pBtn = el(doc, 'button', `rpg-chip-btn ${wardrobePose === p ? 'is-active' : ''}`, p.toUpperCase());
-      pBtn.type = 'button';
-      pBtn.addEventListener('click', () => {
-        wardrobePose = p;
-        for (const c of poseBar.children) c.classList.toggle('is-active', c === pBtn);
-      });
-      poseBar.append(pBtn);
-    }
-    previewWrap.append(wardrobePreviewCanvas, poseBar);
-    host.append(previewWrap);
-
-    const updateActorDoll = (patch) => {
-      actor.paperdoll = normalizePaperdoll({ ...actor.paperdoll, ...patch }, actor.paperdoll);
-      syncHud();
-    };
-
-    const addSelectField = (label, opts, current, onPick) => {
-      const row = el(doc, 'div', 'rpg-field');
-      row.append(el(doc, 'label', 'rpg-field-label', label));
-      const sel = createRpgSelect({
-        doc,
-        manager: selectManager,
-        ariaLabel: label,
-        options: opts,
-        value: current,
-        onChange: onPick,
-      });
-      row.append(sel.wrap);
-      host.append(row);
-    };
-
-    const addColorRow = (label, colors, current, onPick) => {
-      const row = el(doc, 'div', 'rpg-field');
-      row.append(el(doc, 'label', 'rpg-field-label', label));
-      const chips = el(doc, 'div', 'rpg-swatch-row');
-      for (let i = 0; i < colors.length; i += 1) {
-        const hex = colors[i];
-        const sw = el(doc, 'button', `rpg-swatch ${current?.toLowerCase() === hex.toLowerCase() ? 'is-active' : ''}`);
-        sw.type = 'button';
-        sw.style.backgroundColor = hex;
-        sw.title = hex;
-        sw.setAttribute('aria-label', `${label} ${hex}`);
-        sw.addEventListener('click', () => {
-          for (const c of chips.children) c.classList.toggle('is-active', c === sw);
-          onPick(hex);
-        });
-        chips.append(sw);
-      }
-      row.append(chips);
-      host.append(row);
-    };
-
-    addSelectField(
-      '現代職業 (6 職系)',
-      CLASS_IDS.map((cid) => ({ value: cid, label: `${MODERN_CLASSES[cid].nameZh} (${MODERN_CLASSES[cid].name})` })),
-      actor.classId,
-      (val) => {
-        actor.classId = val;
-        actor.rank = getRankForClass(val, actor.level);
-        syncControlSelectOptions();
-        syncHud();
-      },
-    );
-
-    addSelectField(
-      '髮型 (8 款)',
-      HAIR_STYLES.map((h) => ({ value: h, label: HAIR_LABELS[h] || h })),
-      actor.paperdoll.hairStyle,
-      (val) => updateActorDoll({ hairStyle: val }),
-    );
-    addSelectField(
-      '頭飾／臉飾 (9 款)',
-      ['none', ...HEADWEAR_STYLES].map((h) => ({ value: h, label: HEADWEAR_LABELS[h] || h })),
-      actor.paperdoll.headwear,
-      (val) => updateActorDoll({ headwear: val }),
-    );
-    addSelectField(
-      '現代上衣 (8 款)',
-      TOP_STYLES.map((t) => ({ value: t, label: TOP_LABELS[t] || t })),
-      actor.paperdoll.topStyle,
-      (val) => updateActorDoll({ topStyle: val }),
-    );
-    addSelectField(
-      '下裝與鞋靴 (6 款)',
-      BOTTOM_STYLES.map((b) => ({ value: b, label: BOTTOM_LABELS[b] || b })),
-      actor.paperdoll.bottomStyle,
-      (val) => updateActorDoll({ bottomStyle: val }),
-    );
-    addSelectField(
-      '魔導武裝 (6 款)',
-      WEAPON_STYLES.map((w) => ({ value: w, label: WEAPON_LABELS[w] || w })),
-      actor.paperdoll.weaponStyle,
-      (val) => updateActorDoll({ weaponStyle: val }),
-    );
-
-    addColorRow('膚色', SKIN_TONES, actor.paperdoll.skinTone, (hex) => updateActorDoll({ skinTone: hex }));
-    addColorRow('髮色', HAIR_COLORS, actor.paperdoll.hairColor, (hex) => updateActorDoll({ hairColor: hex }));
-    addColorRow('上衣主色', TOP_COLORS, actor.paperdoll.topColor, (hex) => updateActorDoll({ topColor: hex }));
-    addColorRow('下裝色', BOTTOM_COLORS, actor.paperdoll.bottomColor, (hex) => updateActorDoll({ bottomColor: hex }));
-    addColorRow('霓虹光效色', NEON_ACCENTS, actor.paperdoll.accentColor, (hex) => updateActorDoll({ accentColor: hex }));
-
-    const saveStatus = el(doc, 'div', 'rpg-form-status', '');
-    const saveBtn = el(doc, 'button', 'rpg-btn is-accent rpg-btn-block', '儲存紙娃娃造型');
-    saveBtn.type = 'button';
-    saveBtn.addEventListener('click', async () => {
-      const isPlayer = wardrobeTarget === 'player';
-      const endpoint = isPlayer ? '/api/rpg/player' : '/api/rpg/adventurer';
-      const payload = isPlayer
-        ? { class_id: actor.classId, paperdoll: paperdollToBackendPatch(actor.paperdoll) }
-        : { project_id: actor.projectId, class_id: actor.classId, paperdoll: paperdollToBackendPatch(actor.paperdoll) };
-
-      saveBtn.disabled = true;
-      const res = await callApi(endpoint, payload);
-      saveBtn.disabled = false;
-
-      if (res && res.ok) {
-        saveStatus.textContent = '已同步儲存至公會資料庫！';
-        showToast('紙娃娃造型已儲存', 2.4);
-      } else {
-        saveStatus.textContent = '離線／演示模式：已於本機即時套用造型。';
-        showToast('已即時套用造型（本機預覽）', 2.4);
-      }
-    });
-
-    host.append(saveBtn, saveStatus);
-  }
-
-  // --- Drawer 2: Extensible Skill Book & Custom Skill Builder ---
-  function buildSkillBookDrawer(host) {
-    const controls = el(doc, 'div', 'rpg-sb-toolbar');
-    const toggleBuilderBtn = el(
-      doc,
-      'button',
-      `rpg-btn ${skillBuilderOpen ? 'is-gold' : 'is-accent'}`,
-      skillBuilderOpen ? '返回技能書目錄' : '新增自訂技能 (Schema v1)',
-    );
-    toggleBuilderBtn.type = 'button';
-    toggleBuilderBtn.addEventListener('click', () => {
-      skillBuilderOpen = !skillBuilderOpen;
-      renderDrawerBody();
-    });
-    controls.append(toggleBuilderBtn);
-    host.append(controls);
-
-    if (skillBuilderOpen) {
-      buildCustomSkillForm(host);
-      return;
-    }
-
-    // Filters
-    const filterGrid = el(doc, 'div', 'rpg-sb-filters');
-    const clsSel = createRpgSelect({
-      doc,
-      manager: selectManager,
-      ariaLabel: '篩選職業',
-      options: [
-        { value: 'all', label: '全部職業' },
-        { value: 'any', label: '通用技能' },
-        ...CLASS_IDS.map((cid) => ({ value: cid, label: MODERN_CLASSES[cid].nameZh })),
-      ],
-      value: skillFilterClass,
-      onChange: (val) => {
-        skillFilterClass = val;
-        renderDrawerBody();
-      },
-    });
-    const delSel = createRpgSelect({
-      doc,
-      manager: selectManager,
-      ariaLabel: '篩選投射原語',
-      options: [
-        { value: 'all', label: '全部原語 (8)' },
-        ...DELIVERY_TYPES.map((d) => ({ value: d, label: d })),
-      ],
-      value: skillFilterDelivery,
-      onChange: (val) => {
-        skillFilterDelivery = val;
-        renderDrawerBody();
-      },
-    });
-    filterGrid.append(clsSel.wrap, delSel.wrap);
-    host.append(filterGrid);
-
-    const controlled = sim.getControlledActor();
-    const allSkills = sim.skillRegistry.list().filter((s) => {
-      if (skillFilterClass !== 'all') {
-        const sc = s.classId === 'universal' ? 'any' : s.classId;
-        if (sc !== skillFilterClass) return false;
-      }
-      if (skillFilterDelivery !== 'all' && s.delivery !== skillFilterDelivery) return false;
-      return true;
-    }).sort((a, b) => Number(Boolean(b.isPlugin)) - Number(Boolean(a.isPlugin)));
-
-    const listEl = el(doc, 'div', 'rpg-skill-list');
-    for (let i = 0; i < allSkills.length; i += 1) {
-      const sk = allSkills[i];
-      const card = el(doc, 'div', 'rpg-skill-card');
-      card.style.borderLeftColor = sk.vfx?.color || '#00e5ff';
-
-      const head = el(doc, 'div', 'rpg-skill-card-head');
-      head.append(
-        el(doc, 'span', 'rpg-skill-card-name', sk.nameZh || sk.name),
-        el(doc, 'span', `rpg-hc-tag ${sk.isPlugin ? 'is-real' : 'is-hero'}`, sk.isPlugin ? '外掛' : sk.delivery),
-      );
-      card.append(head);
-
-      card.append(el(
-        doc,
-        'div',
-        'rpg-skill-card-meta',
-        `${sk.id} · CD ${sk.cooldownSec}s · 射程 ${sk.range}px · 需求 Lv.${sk.unlockLevel}`,
-      ));
-
-      const effRow = el(doc, 'div', 'rpg-hc-chips');
-      for (let e = 0; e < sk.effects.length; e += 1) {
-        const eff = sk.effects[e];
-        effRow.append(el(doc, 'span', 'rpg-affix-chip is-muted', EFFECT_LABELS[eff.type] || eff.type));
-      }
-      card.append(effRow);
-
-      // Slot Equip Bar: the five skill slots, each labelled with the key that fires it
-      const equipRow = el(doc, 'div', 'rpg-equip-row');
-      equipRow.append(el(doc, 'span', 'rpg-equip-label', '裝備至：'));
-      for (const slot of ['Q', 'W', 'E', 'R', 'Space']) {
-        const equipped = controlled.loadout?.[slot] === sk.id;
-        const sBtn = el(doc, 'button', `rpg-chip-btn ${equipped ? 'is-active' : ''}`, RPG_SLOT_KEYCAPS[slot]);
-        sBtn.type = 'button';
-        sBtn.dataset.rpgEquipSlot = slot;
-        sBtn.addEventListener('click', async () => {
-          sim.setPlayerLoadout(slot, sk.id);
-          if (controlled.kind === 'hero') controlled.loadout[slot] = sk.id;
-          syncHud();
-          renderDrawerBody();
-          showToast(`已裝備「${sk.nameZh || sk.name}」至 ${RPG_SLOT_KEYCAPS[slot]} 鍵`, 2.2);
-          if (sim.controlledId === 'player' && (backendSkillIds.size === 0 || backendSkillIds.has(sk.id))) {
-            await callApi('/api/rpg/player', { loadout: { [slot]: sk.id } });
-          }
-        });
-        equipRow.append(sBtn);
-      }
-      card.append(equipRow);
-      listEl.append(card);
-    }
-    host.append(listEl);
-  }
-
-  function buildCustomSkillForm(host) {
-    const formBox = el(doc, 'div', 'rpg-builder-form');
-
-    const makeInputRow = (label, placeholder, val, onInput, type = 'text') => {
-      const row = el(doc, 'div', 'rpg-field');
-      row.append(el(doc, 'label', 'rpg-field-label', label));
-      const inp = el(doc, 'input', 'rpg-input');
-      inp.type = type;
-      inp.placeholder = placeholder;
-      inp.value = String(val ?? '');
-      inp.addEventListener('input', () => onInput(inp.value));
-      row.append(inp);
-      formBox.append(row);
-      return inp;
-    };
-
-    makeInputRow('技能 ID (小寫英文與底線)', 'e.g. cyber_nova_slash', customSkillForm.id, (v) => {
-      customSkillForm.id = v;
-    });
-    makeInputRow('技能名稱 (EN)', 'e.g. Cyber Nova Slash', customSkillForm.name, (v) => {
-      customSkillForm.name = v;
-    });
-    makeInputRow('中文名稱', 'e.g. 賽博超新星斬', customSkillForm.nameZh, (v) => {
-      customSkillForm.nameZh = v;
-    });
-
-    // Delivery primitive selector (all 8 primitives)
-    const delRow = el(doc, 'div', 'rpg-field');
-    delRow.append(el(doc, 'label', 'rpg-field-label', '投射原語 (8 種 Delivery Primitive)'));
-    const delSel = createRpgSelect({
-      doc,
-      manager: selectManager,
-      ariaLabel: '投射原語',
-      options: DELIVERY_TYPES.map((d) => ({ value: d, label: DELIVERY_LABELS[d] || d })),
-      value: customSkillForm.delivery,
-      onChange: (val) => {
-        customSkillForm.delivery = val;
-      },
-    });
-    delRow.append(delSel.wrap);
-    formBox.append(delRow);
-
-    // Composable Effects Multi-Toggle
-    const effRow = el(doc, 'div', 'rpg-field');
-    effRow.append(el(doc, 'label', 'rpg-field-label', '組合效果 (多選 1..6)'));
-    const effChips = el(doc, 'div', 'rpg-toggle-wrap');
-    for (let i = 0; i < EFFECT_TYPES.length; i += 1) {
-      const ef = EFFECT_TYPES[i];
-      const active = customSkillForm.effects.includes(ef);
-      const btn = el(doc, 'button', `rpg-chip-btn ${active ? 'is-active' : ''}`, EFFECT_LABELS[ef] || ef);
-      btn.type = 'button';
-      btn.addEventListener('click', () => {
-        const idx = customSkillForm.effects.indexOf(ef);
-        if (idx >= 0) {
-          if (customSkillForm.effects.length > 1) customSkillForm.effects.splice(idx, 1);
-        } else {
-          customSkillForm.effects.push(ef);
-        }
-        btn.classList.toggle('is-active', customSkillForm.effects.includes(ef));
-      });
-      effChips.append(btn);
-    }
-    effRow.append(effChips);
-    formBox.append(effRow);
-
-    // Cooldown & Range side by side
-    const numGrid = el(doc, 'div', 'rpg-field-grid');
-    const cdCol = el(doc, 'div', 'rpg-field');
-    cdCol.append(el(doc, 'label', 'rpg-field-label', '冷卻 (秒)'));
-    const cdInp = el(doc, 'input', 'rpg-input');
-    cdInp.type = 'number';
-    cdInp.min = '0.5';
-    cdInp.max = '60';
-    cdInp.step = '0.5';
-    cdInp.value = String(customSkillForm.cooldownSec);
-    cdInp.addEventListener('input', () => { customSkillForm.cooldownSec = Number(cdInp.value) || 3; });
-    cdCol.append(cdInp);
-
-    const rngCol = el(doc, 'div', 'rpg-field');
-    rngCol.append(el(doc, 'label', 'rpg-field-label', '射程 (px)'));
-    const rngInp = el(doc, 'input', 'rpg-input');
-    rngInp.type = 'number';
-    rngInp.min = '40';
-    rngInp.max = '560';
-    rngInp.step = '10';
-    rngInp.value = String(customSkillForm.range);
-    rngInp.addEventListener('input', () => { customSkillForm.range = Number(rngInp.value) || 160; });
-    rngCol.append(rngInp);
-    numGrid.append(cdCol, rngCol);
-    formBox.append(numGrid);
-
-    // Neon Color swatches
-    const colRow = el(doc, 'div', 'rpg-field');
-    colRow.append(el(doc, 'label', 'rpg-field-label', '霓虹特效主色'));
-    const swRow = el(doc, 'div', 'rpg-swatch-row');
-    for (let i = 0; i < SKILL_COLOR_CHIPS.length; i += 1) {
-      const hex = SKILL_COLOR_CHIPS[i];
-      const sw = el(doc, 'button', `rpg-swatch ${customSkillForm.color === hex ? 'is-active' : ''}`);
-      sw.type = 'button';
-      sw.style.backgroundColor = hex;
-      sw.addEventListener('click', () => {
-        customSkillForm.color = hex;
-        for (const c of swRow.children) c.classList.toggle('is-active', c === sw);
-      });
-      swRow.append(sw);
-    }
-    colRow.append(swRow);
-    formBox.append(colRow);
-
-    const statusEl = el(doc, 'div', 'rpg-form-status', '');
-    const submitBtn = el(doc, 'button', 'rpg-btn is-gold rpg-btn-block', '建立並熱註冊自訂技能');
-    submitBtn.type = 'button';
-    submitBtn.addEventListener('click', async () => {
-      const spec = buildBackendCustomSkillPayload(customSkillForm);
-      const localCheck = validateSkillSpec(spec);
-      if (!localCheck.ok) {
-        statusEl.textContent = `驗證失敗：${localCheck.errors.join('；')}`;
-        return;
-      }
-
-      submitBtn.disabled = true;
-      const res = await callApi('/api/rpg/skills/custom', spec);
-      submitBtn.disabled = false;
-
-      // Always hot-register into live SkillRegistry!
-      const toRegister = (res && res.ok && res.skill)
-        ? { ...res.skill, isPlugin: true }
-        : { ...spec, isPlugin: true };
-      const reg = sim.skillRegistry.tryRegisterSkill(toRegister);
-      if (!reg.ok) {
-        statusEl.textContent = `熱註冊失敗：${reg.errors.join('；')}`;
-        return;
-      }
-      backendSkillIds.add(reg.skill.id);
-      sim.setPlayerLoadout('Q', reg.skill.id);
-      if (res && res.ok) {
-        await callApi('/api/rpg/player', { loadout: { Q: reg.skill.id } });
-      }
-      syncHud();
-      showToast(`已熱註冊技能「${reg.skill.nameZh}」並裝備至 Q 鍵！`, 3.2);
-      skillBuilderOpen = false;
-      renderDrawerBody();
-    });
-
-    formBox.append(submitBtn, statusEl);
-    host.append(formBox);
-  }
-
-  // --- Drawer 3: 8-Tier Monster Bestiary ---
-  async function refreshBestiaryDrawer() {
-    const res = await callApi('/api/rpg/bestiary');
-    if (res && res.ok) {
-      backendBestiary = res;
-      if (activeDrawer === 'bestiary') renderDrawerBody();
-    }
-  }
-
-  function buildBestiaryDrawer(host) {
-    const cleanBase = String(assetBase || DEFAULT_ASSET_BASE).replace(/\/+$/, '');
-    const backendById = new Map();
-    if (Array.isArray(backendBestiary?.species)) {
-      for (let i = 0; i < backendBestiary.species.length; i += 1) {
-        const sp = backendBestiary.species[i];
-        backendById.set(sp.species_id, sp);
-      }
-    }
-
-    let discovered = 0;
-    let totalKills = 0;
-    let totalAssists = 0;
-    const rows = MONSTER_SPECIES_IDS.map((id) => {
-      const sp = MONSTER_CATALOG[id];
-      const b = backendById.get(id);
-      const kills = Math.max(sim.bestiaryKills[id] || 0, b?.kill_count || 0);
-      const assists = b?.assisted_count || 0;
-      if (kills > 0) discovered += 1;
-      totalKills += kills;
-      totalAssists += assists;
-      return { sp, kills, assists, discovered: kills > 0 };
-    });
-
-    const summary = el(
-      doc,
-      'div',
-      'rpg-drawer-summary',
-      `已解鎖圖鑑 ${discovered} / ${MONSTER_SPECIES_IDS.length} · 總討伐 ${totalKills} · 協戰支援 ${totalAssists}`,
-    );
-    host.append(summary);
-
-    const grid = el(doc, 'div', 'rpg-bestiary-grid');
-    for (let i = 0; i < rows.length; i += 1) {
-      const { sp, kills, assists, discovered: isDisc } = rows[i];
-      const card = el(doc, 'div', `rpg-bestiary-card ${isDisc ? 'is-discovered' : ''}`);
-      const imgWrap = el(doc, 'div', 'rpg-bestiary-thumb-wrap');
-      const img = el(doc, 'img', 'rpg-bestiary-thumb');
-      img.src = `${cleanBase}/monsters/${sp.id}.png`;
-      img.alt = sp.nameZh;
-      img.loading = 'eager';
-      imgWrap.append(img, el(doc, 'span', `rpg-tier-badge is-t${sp.tier}`, `T${sp.tier}`));
-
-      const meta = el(doc, 'div', 'rpg-bestiary-meta');
-      meta.append(
-        el(doc, 'div', 'rpg-bestiary-name', sp.nameZh),
-        el(doc, 'div', 'rpg-bestiary-sub', HABITAT_LABELS[sp.habitat] || sp.habitat),
-        el(doc, 'div', 'rpg-bestiary-rewards', `+${sp.xpReward} XP · +${sp.goldReward}G · +${sp.crystalReward}C`),
-        el(doc, 'div', 'rpg-bestiary-kills', `擊殺 ${kills} · 協戰 ${assists}`),
-      );
-      card.append(imgWrap, meta);
-      grid.append(card);
-    }
-    host.append(grid);
-  }
-
-  // --- Drawer 4: Guild Hall (Leaderboard & History Sync) ---
-  async function refreshGuildDrawer() {
-    const res = await callApi('/api/rpg/leaderboard');
-    if (res && res.ok) {
-      backendLeaderboard = res;
-      if (activeDrawer === 'guild') renderDrawerBody();
-    }
-  }
-
-  function buildGuildDrawer(host) {
-    const syncBar = el(doc, 'div', 'rpg-guild-actions');
-    const statusBox = el(doc, 'div', 'rpg-form-status', guildStatusMsg);
-
-    const syncBtn = el(doc, 'button', 'rpg-btn is-gold', '追認歷史已 Ship 戰功');
-    syncBtn.type = 'button';
-    syncBtn.dataset.rpgAction = 'sync-history';
-    syncBtn.addEventListener('click', async () => {
-      syncBtn.disabled = true;
-      const res = await callApi('/api/rpg/sync-history', { include_historical: true });
-      syncBtn.disabled = false;
-      if (res && res.ok) {
-        const cnt = res.awarded_count ?? res.credited_count ?? 0;
-        const xpGain = res.total_xp_awarded ?? res.xp_awarded ?? 0;
-        guildStatusMsg = cnt > 0
-          ? `已追認 ${cnt} 筆歷史任務（+${xpGain} XP）！`
-          : '所有歷史已 Ship 任務均已追認完成（冪等保護生效）。';
-        statusBox.textContent = guildStatusMsg;
-        showToast(guildStatusMsg, 3.2);
-        const st = await callApi('/api/rpg/state');
-        if (st && st.ok) applyBackendState(st);
-        await refreshGuildDrawer();
-      } else {
-        guildStatusMsg = res?.message || '離線／演示模式，無法連接公會資料庫。';
-        statusBox.textContent = guildStatusMsg;
-      }
-    });
-
-    const resetBtn = el(doc, 'button', 'rpg-btn', '還原開荒');
-    resetBtn.type = 'button';
-    resetBtn.dataset.rpgAction = 'reset-history';
-    resetBtn.addEventListener('click', async () => {
-      resetBtn.disabled = true;
-      const res = await callApi('/api/rpg/reset-history-sync', {});
-      resetBtn.disabled = false;
-      if (res && res.ok) {
-        const rev = res.reverted_tasks ?? res.reverted_count ?? res.removed_count ?? 0;
-        guildStatusMsg = `已還原 ${rev} 筆歷史追認戰功。`;
-        statusBox.textContent = guildStatusMsg;
-        showToast(guildStatusMsg, 3.0);
-        const st = await callApi('/api/rpg/state');
-        if (st && st.ok) applyBackendState(st, { authoritativeReset: true });
-        await refreshGuildDrawer();
-      } else {
-        guildStatusMsg = res?.message || '離線／演示模式，無法還原資料庫。';
-        statusBox.textContent = guildStatusMsg;
-      }
-    });
-
-    syncBar.append(syncBtn, resetBtn);
-    host.append(syncBar, statusBox);
-
-    // Ranked Adventurers
-    host.append(el(doc, 'h4', 'rpg-section-title', '專案冒險者戰功榜'));
-    const rankedList = Array.isArray(backendLeaderboard?.adventurers) && backendLeaderboard.adventurers.length > 0
-      ? backendLeaderboard.adventurers
-      : [...sim.heroes.values()]
-        .sort((a, b) => (b.totalXp || 0) - (a.totalXp || 0))
-        .map((h, idx) => ({
-          rank: idx + 1,
-          project_id: h.projectId,
-          display_name: h.name,
-          class_id: h.classId,
-          class_name_zh: getClassMeta(h.classId).nameZh,
-          job_rank_zh: getRankForClass(h.classId, h.level).titleZh,
-          level: h.level,
-          paragon_level: h.paragon || 0,
-          xp: h.totalXp || 0,
-          kills_total: 0,
-          c3_kills: 0,
-        }));
-
-    if (rankedList.length === 0) {
-      host.append(el(doc, 'div', 'rpg-empty', '尚無專案冒險者戰功紀錄，點擊「演示」或完成任務即可上榜！'));
-    } else {
-      const board = el(doc, 'div', 'rpg-leaderboard');
-      for (let i = 0; i < rankedList.length; i += 1) {
-        const adv = rankedList[i];
-        const row = el(doc, 'div', 'rpg-lb-row');
-        row.append(
-          el(doc, 'span', 'rpg-lb-rank', `#${adv.rank || i + 1}`),
-          el(doc, 'div', 'rpg-lb-main', `${adv.display_name || adv.project_id} · ${adv.class_name_zh || adv.class_id}`),
-          el(doc, 'span', 'rpg-tier-badge is-hero', adv.paragon_level > 0 ? `Lv.${adv.level}+P${adv.paragon_level}` : `Lv.${adv.level}`),
-          el(doc, 'span', 'rpg-lb-xp', `${adv.xp || 0} XP`),
-        );
-        board.append(row);
-      }
-      host.append(board);
-    }
-
-    // Recent XP Ledger
-    host.append(el(doc, 'h4', 'rpg-section-title', '近期戰功紀錄 (XP Ledger)'));
-    const ledger = Array.isArray(backendLeaderboard?.recent_ledger) ? backendLeaderboard.recent_ledger : [];
-    if (ledger.length === 0) {
-      host.append(el(doc, 'div', 'rpg-empty', '尚無資料庫戰功明細。'));
-    } else {
-      const list = el(doc, 'div', 'rpg-ledger');
-      for (let i = 0; i < Math.min(20, ledger.length); i += 1) {
-        const entry = ledger[i];
-        const item = el(doc, 'div', 'rpg-ledger-item');
-        item.append(
-          el(doc, 'div', 'rpg-ledger-note', entry.note || entry.source_key || '戰功'),
-          el(
-            doc,
-            'div',
-            'rpg-ledger-meta',
-            `${entry.target_id} · +${entry.xp_delta || 0} XP · +${entry.gold_delta || 0}G · +${entry.crystal_delta || 0}C`,
-          ),
-        );
-        list.append(item);
-      }
-      host.append(list);
+      drawers.buildGuildDrawer(drawerBodyEl);
     }
   }
 
@@ -2119,12 +1608,29 @@ export function createRpgView({
     fitWorldCamera(camera, vw, vh, 0.96);
   }
 
+  // The dash, fired by the Shift rule (keydown while moving, clean keyup while standing)
+  function castDash() {
+    sim.castSlot('Space');
+    syncHud();
+  }
+
   function onKeyDown(ev) {
+    if (mounted) noteInput();
+    // Any other key while Shift is held makes it a chord, never a dash. Asked first, before every way out of this
+    // handler: `/` and Tab mean nothing to the guild, and the palette they open may already be on screen.
+    const dashWaiting = dashGate.isPending();
+    if (mounted && !ev.repeat && !RPG_DASH_CODES.includes(ev.code)) dashGate.otherKeyDown();
     if (!mounted || isTextInputFocused()) return;
     // A modal dialog (task panel, palette, new draft) owns the keyboard while it is open
     if (doc.querySelector?.('dialog[open]')) return;
     const action = resolveRpgKeyAction(ev);
     if (action.type === 'none') return;
+    // A held key repeats. A repeat never fires a skill, an interaction or a second dash; it still keeps the page
+    // from scrolling under the arrow keys and Space.
+    if (ev.repeat) {
+      if (action.type === 'follow' || (action.type === 'move' && action.code.startsWith('Arrow'))) ev.preventDefault();
+      return;
+    }
     audio.unlock();
 
     if (action.type === 'escape') {
@@ -2137,10 +1643,14 @@ export function createRpgView({
       keyState.press(action.code);
       camera.followActive = true;
       if (action.code.startsWith('Arrow')) ev.preventDefault();
+      // Shift was already down and waiting: Shift then a direction is the same dash as a direction then Shift
+      if (dashWaiting) castDash();
       return;
     }
 
-    if (action.type === 'cast') {
+    if (action.type === 'cast' && RPG_DASH_CODES.includes(ev.code)) {
+      if (dashGate.shiftDown(keyState.down.size > 0)) castDash();
+    } else if (action.type === 'cast') {
       sim.castSlot(action.slot);
       syncHud();
     } else if (action.type === 'interact') {
@@ -2160,11 +1670,18 @@ export function createRpgView({
   function onKeyUp(ev) {
     if (!mounted) return;
     keyState.release(ev.code);
+    noteInput();
+    // Shift released with nothing pressed in between: the standing dash. Not into a text field or over a dialog.
+    if (RPG_DASH_CODES.includes(ev.code) && dashGate.shiftUp()
+      && !isTextInputFocused() && !doc.querySelector?.('dialog[open]')) {
+      castDash();
+    }
   }
 
   // The window lost focus or the tab went to the background: no keyup will come for what is held
   function releaseHeldKeys() {
     keyState.releaseAll();
+    dashGate.cancel();
   }
 
   function onVisibilityChange() {
@@ -2233,6 +1750,15 @@ export function createRpgView({
       }
       return;
     }
+    if (hit && hit.kind === 'beacon') {
+      closeQuestPopover();
+      showDrawer('bounty');
+      return;
+    }
+    if (hit && (hit.kind === 'hero' || hit.kind === 'banner')) {
+      openProject(hit.entity.projectId);
+      return;
+    }
 
     // Click walkable ground -> smooth click-to-move
     closeQuestPopover();
@@ -2277,10 +1803,45 @@ export function createRpgView({
     stageSize.dpr = dpr;
     stageSize.w = w;
     stageSize.h = h;
+    measureDrawerInset();
+  }
+
+  // Is something going on that the owner does or watches? (see createFrameGovernor)
+  function isStageBusy() {
+    if (keyState.down.size > 0 || isDragging || isDraggingMinimap || sim.demo.active) return true;
+    if ((sim.combo.count || 0) > 0 || sim.bountyScrolls.length > 0 || sim.airship?.state === 'departing') return true;
+    const actor = sim.getControlledActor();
+    if (actor && actor.path && actor.path.length > 0) return true;
+    // The owner's own skills still in flight. (The attack / cast pose is no signal: it stays on the actor until
+    // it next walks. The blow itself came from an input, which already counts.)
+    const engine = sim.skillEngine;
+    if (engine.activeProjectiles.some(isOwnEffect) || engine.activeZones.some(isOwnEffect)
+      || engine.activeSummons.some(isOwnEffect)) return true;
+    if (activeDrawer === 'wardrobe') return true; // the dressing-room preview is animated
+    return Math.abs((camera.targetX || 0) - (camera.x || 0)) > 0.75
+      || Math.abs((camera.targetY || 0) - (camera.y || 0)) > 0.75
+      || Math.abs((camera.targetZoom || 1) - (camera.zoom || 1)) > 0.002;
   }
 
   function tickFrame(ts) {
     if (!mounted) return;
+    // Nothing is simulated or drawn before the world is known: no actor ever shows up on the wrong map
+    if (!worldSettled) {
+      if (typeof globalThis.requestAnimationFrame === 'function') {
+        rafId = globalThis.requestAnimationFrame(tickFrame);
+      }
+      return;
+    }
+    // Idle throttle: nothing going on for three seconds and the stage draws at 30 fps. A skipped frame leaves
+    // lastTs alone, so the next drawn one steps the sim over the whole gap.
+    frameClockMs = ts;
+    if (isStageBusy()) governor.noteActivity(ts);
+    if (!governor.shouldDraw(ts)) {
+      if (typeof globalThis.requestAnimationFrame === 'function') {
+        rafId = globalThis.requestAnimationFrame(tickFrame);
+      }
+      return;
+    }
     const rawDt = lastTs ? Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000)) : 1 / 60;
     lastTs = ts;
 
@@ -2293,13 +1854,14 @@ export function createRpgView({
     // Drain & dispatch simulation VFX and Web Audio SFX
     const events = sim.drainEvents();
     if (events.vfx.length > 0) renderer.ingestEvents(events.vfx);
+    for (let i = 0; i < events.vfx.length; i += 1) {
+      if (STAGE_EVENT_PHASES.has(events.vfx[i].phase)) {
+        governor.noteActivity(ts);
+        break;
+      }
+    }
     for (let i = 0; i < events.sfx.length; i += 1) {
       audio.play(events.sfx[i].type);
-    }
-
-    // Keep newly spawned wild monsters snapped to walkmask habitats if active
-    if (sim.world.source === 'walkmask_json') {
-      realignMonstersToWalkmaskHabitats(sim.world);
     }
 
     const snap = sim.getSnapshot();
@@ -2311,6 +1873,7 @@ export function createRpgView({
     const viewW = stageSize.w;
     const viewH = stageSize.h;
 
+    camera.insetRight = drawerInsetPx;
     stepCamera(camera, rawDt, snap.cameraTarget, viewW, viewH);
 
     if (ctx2d) {
@@ -2318,6 +1881,8 @@ export function createRpgView({
       ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
       renderer.render(ctx2d, snap, camera, viewW, viewH, {
         hoveredId: hoveredTarget?.id || null,
+        selectedId: questPopoverMonster?.id || null,
+        world: sim.world,
       });
       ctx2d.restore();
     }
@@ -2326,15 +1891,7 @@ export function createRpgView({
       renderer.renderMinimap(minimapCtx, snap, camera, viewW, viewH, MINIMAP_W, MINIMAP_H);
     }
 
-    if (wardrobePreviewCtx && activeDrawer === 'wardrobe') {
-      const actor = getWardrobeActor();
-      renderer.renderPaperdollPreview(wardrobePreviewCtx, actor.paperdoll, actor.level, {
-        width: 220,
-        height: 220,
-        pose: wardrobePose,
-        time: sim.time,
-      });
-    }
+    if (activeDrawer === 'wardrobe') drawers.renderWardrobePreview();
 
     if (toastTimer > 0) {
       toastTimer -= rawDt;
@@ -2392,23 +1949,10 @@ export function createRpgView({
 
     profileCluster.append(portraitCanvas, idCol, wallet);
 
-    // Center Control Switcher (Custom Style C Dropdown)
-    const centerCluster = el(doc, 'div', 'rpg-hud-center');
-    controlSelect = createRpgSelect({
-      doc,
-      manager: selectManager,
-      className: 'rpg-control-select',
-      ariaLabel: '切換操作角色',
-      options: [{ value: 'player', label: '會長 · Guild Master' }],
-      value: 'player',
-      onChange: (val) => {
-        sim.possessHero(val);
-        camera.followActive = true;
-        syncHud();
-        showToast(val === 'player' ? '已切回會長操控' : `已附身操作專案冒險者：${val}`, 2.2);
-      },
-    });
-    centerCluster.append(controlSelect.wrap);
+    possessionBtn = el(doc, 'button', 'rpg-btn rpg-hud-center rpg-possession');
+    possessionBtn.type = 'button';
+    possessionBtn.hidden = true;
+    possessionBtn.addEventListener('click', backToMaster);
 
     // Right Toolbar
     const tools = el(doc, 'div', 'rpg-hud-tools');
@@ -2425,6 +1969,10 @@ export function createRpgView({
       return b;
     };
 
+    bountyBtn = makeToolBtn('bounty', 'seal', '緊急懸賞', 'rpg-bounty-btn', () => openDrawer('bounty'));
+    bountyCountEl = el(doc, 'span', 'rpg-bounty-count', '0');
+    bountyCountEl.hidden = true;
+    bountyBtn.append(bountyCountEl);
     const demoBtn = makeToolBtn('demo', 'play', '演示', 'is-accent', () => triggerDemo());
     const wardrobeBtn = makeToolBtn('wardrobe', 'wardrobe', '更衣室', '', () => openDrawer('wardrobe'));
     const skillsBtn = makeToolBtn('skills', 'book', '技能書', '', () => openDrawer('skills'));
@@ -2447,8 +1995,8 @@ export function createRpgView({
 
     const fitTopBtn = makeToolBtn('fit', 'fit', '全景', '', fitWholeMap);
 
-    tools.append(demoBtn, wardrobeBtn, skillsBtn, bestiaryBtn, guildBtn, sfxBtn, fitTopBtn);
-    topHud.append(profileCluster, centerCluster, tools);
+    tools.append(bountyBtn, demoBtn, wardrobeBtn, skillsBtn, bestiaryBtn, guildBtn, sfxBtn, fitTopBtn);
+    topHud.append(profileCluster, possessionBtn, tools);
 
     // 2. Full-Bleed Interactive HD-2D Stage
     stageEl = el(doc, 'div', 'rpg-stage');
@@ -2572,7 +2120,7 @@ export function createRpgView({
     minimapCtx = minimapCanvas.getContext('2d');
     minimapBox.append(mmHead, minimapCanvas);
 
-    // Slide-Over Right Drawer (Wardrobe / Skill Book / Bestiary / Guild Hall)
+    // Slide-Over Right Drawer (Emergency Bounty / Wardrobe / Skill Book / Bestiary / Guild Hall)
     drawerEl = el(doc, 'aside', 'rpg-drawer');
     drawerEl.hidden = true;
     const dHead = el(doc, 'div', 'rpg-drawer-head');
@@ -2601,9 +2149,14 @@ export function createRpgView({
     rootEl._rpgDebug = {
       sim,
       camera,
+      renderer,
+      command,
       openDrawer,
+      showDrawer,
       closeDrawer,
+      focusStation,
       openQuestPopover,
+      openProject,
       closeQuestPopover,
       triggerDemo,
       getDebugState,
@@ -2620,6 +2173,11 @@ export function createRpgView({
     selectManager = createSelectManager(doc);
     buildDom();
     container.replaceChildren(rootEl);
+    adoptSiteTheme();
+    // Any pointer or wheel input anywhere in the guild (stage, HUD, drawers) keeps the stage at full frame rate
+    for (const type of ['pointerdown', 'pointermove', 'wheel']) {
+      rootEl.addEventListener?.(type, noteInput, { capture: true, passive: true });
+    }
 
     canvasEl.addEventListener('pointerdown', onCanvasPointerDown);
     canvasEl.addEventListener('pointermove', onCanvasPointerMove);
@@ -2670,7 +2228,10 @@ export function createRpgView({
     resizeCanvas();
 
     syncHud();
+    syncBountyButton();
     bootstrapWorldAndState();
+    command.start();
+    if (typeof onRegisterCommands === 'function') onRegisterCommands(() => command.paletteCommands());
 
     lastTs = 0;
     if (typeof globalThis.requestAnimationFrame === 'function') {
@@ -2679,9 +2240,45 @@ export function createRpgView({
     return rootEl;
   }
 
+  // The canvas wears the site's own status hues and font stacks: read off the page once, on mount
+  function adoptSiteTheme() {
+    const win = doc?.defaultView || globalThis;
+    if (!rootEl || typeof win.getComputedStyle !== 'function') return;
+    let style = null;
+    try {
+      style = win.getComputedStyle(rootEl);
+    } catch {
+      return;
+    }
+    const read = (name) => String(style?.getPropertyValue?.(name) || '').trim();
+    renderer.setTheme({
+      state: {
+        blocked: read('--state-blocked'),
+        active: read('--state-active'),
+        queued: read('--state-queued'),
+        done: read('--state-done'),
+      },
+      fonts: { mono: read('--font-mono'), sans: read('--font-sans') },
+    });
+  }
+
   function unmount() {
     if (!mounted) return;
+    if (sceneReady) saveRpgScene(doc.defaultView || globalThis, sim, camera);
     mounted = false;
+    if (typeof onRegisterCommands === 'function') onRegisterCommands(null);
+    command.dispose();
+    bountyBtn = null;
+    bountyCountEl = null;
+    if (stateRefreshTimer && typeof globalThis.clearTimeout === 'function') {
+      globalThis.clearTimeout(stateRefreshTimer);
+    }
+    stateRefreshTimer = 0;
+    for (const [id, release] of pendingWaits) {
+      if (typeof globalThis.clearTimeout === 'function') globalThis.clearTimeout(id);
+      release();
+    }
+    pendingWaits.clear();
     if (rafId && typeof globalThis.cancelAnimationFrame === 'function') {
       globalThis.cancelAnimationFrame(rafId);
       rafId = 0;
@@ -2698,6 +2295,7 @@ export function createRpgView({
       selectManager = null;
     }
     keyState.releaseAll();
+    dashGate.cancel();
     slotNodes.clear();
     toolbarBtns.clear();
     renderer.dispose();
@@ -2723,27 +2321,24 @@ export function createRpgView({
         }
       }
     }
+    // Mounted but the world is still loading: the tasks are kept, and bootstrapWorldAndState syncs them as its
+    // last step, once the world they belong to is in place.
+    if (mounted && !worldSettled) return;
     if (!sim.demo.active) {
       sim.syncTasks(lastTasks, lastSense);
-      if (sim.world.source === 'walkmask_json') {
-        for (const h of sim.heroes.values()) h.footRadius = sim.world.recommendedFootClearance || 6;
-        realignMonstersToWalkmaskHabitats(sim.world);
-      }
-      syncControlSelectOptions();
       syncHud();
+      if (activeDrawer === 'project') command.renderScroll();
       maybeAutoSyncLiveShippedTasks(lastTasks);
+      scheduleClassificationRefresh();
     }
+    // A new task feed is the moment to look again at what waits on the owner (no more often than the asks cache)
+    if (mounted) command.ensureFresh();
   }
 
   function triggerDemo() {
     audio.unlock();
     const res = sim.startDemoScenario();
-    if (sim.world.source === 'walkmask_json') {
-      for (const h of sim.heroes.values()) h.footRadius = sim.world.recommendedFootClearance || 6;
-      realignMonstersToWalkmaskHabitats(sim.world);
-    }
     camera.followActive = true;
-    syncControlSelectOptions();
     syncHud();
     showToast('互動實況演示已啟動：6 階段完整魔導世界流程！', 3.4);
     return res;
@@ -2766,9 +2361,15 @@ export function createRpgView({
       },
       heroesCount: snap.heroes.length,
       monstersCount: snap.monsters.length,
+      bannersCount: snap.banners.length,
+      lod: snap.lod,
+      frame: governor.getStats(frameClockMs),
+      drawerInsetPx,
       skillsCount: sim.skillRegistry.size,
       demo: snap.demo,
       activeDrawer,
+      beacon: snap.beacon,
+      bounty: command.getDebugState(),
       camera: { x: camera.x, y: camera.y, zoom: camera.zoom, followActive: camera.followActive },
       assets: renderer.getAssetStatus(),
       renderStats: renderer.getStats(),

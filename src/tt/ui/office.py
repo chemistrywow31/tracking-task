@@ -49,7 +49,7 @@ DEFAULT_OFFICE_TYPE = 'software-hq'
 DEFAULT_DECISION_LIMIT = 100
 MAX_DECISION_LIMIT = 200
 VALID_DECISION_STATUSES = frozenset({'active', 'all', 'superseded', 'archived'})
-VALID_BOT_TALK_ROLES = frozenset({'dev', 'spec', 'review', 'sre', 'boss', 'generic'})
+VALID_BOT_TALK_ROLES = frozenset({'dispatcher', 'dev', 'spec', 'review', 'sre', 'boss', 'generic'})
 VALID_RELAY_MODES = frozenset({'none', 'cw_mail_orca', 'cli', 'webhook', 'api'})
 VALID_CARD_WIDGETS = frozenset({
     'kpi_strip',
@@ -74,7 +74,7 @@ PACK_ASSET_MIMES = {
     '.webp': 'image/webp',
 }
 _BOT_TALK_KEYS = frozenset({
-    'message', 'project', 'target_role', 'agent_id', 'agent_name', 'priority', 'request_id',
+    'message', 'project', 'target_role', 'stage', 'agent_id', 'agent_name', 'priority', 'request_id',
 })
 _RELAY_TEMPLATE_RE = re.compile(r'\{(message|task_id|project|role)\}')
 _RELAY_BOUND_FLAG_RE = re.compile(r'--?[A-Za-z0-9][A-Za-z0-9._-]*')
@@ -172,6 +172,11 @@ DEFAULT_LOUNGE_TV = {
     'enabled': False,
     'muted': True,
 }
+# The divergence meter's "open the site" link: no built-in target, hidden until the owner names one here
+DEFAULT_DIVERGENCE_METER = {
+    'site_url': '',
+}
+MAX_SITE_URL_LEN = 512
 DEFAULT_FLOOR_PACKS = {}
 DEFAULT_PREFS = {
     'camera': DEFAULT_CAMERA,
@@ -181,13 +186,14 @@ DEFAULT_PREFS = {
     'agent_characters': DEFAULT_AGENT_CHARACTERS,
     'company_sign': DEFAULT_COMPANY_SIGN,
     'lounge_tv': DEFAULT_LOUNGE_TV,
+    'divergence_meter': DEFAULT_DIVERGENCE_METER,
     'office_type': DEFAULT_OFFICE_TYPE,
     'floor_packs': DEFAULT_FLOOR_PACKS,
 }
 
 _TOP_KEYS = frozenset({
     'camera', 'display', 'audio', 'boss_avatar',
-    'agent_characters', 'company_sign', 'lounge_tv',
+    'agent_characters', 'company_sign', 'lounge_tv', 'divergence_meter',
     'office_type', 'floor_packs', 'request_id',
 })
 _CAMERA_KEYS = frozenset(DEFAULT_CAMERA)
@@ -196,6 +202,7 @@ _AUDIO_KEYS = frozenset(DEFAULT_AUDIO)
 _AVATAR_KEYS = frozenset(DEFAULT_BOSS_AVATAR)
 _COMPANY_SIGN_KEYS = frozenset(DEFAULT_COMPANY_SIGN)
 _LOUNGE_TV_KEYS = frozenset(DEFAULT_LOUNGE_TV)
+_DIVERGENCE_METER_KEYS = frozenset(DEFAULT_DIVERGENCE_METER)
 _AVATAR_COLOR_KEYS = frozenset({'skin', 'hair_color', 'top_color', 'pants_color', 'shoe_color'})
 _AVATAR_ENUMS = {
     'hair_style': HAIR_STYLES,
@@ -207,18 +214,23 @@ _AVATAR_ENUMS = {
 
 _STAGE_ORDER = {
     'boss': 0,
+    'dispatch': 1,
+    'triage': 1,
+    'assign': 1,
     'intake': 1,
-    'spec': 1,
-    'research': 1,
-    'dev': 2,
-    'draft': 2,
-    'execute': 2,
-    'produce': 3,
-    'test': 3,
-    'review': 4,
-    'approve': 4,
-    'done': 5,
-    'publish': 5,
+    'spec': 2,
+    'research': 2,
+    'dev': 3,
+    'draft': 3,
+    'execute': 3,
+    'produce': 4,
+    'test': 4,
+    'review': 5,
+    'approve': 5,
+    'deploy': 6,
+    'sre': 6,
+    'done': 7,
+    'publish': 7,
 }
 
 _HANDOFF_EVENT_KINDS = (
@@ -295,6 +307,7 @@ def default_prefs():
         'agent_characters': {},
         'company_sign': copy.deepcopy(DEFAULT_COMPANY_SIGN),
         'lounge_tv': copy.deepcopy(DEFAULT_LOUNGE_TV),
+        'divergence_meter': copy.deepcopy(DEFAULT_DIVERGENCE_METER),
         'office_type': DEFAULT_OFFICE_TYPE,
         'floor_packs': {},
     }
@@ -611,6 +624,31 @@ def _val_sign_text(min_len, max_len, reject_pathlike=True):
     return _check
 
 
+def _val_site_url(v):
+    """'' (or None) clears; otherwise a plain https:// URL with a host and no userinfo, port, whitespace or control character."""
+    if v is None:
+        return True, ''
+    if not isinstance(v, str):
+        return False, None
+    cleaned = v.strip()
+    if cleaned == '':
+        return True, ''
+    if len(cleaned) > MAX_SITE_URL_LEN:
+        return False, None
+    if any(ch.isspace() or unicodedata.category(ch) in _FORBIDDEN_TEXT_CATS for ch in cleaned):
+        return False, None
+    try:
+        parts = urlsplit(cleaned)
+        port = parts.port
+    except ValueError:
+        return False, None
+    if parts.scheme.lower() != 'https' or not parts.hostname:
+        return False, None
+    if parts.username is not None or parts.password is not None or port is not None:
+        return False, None
+    return True, cleaned
+
+
 _CAMERA_VALIDATORS = {
     'follow_boss': _val_bool,
     'default_zoom': _val_range(MIN_ZOOM, MAX_ZOOM),
@@ -644,6 +682,9 @@ _COMPANY_SIGN_VALIDATORS = {
     'subtitle': _val_sign_text(0, 36, reject_pathlike=True),
     'color': _val_hex,
     'style': _val_enum(SIGN_STYLES),
+}
+_DIVERGENCE_METER_VALIDATORS = {
+    'site_url': _val_site_url,
 }
 
 
@@ -740,6 +781,8 @@ def _read_prefs_file(target, packs_dir=None):
         'agent_characters': _normalize_loaded_agent_characters(raw.get('agent_characters')),
         'company_sign': _normalize_loaded_section(raw.get('company_sign'), DEFAULT_COMPANY_SIGN, _COMPANY_SIGN_VALIDATORS),
         'lounge_tv': _normalize_loaded_lounge_tv(raw.get('lounge_tv')),
+        'divergence_meter': _normalize_loaded_section(
+            raw.get('divergence_meter'), DEFAULT_DIVERGENCE_METER, _DIVERGENCE_METER_VALIDATORS),
         'office_type': _normalize_loaded_office_type(raw.get('office_type'), known_ids),
         'floor_packs': _normalize_loaded_floor_packs(raw.get('floor_packs'), known_ids),
     }
@@ -848,6 +891,7 @@ def update_prefs(path, payload, packs_dir=None):
         ('audio', _AUDIO_KEYS, _AUDIO_VALIDATORS),
         ('boss_avatar', _AVATAR_KEYS, _AVATAR_VALIDATORS),
         ('company_sign', _COMPANY_SIGN_KEYS, _COMPANY_SIGN_VALIDATORS),
+        ('divergence_meter', _DIVERGENCE_METER_KEYS, _DIVERGENCE_METER_VALIDATORS),
     )
     for sec_name, allowed_keys, validators in section_specs:
         if sec_name in payload:
@@ -929,6 +973,7 @@ def update_prefs(path, payload, packs_dir=None):
             'agent_characters': current['agent_characters'],
             'company_sign': current['company_sign'],
             'lounge_tv': current['lounge_tv'],
+            'divergence_meter': current['divergence_meter'],
             'office_type': current['office_type'],
             'floor_packs': current['floor_packs'],
         }
@@ -1123,8 +1168,12 @@ def _build_handoff_item(row):
     }
 
 
-def list_handoffs(db_path, since=0, limit=DEFAULT_HANDOFF_LIMIT):
-    """Read-only chronological courier handoff feed from SQLite event + task tables."""
+def list_handoffs(db_path, since=0, limit=DEFAULT_HANDOFF_LIMIT, now=None):
+    """Read-only chronological courier handoff feed from SQLite event + task tables.
+
+    `now` is the server clock the rows' `happened_at` was written with, so a client can tell how old a row is
+    without trusting its own clock.
+    """
     store_module.require(
         type(since) is int and since >= 0,
         400, 'invalid', 'since 須為大於或等於 0 的整數',
@@ -1174,6 +1223,7 @@ def list_handoffs(db_path, since=0, limit=DEFAULT_HANDOFF_LIMIT):
     return {
         'ok': True,
         'latest_id': latest_id,
+        'now': int(time.time()) if now is None else int(now),
         'handoffs': [_build_handoff_item(r) for r in rows_],
     }
 
@@ -1209,14 +1259,15 @@ BUILTIN_OFFICE_PACKS = (
             'war': {
                 'label': '戰略會議室',
                 'role': 'commander',
-                'subtitle': '規格拆解、架構對齊與任務優先排序',
+                'subtitle': '總指揮受理派工與指揮官規格切 PR 聯合作戰室',
                 'accent': '#38bdf8',
                 'cards': [
-                    {'type': 'kpi_strip', 'title': '戰略規劃指標', 'metrics': ['working', 'queued', 'blocked', 'agents']},
+                    {'type': 'kpi_strip', 'title': '作戰室即時指標', 'metrics': ['working', 'queued', 'blocked', 'agents']},
                     {'type': 'metric_bars', 'title': '各階段產線負載', 'source': 'stages'},
+                    {'type': 'task_list', 'title': '派工與規劃任務清單', 'buckets': ['working', 'queued', 'blocked'], 'limit': 6},
+                    {'type': 'quick_dispatch', 'title': '總指揮受理派工', 'stage': 'dispatch', 'placeholder': '輸入新需求交由總指揮受理分流…'},
+                    {'type': 'quick_dispatch', 'title': '指揮官快速派發規格', 'stage': 'spec', 'placeholder': '輸入規格或切 PR 項目，派發至指揮官…'},
                     {'type': 'decision_feed', 'title': '架構與交付決策', 'limit': 4},
-                    {'type': 'task_list', 'title': '規劃中與待拆任務', 'buckets': ['working', 'queued', 'blocked'], 'limit': 6},
-                    {'type': 'quick_dispatch', 'title': '快速派發新規格', 'stage': 'spec', 'placeholder': '輸入規格或任務標題，立即派發至戰略室…'},
                     {'type': 'action_bar', 'title': '快速操作', 'actions': ['focus_camera', 'send_boss', 'open_decisions', 'open_boss_hud']},
                 ],
             },
@@ -1607,7 +1658,7 @@ def _validate_card_spec(raw_card):
 
     if 'stage' in raw_card:
         stg = _clean_short_text(raw_card['stage'], 1, 24)
-        if stg not in ('spec', 'dev'):
+        if stg not in ('dispatch', 'spec', 'dev'):
             return None, 'invalid card stage'
         card['stage'] = stg
 
@@ -2599,8 +2650,23 @@ def dispatch_bot_talk(db_path, data, hub_path=None, relay_config_path=None):
     priority = data.get('priority', 1)
     store_module.require(type(priority) is int and 0 <= priority <= 3, 400, 'invalid_priority', '優先度須為 P0–P3')
 
+    raw_stage = data.get('stage')
+    if raw_stage is None or raw_stage == '':
+        if target_role == 'dispatcher':
+            stage = 'dispatch'
+        elif target_role in ('spec', 'boss'):
+            stage = 'spec'
+        else:
+            stage = 'dev'
+    else:
+        store_module.require(isinstance(raw_stage, str), 400, 'invalid_stage', '起始階段格式錯誤')
+        stage = raw_stage.strip().lower()
+        store_module.require(
+            stage in ('dispatch', 'spec', 'dev'),
+            400, 'invalid_stage', '起始階段須為 dispatch、spec 或 dev',
+        )
+
     req_id = _validate_request_id(data) or str(uuid.uuid4())
-    stage = 'spec' if target_role in ('spec', 'boss') else 'dev'
     title = sense_module._scrub(message, limit=120)
     who = agent_name or target_role
     next_action = sense_module._scrub(f'辦公室口頭交辦（{who}）：{message}', limit=240)
@@ -2626,6 +2692,7 @@ def dispatch_bot_talk(db_path, data, hub_path=None, relay_config_path=None):
             'task_id': created['id'],
             'project': created['project'],
             'target_role': target_role,
+            'stage': created.get('stage') or stage,
             'bot_reply': BOT_TALK_REPLY,
             'relay': {'mode': 'none', 'status': 'replayed', 'target': ''},
         }
@@ -2645,6 +2712,7 @@ def dispatch_bot_talk(db_path, data, hub_path=None, relay_config_path=None):
         'task_id': task_id,
         'project': project,
         'target_role': target_role,
+        'stage': created.get('stage') or stage,
         'bot_reply': BOT_TALK_REPLY,
         'relay': relay_info,
     }

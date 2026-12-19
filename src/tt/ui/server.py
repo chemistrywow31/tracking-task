@@ -708,7 +708,12 @@ class Handler(BaseHTTPRequestHandler):
         require(False, 404, 'missing', '找不到頁面')
 
     def _load_rpg_tasks(self, db):
-        """Load enriched tasks for RPG state/sync routes, falling back cleanly on minimal DBs."""
+        """Load enriched tasks for RPG state/sync routes, falling back cleanly on minimal DBs.
+
+        Lock contention is not a minimal DB: it is raised (503 + Retry-After, see do_GET). Falling back to the
+        raw rows there would classify a task without its complexity / stage, and Ship XP is posted once per
+        task under ``ship:<task_id>``: a tier computed from the wrong rows would stay wrong for good.
+        """
         try:
             snap = store['read'](db, None, 'tasks', catalog_path=self.server.catalog_path)
             task_list = list(snap.get('tasks', [])) if isinstance(snap, dict) else []
@@ -720,22 +725,47 @@ class Handler(BaseHTTPRequestHandler):
                         if 'handoff_ref' not in t and t.get('id') in hrefs:
                             t['handoff_ref'] = hrefs[t['id']]
             return task_list
-        except (sqlite3.OperationalError, KeyError, TypeError):
+        except sqlite3.OperationalError as exc:
+            if dbconn.busy(exc):
+                raise
             return None
+        except (KeyError, TypeError):
+            return None
+
+    def _rpg_read(self, query):
+        """Run a read-only RPG query on a fresh connection, waiting a busy database out before the 503.
+
+        Reads are idempotent, so they take the same backoff ladder as the RPG writes; a database that stays
+        busy past it still raises, and do_GET / do_POST answer 503 + Retry-After.
+        """
+        last_exc = None
+        for delay in rpg_module.BUSY_BACKOFF_SEC:
+            if delay:
+                time.sleep(delay)
+            try:
+                with contextlib.closing(store['connection'](self.server.database, True)) as db:
+                    return query(db)
+            except sqlite3.OperationalError as exc:
+                if not dbconn.busy(exc):
+                    raise
+                last_exc = exc
+        raise last_exc
 
     def _handle_rpg(self, parts, host):
         """GET|POST /api/rpg/* routes dispatched to rpg.py handlers with CSRF/Host protection."""
         require('#' not in self.path, 400, 'invalid', '查詢參數格式錯誤')
         skills_cfg = getattr(self.server, 'rpg_skills_path', None)
         if self.command == 'GET':
-            with contextlib.closing(store['connection'](self.server.database, True)) as db:
+            def read_route(db):
                 tasks_list = None
                 if parts.path.rstrip('/') == '/api/rpg/state':
                     db.execute('BEGIN')
                     tasks_list = self._load_rpg_tasks(db)
-                status, payload = rpg_module.handle_rpg_get(
+                return rpg_module.handle_rpg_get(
                     parts.path, parts.query, db, tasks=tasks_list, config_dir=skills_cfg,
                 )
+
+            status, payload = self._rpg_read(read_route)
             return self.reply(status, payload)
 
         require(self.command == 'POST', 405, 'method_not_allowed', '不支援的方法')
@@ -743,9 +773,11 @@ class Handler(BaseHTTPRequestHandler):
         data = self.json_body(host)
         tasks_list = None
         if parts.path.rstrip('/') == '/api/rpg/sync-history':
-            with contextlib.closing(store['connection'](self.server.database, True)) as ro_db:
+            def load_tasks(ro_db):
                 ro_db.execute('BEGIN')
-                tasks_list = self._load_rpg_tasks(ro_db)
+                return self._load_rpg_tasks(ro_db)
+
+            tasks_list = self._rpg_read(load_tasks)
         with contextlib.closing(store['connection'](self.server.database, False)) as db:
             status, payload = rpg_module.handle_rpg_post(
                 parts.path, data, db, tasks=tasks_list, config_dir=skills_cfg,

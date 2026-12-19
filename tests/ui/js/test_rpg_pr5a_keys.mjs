@@ -7,22 +7,21 @@
 // browser, and a window blur or a hidden tab releases whatever is held, because that keyup never arrives.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
+import { readRpgViewFamily } from './rpg_view_family.mjs';
 import {
   RPG_CAST_CODES,
+  RPG_DASH_CODES,
   RPG_HINT_TEXT,
   RPG_MOVE_CODES,
   RPG_SLOT_KEYCAPS,
+  createDashGate,
   createKeyState,
   movementFromKeys,
   resolveRpgKeyAction,
 } from '../../../src/tt/ui/static/rpg/rpg-view.js';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const VIEW_SRC = readFileSync(resolve(HERE, '../../../src/tt/ui/static/rpg/rpg-view.js'), 'utf8');
+// rpg-view.js and the modules split out of it, read as one text (the skill book's equip row lives in rpg-drawers.js)
+const VIEW_SRC = readRpgViewFamily();
 
 function sliceBetween(src, from, to) {
   const a = src.indexOf(from);
@@ -72,7 +71,8 @@ test('guild keys: W only moves; holding or tapping it never casts', () => {
   assert.deepEqual(moves, [{ moveX: 0, moveY: -1 }, { moveX: 0, moveY: 0 }]);
   assert.equal(state.release('KeyW'), false, 'a keyup for a key that is not held is ignored');
 
-  // The tap-to-cast bookkeeping is gone from the view, and keyup does nothing but release
+  // The tap-to-cast bookkeeping is gone from the view. Keyup releases the key; the one thing it may also do is
+  // fire the standing dash when Shift comes up clean (PR-R1, see the dash tests below).
   assert.ok(!/wDownTime|wMovedWithOtherKeys|W_TAP/.test(VIEW_SRC));
   const up = sliceBetween(VIEW_SRC, '  function onKeyUp(ev) {', '  // The window lost focus');
   assert.ok(!/castSlot|triggerPrimaryAttack|interactNearest/.test(up));
@@ -136,12 +136,81 @@ test('guild keys: a window blur or a hidden tab releases every held key, and the
   assert.ok(cleanup.includes("win.removeEventListener?.('blur', releaseHeldKeys);"));
   assert.ok(cleanup.includes("doc.removeEventListener?.('visibilitychange', onVisibilityChange);"));
   assert.ok(cleanup.includes("win.removeEventListener?.('keydown', onKeyDown);"));
-  assert.match(VIEW_SRC, /function releaseHeldKeys\(\) \{\s*keyState\.releaseAll\(\);\s*\}/);
+  // ...and a Shift that was waiting for its keyup is forgotten with them (PR-R1)
+  assert.match(VIEW_SRC, /function releaseHeldKeys\(\) \{\s*keyState\.releaseAll\(\);\s*dashGate\.cancel\(\);\s*\}/);
   // Only a tab that went to the background releases; coming back to the front does not
   assert.match(VIEW_SRC, /function onVisibilityChange\(\) \{\s*if \(doc\.hidden\) releaseHeldKeys\(\);\s*\}/);
   // Leaving the guild releases too
   const unmount = VIEW_SRC.slice(VIEW_SRC.indexOf("doc.removeEventListener?.('visibilitychange', onVisibilityChange);"));
   assert.ok(unmount.includes('keyState.releaseAll();'));
+  assert.ok(unmount.includes('dashGate.cancel();'));
+});
+
+// ============================================================================
+// PR-R1 P1-2: Shift dashes only when it is meant (decision D1-B), and a held key never re-fires
+// ============================================================================
+
+test('PR-R1 dash gate: moving + Shift dashes at once; a standing Shift dashes on a clean release only', () => {
+  assert.deepEqual([...RPG_DASH_CODES], ['ShiftLeft', 'ShiftRight']);
+  for (const code of RPG_DASH_CODES) assert.equal(RPG_CAST_CODES[code], 'Space', 'the dash codes cast the dash slot');
+
+  // Holding a direction, then Shift: no waiting
+  const gate = createDashGate();
+  assert.equal(gate.shiftDown(true), true);
+  assert.equal(gate.isPending(), false);
+  assert.equal(gate.shiftUp(), false, 'and the release does not dash a second time');
+
+  // Standing still: nothing on the way down, the dash on a clean way up
+  assert.equal(gate.shiftDown(false), false);
+  assert.equal(gate.isPending(), true);
+  assert.equal(gate.shiftUp(), true);
+  assert.equal(gate.shiftUp(), false, 'one tap, one dash');
+
+  // Shift + `/` (the `?` of the search shortcut) or Shift + Tab: a chord, never a dash
+  assert.equal(gate.shiftDown(false), false);
+  gate.otherKeyDown();
+  assert.equal(gate.isPending(), false);
+  assert.equal(gate.shiftUp(), false);
+
+  // The window lost focus while Shift was down: that keyup may arrive much later, or for another purpose
+  assert.equal(gate.shiftDown(false), false);
+  gate.cancel();
+  assert.equal(gate.shiftUp(), false);
+
+  // A key pressed with no Shift down changes nothing for the next tap
+  gate.otherKeyDown();
+  assert.equal(gate.shiftDown(false), false);
+  assert.equal(gate.shiftUp(), true);
+});
+
+test('PR-R1 dash gate: the key handlers ask the gate before every way out, and a repeat fires nothing', () => {
+  const down = sliceBetween(VIEW_SRC, '  function onKeyDown(ev) {', '  function onKeyUp(ev) {');
+  const up = sliceBetween(VIEW_SRC, '  function onKeyUp(ev) {', '  // The window lost focus');
+
+  // The chord check is the first thing keydown does: before the text-field, dialog and unknown-key returns,
+  // because `/` and Tab are not guild keys and the palette they open may already own the keyboard
+  const chord = down.indexOf('if (mounted && !ev.repeat && !RPG_DASH_CODES.includes(ev.code)) dashGate.otherKeyDown();');
+  assert.ok(chord > 0);
+  for (const exit of ['if (!mounted || isTextInputFocused()) return;', "if (doc.querySelector?.('dialog[open]')) return;", "if (action.type === 'none') return;"]) {
+    assert.ok(down.indexOf(exit) > chord, exit);
+  }
+
+  // Shift goes through the gate; every other cast key goes straight to its slot
+  assert.match(down, /if \(action\.type === 'cast' && RPG_DASH_CODES\.includes\(ev\.code\)\) \{\s*if \(dashGate\.shiftDown\(keyState\.down\.size > 0\)\) castDash\(\);\s*\} else if \(action\.type === 'cast'\) \{\s*sim\.castSlot\(action\.slot\);/);
+  assert.match(VIEW_SRC, /function castDash\(\) \{\s*sim\.castSlot\('Space'\);\s*syncHud\(\);\s*\}/);
+  // The standing dash fires on keyup, and not into a text field or over a dialog that opened meanwhile
+  assert.match(up, /if \(RPG_DASH_CODES\.includes\(ev\.code\) && dashGate\.shiftUp\(\)\s*&& !isTextInputFocused\(\) && !doc\.querySelector\?\.\('dialog\[open\]'\)\) \{\s*castDash\(\);/);
+
+  // Key repeat: handled after the unknown-key bail and before anything that acts
+  const repeat = down.indexOf('if (ev.repeat) {');
+  assert.ok(repeat > down.indexOf("if (action.type === 'none') return;"));
+  for (const effect of ['audio.unlock();', 'keyState.press(', 'sim.castSlot(', 'sim.interactNearest(', 'sim.triggerPrimaryAttack(', 'fitWholeMap();', 'castDash();', "if (action.type === 'escape')"]) {
+    assert.ok(down.indexOf(effect) > repeat, `${effect} sits behind the repeat filter`);
+  }
+  // A repeat still keeps the page from scrolling under the arrows and Space
+  const repeatBlock = sliceBetween(down, 'if (ev.repeat) {', 'audio.unlock();');
+  assert.ok(repeatBlock.includes("if (action.type === 'follow' || (action.type === 'move' && action.code.startsWith('Arrow'))) ev.preventDefault();"));
+  assert.match(repeatBlock, /ev\.preventDefault\(\);\s*return;\s*\}/);
 });
 
 test('guild keys: typing in a field or an open dialog keeps the keyboard; Space follows and writes nothing', () => {
@@ -184,8 +253,13 @@ test('guild keys: the skill bar, the skill book and the hint strip print the key
   assert.ok(util.includes("fBtn.dataset.rpgUtility = 'interact';"));
   assert.ok(util.includes("el(doc, 'span', 'rpg-slot-cap', 'E'),"));
   // The skill book equips by slot id and shows the keycap
-  assert.ok(VIEW_SRC.includes("el(doc, 'button', `rpg-chip-btn ${equipped ? 'is-active' : ''}`, RPG_SLOT_KEYCAPS[slot]);"));
+  // (PR-R4: the five slots are one row at the top of the book, each under its keycap; a card has one equip button
+  // that fills the slot picked there)
+  assert.ok(VIEW_SRC.includes("for (const slot of ['Q', 'W', 'E', 'R', 'Space']) {"));
+  assert.ok(VIEW_SRC.includes("el(doc, 'span', 'rpg-loadout-cap', RPG_SLOT_KEYCAPS[slot]),"));
+  assert.ok(VIEW_SRC.includes('sBtn.dataset.rpgLoadoutSlot = slot;'));
   assert.ok(VIEW_SRC.includes('sBtn.dataset.rpgEquipSlot = slot;'));
+  assert.ok(VIEW_SRC.includes('sim.setPlayerLoadout(slot, sk.id);'));
   // One line under the stage, the same words as the table
   assert.equal(RPG_HINT_TEXT, 'WASD / Click 移動 · 拖曳平移 · 滾輪縮放 · LMB 連斬 · Q R 1–4 技能 · Shift 閃步 · E 互動 · F 全景 · Space 跟隨');
   assert.equal((VIEW_SRC.match(/RPG_HINT_TEXT/g) || []).length, 2, 'defined once, shown once');

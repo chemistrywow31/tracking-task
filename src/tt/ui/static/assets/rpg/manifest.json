@@ -475,7 +475,7 @@
       "height": 208,
       "tier": 5,
       "radius": 28,
-      "scale": 0.62,
+      "scale": 0.52,
       "anchorY": 0.938,
       "habitat": "rift_bridge"
     },
@@ -485,7 +485,7 @@
       "height": 208,
       "tier": 5,
       "radius": 28,
-      "scale": 0.62,
+      "scale": 0.52,
       "anchorY": 0.938,
       "habitat": "rift_bridge"
     },
@@ -495,7 +495,7 @@
       "height": 240,
       "tier": 6,
       "radius": 33,
-      "scale": 0.68,
+      "scale": 0.56,
       "anchorY": 0.938,
       "habitat": "obsidian_wastes"
     },
@@ -505,7 +505,7 @@
       "height": 224,
       "tier": 6,
       "radius": 33,
-      "scale": 0.66,
+      "scale": 0.55,
       "anchorY": 0.938,
       "habitat": "obsidian_wastes"
     },
@@ -515,7 +515,7 @@
       "height": 256,
       "tier": 7,
       "radius": 38,
-      "scale": 0.76,
+      "scale": 0.63,
       "anchorY": 0.941,
       "habitat": "obsidian_wastes"
     },
@@ -525,7 +525,7 @@
       "height": 240,
       "tier": 7,
       "radius": 36,
-      "scale": 0.72,
+      "scale": 0.6,
       "anchorY": 0.942,
       "habitat": "obsidian_wastes"
     },
@@ -535,7 +535,7 @@
       "height": 256,
       "tier": 8,
       "radius": 42,
-      "scale": 0.84,
+      "scale": 0.7,
       "anchorY": 0.938,
       "habitat": "abyssal_altar"
     },
@@ -565,9 +565,63 @@
       "height": 256,
       "tier": 8,
       "radius": 42,
-      "scale": 0.86,
+      "scale": 0.72,
       "anchorY": 0.938,
       "habitat": "citadel"
+    }
+  },
+  "props": {
+    "emergency_beacon": {
+      "station": "emergency_beacon",
+      "width": 192,
+      "height": 320,
+      "scale": 0.5,
+      "anchorX": 0.5,
+      "anchorY": 0.9781,
+      "idle": "props/beacon_idle.png",
+      "alert": "props/beacon_alert.png",
+      "mask": "props/beacon_mask.png",
+      "maskTransparentBelowY": 260,
+      "crystal": {
+        "x": 94,
+        "y": 68
+      }
+    },
+    "seal_stamp": {
+      "file": "props/seal_stamp_sheet.png",
+      "frameWidth": 192,
+      "frameHeight": 192,
+      "frames": 4,
+      "frameNames": [
+        "descent_dive",
+        "impact_shockwave",
+        "seal_crest_bloom",
+        "ember_dust_dissipation"
+      ],
+      "scale": 0.5,
+      "anchorX": 0.5,
+      "anchorY": 0.5,
+      "durationSec": 0.65
+    },
+    "project_banner": {
+      "file": "props/project_banner_gray.png",
+      "width": 128,
+      "height": 256,
+      "scale": 0.5,
+      "anchorX": 0.5,
+      "anchorY": 0.9766,
+      "clearZone": {
+        "x": 32,
+        "y": 82,
+        "w": 64,
+        "h": 64
+      },
+      "tintZone": {
+        "x": 22,
+        "y": 57,
+        "w": 86,
+        "h": 140
+      }
     }
   }
 }

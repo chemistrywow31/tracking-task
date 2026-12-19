@@ -6,6 +6,9 @@
 // 'drafts' has no tab of its own any more (it is the first status chip of the list), but old '?view=drafts' links
 // still open the drafts-only list.
 export const VIEWS = ['dashboard', 'studio', 'office', 'rpg', 'list', 'board', 'drafts'];
+// Other names the factory line is asked for by: the retired parallel tab and "pipeline". Both open the studio
+// and the address bar is rewritten to ?view=studio, so the URL never names one view while another is shown.
+const STUDIO_ALIASES = Object.freeze(['parallel', 'pipeline']);
 // The six tabs of the top bar, in three groups: overview | the three live lenses | the two work lists.
 export const NAV_GROUPS = Object.freeze([
   Object.freeze(['dashboard']),
@@ -48,7 +51,7 @@ const ORDER = ['view', 'layout', 'group', 'project', 'state', 'priority', 'prese
 function clean(name, value) {
   if (value == null) return null;
   switch (name) {
-    case 'view': return value === 'groups' ? 'list' : value === 'parallel' ? 'studio' : VIEWS.includes(value) ? value : null;
+    case 'view': return value === 'groups' ? 'list' : STUDIO_ALIASES.includes(value) ? 'studio' : VIEWS.includes(value) ? value : null;
     case 'layout': return LAYOUTS.includes(value) ? (value === 'groups' ? null : value) : null;
     case 'group': return ID.test(value) ? value : null;
     case 'project': return ID.test(value) ? value : null;
@@ -133,7 +136,7 @@ export function resolveInitialState(search, storage) {
 }
 
 function isRetiredParallelQuery(search) {
-  return new URLSearchParams(search || '').get('view') === 'parallel';
+  return STUDIO_ALIASES.includes(new URLSearchParams(search || '').get('view'));
 }
 
 export function createRouter({ win, storage, onChange }) {
@@ -157,7 +160,7 @@ export function createRouter({ win, storage, onChange }) {
   const router = {
     get: () => ({ ...current }),
     navigate(patch, { replace = false, state = null } = {}) {
-      const retiredParallel = patch.view === 'parallel';
+      const retiredParallel = STUDIO_ALIASES.includes(patch.view);
       current = { ...current, ...patch, ...(retiredParallel ? { view: 'studio' } : {}) };
       if (!current.task) current.tab = null;
       if (patch.days !== undefined && clean('days', patch.days) !== null) savePrefs(storage, { days: current.days });

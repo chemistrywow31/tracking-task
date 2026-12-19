@@ -3,6 +3,7 @@
 // Run directly: node --test tests/ui/js/test_rpg_core.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,8 +27,10 @@ import {
   findNearestWalkablePoint,
   findPath,
   getHabitatAt,
+  getStation,
   getZoneAt,
   hasLineOfSight,
+  isPointWalkable,
   loadWalkmask,
 } from '../../../src/tt/ui/static/rpg/rpg-world.js';
 import {
@@ -45,11 +48,15 @@ import {
   MONSTER_CATALOG,
   MONSTER_SPECIES_IDS,
   PARAGON_XP_STEP,
+  TASK_STAGE_ORDER,
+  applyServerClassification,
   classifyTaskToMonster,
   cumulativeXpForLevel,
   getJobTier,
   getRankForClass,
   levelFromTotalXp,
+  resolveTaskSense,
+  stageProgress,
   xpForLevel,
 } from '../../../src/tt/ui/static/rpg/rpg-progression.js';
 import {
@@ -74,6 +81,31 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const RPG_DIR = resolve(__dirname, '../../../src/tt/ui/static/rpg');
+const ASSETS_DIR = resolve(__dirname, '../../../src/tt/ui/static/assets/rpg');
+
+// The hand-painted world the guild really runs on (walkmask.json), decoded fresh for each caller
+function loadPaintedWorld() {
+  return loadWalkmask(JSON.parse(readFileSync(resolve(ASSETS_DIR, 'walkmask.json'), 'utf8')));
+}
+
+// One open task shaped like a row of /api/tasks: every row carries `unmet: []` and `unmet_deps: []`
+function apiTask(id, project, extra = {}) {
+  return {
+    id,
+    project,
+    title: `[C1] ${id}`,
+    state: 'running',
+    priority: 2,
+    complexity: 'C1',
+    stage: 'dev',
+    unmet: [],
+    unmet_deps: [],
+    pr_ci: null,
+    live_state: 'live',
+    wait_for: '',
+    ...extra,
+  };
+}
 
 const RPG_FILES = [
   'rpg-world.js',
@@ -102,14 +134,15 @@ test('all 6 RPG modules satisfy zero-URL, zero-innerHTML, zero-emoji red lines',
 // 2. Fixed 2048x1280 World Schema, 4px Walkmask RLE & 8-Dir A* + Funnel
 // ============================================================================
 
-test('world schema exports exact dimensions, 6 zones, 8 stations, 5 habitats & RLE round-trip', () => {
+test('world schema exports exact dimensions, 6 zones, 9 stations, 5 habitats & RLE round-trip', () => {
   assert.equal(WORLD_W, 2048);
   assert.equal(WORLD_H, 1280);
   assert.equal(NAV_CELL, 4);
   assert.equal(NAV_COLS, 512);
   assert.equal(NAV_ROWS, 320);
   assert.equal(WORLD_ZONES.length, 6);
-  assert.equal(STATION_IDS.length, 8);
+  assert.equal(STATION_IDS.length, 9); // PR-R3 added the Emergency Bounty Beacon
+  assert.ok(STATION_IDS.includes('emergency_beacon'));
   assert.equal(HABITAT_IDS.length, 5);
 
   const world = createProceduralWorld();
@@ -567,15 +600,28 @@ test('dual-track safety: wild monster dies & emits reward; real PR monster shiel
   assert.equal(sim.stats.mimicKills, 1);
   assert.ok(wildKills.some((k) => k.monsterId === mimic.id && k.isMimic === true));
 
-  // 2. Sync a real unfinished PR task & hammer it all the way to the HP=1 safety floor!
+  // 2. Sync a real unfinished PR task & hammer it: the shield breaks, the stage-progress health never moves (D2-A)
   sim.syncTasks([
     { id: 'pr_real_99', project: 'core', title: 'C3 Core Engine Upgrade', state: 'running', risk_tier: 'C3', priority: 0 },
   ]);
   const realMobId = sim.realTaskToMonsterId.get('pr_real_99');
   const realMob = sim.monsters.get(realMobId);
   assert.ok(realMob && realMob.track === 'real');
+  // dev is the second of six stages: five of the six health segments still stand
+  const stageHp = Math.round(realMob.maxHp * 5 / 6);
+  assert.deepEqual([realMob.stageIndex, realMob.hp], [1, stageHp], 'health is the stage progress from the first frame');
+
+  // One hit that leaves the shield standing earns no mark (D5-A)
+  sim.player.x = realMob.x - 44;
+  sim.player.y = realMob.y;
+  sim.setPlayerInput({ aimX: realMob.x, aimY: realMob.y });
+  sim.triggerPrimaryAttack();
+  for (let s = 0; s < 10; s += 1) sim.step(0.1);
+  assert.ok(realMob.shieldHp > 0 && realMob.shieldHp < realMob.maxShieldHp, 'the first hit only dents the shield');
+  assert.deepEqual([bossMarks.length, realMob.bossMark, sim.bossMarkedTaskIds.size], [0, null, 0], 'a hit that breaks nothing stamps nothing');
 
   let sawShieldShatter = false;
+  let marksAtBreak = null;
   for (let i = 0; i < 85; i += 1) {
     // Keep player positioned near real PR monster so every attack lands cleanly
     sim.player.x = realMob.x - 44;
@@ -588,14 +634,20 @@ test('dual-track safety: wild monster dies & emits reward; real PR monster shiel
     for (let s = 0; s < 10; s += 1) sim.step(0.1);
     const evs = sim.drainEvents();
     if (evs.vfx.some((v) => v.type === 'shield_shatter')) sawShieldShatter = true;
+    // the mark arrives with the break, not a hit earlier
+    if (realMob.shieldHp > 0) assert.equal(bossMarks.length, 0, `no mark while the shield stands (round ${i})`);
+    else if (marksAtBreak === null) marksAtBreak = bossMarks.length;
+    assert.equal(realMob.hp, stageHp, `the stage health does not move under fire (round ${i})`);
   }
 
   assert.equal(realMob.shieldHp, 0, 'Player attacks must break real PR Noise Shield');
   assert.equal(sawShieldShatter, true, 'Breaking Noise Shield must emit shield_shatter VFX');
   assert.equal(realMob.alive, true, 'Real PR monster MUST remain alive despite player attacks');
-  assert.equal(realMob.hp, 1, `Real PR monster HP MUST clamp cleanly at 1 under heavy player burst, got ${realMob.hp}`);
-  assert.equal(bossMarks.length, 1, 'Player attacks must stamp +15% boss_mark callback');
+  assert.equal(realMob.hp, stageHp, `Real PR health is the stage progress, never faked to 1, got ${realMob.hp}`);
+  assert.equal(marksAtBreak, 1, 'the break itself stamps the mark');
+  assert.equal(bossMarks.length, 1, 'Breaking the shield stamps the +15% boss_mark callback exactly once');
   assert.equal(bossMarks[0].bonusPct, 15);
+  assert.deepEqual([bossMarks[0].taskId, realMob.bossMark.bonusPct], ['pr_real_99', 15]);
 });
 
 test('full real-task stage lifecycle (plan -> dev -> sealed/unseal -> test/cursed -> review -> c3 -> ship) & controls', () => {
@@ -647,11 +699,24 @@ test('full real-task stage lifecycle (plan -> dev -> sealed/unseal -> test/curse
   const unsealEvs = sim.drainEvents();
   assert.ok(unsealEvs.vfx.some((v) => v.type === 'shield_shatter' && v.kind === 'seal_break'));
 
-  // Player stamps boss_mark (+15% Ship assist bonus)
+  // Player breaks the boss's shield: that, and only that, stamps boss_mark (+15% Ship assist bonus)
   sim.player.x = mob.x - 42;
   sim.player.y = mob.y;
   sim.setPlayerInput({ aimX: mob.x, aimY: mob.y });
   sim.triggerPrimaryAttack();
+  assert.equal(sim.bossMarkedTaskIds.has('t_life'), false, 'one hit on a standing shield is no assist');
+  for (let i = 0; i < 120 && mob.shieldHp > 0; i += 1) {
+    sim.player.x = mob.x - 42;
+    sim.player.y = mob.y;
+    sim.setPlayerInput({ aimX: mob.x, aimY: mob.y });
+    sim.castSlot('R');
+    sim.castSlot('Q');
+    sim.castSlot('W');
+    sim.triggerPrimaryAttack();
+    for (let s = 0; s < 10; s += 1) sim.step(0.1);
+  }
+  assert.equal(mob.shieldHp, 0, 'the Guild Master broke the shield');
+  assert.equal(sim.bossMarkedTaskIds.has('t_life'), true);
 
   // Stage 3: test -> hero carries Loot Chest to Trial Anvil
   sim.syncTasks([
@@ -700,6 +765,8 @@ test('full real-task stage lifecycle (plan -> dev -> sealed/unseal -> test/curse
   const possessRes = sim.possessHero('phoenix');
   assert.equal(possessRes.ok, true);
   assert.equal(sim.controlledId, 'phoenix');
+  // The hero has been fighting on its own (it stops and strikes now), so its Q may still be cooling down
+  sim.skillEngine.cooldowns.clear();
   const heroCast = sim.castSlot('Q');
   assert.equal(heroCast.ok, true, 'Possessed hero must cast its class Q skill');
   sim.setPlayerInput({ moveX: 1, moveY: 0 });
@@ -721,6 +788,91 @@ test('full real-task stage lifecycle (plan -> dev -> sealed/unseal -> test/curse
   assert.ok(levelUps.length >= 1);
   assert.ok(shipEvs.vfx.some((v) => v.type === 'level_up_pillar'), 'Level-up must emit level_up_pillar VFX');
   assert.equal(sim.airship.state, 'departing', 'Deployed ship must trigger Airship departure');
+});
+
+test('live SRE deploy staging: open deploy/sre/ship tasks stage the Airship with blocked detection, closing deploy task launches Airship', () => {
+  // 1. classifyTaskToMonster stage normalization, deployStaging & deployed rules
+  const openDeploy = classifyTaskToMonster({ id: 'dep_1', project: 'alpha', title: 'Update gateway', state: 'running', stage: 'deploy' });
+  assert.equal(openDeploy.stage, 'deploy');
+  assert.equal(openDeploy.deployStaging, true);
+  assert.equal(openDeploy.deployed, false);
+
+  const openSre = classifyTaskToMonster({ id: 'dep_2', project: 'sre', title: 'Rotate node cert', state: 'running', stage: 'sre' });
+  assert.equal(openSre.stage, 'deploy');
+  assert.equal(openSre.deployStaging, true);
+  assert.equal(openSre.deployed, false);
+
+  const openShip = classifyTaskToMonster({ id: 'dep_3', project: 'alpha', title: 'Prep release', state: 'ready', stage: 'ship' });
+  assert.equal(openShip.stage, 'deploy');
+  assert.equal(openShip.deployStaging, true);
+  assert.equal(openShip.deployed, false);
+
+  const openLiveDeploy = classifyTaskToMonster({ id: 'dep_4', project: 'alpha', title: 'Rollout service', state: 'running', live_stage: 'deploy' });
+  assert.equal(openLiveDeploy.deployStaging, true);
+  assert.equal(openLiveDeploy.deployed, false);
+
+  const closedDeployNoKw = classifyTaskToMonster({ id: 'dep_5', project: 'alpha', title: 'Update gateway config', state: 'closed', stage: 'deploy' });
+  assert.equal(closedDeployNoKw.deployStaging, false);
+  assert.equal(closedDeployNoKw.deployed, true, 'closing stage=deploy task must set deployed=true even without deploy keyword in title');
+
+  const closedSreNoKw = classifyTaskToMonster({ id: 'dep_6', project: 'sre', title: 'Node maintenance', state: 'closed', stage: 'sre' });
+  assert.equal(closedSreNoKw.deployStaging, false);
+  assert.equal(closedSreNoKw.deployed, true);
+
+  const closedOrdinary = classifyTaskToMonster({ id: 'ord_1', project: 'alpha', title: 'Refactor helper', state: 'closed', stage: 'done' });
+  assert.equal(closedOrdinary.deployStaging, false);
+  assert.equal(closedOrdinary.deployed, false);
+
+  // 2. deriveTaskStage preserves deploy for open deploy/sre/ship/live_stage tasks and ships on closed
+  assert.equal(deriveTaskStage({ state: 'running', stage: 'deploy' }), 'deploy');
+  assert.equal(deriveTaskStage({ state: 'running', stage: 'sre' }), 'deploy');
+  assert.equal(deriveTaskStage({ state: 'running', stage: 'ship' }), 'deploy');
+  assert.equal(deriveTaskStage({ state: 'running', live_stage: 'deploy' }), 'deploy');
+  assert.equal(deriveTaskStage({ state: 'closed', stage: 'deploy' }), 'ship');
+
+  // 3. RpgSim Airship staging lifecycle: docked -> staging -> stagingBlocked -> departing -> docked
+  const shipRewards = [];
+  const sim = createRpgSim({
+    seed: 4972,
+    enableWildSpawner: false,
+    callbacks: { onShipReward: (ev) => shipRewards.push(ev) },
+  });
+  assert.equal(sim.airship.state, 'docked');
+  assert.equal(sim.airship.stagingCount, 0);
+  assert.equal(sim.airship.stagingBlocked, false);
+
+  sim.syncTasks([
+    { id: 'sre_open_1', project: 'alpha', title: 'Alpha Prod Rollout', state: 'running', stage: 'deploy' },
+  ]);
+  assert.equal(sim.airship.state, 'staging');
+  assert.equal(sim.airship.stagingCount, 1);
+  assert.equal(sim.airship.stagingBlocked, false);
+  assert.equal(sim.airship.stagingTitle, 'Alpha Prod Rollout');
+  assert.equal(sim.heroes.get('alpha').state, 'carry_deploy');
+
+  // Second blocked deploy task increments stagingCount & flips stagingBlocked = true
+  sim.syncTasks([
+    { id: 'sre_open_1', project: 'alpha', title: 'Alpha Prod Rollout', state: 'running', stage: 'deploy' },
+    { id: 'sre_blk_1', project: 'sre', title: 'Proxy Restart Blocked', state: 'blocked', stage: 'deploy' },
+  ]);
+  assert.equal(sim.airship.state, 'staging');
+  assert.equal(sim.airship.stagingCount, 2);
+  assert.equal(sim.airship.stagingBlocked, true);
+
+  // Closing the deploy task sets deployed=true and launches Airship departing!
+  sim.syncTasks([
+    { id: 'sre_open_1', project: 'alpha', title: 'Alpha Prod Rollout', state: 'closed', stage: 'deploy' },
+  ]);
+  assert.equal(shipRewards.length, 1);
+  assert.equal(shipRewards[0].deployed, true);
+  assert.equal(sim.airship.state, 'departing', 'closing deploy task must launch Airship');
+  assert.equal(sim.airship.stagingCount, 0);
+  assert.equal(sim.airship.stagingBlocked, false);
+
+  // Stepping past departure timer returns Airship cleanly to docked
+  for (let i = 0; i < 60; i += 1) sim.step(0.1);
+  assert.equal(sim.airship.state, 'docked');
+  assert.equal(sim.airship.stagingCount, 0);
 });
 
 test('interactive Demo Scenario executes all 6 phases end-to-end without errors', () => {
@@ -756,4 +908,744 @@ test('interactive Demo Scenario executes all 6 phases end-to-end without errors'
   assert.equal(sawUltDim, true, 'Demo must showcase Ultimate ult_dim VFX');
   assert.equal(sawLevelPillar, true, 'Demo must trigger Level-Up pillar VFX');
   assert.equal(sawEvolutionPillar, true, 'Demo must trigger Tier 2 Job Evolution pillar VFX on C3 ship');
+});
+
+// ============================================================================
+// PR-R1: affixes follow the real /api/tasks fields (P0-1, P0-2)
+// ============================================================================
+
+test('PR-R1 P0-1: an empty `unmet` / `unmet_deps` list never seals a monster, and heroes can hurt it', () => {
+  // The exact shape that sealed every real monster: a truthy empty array
+  const plain = classifyTaskToMonster(apiTask('T-plain', 'alpha'));
+  assert.deepEqual(plain.affixes, [], 'unmet: [] and unmet_deps: [] carry no affix');
+  for (const empty of [{ unmet: [] }, { unmet_deps: [] }, { blocked_by: [] }, { after: [] }, { waiting_dep: [] }, { sealed: [] }]) {
+    assert.equal(classifyTaskToMonster(apiTask('T-e', 'alpha', empty)).affixes.includes('sealed'), false, JSON.stringify(empty));
+  }
+
+  // The real dependency signals do seal
+  assert.ok(classifyTaskToMonster(apiTask('T-dep', 'alpha', { unmet_deps: ['T-1'] })).affixes.includes('sealed'));
+  // `queued` seals a row that carries no dependency list of its own ...
+  assert.ok(classifyTaskToMonster(apiTask('T-q', 'alpha', { live_state: 'queued', unmet_deps: undefined })).affixes.includes('sealed'));
+  // ... but where the row has the list, the list decides (PR-R2): a `queued` left over from an older sensing
+  // pass does not seal a monster whose dependencies are all met
+  assert.equal(classifyTaskToMonster(apiTask('T-q0', 'alpha', { live_state: 'queued' })).affixes.includes('sealed'), false);
+  assert.ok(classifyTaskToMonster(apiTask('T-s', 'alpha', { sealed: true })).affixes.includes('sealed'));
+  assert.equal(classifyTaskToMonster(apiTask('T-s0', 'alpha', { sealed: false })).affixes.includes('sealed'), false);
+  // The older names still work for hand-built tasks and the demo
+  assert.ok(classifyTaskToMonster(apiTask('T-u', 'alpha', { unmet: ['T-1'] })).affixes.includes('sealed'));
+  assert.ok(classifyTaskToMonster(apiTask('T-a', 'alpha', { state: 'waiting', after: ['T-1'] })).affixes.includes('sealed'));
+
+  // A whole factory of ordinary open tasks: not one sealed monster
+  const sim = createRpgSim({ seed: 508, enableWildSpawner: false });
+  const tasks = [];
+  for (let i = 0; i < 10; i += 1) tasks.push(apiTask(`open-${i}`, `proj-${i % 4}`));
+  sim.syncTasks(tasks);
+  const real = [...sim.monsters.values()].filter((m) => m.track === 'real');
+  assert.equal(real.length, 10);
+  assert.equal(real.filter((m) => m.affixes.includes('sealed')).length, 0, '0 of 10 sealed');
+
+  // ...so an autonomous hero's hit is no longer turned away
+  const mob = real[0];
+  const open = sim._handleSkillHit(mob, { isPlayer: false, hpDamage: 40, shieldDamage: 40 });
+  assert.equal(open.blocked, false);
+  assert.ok(open.appliedHpDamage + open.appliedShieldDamage > 0);
+  // while a really sealed monster still shrugs it off
+  sim.syncTasks([apiTask('dep-1', 'omega', { unmet_deps: ['T-1'], live_state: 'queued', state: 'waiting' })]);
+  const sealedMob = sim.monsters.get(sim.realTaskToMonsterId.get('dep-1'));
+  assert.ok(sealedMob.affixes.includes('sealed'));
+  assert.equal(sim._handleSkillHit(sealedMob, { isPlayer: false, hpDamage: 40, shieldDamage: 40 }).blocked, true);
+});
+
+test('PR-R1 P0-2: pr_ci / live_state / state / wait_for drive cursed, enraged and the awaiting-decision flag', () => {
+  const affixesOf = (extra) => classifyTaskToMonster(apiTask('T-x', 'alpha', extra)).affixes;
+
+  // cursed: the real CI field
+  assert.deepEqual(affixesOf({ pr_ci: 'fail' }), ['cursed']);
+  for (const ok of ['pass', 'pending', 'none', '', null, undefined]) {
+    assert.equal(affixesOf({ pr_ci: ok }).includes('cursed'), false, `pr_ci=${ok}`);
+  }
+  assert.deepEqual(affixesOf({ ci_status: 'failed' }), ['cursed'], 'older field still honoured');
+
+  // enraged: blocked, stalled, starved
+  assert.deepEqual(affixesOf({ live_state: 'stalled' }), ['enraged']);
+  assert.deepEqual(affixesOf({ live_state: 'starved' }), ['enraged']);
+  assert.deepEqual(affixesOf({ state: 'blocked', live_state: 'idle' }), ['enraged']);
+  for (const calm of ['live', 'waiting', 'idle']) {
+    assert.deepEqual(affixesOf({ live_state: calm }), [], `live_state=${calm}`);
+  }
+  // several at once, in the fixed order sealed, cursed, enraged
+  assert.deepEqual(affixesOf({ unmet_deps: ['T-1'], pr_ci: 'fail', live_state: 'stalled' }), ['sealed', 'cursed', 'enraged']);
+
+  // awaiting decision: a flag, not an affix
+  assert.equal(classifyTaskToMonster(apiTask('T-d', 'alpha', { state: 'decision' })).awaitingDecision, true);
+  assert.equal(classifyTaskToMonster(apiTask('T-o', 'alpha', { wait_for: 'owner' })).awaitingDecision, true);
+  assert.equal(classifyTaskToMonster(apiTask('T-n', 'alpha')).awaitingDecision, false);
+  assert.equal(classifyTaskToMonster(apiTask('T-w', 'alpha', { wait_for: 'T-1' })).awaitingDecision, false);
+  assert.deepEqual(classifyTaskToMonster(apiTask('T-d', 'alpha', { state: 'decision' })).affixes, []);
+
+  // The simulator carries all of it onto the monster, on creation and on every later sync
+  const sim = createRpgSim({ seed: 509, enableWildSpawner: false });
+  sim.syncTasks([apiTask('live-1', 'alpha')]);
+  const mob = sim.monsters.get(sim.realTaskToMonsterId.get('live-1'));
+  assert.deepEqual(mob.affixes, []);
+  assert.equal(mob.awaitingDecision, false);
+  sim.syncTasks([apiTask('live-1', 'alpha', { pr_ci: 'fail', live_state: 'stalled', wait_for: 'owner' })]);
+  assert.deepEqual(mob.affixes, ['cursed', 'enraged']);
+  assert.equal(mob.awaitingDecision, true);
+  sim.syncTasks([apiTask('born-decision', 'beta', { state: 'decision' })]);
+  const born = sim.monsters.get(sim.realTaskToMonsterId.get('born-decision'));
+  assert.equal(born.awaitingDecision, true);
+  sim.player.x = born.x - 40;
+  sim.player.y = born.y;
+  const seen = sim.interactNearest();
+  assert.equal(seen.taskId, 'born-decision');
+  assert.equal(seen.awaitingDecision, true, 'E on the monster reports the flag');
+});
+
+test('PR-R1 P0-2: the factory-wide /api/sense summary never stands in for one task', () => {
+  // /api/sense is a summary with no per-task entries. Keys like these at its top level must mark nobody.
+  const summary = {
+    ok: true,
+    stalled_count: 3,
+    stalled: true,
+    sealed: true,
+    overdue: true,
+    ci_status: 'failed',
+    test_failed: true,
+    review_rejected: true,
+    pr_ci: 'fail',
+    live_state: 'starved',
+    stage: 'deploy',
+    live_stage: 'deploy',
+    deployed: true,
+    needs_architect: true,
+    testing: true,
+  };
+  assert.equal(resolveTaskSense(summary, 'T-1'), null);
+  assert.equal(resolveTaskSense(summary, 'ok'), null, 'a task that shares a top-level key name gets no record');
+  assert.equal(resolveTaskSense(summary, '__proto__'), null);
+  assert.equal(resolveTaskSense(summary, 'constructor'), null);
+  assert.equal(resolveTaskSense(null, 'T-1'), null);
+
+  const clean = classifyTaskToMonster(apiTask('T-1', 'alpha'), summary);
+  assert.deepEqual(clean.affixes, [], 'no affix leaks from the summary');
+  assert.equal(clean.deployStaging, false);
+  assert.equal(clean.deployed, false);
+  assert.equal(deriveTaskStage({ id: 'T-1', state: 'running' }, summary), 'dev');
+  assert.equal(deriveTaskStage({ id: 'T-1', state: 'review', risk_tier: 'C1' }, summary), 'review');
+
+  const sim = createRpgSim({ seed: 510, enableWildSpawner: false });
+  const tasks = [];
+  for (let i = 0; i < 6; i += 1) tasks.push(apiTask(`s-${i}`, `proj-${i % 3}`));
+  sim.syncTasks(tasks, summary);
+  const real = [...sim.monsters.values()].filter((m) => m.track === 'real');
+  assert.equal(real.filter((m) => m.affixes.length > 0).length, 0, 'the summary pollutes 0 of 6 monsters');
+  assert.equal(sim.airship.state, 'docked', 'and stages no airship');
+
+  // A real per-task record is still read, keyed by id at the top level or under `tasks`
+  assert.deepEqual(resolveTaskSense({ 'T-9': { stalled: true } }, 'T-9'), { stalled: true });
+  assert.deepEqual(classifyTaskToMonster(apiTask('T-9', 'alpha'), { 'T-9': { stalled: true } }).affixes, ['enraged']);
+  assert.deepEqual(classifyTaskToMonster(apiTask('T-9', 'alpha'), { tasks: { 'T-9': { sealed: true } } }).affixes, ['sealed']);
+  assert.deepEqual(classifyTaskToMonster(apiTask('T-8', 'alpha'), { tasks: { 'T-9': { sealed: true } } }).affixes, []);
+});
+
+// ============================================================================
+// PR-R1: one coordinate system (P0-3) - the simulation reads every landmark from its world
+// ============================================================================
+
+// The guild-hall roof on the painted map, as the review probe boxed it (world pixels)
+const ROOF_BOX = Object.freeze({ x0: 96, x1: 640, y0: 560, y1: 800 });
+const inRoofBox = (x, y) => x >= ROOF_BOX.x0 && x <= ROOF_BOX.x1 && y >= ROOF_BOX.y0 && y <= ROOF_BOX.y1;
+
+test('PR-R1 P0-3: rpg-sim.js holds no station coordinates of its own and the view has no after-the-fact bridge', () => {
+  const simSrc = readFileSync(resolve(RPG_DIR, 'rpg-sim.js'), 'utf8');
+  assert.equal(/WORLD_STATIONS/.test(simSrc), false, 'rpg-sim.js never touches the procedural station table');
+  assert.ok(simSrc.includes('return getStation(this.world, stationId) || getStation(null, stationId);'));
+  const viewSrc = readFileSync(resolve(RPG_DIR, 'rpg-view.js'), 'utf8');
+  assert.equal(/alignActorsToWalkmask|realignMonstersToWalkmaskHabitats/.test(viewSrc), false);
+  assert.ok(viewSrc.includes('sim.setWorld(world)'), 'the view hands the world to the sim and nothing more');
+  const renderSrc = readFileSync(resolve(RPG_DIR, 'rpg-render.js'), 'utf8');
+  assert.equal(/AMBIENT_LANDMARKS\b/.test(renderSrc), false, 'no hard-coded landmark table in the renderer');
+
+  // No walkmask: the default layout answers, through the same lookup
+  const plain = createRpgSim({ seed: 1, enableWildSpawner: false });
+  assert.equal(plain.world.source, 'procedural');
+  assert.deepEqual([plain._station('bounty_board').x, plain._station('bounty_board').y], [WORLD_STATIONS.bounty_board.x, WORLD_STATIONS.bounty_board.y]);
+  assert.deepEqual([plain.airship.x, plain.airship.y], [WORLD_STATIONS.airship_dock.x, WORLD_STATIONS.airship_dock.y]);
+  // A world that lacks a station falls back to the default one instead of crashing
+  const bare = createRpgSim({ seed: 1, enableWildSpawner: false, world: { ...createProceduralWorld(), stations: {} } });
+  assert.equal(bare._station('reward_counter').x, WORLD_STATIONS.reward_counter.x);
+});
+
+test('PR-R1 P0-3: on the painted world scrolls fly gate -> board clear of the roof, and every actor sits on painted ground', () => {
+  const world = loadPaintedWorld();
+  const gate = getStation(world, 'citadel_gate');
+  const board = getStation(world, 'bounty_board');
+  assert.deepEqual([gate.x, gate.y, board.x, board.y], [544, 432, 692, 976], 'the painted stations');
+
+  const check = (sim, label) => {
+    // Scrolls: from the painted gate to the painted board
+    assert.ok(sim.bountyScrolls.length >= 4, label);
+    for (const sc of sim.bountyScrolls) {
+      assert.deepEqual([sc.startX, sc.startY, sc.endX, sc.endY], [544, 432, 692, 976], `${label}: scroll endpoints`);
+    }
+    // Stationary cast, airship and the guild master
+    const dock = getStation(world, 'airship_dock');
+    assert.deepEqual([sim.airship.x, sim.airship.y], [dock.x, dock.y], `${label}: airship at the painted dock`);
+    const npc = (role) => sim.npcs.find((n) => n.role === role);
+    assert.deepEqual([npc('clerk').x, npc('clerk').y], [768, 1048], label);
+    assert.deepEqual([npc('smith').x, npc('smith').y], [784, 1104], label);
+    assert.deepEqual([npc('appraiser').x, npc('appraiser').y], [960, 1052], label);
+    assert.deepEqual([npc('elder').x, npc('elder').y], [1152, 1012], label);
+    assert.deepEqual([npc('overlord').x, npc('overlord').y], [544, 432 - 26], label);
+    // The guild master stands before the board, beside the queue the adventurers form there (V4)
+    assert.ok(Math.hypot(sim.player.x - (692 - 84), sim.player.y - (976 + 62)) <= 40, `${label}: the guild master spawns before the board (${sim.player.x},${sim.player.y})`);
+    assert.equal(isPointWalkable(world, sim.player.x, sim.player.y, sim.player.footRadius), true, `${label}: on walkable ground`);
+    for (let slot = 0; slot < 6; slot += 1) {
+      const q = sim._stationQueuePoint('bounty_board', slot);
+      assert.ok(Math.hypot(q.x - sim.player.x, q.y - sim.player.y) >= 38, `${label}: queue place ${slot} is not where the guild master stands`);
+    }
+    assert.equal(sim.player.footRadius, world.recommendedFootClearance);
+    // Heroes and monsters: legal painted ground, monsters inside their own painted habitat
+    for (const h of sim.heroes.values()) {
+      assert.equal(isPointWalkable(world, h.x, h.y, h.footRadius), true, `${label}: hero ${h.projectId} on walkable ground`);
+      assert.equal(h.footRadius, world.recommendedFootClearance);
+    }
+    for (const m of sim.monsters.values()) {
+      const hab = world.habitats[m.habitat];
+      assert.equal(isPointWalkable(world, m.x, m.y, m.footRadius), true, `${label}: ${m.id} on walkable ground`);
+      const nearest = Math.min(...hab.spawnPoints.map((sp) => Math.hypot(sp.x - m.x, sp.y - m.y)));
+      assert.ok(nearest <= 46, `${label}: ${m.id} within its habitat's spawn scatter (${nearest.toFixed(1)}px)`);
+      assert.deepEqual([m.homeX, m.homeY], [m.x, m.y]);
+    }
+  };
+
+  const tasks = [];
+  for (let i = 0; i < 8; i += 1) tasks.push(apiTask(`sc-${i}`, `proj-${i % 4}`, { complexity: ['C0', 'C1', 'C2', 'C3'][i % 4], priority: i % 3 }));
+
+  // (a) born on the painted world
+  const born = createRpgSim({ world, seed: 31 });
+  born.syncTasks(tasks);
+  check(born, 'born painted');
+
+  // (b) the way the page really boots: procedural first, tasks synced, the walkmask arrives afterwards
+  const late = createRpgSim({ seed: 31 });
+  late.syncTasks(tasks);
+  assert.equal(late.bountyScrolls[0].endX, WORLD_STATIONS.bounty_board.x, 'before the swap: procedural board');
+  late.step(0.2);
+  assert.equal(late.setWorld(world), true);
+  assert.equal(late.setWorld(null), false);
+  check(late, 'late swap');
+
+  // The whole flight, sampled every frame: never over the roof, landing ring on the board
+  const landings = [];
+  let frames = 0;
+  let roofFrames = 0;
+  let closestToRoof = Infinity;
+  while (late.bountyScrolls.length > 0 && frames < 600) {
+    late.step(1 / 60);
+    frames += 1;
+    for (const sc of late.bountyScrolls) {
+      if (inRoofBox(sc.x, sc.y)) roofFrames += 1;
+      if (sc.y >= ROOF_BOX.y0 && sc.y <= ROOF_BOX.y1) closestToRoof = Math.min(closestToRoof, sc.x - ROOF_BOX.x1);
+    }
+    for (const v of late.drainEvents().vfx) {
+      if (v.type === 'ground_ring' && v.phase === 'bounty_pinned') landings.push(v);
+    }
+  }
+  assert.equal(late.bountyScrolls.length, 0, 'every scroll landed');
+  assert.equal(roofFrames, 0, 'no scroll frame inside the roof box');
+  assert.ok(closestToRoof >= 22, `the scroll glow (r=22) stays clear of the roof box, margin ${closestToRoof.toFixed(1)}px`);
+  assert.equal(landings.length, tasks.length);
+  for (const ring of landings) {
+    assert.deepEqual([ring.x, ring.y], [692, 976], 'the landing ring is on the painted board');
+    assert.equal(inRoofBox(ring.x, ring.y), false);
+  }
+});
+
+test('PR-R1 P0-3: E reports the right station at all 10 painted stations (and at the 9 default ones)', () => {
+  const world = loadPaintedWorld();
+  const sim = createRpgSim({ world, seed: 77, enableWildSpawner: false });
+  assert.equal(world.stationIds.length, 10); // nine painted in walkmask.json + the PR-R3 Emergency Bounty Beacon
+  const seen = [];
+  for (const id of world.stationIds) {
+    const st = getStation(world, id);
+    sim.player.x = st.standX;
+    sim.player.y = st.standY;
+    const got = sim.interactNearest(128);
+    assert.equal(got.kind, 'station', `E at ${id}`);
+    assert.equal(got.stationId, id, `E at ${id} reports ${got.stationId}`);
+    assert.equal(got.role, st.role);
+    seen.push(got.stationId);
+  }
+  assert.equal(new Set(seen).size, 10, 'ten different stations, no alias reported twice');
+  // Far from everything: nothing
+  sim.player.x = 1500;
+  sim.player.y = 1200;
+  assert.equal(sim.interactNearest(128).kind, 'none');
+
+  const plain = createRpgSim({ seed: 77, enableWildSpawner: false });
+  for (const id of STATION_IDS) {
+    plain.player.x = WORLD_STATIONS[id].x;
+    plain.player.y = WORLD_STATIONS[id].y;
+    assert.equal(plain.interactNearest(128).stationId, id, `default world: E at ${id}`);
+  }
+});
+
+test('PR-R1 P0-3: plan-stage heroes walk to legal ground before the painted board, read, and stay reading', () => {
+  const world = loadPaintedWorld();
+  const sim = createRpgSim({ world, seed: 12, enableWildSpawner: false });
+  const board = getStation(world, 'bounty_board');
+  const tasks = [
+    apiTask('plan-draft', 'omega', { state: 'draft', stage: 'plan', live_state: 'idle' }),
+    apiTask('plan-wait', 'sigma', { state: 'waiting', stage: 'plan', live_state: 'waiting' }),
+    apiTask('plan-ready', 'tau', { state: 'ready', stage: 'plan', live_state: 'idle' }),
+    apiTask('plan-ready-2', 'upsilon', { state: 'ready', stage: 'plan', live_state: 'idle' }),
+    apiTask('plan-ready-3', 'phi', { state: 'ready', stage: 'plan', live_state: 'idle' }),
+  ];
+  sim.syncTasks(tasks);
+  const heroes = [...sim.heroes.values()];
+  assert.equal(heroes.length, 5);
+  for (const h of heroes) assert.equal(h.state, 'grab_bounty');
+
+  // Ten seconds to get there (the review budget), from the far end of the plaza
+  let arrivedAt = null;
+  for (let f = 0; f < 600; f += 1) {
+    sim.step(1 / 60);
+    if (arrivedAt === null && heroes.every((h) => h.pose === 'reading')) arrivedAt = (f + 1) / 60;
+  }
+  assert.ok(arrivedAt !== null && arrivedAt <= 10, `all five reading within 10s (took ${arrivedAt}s)`);
+
+  // Ten more seconds: nobody goes back to walking on the spot, nobody stacks, everybody is on legal ground
+  for (let f = 0; f < 600; f += 1) {
+    sim.step(1 / 60);
+    for (const h of heroes) assert.equal(h.pose, 'reading', `${h.projectId} keeps reading (frame ${f})`);
+  }
+  const slots = new Set();
+  for (const h of heroes) {
+    assert.equal(h.path.length, 0);
+    assert.equal(isPointWalkable(world, h.x, h.y, h.footRadius), true, `${h.projectId} stands on walkable ground`);
+    assert.ok(Math.hypot(h.x - board.x, h.y - board.y) <= 130, `${h.projectId} is at the painted board`);
+    slots.add(h.errand.slotIdx);
+  }
+  assert.equal(slots.size, 5, 'one queue place each');
+  for (let i = 0; i < heroes.length; i += 1) {
+    for (let j = i + 1; j < heroes.length; j += 1) {
+      assert.ok(Math.hypot(heroes[i].x - heroes[j].x, heroes[i].y - heroes[j].y) >= 34, 'heroes do not stand inside each other');
+    }
+  }
+});
+
+test('PR-R1 P0-3: ship reward, the claiming hero and the airship (with its SRE staging) all use the painted stations', () => {
+  const world = loadPaintedWorld();
+  const counter = getStation(world, 'reward_counter');
+  const dock = getStation(world, 'airship_dock');
+  const sim = createRpgSim({ world, seed: 4972, enableWildSpawner: false });
+
+  // Live SRE deploy staging keeps working on the painted dock
+  sim.syncTasks([
+    apiTask('sre-1', 'alpha', { title: 'Alpha Prod Rollout', stage: 'deploy' }),
+    apiTask('sre-2', 'sre', { title: 'Proxy Restart Blocked', stage: 'deploy', state: 'blocked', live_state: 'idle' }),
+  ]);
+  assert.equal(sim.airship.state, 'staging');
+  assert.equal(sim.airship.stagingCount, 2);
+  assert.equal(sim.airship.stagingBlocked, true);
+  assert.equal(sim.airship.stagingTitle, 'Alpha Prod Rollout');
+  assert.deepEqual([sim.airship.x, sim.airship.y], [dock.x, dock.y]);
+  const alpha = sim.heroes.get('alpha');
+  assert.equal(alpha.state, 'carry_deploy');
+  for (let f = 0; f < 60 * 20; f += 1) sim.step(1 / 60);
+  assert.equal(alpha.pose, 'work', 'the deploy hero reaches the dock and works');
+  assert.ok(Math.hypot(alpha.x - dock.standX, alpha.y - dock.standY) <= 90, 'at the painted dock');
+  assert.deepEqual([sim.airship.x, sim.airship.y], [dock.x, dock.y], 'a staging airship does not drift');
+
+  // Closing the deploy task: reward burst at the painted counter, hero claims there, airship leaves and returns
+  sim.drainEvents();
+  sim.syncTasks([
+    apiTask('sre-1', 'alpha', { title: 'Alpha Prod Rollout', stage: 'deploy', state: 'closed' }),
+    apiTask('sre-2', 'sre', { title: 'Proxy Restart Blocked', stage: 'deploy', state: 'blocked', live_state: 'idle' }),
+  ]);
+  const burst = sim.drainEvents().vfx.find((v) => v.type === 'ground_ring' && v.phase === 'reward_burst');
+  assert.deepEqual([burst.x, burst.y], [counter.x, counter.y], 'the reward burst is on the painted counter');
+  assert.equal(sim.airship.state, 'departing');
+  assert.equal(sim.airship.stagingCount, 1, 'the other deploy task is still staged');
+  assert.equal(alpha.state, 'claim_reward');
+
+  let sawCelebrateAtCounter = false;
+  let maxDrift = 0;
+  for (let f = 0; f < 60 * 12; f += 1) {
+    sim.step(1 / 60);
+    maxDrift = Math.max(maxDrift, Math.hypot(sim.airship.x - dock.x, sim.airship.y - dock.y));
+    if (alpha.pose === 'celebrate' && Math.hypot(alpha.x - counter.standX, alpha.y - counter.standY) <= 90) sawCelebrateAtCounter = true;
+  }
+  assert.ok(maxDrift > 300, 'the airship really flew off');
+  assert.equal(sim.airship.state, 'staging', 'back in staging for the task still open');
+  assert.deepEqual([sim.airship.x, sim.airship.y], [dock.x, dock.y], 'and back at the very dock it left');
+
+  // The claiming hero walks to the painted counter (a second shipped task gives it time to get there)
+  sim.syncTasks([
+    apiTask('sre-3', 'alpha', { title: 'Second rollout', stage: 'deploy', state: 'closed' }),
+    apiTask('sre-2', 'sre', { title: 'Proxy Restart Blocked', stage: 'deploy', state: 'blocked', live_state: 'idle' }),
+  ]);
+  assert.equal(alpha.state, 'claim_reward');
+  alpha.celebrateTimer = 30;
+  for (let f = 0; f < 60 * 15; f += 1) {
+    sim.step(1 / 60);
+    if (alpha.pose === 'celebrate' && Math.hypot(alpha.x - counter.standX, alpha.y - counter.standY) <= 90) sawCelebrateAtCounter = true;
+  }
+  assert.equal(sawCelebrateAtCounter, true, 'the hero celebrates at the painted counter');
+});
+
+// ============================================================================
+// PR-R1: monsters walk home, heroes stop and strike (P1-1), wild XP belongs to the guild master (P1-3a)
+// ============================================================================
+
+test('PR-R1 P1-1: a monster pushed out of its habitat walks back; nothing ever teleports it', () => {
+  const world = loadPaintedWorld();
+  const sim = createRpgSim({ world, seed: 61 });
+  const viewSrc = readFileSync(resolve(RPG_DIR, 'rpg-view.js'), 'utf8');
+  assert.equal(/m\.x = sp\.x|m\.homeX = sp\.x/.test(viewSrc), false, 'the view moves no monster');
+
+  const wild = [...sim.monsters.values()].filter((m) => m.track === 'wild');
+  assert.ok(wild.length >= 4);
+  for (const m of wild) {
+    const hab = world.habitats[m.habitat];
+    const home = { x: m.homeX, y: m.homeY };
+    // 1.5 habitat radii from the centre, on whatever ground is there (the review probe's exact push)
+    m.x = hab.cx + hab.radius * 1.5;
+    m.y = hab.cy;
+    const pushed = { x: m.x, y: m.y };
+    const maxStep = m.speed * (1 / 60) * 1.05 + 0.01;
+
+    sim.step(1 / 60);
+    sim.step(1 / 60);
+    const twoFrames = Math.hypot(m.x - pushed.x, m.y - pushed.y);
+    assert.ok(twoFrames < 20, `${m.id}: 2 frames moved ${twoFrames.toFixed(2)}px, not a 220px snap`);
+
+    let prev = { x: m.x, y: m.y };
+    let seconds = 0;
+    while (m.returningHome && seconds < 25) {
+      sim._stepMonsters(1 / 60);
+      const stepLen = Math.hypot(m.x - prev.x, m.y - prev.y);
+      assert.ok(stepLen <= maxStep, `${m.id}: one frame moved ${stepLen.toFixed(2)}px (walking pace is ${maxStep.toFixed(2)})`);
+      prev = { x: m.x, y: m.y };
+      seconds += 1 / 60;
+    }
+    assert.equal(m.returningHome, false, `${m.id}: home again after ${seconds.toFixed(1)}s`);
+    assert.deepEqual([m.homeX, m.homeY], [home.x, home.y], 'its home did not move');
+    assert.ok(Math.hypot(m.x - home.x, m.y - home.y) <= Math.max(20, m.radius) + 1);
+    assert.equal(isPointWalkable(world, m.x, m.y, m.footRadius), true);
+  }
+
+  // Inside the leash nothing happens: no march home for an ordinary stroll
+  const calm = wild[0];
+  calm.x = calm.homeX + 30;
+  calm.y = calm.homeY;
+  sim._stepMonsters(1 / 60);
+  assert.equal(calm.returningHome, false);
+});
+
+test('PR-R1 P1-1: a hero in striking distance plants its feet and attacks instead of shuffling after the ring slot', () => {
+  const world = loadPaintedWorld();
+  const sim = createRpgSim({ world, seed: 23, enableWildSpawner: false });
+  sim.syncTasks([
+    apiTask('dev-melee', 'alpha', { complexity: 'C2', priority: 1 }),
+    apiTask('dev-boss', 'gamma', { complexity: 'C3', priority: 0 }),
+    apiTask('dev-small', 'delta', { complexity: 'C0', priority: 3 }),
+  ]);
+  const fighters = [...sim.heroes.values()];
+  assert.equal(fighters.length, 3);
+  for (const h of fighters) assert.equal(h.state, 'fighting');
+  const mobOf = (h) => sim.monsters.get(h.assignedMonsterId);
+  // D2-A: an adventurer's blows wear the shield (down to the quarter left for the Guild Master) and nothing else
+  const shieldFloor = (m) => Math.round(m.maxShieldHp * 0.25);
+  const stageHp = new Map(fighters.map((h) => [h.id, mobOf(h).hp]));
+  for (const h of fighters) assert.deepEqual(mobOf(h).affixes, [], 'an ordinary dev task is not sealed');
+  for (const h of fighters) assert.equal(mobOf(h).shieldHp, mobOf(h).maxShieldHp, 'a full shield before the fight');
+
+  // Let everybody reach their monster
+  for (let f = 0; f < 60 * 25; f += 1) sim.step(1 / 60);
+  for (const h of fighters) assert.equal(h.engaged, true, `${h.projectId} is in striking distance`);
+
+  // Then watch 12 seconds of the fight
+  const before = new Map(fighters.map((h) => [h.id, mobOf(h).shieldHp]));
+  const walked = new Map(fighters.map((h) => [h.id, 0]));
+  const walkFrames = new Map(fighters.map((h) => [h.id, 0]));
+  const attacks = new Map(fighters.map((h) => [h.id, 0]));
+  const lastCd = new Map(fighters.map((h) => [h.id, h.attackCooldown]));
+  for (let f = 0; f < 60 * 12; f += 1) {
+    const pos = new Map(fighters.map((h) => [h.id, { x: h.x, y: h.y }]));
+    sim.step(1 / 60);
+    for (const h of fighters) {
+      // Distance covered on foot. A dash-strike skill (one frame, far beyond walking pace) is an attack, not a shuffle.
+      const moved = Math.hypot(h.x - pos.get(h.id).x, h.y - pos.get(h.id).y);
+      if (moved <= h.speed * (1 / 60) * 1.5) walked.set(h.id, walked.get(h.id) + moved);
+      if (h.pose === 'walk') walkFrames.set(h.id, walkFrames.get(h.id) + 1);
+      if (h.attackCooldown > lastCd.get(h.id)) attacks.set(h.id, attacks.get(h.id) + 1);
+      lastCd.set(h.id, h.attackCooldown);
+    }
+  }
+  for (const h of fighters) {
+    const m = mobOf(h);
+    assert.ok(attacks.get(h.id) >= 8, `${h.projectId} attacked ${attacks.get(h.id)} times in 12s (cooldown 1.05s)`);
+    assert.ok(m.shieldHp < before.get(h.id) || m.shieldHp === shieldFloor(m), `${h.projectId} really wears its monster's shield`);
+    assert.ok(m.shieldHp < m.maxShieldHp && m.shieldHp >= shieldFloor(m) && m.shieldHp > 0, `${h.projectId} never breaks the shield itself (${m.shieldHp}/${m.maxShieldHp})`);
+    assert.equal(m.hp, stageHp.get(h.id), `${h.projectId}'s blows do not move the stage health`);
+    assert.equal(sim.bossMarkedTaskIds.has(m.taskId), false, 'an adventurer earns no assist mark');
+    assert.ok(walkFrames.get(h.id) <= 60 * 12 * 0.25, `${h.projectId} walked ${walkFrames.get(h.id)} of 720 frames`);
+    assert.ok(walked.get(h.id) <= 260, `${h.projectId} walked ${walked.get(h.id).toFixed(0)}px in 12s of fighting`);
+  }
+
+  // Hysteresis: a small drift of the target does not break the stance, a long one does
+  const h = fighters[0];
+  const m = mobOf(h);
+  m.heldTimer = 0;
+  // measured from the hero's ring place, as the sim does (where it happens to stand may already be a few px out)
+  const place = sim.ringAllocator.acquireSlot(sim.world, m, h.id, { x: h.x, y: h.y }, {
+    attackerRadius: h.radius,
+    footRadius: h.footRadius,
+    mode: h.combatStyle,
+  });
+  const ring = Math.hypot(place.x - m.x, place.y - m.y);
+  h.engaged = true;
+  h.x = m.x - (ring + 14);
+  h.y = m.y;
+  sim._stepHeroes(1 / 60);
+  assert.equal(h.engaged, true, 'a 14px drift keeps the hero planted');
+  h.x = m.x - 400;
+  sim._stepHeroes(1 / 60);
+  assert.equal(h.engaged, false, 'a target far out of reach makes the hero walk again');
+});
+
+test('PR-R1 P1-3a: wild-kill XP is credited to the guild master even while a hero is possessed', () => {
+  const kills = [];
+  const sim = createRpgSim({ seed: 42, enableWildSpawner: false, callbacks: { onWildKill: (ev) => kills.push(ev) } });
+  sim.syncTasks([apiTask('own-1', 'alpha')]);
+  const hero = sim.heroes.get('alpha');
+  assert.equal(sim.possessHero('alpha').ok, true);
+  const slime = sim.spawnWildMonster('crystal_slime', 'crystal_grove', { x: 920, y: 210 });
+  const playerXp = sim.player.totalXp;
+  const heroXp = hero.totalXp;
+  sim._handleWildMonsterDeath(slime);
+  assert.equal(kills.length, 1);
+  assert.equal(sim.player.totalXp, playerXp + slime.xpReward, 'the guild master gets the XP, as the backend ledger records it');
+  assert.equal(hero.totalXp, heroXp, 'the possessed hero keeps only its own ship XP');
+});
+
+// ============================================================================
+// PR-R2: the server's classification is the only one that counts (P1-4, D2-A)
+// ============================================================================
+
+const SRC_DIR = resolve(__dirname, '../../../src');
+
+// Run the real backend classifier (rpg.py) over task rows: the records /api/rpg/state would send for them
+function serverClassify(tasks) {
+  const code = [
+    'import json, sys',
+    'from tt.ui import rpg',
+    'tasks = json.load(sys.stdin)',
+    'out = []',
+    'for t in tasks:',
+    '    m = rpg.classify_task_monster(t, now=1800000000)',
+    '    m["task_id"] = t["id"]',
+    '    out.append(m)',
+    'json.dump(dict(records=out, wild=sorted(rpg.WILD_KILL_SPECIES), stage_order=list(rpg.STAGE_ORDER),',
+    '    species={s["id"]: dict(tier=s["tier"], habitat=s["habitat"], xp=rpg.TIER_XP_REWARDS[s["tier"]],',
+    '        gold=rpg.TIER_GOLD_REWARDS[s["tier"]], crystal=rpg.TIER_CRYSTAL_REWARDS[s["tier"]]) for s in rpg.MONSTER_SPECIES_LIST}), sys.stdout)',
+  ].join('\n');
+  const run = spawnSync('python3', ['-B', '-c', code], {
+    input: JSON.stringify(tasks),
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONPATH: SRC_DIR, PYTHONDONTWRITEBYTECODE: '1' },
+  });
+  assert.equal(run.status, 0, `python3 classifier failed: ${run.stderr}`);
+  return JSON.parse(run.stdout);
+}
+
+// Rows shaped like /api/tasks, covering every real signal the classification reads
+const SIGNAL_ROWS = [
+  apiTask('gamma-c3-boss', 'gamma', { title: '[C3] core architecture final review', priority: 0, complexity: 'C3', stage: 'review', segment: 'ship' }),
+  apiTask('beta-c2-dep', 'beta', { title: '[C2] rune route lock', priority: 1, complexity: 'C2', state: 'waiting', unmet_deps: ['beta-c1-api'], live_state: 'queued', wait_for: 'beta-c1-api' }),
+  apiTask('delta-c2-fail', 'delta', { title: '[C2] regression fix', priority: 1, complexity: 'C2', stage: 'test', pr_ci: 'fail', last_action: 'pytest_failed' }),
+  apiTask('alpha-c0-copy', 'alpha', { title: '[C0] copy tweak', priority: 3, complexity: 'C0' }),
+  apiTask('alpha-stale-q', 'alpha', { state: 'ready', live_state: 'queued' }),
+  apiTask('alpha-stalled', 'alpha', { live_state: 'stalled' }),
+  apiTask('alpha-starved', 'alpha', { live_state: 'starved', pr_ci: 'pending' }),
+  apiTask('beta-blocked', 'beta', { state: 'blocked', live_state: 'idle' }),
+  apiTask('beta-owner', 'beta', { state: 'decision', wait_for: 'owner', stage: '' }),
+  apiTask('beta-waiting', 'beta', { state: 'waiting', live_state: 'waiting', wait_for: 'upstream review', stage: '' }),
+  apiTask('gamma-deploy', 'gamma', { title: '[C3] release train', priority: 1, complexity: 'C3', stage: 'deploy', segment: 'ship' }),
+  apiTask('gamma-live-sre', 'gamma', { stage: 'dev', live_stage: 'sre' }),
+  apiTask('delta-spec', 'delta', { stage: 'spec', state: 'ready' }),
+  apiTask('delta-arch', 'delta', { stage: 'architect', complexity: 'C3' }),
+  apiTask('delta-noexplicit', 'delta', { stage: '', state: 'review' }),
+  apiTask('delta-seg-test', 'delta', { stage: '', segment: 'qa-pass' }),
+];
+
+test('PR-R2 P1-4: one species / tier / reward table on both sides, and the wild track is the same set', () => {
+  const server = serverClassify([]);
+  assert.deepEqual(Object.keys(server.species).sort(), [...MONSTER_SPECIES_IDS].sort());
+  for (const id of MONSTER_SPECIES_IDS) {
+    const sp = MONSTER_CATALOG[id];
+    assert.deepEqual(
+      { tier: sp.tier, habitat: sp.habitat, xp: sp.xpReward, gold: sp.goldReward, crystal: sp.crystalReward },
+      server.species[id],
+      `${id}: the page and the server table agree`,
+    );
+  }
+  // S2: what the sim may spawn on the wild track is exactly what /api/rpg/wild-kill accepts
+  const spawnable = MONSTER_SPECIES_IDS.filter((id) => !MONSTER_CATALOG[id].isBoss).sort();
+  assert.deepEqual(spawnable, server.wild);
+  assert.equal(server.wild.includes('astral_overlord'), false);
+  const sim = createRpgSim({ seed: 62, enableWildSpawner: true });
+  for (let i = 0; i < 400; i += 1) sim.spawnWildMonster();
+  sim._ensureWildPopulation(7);
+  for (const m of sim.monsters.values()) {
+    assert.ok(server.wild.includes(m.speciesId), `wild ${m.speciesId} is accepted by the server`);
+    assert.equal(m.tier, server.species[m.speciesId].tier, 'and it reports the species tier (S1)');
+  }
+  assert.deepEqual(server.stage_order, [...TASK_STAGE_ORDER]);
+});
+
+test('PR-R2 P1-4: the sim shows the server classification, field for field, instead of its own', () => {
+  const { records } = serverClassify(SIGNAL_ROWS);
+  const byId = new Map(records.map((r) => [r.task_id, r]));
+
+  // The drift this closes: the page said T7 / +550 for the boss the server settles as T8 / +900
+  const boss = SIGNAL_ROWS[0];
+  const localBoss = classifyTaskToMonster(boss);
+  const serverBoss = byId.get('gamma-c3-boss');
+  assert.equal(localBoss.tier, 7);
+  assert.equal(localBoss.xpReward, 550);
+  assert.deepEqual([serverBoss.species_id, serverBoss.tier, serverBoss.reward_xp], ['astral_overlord', 8, 900]);
+
+  const sim = createRpgSim({ seed: 71, enableWildSpawner: false, world: loadPaintedWorld() });
+  sim.syncTasks(SIGNAL_ROWS, null, { classifications: records });
+  for (const row of SIGNAL_ROWS) {
+    const rec = byId.get(row.id);
+    const mob = sim.monsters.get(sim.realTaskToMonsterId.get(row.id));
+    assert.ok(mob, row.id);
+    assert.deepEqual(
+      {
+        species_id: mob.speciesId, tier: mob.tier, habitat: mob.habitat, reward_xp: mob.xpReward,
+        gold_reward: mob.goldReward, crystal_reward: mob.crystalReward, affixes: mob.affixes,
+        awaiting_decision: mob.awaitingDecision, stage_index: mob.stageIndex, stage_hp_ratio: mob.stageHpRatio,
+      },
+      {
+        species_id: rec.species_id, tier: rec.tier, habitat: rec.habitat, reward_xp: rec.reward_xp,
+        gold_reward: rec.gold_reward, crystal_reward: rec.crystal_reward, affixes: rec.affixes,
+        awaiting_decision: rec.awaiting_decision, stage_index: rec.stage_index, stage_hp_ratio: rec.stage_hp_ratio,
+      },
+      `${row.id}: monster === /api/rpg/state record`,
+    );
+    assert.equal(mob.classifiedBy, 'server');
+    assert.equal(mob.maxHp, MONSTER_CATALOG[rec.species_id].maxHp);
+    assert.equal(rec.reward_xp, rec.xp_reward, 'both reward names are sent');
+  }
+
+  // A later sync from the task feed alone (no state with it) keeps every record
+  sim.syncTasks(SIGNAL_ROWS);
+  const again = sim.monsters.get(sim.realTaskToMonsterId.get('gamma-c3-boss'));
+  assert.deepEqual([again.speciesId, again.tier, again.xpReward, again.classifiedBy], ['astral_overlord', 8, 900, 'server']);
+});
+
+test('PR-R2 P1-4: on the real signal fields the local fallback agrees with the server (affixes, stage, progress)', () => {
+  const { records } = serverClassify(SIGNAL_ROWS);
+  const want = {
+    'gamma-c3-boss': [[], 'review'],
+    'beta-c2-dep': [['sealed'], 'dev'],
+    'delta-c2-fail': [['cursed'], 'test'],
+    'alpha-c0-copy': [[], 'dev'],
+    'alpha-stale-q': [[], 'dev'],
+    'alpha-stalled': [['enraged'], 'dev'],
+    'alpha-starved': [['enraged'], 'dev'],
+    'beta-blocked': [['enraged'], 'dev'],
+    'beta-owner': [[], 'c3'],
+    'beta-waiting': [[], 'plan'],
+    'gamma-deploy': [[], 'deploy'],
+    'gamma-live-sre': [[], 'deploy'],
+    'delta-spec': [[], 'plan'],
+    'delta-arch': [[], 'c3'],
+    'delta-noexplicit': [[], 'review'],
+    'delta-seg-test': [[], 'test'],
+  };
+  assert.equal(records.length, Object.keys(want).length);
+  for (let i = 0; i < SIGNAL_ROWS.length; i += 1) {
+    const row = SIGNAL_ROWS[i];
+    const rec = records[i];
+    const local = classifyTaskToMonster(row);
+    const stage = deriveTaskStage(row);
+    assert.deepEqual([rec.affixes, rec.stage], want[row.id], `${row.id}: server`);
+    assert.deepEqual([local.affixes, stage], want[row.id], `${row.id}: page`);
+    assert.equal(local.awaitingDecision, rec.awaiting_decision, `${row.id}: awaiting decision`);
+    assert.deepEqual(
+      stageProgress(stage),
+      { stageIndex: rec.stage_index, stageHpRatio: rec.stage_hp_ratio },
+      `${row.id}: six-segment progress`,
+    );
+  }
+  // The six segments: plan 0 .. deploy 5, the bar going down one sixth a stage; a shipped task has none left
+  assert.deepEqual(TASK_STAGE_ORDER.map((st) => stageProgress(st)), [
+    { stageIndex: 0, stageHpRatio: 1 },
+    { stageIndex: 1, stageHpRatio: 0.8333 },
+    { stageIndex: 2, stageHpRatio: 0.6667 },
+    { stageIndex: 3, stageHpRatio: 0.5 },
+    { stageIndex: 4, stageHpRatio: 0.3333 },
+    { stageIndex: 5, stageHpRatio: 0.1667 },
+  ]);
+  assert.deepEqual(stageProgress('ship'), { stageIndex: 5, stageHpRatio: 0 });
+  assert.deepEqual(stageProgress('nonsense'), { stageIndex: 0, stageHpRatio: 1 });
+});
+
+test('PR-R2 P1-4: a task with no record yet shows the local guess, then becomes the server monster in place', () => {
+  const row = SIGNAL_ROWS[0];
+  const { records } = serverClassify([row]);
+  const sim = createRpgSim({ seed: 73, enableWildSpawner: false, world: loadPaintedWorld() });
+
+  // Fresh from the live feed: nothing from the server yet
+  sim.syncTasks([row]);
+  const mob = sim.monsters.get(sim.realTaskToMonsterId.get(row.id));
+  assert.deepEqual([mob.classifiedBy, mob.tier, mob.xpReward], ['local', 7, 550]);
+  assert.deepEqual([mob.stageIndex, mob.stageHpRatio], [3, 0.5], 'stage progress is there from the first frame');
+  assert.equal(mob.hp, Math.round(mob.maxHp / 2), 'and the health bar shows it');
+  mob.shieldHp = Math.round(mob.maxShieldHp / 4);
+  const at = { x: mob.x, y: mob.y, id: mob.id };
+
+  // /api/rpg/state arrives: same monster object, same spot, the server's identity and numbers
+  sim.syncTasks([row], null, { classifications: records });
+  const after = sim.monsters.get(sim.realTaskToMonsterId.get(row.id));
+  assert.equal(after, mob, 'not respawned');
+  assert.deepEqual({ x: mob.x, y: mob.y, id: mob.id }, at, 'not moved by hand');
+  assert.deepEqual([mob.classifiedBy, mob.speciesId, mob.tier, mob.habitat, mob.xpReward], ['server', 'astral_overlord', 8, 'abyssal_altar', 900]);
+  assert.equal(mob.maxHp, MONSTER_CATALOG.astral_overlord.maxHp);
+  assert.equal(mob.hp, Math.round(mob.maxHp * 0.5), 'health is the stage share of the new maximum');
+  assert.ok(Math.abs(mob.shieldHp / mob.maxShieldHp - 0.25) < 0.01, 'the shield keeps its share');
+  assert.equal(mob.radius, MONSTER_CATALOG.astral_overlord.radius);
+  // its new habitat is a walk away, on its own feet
+  const altar = sim.world.habitats.abyssal_altar;
+  for (let i = 0; i < 2400; i += 1) sim.step(1 / 30);
+  assert.ok(Math.hypot(mob.x - mob.homeX, mob.y - mob.homeY) < Math.hypot(at.x - mob.homeX, at.y - mob.homeY), 'it walked towards home');
+  assert.ok(altar, 'the painted world has the altar');
+
+  // A state snapshot that no longer lists the task does not turn it back into the local guess
+  sim.syncTasks([row], null, { classifications: [] });
+  assert.deepEqual([mob.classifiedBy, mob.speciesId, mob.tier, mob.xpReward], ['server', 'astral_overlord', 8, 900]);
+  // while its live signals still follow the feed
+  sim.syncTasks([{ ...row, pr_ci: 'fail' }]);
+  assert.deepEqual(mob.affixes, ['cursed']);
+
+  // Ship: the adventurer is paid what the server record says, not the local 550
+  const paid = [];
+  const shipSim = createRpgSim({ seed: 74, enableWildSpawner: false, callbacks: { onShipReward: (ev) => paid.push(ev) } });
+  shipSim.syncTasks([row], null, { classifications: records });
+  shipSim.syncTasks([{ ...row, state: 'closed' }]);
+  assert.equal(paid.length, 1);
+  assert.equal(paid[0].xpAward, 900);
+
+  // A record the page cannot draw (unknown species) is ignored, never half-applied
+  const local = classifyTaskToMonster(row);
+  assert.equal(applyServerClassification(local, { species_id: 'no_such_beast', tier: 8 }), local);
+  assert.equal(applyServerClassification(local, null), local);
+  const partial = applyServerClassification(local, { species_id: 'void_dragon', affixes: ['cursed', 'made_up'] });
+  assert.deepEqual([partial.speciesId, partial.tier, partial.xpReward, partial.affixes], ['void_dragon', 7, 550, ['cursed']]);
 });

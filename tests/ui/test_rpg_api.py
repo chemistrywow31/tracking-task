@@ -1,4 +1,5 @@
 """Unit and integration tests for Style C RPG progression DB, skill registry, and API."""
+import hashlib
 import http.client
 import json
 import os
@@ -9,7 +10,9 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 import uuid
 
 REPO = Path(__file__).resolve().parents[2]
@@ -17,7 +20,8 @@ SRC = REPO / 'src'
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from tt.ui import events as events_mod, rpg, server as server_mod  # noqa: E402
+from tt import migrate  # noqa: E402
+from tt.ui import dbconn, events as events_mod, projects, rpg, server as server_mod, store as store_mod  # noqa: E402
 
 SCHEMA_SQL = (SRC / 'tt' / 'schema.sql').read_text(encoding='utf-8')
 BASE_NOW = 1_800_000_000
@@ -54,6 +58,11 @@ def _add_task(conn: sqlite3.Connection, task_id: str, project: str, state: str, 
     cols = ','.join(row)
     placeholders = ','.join('?' * len(row))
     conn.execute(f'INSERT INTO task({cols}) VALUES ({placeholders})', tuple(row.values()))
+
+
+def _set_state(conn: sqlite3.Connection, task_id: str, state: str) -> None:
+    conn.execute('UPDATE task SET state=? WHERE id=?', (state, task_id))
+    conn.commit()
 
 
 def _snapshot_non_rpg_tables(conn: sqlite3.Connection) -> dict:
@@ -140,6 +149,8 @@ class RpgSchemaAndProgressionTests(unittest.TestCase):
     def test_schema_works_with_autocommit_and_active_transaction(self):
         conn = sqlite3.connect(':memory:', isolation_level=None)
         self.addCleanup(conn.close)
+        conn.execute('CREATE TABLE task(id TEXT PRIMARY KEY, project TEXT NOT NULL, state TEXT NOT NULL)')
+        conn.execute("INSERT INTO task VALUES ('tx-task-1', 'alpha', 'running')")
         rpg.ensure_rpg_schema(conn, now=BASE_NOW)
         conn.execute('BEGIN')
         rpg.ensure_rpg_schema(conn, now=BASE_NOW + 10)
@@ -488,6 +499,13 @@ class RpgSyncAssistAndApiTests(unittest.TestCase):
     def test_default_fresh_lv1_and_idempotent_ship_xp_with_assist_bonus(self):
         before_tt = _snapshot_non_rpg_tables(self.conn)
 
+        # A closed task takes no assist mark (S4): the mark is stamped while live-ship is still open.
+        st_closed, body_closed = rpg.handle_rpg_post(
+            '/api/rpg/assist', {'task_id': 'live-ship', 'combo_peak': 12, 'shield_broken': True}, self.conn, now=BASE_NOW + 80,
+        )
+        self.assertEqual((st_closed, body_closed['code']), (409, 'task_closed'))
+        _set_state(self.conn, 'live-ship', 'running')
+
         # Record assist on live-ship before syncing its Ship XP (+15% bonus).
         st_a1, body_a1 = rpg.handle_rpg_post(
             '/api/rpg/assist',
@@ -509,6 +527,7 @@ class RpgSyncAssistAndApiTests(unittest.TestCase):
         self.assertEqual(st_a2, 200)
         self.assertEqual(body_a2['assist']['combo_peak'], 12)
         self.assertTrue(body_a2['assist']['shield_broken'])
+        _set_state(self.conn, 'live-ship', 'closed')  # the task ships
 
         # Default sync ignores historical tasks (pre-activation) and credits only live-ship.
         res1 = rpg.sync_shipped_tasks_xp(self.conn, include_historical=False, now=BASE_NOW + 150)
@@ -553,7 +572,7 @@ class RpgSyncAssistAndApiTests(unittest.TestCase):
         rpg.sync_shipped_tasks_xp(self.conn, include_historical=False, now=BASE_NOW + 150)
         st_w, wild_res = rpg.handle_rpg_post(
             '/api/rpg/wild-kill',
-            {'species_id': 'wild_mimic', 'tier': 4, 'combo': 5},
+            {'species_id': 'wild_mimic', 'tier': 8, 'combo': 5},
             self.conn,
             now=BASE_NOW + 160,
         )
@@ -561,8 +580,15 @@ class RpgSyncAssistAndApiTests(unittest.TestCase):
         wild_xp = wild_res['reward']['xp_delta']
         self.assertIn('gilded_mimic_badge', wild_res['player']['unlocked_cosmetics'])
 
-        # Assist a historical task before syncing history -> +15% on T8 (900 -> 1035).
+        # A task that already shipped takes no mark (S4) ...
+        with self.assertRaises(rpg.RPGError) as closed_mark:
+            rpg.record_pr_assist(self.conn, 'hist-c3', combo_peak=20, shield_broken=True, now=BASE_NOW + 165)
+        self.assertEqual((closed_mark.exception.status, closed_mark.exception.payload['code']), (409, 'task_closed'))
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM rpg_assist_marks').fetchone()[0], 0)
+        # ... so the mark is stamped while it was still open: +15% on T8 (900 -> 1035) once history is synced.
+        _set_state(self.conn, 'hist-c3', 'running')
         rpg.record_pr_assist(self.conn, 'hist-c3', combo_peak=20, shield_broken=True, now=BASE_NOW + 165)
+        _set_state(self.conn, 'hist-c3', 'closed')
 
         # One-click POST /api/rpg/sync-history
         st_s1, s1 = rpg.handle_rpg_post('/api/rpg/sync-history', {}, self.conn, now=BASE_NOW + 200)
@@ -724,8 +750,8 @@ class RpgSyncAssistAndApiTests(unittest.TestCase):
         st_adv, body_adv = rpg.handle_rpg_post(
             '/api/rpg/adventurer',
             {
-                'project_id': 'gamma',
-                'display_name': 'Gamma Runner',
+                'project_id': 'beta',
+                'display_name': 'Beta Runner',
                 'class_id': 'punk_brawler',
                 'paperdoll': {'headwear': 'headphones', 'accent_color': '#F97316'},
                 'loadout': {'Q': 'volt_uppercut', 'W': 'riot_charge'},
@@ -735,7 +761,7 @@ class RpgSyncAssistAndApiTests(unittest.TestCase):
             now=BASE_NOW + 25,
         )
         self.assertEqual(st_adv, 200)
-        self.assertEqual(body_adv['adventurer']['project_id'], 'gamma')
+        self.assertEqual(body_adv['adventurer']['project_id'], 'beta')
         self.assertEqual(body_adv['adventurer']['class_id'], 'punk_brawler')
         self.assertEqual(body_adv['adventurer']['paperdoll']['accent_color'], '#f97316')
 
@@ -846,7 +872,7 @@ class RpgSyncAssistAndApiTests(unittest.TestCase):
         # Wild T8 kill unlocks cosmic_crown_aura and levels up the Guild Master.
         st_w, wbody = rpg.handle_rpg_post(
             '/api/rpg/wild-kill',
-            {'species_id': 'astral_overlord', 'tier': 8, 'combo': 25},
+            {'species_id': 'wild_mimic', 'tier': 8, 'combo': 25},
             self.conn,
             now=BASE_NOW + 50,
         )
@@ -1113,7 +1139,7 @@ class RpgServerHttpTests(unittest.TestCase):
         st, _, wk_res = self._request(
             'POST',
             '/api/rpg/wild-kill',
-            {'species_id': 'wild_mimic', 'tier': 4, 'combo': 8},
+            {'species_id': 'wild_mimic', 'tier': 8, 'combo': 8},
             csrf=True,
         )
         self.assertEqual(st, 200)
@@ -1162,6 +1188,890 @@ class RpgServerHttpTests(unittest.TestCase):
         st, _, eq_res = self._request('POST', '/api/rpg/player', {'loadout': {'Q': 'http_prism_lance'}}, csrf=True)
         self.assertEqual(st, 200)
         self.assertEqual(eq_res['player']['loadout']['Q'], 'http_prism_lance')
+
+
+def _make_full_tt_db(path: Path) -> None:
+    """A database migrated the way a real install is: the enriched task read (complexity, stage, pr_ci,
+    live_state, unmet_deps) works on it, which the bare schema of ``_make_tt_db`` does not allow."""
+    conn = sqlite3.connect(str(path))
+    conn.executescript(SCHEMA_SQL)
+    conn.commit()
+    conn.close()
+    migrate.ensure_migrated(path)
+    projects.apply_004(path)
+    migrate.ensure_req_groups(path)
+
+
+def _add_full_task(conn, task_id, project, title, state, priority, segment, last_at, **extra):
+    row = {
+        'id': task_id, 'project': project, 'title': title, 'state': state, 'driver': 'dispatcher',
+        'next_action': 'continue', 'last_action': 'updated', 'last_at': last_at, 'check_at': last_at + 86400,
+        'priority': priority, 'segment': segment, 'runner': 'unknown', 'handoff_ref': '', 'wait_for': '',
+    }
+    row.update(extra)
+    conn.execute(f"INSERT INTO task({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
+
+
+def _ledger_rows(conn, like='%'):
+    return conn.execute('SELECT COUNT(*) FROM rpg_xp_ledger WHERE source_key LIKE ?', (like,)).fetchone()[0]
+
+
+class RpgInputHardeningTests(unittest.TestCase):
+    """S1-S4: what a client may claim about a wild kill, an assist mark and an adventurer."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix='tt-rpg-s14-')
+        self.addCleanup(self.tmpdir.cleanup)
+        self.db_path = Path(self.tmpdir.name) / 'tasks.sqlite3'
+        self.conn = _make_tt_db(self.db_path)
+        self.addCleanup(self.conn.close)
+        _add_task(self.conn, 'open-1', 'alpha', 'running', BASE_NOW + 10, handoff_ref='complexity=C2')
+        _add_task(self.conn, 'closed-1', 'alpha', 'closed', BASE_NOW - 3600, handoff_ref='complexity=C1')
+        self.conn.commit()
+        rpg.ensure_rpg_schema(self.conn, now=BASE_NOW)
+        self.before_tt = _snapshot_non_rpg_tables(self.conn)
+
+    def _post(self, path, payload, now=BASE_NOW + 100):
+        return rpg.handle_rpg_post(path, payload, self.conn, now=now)
+
+    def _player(self):
+        return dict(zip(('xp', 'gold', 'crystals', 'cosmetics'), self.conn.execute(
+            'SELECT xp, gold, crystals, unlocked_cosmetics_json FROM rpg_player_profile WHERE id=1').fetchone()))
+
+    def test_s1_wild_kill_reward_tier_is_the_species_own_tier(self):
+        # A slime claiming to be a T8: refused, and nothing is paid
+        for bad_tier in (8, 2, 0, 9, -1, '1', 1.0, True):
+            st, body = self._post('/api/rpg/wild-kill', {'species_id': 'crystal_slime', 'tier': bad_tier})
+            self.assertEqual((st, body['code']), (400, 'invalid_tier'), msg=f'tier={bad_tier!r}')
+        self.assertEqual(_ledger_rows(self.conn), 0)
+        self.assertEqual(self._player()['xp'], 0)
+        self.assertNotIn('cosmic_crown_aura', self._player()['cosmetics'])
+
+        # No tier sent: the species table decides (T1 slime = 15 XP * 0.5 -> 8)
+        st, body = self._post('/api/rpg/wild-kill', {'species_id': 'crystal_slime'})
+        self.assertEqual(st, 200)
+        self.assertEqual((body['reward']['tier'], body['reward']['xp_delta']), (1, 8))
+        # The right tier sent: same reward, never more
+        st, body = self._post('/api/rpg/wild-kill', {'species_id': 'crystal_slime', 'tier': 1})
+        self.assertEqual((st, body['reward']['tier'], body['reward']['xp_delta']), (200, 1, 8))
+        self.assertEqual(
+            self.conn.execute('SELECT DISTINCT monster_tier FROM rpg_xp_ledger').fetchall(), [(1,)])
+        self.assertEqual(self.conn.execute(
+            "SELECT tier FROM rpg_bestiary_kills WHERE species_id='crystal_slime'").fetchone()[0], 1)
+        # Every wild species pays by its own tier
+        for species_id in sorted(rpg.WILD_KILL_SPECIES):
+            st, body = self._post('/api/rpg/wild-kill', {'species_id': species_id})
+            self.assertEqual((st, body['reward']['tier']), (200, rpg.MONSTER_SPECIES[species_id]['tier']), msg=species_id)
+        self.assertEqual(_snapshot_non_rpg_tables(self.conn), self.before_tt)
+
+    def test_s2_wild_kill_refuses_boss_species(self):
+        self.assertEqual(rpg.WILD_KILL_SPECIES, frozenset({
+            'crystal_slime', 'glitch_wisp', 'rift_goblin', 'brass_sapper', 'rune_skeleton', 'crystal_wolf',
+            'obsidian_golem', 'shadow_twinblade', 'abyssal_knight', 'void_warlock', 'wild_mimic',
+        }))
+        bosses = sorted(set(rpg.MONSTER_SPECIES) - rpg.WILD_KILL_SPECIES)
+        self.assertEqual(bosses, ['astral_overlord', 'crimson_archduke', 'inferno_mech', 'thunder_wyvern', 'void_dragon'])
+        for species_id in bosses:
+            for payload in ({'species_id': species_id}, {'species_id': species_id, 'tier': rpg.MONSTER_SPECIES[species_id]['tier']}):
+                st, body = self._post('/api/rpg/wild-kill', payload)
+                self.assertEqual((st, body['code']), (400, 'not_wild_species'), msg=str(payload))
+        self.assertEqual(_ledger_rows(self.conn), 0)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM rpg_bestiary_kills').fetchone()[0], 0)
+        self.assertNotIn('cosmic_crown_aura', self._player()['cosmetics'])
+        # The mimic is the T8 of the wild track and still pays as one
+        st, body = self._post('/api/rpg/wild-kill', {'species_id': 'wild_mimic'})
+        self.assertEqual((st, body['reward']['tier']), (200, 8))
+        self.assertIn('cosmic_crown_aura', body['player']['unlocked_cosmetics'])
+
+    def test_s3_wild_kill_request_id_is_idempotent(self):
+        rid = str(uuid.uuid4())
+        kill = {'species_id': 'crystal_wolf', 'tier': 3, 'combo': 4, 'request_id': rid}
+        st1, first = self._post('/api/rpg/wild-kill', kill, now=BASE_NOW + 100)
+        self.assertEqual((st1, first['replayed'], first['source_key']), (200, False, f'wild:{rid}'))
+        after_first = self._player()
+
+        # The same request again (a lost answer, a retried 503): 200, replayed, and not one point more
+        for attempt in range(3):
+            st, again = self._post('/api/rpg/wild-kill', kill, now=BASE_NOW + 200 + attempt)
+            self.assertEqual((st, again['replayed']), (200, True))
+            self.assertEqual(again['reward'], first['reward'])
+            self.assertEqual(again['source_key'], first['source_key'])
+            self.assertEqual(again['player']['xp'], first['player']['xp'])
+            self.assertEqual(again['bestiary_entry']['kill_count'], 1)
+        self.assertEqual(self._player(), after_first)
+        self.assertEqual(_ledger_rows(self.conn), 1)
+
+        # A different id is a different kill and adds up normally
+        st2, second = self._post('/api/rpg/wild-kill', dict(kill, request_id=str(uuid.uuid4())))
+        self.assertEqual((st2, second['replayed']), (200, False))
+        self.assertEqual(second['player']['xp'], first['player']['xp'] + first['reward']['xp_delta'])
+        self.assertEqual(second['bestiary_entry']['kill_count'], 2)
+        self.assertEqual(_ledger_rows(self.conn), 2)
+        # No id at all keeps working, each post its own kill
+        for _ in range(2):
+            st, body = self._post('/api/rpg/wild-kill', {'species_id': 'crystal_wolf', 'combo': 4})
+            self.assertEqual((st, body['replayed']), (200, False))
+        self.assertEqual(_ledger_rows(self.conn), 4)
+
+        # The id is spent: another kill under it is a conflict, not a silent replay
+        for other in (dict(kill, species_id='crystal_slime', tier=1), dict(kill, combo=9)):
+            st, body = self._post('/api/rpg/wild-kill', other)
+            self.assertEqual((st, body['code']), (409, 'request_conflict'), msg=str(other))
+        # Malformed ids never reach the ledger
+        for bad in ('', 'a b', 'x' * 65, 'semi;colon', '../up', None, 7, ['a']):
+            st, body = self._post('/api/rpg/wild-kill', dict(kill, request_id=bad))
+            self.assertEqual((st, body['code']), (400, 'invalid_request_id'), msg=repr(bad))
+        self.assertEqual(_ledger_rows(self.conn), 4)
+        self.assertEqual(self._player()['xp'], sum(
+            r[0] for r in self.conn.execute("SELECT xp_delta FROM rpg_xp_ledger WHERE target_type='player'")))
+        self.assertEqual(_snapshot_non_rpg_tables(self.conn), self.before_tt)
+
+    def test_s4_assist_needs_an_open_task_and_an_adventurer_a_known_project(self):
+        mark = {'combo_peak': 9, 'shield_broken': True}
+        st, body = self._post('/api/rpg/assist', dict(mark, task_id='no-such-task-zzz'))
+        self.assertEqual((st, body['code']), (404, 'unknown_task'))
+        st, body = self._post('/api/rpg/assist', dict(mark, task_id='closed-1'))
+        self.assertEqual((st, body['code']), (409, 'task_closed'))
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM rpg_assist_marks').fetchone()[0], 0)
+        st, body = self._post('/api/rpg/assist', dict(mark, task_id='open-1'))
+        self.assertEqual((st, body['assist']['task_id']), (200, 'open-1'))
+        # A mark nobody could place is a bonus nobody gets: closed-1 syncs at its plain reward
+        res = rpg.sync_shipped_tasks_xp(self.conn, include_historical=True, now=BASE_NOW + 300)
+        self.assertEqual([(a['task_id'], a['assisted'], a['xp_delta']) for a in res['awarded']], [('closed-1', False, 65)])
+        self.assertEqual(_ledger_rows(self.conn, 'assist:%'), 0)
+
+        # Adventurers: only for a project the tracker has
+        for ghost in ('ghost_project_x', 'player', 'Alpha'):
+            st, body = self._post('/api/rpg/adventurer', {'project_id': ghost, 'display_name': 'Ghost'})
+            self.assertEqual((st, body['code']), (404, 'unknown_project'), msg=ghost)
+        self.assertEqual(self.conn.execute(
+            "SELECT project_id FROM rpg_adventurers ORDER BY project_id").fetchall(), [('alpha',)])
+        st, body = self._post('/api/rpg/adventurer', {'project_id': 'alpha', 'display_name': 'Alpha Runner'})
+        self.assertEqual((st, body['adventurer']['display_name']), (200, 'Alpha Runner'))
+        st, lb = rpg.handle_rpg_get('/api/rpg/leaderboard', {}, self.conn)
+        self.assertEqual((st, [a['project_id'] for a in lb['adventurers']]), (200, ['alpha']))
+        # A project registered in the `project` table counts before it has any task
+        self.conn.execute('CREATE TABLE project (id TEXT PRIMARY KEY NOT NULL)')
+        self.conn.execute("INSERT INTO project(id) VALUES ('registered-only')")
+        self.conn.commit()
+        st, body = self._post('/api/rpg/adventurer', {'project_id': 'registered-only'})
+        self.assertEqual((st, body['adventurer']['project_id']), (200, 'registered-only'))
+
+    def test_task_table_missing_means_no_task_and_no_project(self):
+        bare = sqlite3.connect(':memory:', isolation_level=None)
+        self.addCleanup(bare.close)
+        st, body = rpg.handle_rpg_post('/api/rpg/assist', {'task_id': 'any-1'}, bare)
+        self.assertEqual((st, body['code']), (404, 'unknown_task'))
+        st, body = rpg.handle_rpg_post('/api/rpg/adventurer', {'project_id': 'any'}, bare)
+        self.assertEqual((st, body['code']), (404, 'unknown_project'))
+        # A refused request leaves nothing behind, not even the tables it would have needed
+        self.assertFalse(rpg._all_rpg_tables_exist(bare))
+        rpg.ensure_rpg_schema(bare, now=BASE_NOW)
+        self.assertEqual(bare.execute('SELECT COUNT(*) FROM rpg_adventurers').fetchone()[0], 0)
+        self.assertEqual(bare.execute('SELECT COUNT(*) FROM rpg_assist_marks').fetchone()[0], 0)
+
+
+class RpgClassificationTests(unittest.TestCase):
+    """The classification /api/rpg/state hands to the page: real signal fields, six stage segments."""
+
+    def setUp(self):
+        self.ROW = {
+            'id': 'T-x', 'project': 'alpha', 'title': '[C1] T-x', 'state': 'running', 'priority': 2,
+            'complexity': 'C1', 'stage': 'dev', 'unmet': [], 'unmet_deps': [], 'pr_ci': None,
+            'live_state': 'live', 'wait_for': '',
+        }
+
+    def _affixes(self, **extra):
+        return rpg.classify_task_monster(dict(self.ROW, **extra), now=BASE_NOW)['affixes']
+
+    def test_affixes_follow_the_real_signal_fields(self):
+        self.assertEqual(self._affixes(), [])
+        # sealed: the dependency list decides when the row has one
+        self.assertEqual(self._affixes(unmet_deps=['T-1']), ['sealed'])
+        self.assertEqual(self._affixes(unmet_deps=['T-1'], live_state='queued', state='waiting'), ['sealed'])
+        self.assertEqual(self._affixes(live_state='queued'), [], 'a stale queued with an empty list is not sealed')
+        self.assertEqual(self._affixes(state='waiting', live_state='waiting', wait_for='upstream dep'), [])
+        row_without_list = {k: v for k, v in self.ROW.items() if k != 'unmet_deps'}
+        self.assertEqual(rpg.classify_task_monster(dict(row_without_list, live_state='queued'))['affixes'], ['sealed'])
+        # cursed: the CI field
+        for failed in ('fail', 'failed', 'failure', 'FAIL'):
+            self.assertEqual(self._affixes(pr_ci=failed), ['cursed'], msg=failed)
+        for fine in ('pass', 'pending', 'conflict', 'merged', 'unknown', '', None):
+            self.assertEqual(self._affixes(pr_ci=fine), [], msg=repr(fine))
+        # free text on a sensed row never curses it (only the raw-row fallback reads text)
+        self.assertEqual(self._affixes(last_action='unblocked after error triage', handoff_ref='stall_reason=blocked'), [])
+        # enraged: blocked, stalled, starved
+        self.assertEqual(self._affixes(state='blocked', live_state='idle'), ['enraged'])
+        self.assertEqual(self._affixes(live_state='stalled'), ['enraged'])
+        self.assertEqual(self._affixes(live_state='starved'), ['enraged'])
+        for calm in ('live', 'waiting', 'idle'):
+            self.assertEqual(self._affixes(live_state=calm), [], msg=calm)
+        self.assertEqual(self._affixes(unmet_deps=['T-1'], pr_ci='fail', live_state='stalled'), ['sealed', 'cursed', 'enraged'])
+        # awaiting decision: a flag, not an affix
+        for extra, want in (({'state': 'decision'}, True), ({'wait_for': 'owner'}, True), ({}, False), ({'wait_for': 'T-1'}, False)):
+            got = rpg.classify_task_monster(dict(self.ROW, **extra))
+            self.assertEqual((got['awaiting_decision'], got['affixes']), (want, []), msg=str(extra))
+        # a raw table row (no sensing fields) keeps the older heuristics
+        raw = {'id': 'raw-1', 'title': 'raw', 'state': 'waiting', 'wait_for': 'upstream'}
+        self.assertEqual(rpg.classify_task_monster(raw)['affixes'], ['sealed'])
+
+    def test_six_stage_segments(self):
+        self.assertEqual(rpg.STAGE_ORDER, ('plan', 'dev', 'test', 'review', 'c3', 'deploy'))
+        self.assertEqual([rpg.stage_progress(st) for st in rpg.STAGE_ORDER], [
+            {'stage_index': 0, 'stage_hp_ratio': 1.0},
+            {'stage_index': 1, 'stage_hp_ratio': 0.8333},
+            {'stage_index': 2, 'stage_hp_ratio': 0.6667},
+            {'stage_index': 3, 'stage_hp_ratio': 0.5},
+            {'stage_index': 4, 'stage_hp_ratio': 0.3333},
+            {'stage_index': 5, 'stage_hp_ratio': 0.1667},
+        ])
+        self.assertEqual(rpg.stage_progress('ship'), {'stage_index': 5, 'stage_hp_ratio': 0.0})
+        self.assertEqual(rpg.stage_progress('nonsense'), {'stage_index': 0, 'stage_hp_ratio': 1.0})
+        cases = [
+            ({'stage': 'spec', 'state': 'ready'}, 'plan'),
+            ({'stage': 'plan'}, 'plan'),
+            ({'stage': '', 'state': 'draft'}, 'plan'),
+            ({'stage': 'dev'}, 'dev'),
+            ({'stage': 'build'}, 'dev'),
+            ({'stage': ''}, 'dev'),
+            ({'stage': 'test'}, 'test'),
+            ({'stage': 'ci'}, 'test'),
+            ({'stage': '', 'segment': 'qa-pass'}, 'test'),
+            ({'stage': '', 'last_action': 'pytest green'}, 'test'),
+            ({'stage': 'review'}, 'review'),
+            ({'stage': '', 'state': 'review'}, 'review'),
+            ({'stage': '', 'segment': 'audit'}, 'review'),
+            ({'stage': 'architect'}, 'c3'),
+            ({'stage': 'c3'}, 'c3'),
+            ({'stage': '', 'state': 'decision'}, 'c3'),
+            ({'stage': '', 'state': 'review', 'risk_tier': 'C3'}, 'c3'),
+            ({'stage': 'deploy'}, 'deploy'),
+            ({'stage': 'sre'}, 'deploy'),
+            ({'stage': 'dev', 'live_stage': 'sre'}, 'deploy'),
+            ({'stage': 'dev', 'state': 'closed'}, 'ship'),
+            ({'stage': 'done'}, 'ship'),
+        ]
+        for extra, want in cases:
+            row = dict(self.ROW, **extra)
+            self.assertEqual(rpg.derive_task_stage(row), want, msg=str(extra))
+            got = rpg.classify_task_monster(row)
+            self.assertEqual(got['stage'], want)
+            self.assertEqual({k: got[k] for k in ('stage_index', 'stage_hp_ratio')}, rpg.stage_progress(want))
+        got = rpg.classify_task_monster(self.ROW)
+        self.assertEqual(got['reward_xp'], got['xp_reward'])
+
+
+class RpgWriteRetryAndSchemaOnceTests(unittest.TestCase):
+    """A6: every RPG write runs in one transaction behind the site-wide busy backoff; DDL once per file."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix='tt-rpg-retry-')
+        self.addCleanup(self.tmpdir.cleanup)
+        self.db_path = Path(self.tmpdir.name) / 'tasks.sqlite3'
+        seed = _make_tt_db(self.db_path)
+        _add_task(seed, 'open-1', 'alpha', 'running', BASE_NOW + 10, handoff_ref='complexity=C2')
+        seed.commit()
+        seed.close()
+        self.addCleanup(self._forget)
+
+    def _forget(self):
+        with rpg._SCHEMA_READY_LOCK:
+            rpg._SCHEMA_READY.clear()
+
+    def _patch_backoff_sleep(self, real=False):
+        """Record the backoff sleeps of rpg.py, and only of rpg.py: the process-wide ``time.sleep`` (other
+        threads use it) is left alone. With ``real`` the sleep still happens."""
+        slept = []
+
+        def sleep(sec):
+            slept.append(sec)
+            if real:
+                time.sleep(sec)
+
+        shim = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith('__')})
+        shim.sleep = sleep
+        patcher = mock.patch.object(rpg, 'time', shim)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return slept
+
+    def _server_conn(self):
+        """A write connection opened the way the UI server opens one per POST."""
+        conn = store_mod.connection(str(self.db_path), False)
+        self.addCleanup(conn.close)
+        return conn
+
+    def _hold_write_lock(self, seconds):
+        """Hold the write lock from another connection for ``seconds``; returns once the lock is taken."""
+        taken, release = threading.Event(), threading.Event()
+
+        def run():
+            other = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=5)
+            try:
+                other.execute('BEGIN IMMEDIATE')
+                taken.set()
+                release.wait(seconds)
+                other.execute('COMMIT')
+            finally:
+                other.close()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.assertTrue(taken.wait(5))
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(release.set)
+        return release
+
+    def test_a_busy_database_is_waited_out_and_the_write_lands_exactly_once(self):
+        conn = self._server_conn()
+        rpg.ensure_rpg_schema(conn, now=BASE_NOW)
+        self._hold_write_lock(0.45)  # longer than one 0.25 s connect timeout: the first attempt must fail
+        started = time.monotonic()
+        res = rpg.record_wild_kill(conn, 'crystal_slime', combo=2, now=BASE_NOW + 5)
+        waited = time.monotonic() - started
+        self.assertTrue(res['ok'])
+        self.assertGreater(waited, 0.3, 'it really had to wait for the lock')
+        self.assertEqual(_ledger_rows(conn), 1)
+        self.assertEqual(conn.execute('SELECT xp FROM rpg_player_profile').fetchone()[0], res['reward']['xp_delta'])
+        self.assertEqual(conn.execute('SELECT kill_count FROM rpg_bestiary_kills').fetchone()[0], 1)
+
+    def test_every_write_entry_point_waits_out_a_busy_database(self):
+        conn = self._server_conn()
+        rpg.ensure_rpg_schema(conn, now=BASE_NOW)
+        writes = [
+            ('/api/rpg/wild-kill', {'species_id': 'glitch_wisp'}),
+            ('/api/rpg/assist', {'task_id': 'open-1', 'combo_peak': 3}),
+            ('/api/rpg/player', {'name': 'Busy Master'}),
+            ('/api/rpg/adventurer', {'project_id': 'alpha', 'display_name': 'Busy Runner'}),
+            ('/api/rpg/sync-history', {'include_historical': True}),
+            ('/api/rpg/reset-history-sync', {}),
+        ]
+        for path, payload in writes:
+            release = self._hold_write_lock(0.3)
+            st, body = rpg.handle_rpg_post(path, payload, conn, now=BASE_NOW + 9)
+            release.set()
+            self.assertEqual((st, body.get('ok')), (200, True), msg=f'{path}: {body}')
+        self.assertEqual(conn.execute('SELECT name FROM rpg_player_profile').fetchone()[0], 'Busy Master')
+        self.assertEqual(conn.execute('SELECT display_name FROM rpg_adventurers').fetchone()[0], 'Busy Runner')
+
+    def test_a_database_busy_past_the_whole_backoff_raises_busy_and_writes_nothing(self):
+        conn = self._server_conn()
+        rpg.ensure_rpg_schema(conn, now=BASE_NOW)
+        release = self._hold_write_lock(30)
+        sleeps = self._patch_backoff_sleep(real=True)
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            rpg.handle_rpg_post('/api/rpg/wild-kill', {'species_id': 'crystal_slime'}, conn, now=BASE_NOW + 5)
+        self.assertTrue(dbconn.busy(caught.exception), 'the error the HTTP layer turns into 503 + Retry-After')
+        self.assertEqual(sleeps, [0.05, 0.1, 0.2, 0.4], 'the same ladder as every other UI write path')
+        self.assertFalse(conn.in_transaction)
+        release.set()
+        time.sleep(0.05)
+        self.assertEqual(_ledger_rows(conn), 0)
+        self.assertEqual(conn.execute('SELECT xp FROM rpg_player_profile').fetchone()[0], 0)
+
+    def test_a_busy_error_inside_the_transaction_is_rolled_back_before_the_retry(self):
+        conn = self._server_conn()
+        real_tx = rpg._record_wild_kill_tx
+        calls = []
+
+        def flaky(*args):
+            result = real_tx(*args)  # every row of the kill is written ...
+            calls.append(1)
+            if len(calls) <= 2:
+                raise sqlite3.OperationalError('database is locked')  # ... then the commit finds the file busy
+            return result
+
+        sleeps = self._patch_backoff_sleep()
+        with mock.patch.object(rpg, '_record_wild_kill_tx', flaky):
+            res = rpg.record_wild_kill(conn, 'crystal_wolf', combo=5, request_id='retry-1', now=BASE_NOW + 5)
+        self.assertEqual((len(calls), sleeps), (3, [0.05, 0.1]))
+        self.assertEqual(res['replayed'], False, 'the rolled-back attempts left no row to replay')
+        self.assertEqual(_ledger_rows(conn), 1)
+        self.assertEqual(conn.execute('SELECT xp FROM rpg_player_profile').fetchone()[0], res['reward']['xp_delta'])
+        self.assertEqual(conn.execute('SELECT kill_count FROM rpg_bestiary_kills').fetchone()[0], 1)
+
+        # An error that is not lock contention is not retried and is not swallowed
+        boom = []
+
+        def broken(*args):
+            boom.append(1)
+            raise sqlite3.OperationalError('no such column: nope')
+
+        with mock.patch.object(rpg, '_record_wild_kill_tx', broken), self.assertRaises(sqlite3.OperationalError):
+            rpg.record_wild_kill(conn, 'crystal_wolf', now=BASE_NOW + 6)
+        self.assertEqual((len(boom), sleeps), (1, [0.05, 0.1]), 'one attempt, no further sleep')
+        self.assertEqual(_ledger_rows(conn), 1)
+
+    def test_inside_a_callers_transaction_there_is_one_attempt_and_the_caller_keeps_control(self):
+        conn = self._server_conn()
+        rpg.ensure_rpg_schema(conn, now=BASE_NOW)
+        conn.execute('BEGIN IMMEDIATE')
+        rpg.record_wild_kill(conn, 'crystal_slime', now=BASE_NOW + 1)
+        attempts = []
+
+        def always_busy(*args):
+            attempts.append(1)
+            raise sqlite3.OperationalError('database is locked')
+
+        slept = self._patch_backoff_sleep()
+        with mock.patch.object(rpg, '_record_wild_kill_tx', always_busy), self.assertRaises(sqlite3.OperationalError):
+            rpg.record_wild_kill(conn, 'crystal_slime', now=BASE_NOW + 2)
+        self.assertEqual((len(attempts), slept), (1, []))
+        self.assertTrue(conn.in_transaction, 'the caller still owns its transaction')
+        self.assertEqual(_ledger_rows(conn), 1, 'and the work it did before is still there')
+        conn.execute('ROLLBACK')
+        self.assertEqual(_ledger_rows(conn), 0)
+
+    def _traced_post(self, path, payload):
+        conn = store_mod.connection(str(self.db_path), False)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            st, body = rpg.handle_rpg_post(path, payload, conn, now=BASE_NOW + 20)
+        finally:
+            conn.set_trace_callback(None)
+            conn.close()
+        return st, body, statements
+
+    def test_schema_ddl_runs_once_per_database_file_and_a_post_takes_the_write_lock_once(self):
+        key_conn = self._server_conn()
+        key = rpg._schema_cache_key(key_conn)
+        self.assertEqual(key[0], os.path.realpath(self.db_path))
+        self.assertNotIn(key, rpg._SCHEMA_READY)
+
+        # First write on a fresh file: tables and the kill in ONE transaction
+        st, _, first = self._traced_post('/api/rpg/wild-kill', {'species_id': 'crystal_slime'})
+        self.assertEqual(st, 200)
+        self.assertEqual(sum(1 for q in first if q.startswith('BEGIN IMMEDIATE')), 1)
+        self.assertEqual(sum(1 for q in first if q.lstrip().startswith('CREATE TABLE')), 5)
+        self.assertIn(key, rpg._SCHEMA_READY)
+
+        # Every later POST: no DDL, no schema probe, one BEGIN IMMEDIATE and one COMMIT
+        for path, payload in (
+            ('/api/rpg/wild-kill', {'species_id': 'crystal_slime'}),
+            ('/api/rpg/assist', {'task_id': 'open-1'}),
+            ('/api/rpg/player', {'name': 'Once'}),
+            ('/api/rpg/adventurer', {'project_id': 'alpha'}),
+            ('/api/rpg/sync-history', {}),
+            ('/api/rpg/reset-history-sync', {}),
+        ):
+            st, body, trace = self._traced_post(path, payload)
+            self.assertEqual(st, 200, msg=f'{path}: {body}')
+            self.assertEqual([q for q in trace if q.startswith(('BEGIN', 'COMMIT', 'ROLLBACK', 'SAVEPOINT'))],
+                             ['BEGIN IMMEDIATE', 'COMMIT'], msg=path)
+            self.assertEqual([q for q in trace if 'CREATE ' in q or 'INSERT OR IGNORE INTO rpg_player_profile' in q], [], msg=path)
+            self.assertEqual([q for q in trace if "name LIKE 'rpg_%'" in q], [], msg=f'{path}: schema probe skipped')
+
+        # A new process (nothing remembered) runs the idempotent DDL once more on its first write: an index
+        # that went missing is back, and the data is untouched
+        other = sqlite3.connect(str(self.db_path))
+        self.addCleanup(other.close)
+        other.execute('DROP INDEX idx_rpg_xp_ledger_created')
+        other.commit()
+        rows_before = _ledger_rows(other)
+        self._forget()
+        st, _, trace = self._traced_post('/api/rpg/wild-kill', {'species_id': 'crystal_slime'})
+        self.assertEqual(st, 200)
+        self.assertEqual(sum(1 for q in trace if q.startswith('BEGIN IMMEDIATE')), 1)
+        self.assertEqual(other.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_rpg_%'").fetchone()[0], 2)
+        self.assertEqual(_ledger_rows(other), rows_before + 1)
+        st, _, trace = self._traced_post('/api/rpg/wild-kill', {'species_id': 'crystal_slime'})
+        self.assertEqual((st, [q for q in trace if 'CREATE ' in q]), (200, []))
+
+        # A memory database has no file to remember
+        mem = sqlite3.connect(':memory:', isolation_level=None)
+        self.addCleanup(mem.close)
+        self.assertIsNone(rpg._schema_cache_key(mem))
+        rpg.record_wild_kill(mem, 'crystal_slime', now=BASE_NOW)
+        self.assertEqual(len(rpg._SCHEMA_READY), 1)
+
+    def test_a_schema_built_inside_a_callers_transaction_is_not_remembered(self):
+        conn = self._server_conn()
+        conn.execute('BEGIN')
+        rpg.ensure_rpg_schema(conn, now=BASE_NOW)
+        rpg.record_wild_kill(conn, 'crystal_slime', now=BASE_NOW + 1)
+        self.assertEqual(len(rpg._SCHEMA_READY), 0)
+        conn.execute('ROLLBACK')  # the caller changed its mind: the tables are gone again
+        self.assertFalse(rpg._all_rpg_tables_exist(conn))
+        st, body = rpg.handle_rpg_post('/api/rpg/wild-kill', {'species_id': 'crystal_slime'}, conn, now=BASE_NOW + 2)
+        self.assertEqual((st, body['bestiary_entry']['kill_count']), (200, 1))
+
+    def test_tables_dropped_or_file_replaced_behind_the_mark_are_rebuilt_by_the_next_write(self):
+        st, _, _ = self._traced_post('/api/rpg/wild-kill', {'species_id': 'crystal_slime'})
+        self.assertEqual((st, len(rpg._SCHEMA_READY)), (200, 1))
+
+        # 1. Somebody drops the RPG tables (a manual reset): the next POST rebuilds them and still lands
+        other = sqlite3.connect(str(self.db_path))
+        for table in sorted(rpg._RPG_TABLES):
+            other.execute(f'DROP TABLE {table}')
+        other.commit()
+        st, body, trace = self._traced_post('/api/rpg/wild-kill', {'species_id': 'crystal_wolf', 'request_id': 'after-drop'})
+        self.assertEqual((st, body['replayed'], body['bestiary_entry']['kill_count']), (200, False, 1), msg=str(body))
+        self.assertEqual(sum(1 for q in trace if q.lstrip().startswith('CREATE TABLE')), 5)
+        self.assertEqual(_ledger_rows(other), 1)
+        # ... a read sees it too, and so does a read that comes first after a drop
+        for table in sorted(rpg._RPG_TABLES):
+            other.execute(f'DROP TABLE {table}')
+        other.commit()
+        st, state = rpg.handle_rpg_get('/api/rpg/state', {}, other, now=BASE_NOW + 30)
+        self.assertEqual((st, state['player']['xp']), (200, 0))
+        self.assertTrue(rpg._all_rpg_tables_exist(other))
+
+        # 2. Only the profile row is deleted: it is seeded again, the write still answers
+        other.execute('DELETE FROM rpg_player_profile')
+        other.commit()
+        st, body, _ = self._traced_post('/api/rpg/player', {'name': 'Reborn'})
+        self.assertEqual((st, body['player']['name'], body['player']['level']), (200, 'Reborn', 1))
+        other.execute('DELETE FROM rpg_player_profile')
+        other.commit()
+        st, body, _ = self._traced_post('/api/rpg/wild-kill', {'species_id': 'crystal_slime'})
+        self.assertEqual((st, body['player']['xp']), (200, body['reward']['xp_delta']))
+        other.close()
+
+        # 3. The database file itself is replaced: a new file, built from scratch
+        self.db_path.unlink()
+        fresh = _make_tt_db(self.db_path)
+        _add_task(fresh, 'open-1', 'alpha', 'running', BASE_NOW + 10)
+        fresh.commit()
+        fresh.close()
+        st, body, _ = self._traced_post('/api/rpg/assist', {'task_id': 'open-1'})
+        self.assertEqual((st, body['assist']['task_id']), (200, 'open-1'), msg=str(body))
+
+
+def _boot_rpg_server(case, db_path, tmp):
+    srv = server_mod.bind(0)
+    srv.database = str(db_path)
+    srv.hub_db = str(Path(tmp) / 'hub.sqlite3')
+    srv.pipelines_path = str(Path(tmp) / 'pipelines.json')
+    srv.office_prefs_path = str(Path(tmp) / 'office.json')
+    srv.rpg_skills_path = str(Path(tmp) / 'rpg-skills.json')
+    srv.static_dir = server_mod.STATIC
+    srv.csrf = 'csrf-' + uuid.uuid4().hex
+    srv.catalog_path = str(REPO / 'fixtures' / 'catalog.sample.json')
+    srv.stop_event = threading.Event()
+    srv.events_hub = events_mod.Hub(
+        srv.database, srv.stop_event, tick=0.05,
+        hub_db=srv.hub_db, pipelines_path=srv.pipelines_path, office_prefs_path=srv.office_prefs_path,
+    ).start()
+    server_mod.live(srv)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+    thread.start()
+    case.addCleanup(srv.server_close)
+    case.addCleanup(srv.shutdown)
+    case.addCleanup(server_mod.stop_live, srv)
+    return srv
+
+
+def _http(srv, method, path, body=None, csrf=True, timeout=30):
+    host = f'127.0.0.1:{srv.server_port}'
+    headers = {'Host': host}
+    if body is not None:
+        headers['Content-Type'] = 'application/json'
+        if csrf:
+            headers.update({'Origin': 'http://' + host, 'X-CSRF-Token': srv.csrf})
+    conn = http.client.HTTPConnection('127.0.0.1', srv.server_port, timeout=timeout)
+    try:
+        conn.request(method, path, None if body is None else json.dumps(body), headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        parsed = json.loads(raw) if raw and hdrs.get('content-type', '').startswith('application/json') else raw
+        return resp.status, hdrs, parsed
+    finally:
+        conn.close()
+
+
+class RpgServerHardeningHttpTests(unittest.TestCase):
+    """PR-R2 over real HTTP, on a fully migrated database (the enriched task path the live server takes)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix='tt-rpg-http2-')
+        self.addCleanup(self.tmpdir.cleanup)
+        self.db_path = Path(self.tmpdir.name) / 'tasks.sqlite3'
+        _make_full_tt_db(self.db_path)
+        now = int(time.time())
+        conn = sqlite3.connect(str(self.db_path))
+
+        def add(*args, **kwargs):
+            _add_full_task(conn, *args, **kwargs)
+
+        add('alpha-c0-copy', 'alpha', '[C0] copy tweak', 'running', 3, 'dev', now - 90,
+            handoff_ref='complexity=C0|stage=dev')
+        add('alpha-stale-q', 'alpha', '[C1] stale queued', 'ready', 2, 'dev', now - 100,
+            handoff_ref='complexity=C1|stage=dev|live_state=queued')
+        add('alpha-stalled', 'alpha', '[C1] stalled worker', 'running', 2, 'dev', now - 110,
+            handoff_ref='complexity=C1|stage=dev|live_state=stalled')
+        add('beta-c1-api', 'beta', '[C1] query cache endpoint', 'ready', 2, 'dev', now - 180,
+            handoff_ref='complexity=C1|stage=dev')
+        add('beta-c2-dep', 'beta', '[C2] rune route lock', 'waiting', 1, 'dev', now - 240,
+            wait_for='beta-c1-api', handoff_ref='complexity=C2|stage=dev|after=beta-c1-api')
+        conn.execute("INSERT INTO dep(child, parent, needs, scope) VALUES ('beta-c2-dep', 'beta-c1-api', 'merged', 'beta')")
+        add('beta-owner', 'beta', '[C1] needs the owner', 'decision', 2, 'dev', now - 250,
+            wait_for='owner', handoff_ref='complexity=C1')
+        add('delta-c2-fail', 'delta', '[C2] regression fix', 'running', 1, 'dev', now - 300,
+            last_action='pytest_failed', handoff_ref='complexity=C2|stage=test|pr_ci=fail')
+        add('gamma-c3-boss', 'gamma', '[C3] core architecture final review', 'running', 0, 'ship', now - 60,
+            handoff_ref='complexity=C3|stage=review')
+        add('gamma-c3-ship', 'gamma', '[C3] release train', 'review', 1, 'ship', now - 70,
+            handoff_ref='complexity=C3|stage=deploy')
+        add('alpha-hist-1', 'alpha', '[C1] shipped long ago', 'closed', 1, 'ship', now - 86400 * 5,
+            handoff_ref='complexity=C1|stage=ship')
+        # Its complexity is only stated in next_action, which the raw fallback rows do not carry
+        add('zeta-hist-c3', 'zeta', 'shipped core rewrite', 'closed', 2, 'ship', now - 86400 * 4,
+            next_action='complexity=C3')
+        conn.commit()
+        self.before_tt = self._non_rpg_digest(conn)
+        conn.close()
+        self.addCleanup(lambda: rpg._SCHEMA_READY.clear())
+        self.srv = _boot_rpg_server(self, self.db_path, self.tmpdir.name)
+
+    @staticmethod
+    def _non_rpg_digest(conn):
+        snap = _snapshot_non_rpg_tables(conn)
+        return {table: hashlib.sha256(repr(rows).encode('utf-8')).hexdigest() for table, rows in snap.items()}
+
+    def _db(self):
+        conn = sqlite3.connect(str(self.db_path), timeout=10)
+        self.addCleanup(conn.close)
+        return conn
+
+    def test_state_carries_the_authoritative_classification_and_stage_progress(self):
+        st, hdrs, state = _http(self.srv, 'GET', '/api/rpg/state')
+        self.assertEqual((st, hdrs.get('cache-control')), (200, 'no-store'))
+        summary = state['world_summary']
+        self.assertEqual(summary['stage_order'], ['plan', 'dev', 'test', 'review', 'c3', 'deploy'])
+        got = {
+            m['task_id']: (m['species_id'], m['tier'], m['habitat'], m['reward_xp'], m['affixes'],
+                           m['awaiting_decision'], m['stage'], m['stage_index'], m['stage_hp_ratio'])
+            for m in summary['active_monsters']
+        }
+        self.assertEqual(sorted(got), [
+            'alpha-c0-copy', 'alpha-stale-q', 'alpha-stalled', 'beta-c1-api', 'beta-c2-dep', 'beta-owner',
+            'delta-c2-fail', 'gamma-c3-boss', 'gamma-c3-ship',
+        ])
+        # The boss the page used to call T7 / +550: the server's T8 / +900 is the one both sides now show
+        self.assertEqual(got['gamma-c3-boss'], ('astral_overlord', 8, 'abyssal_altar', 900, [], False, 'review', 3, 0.5))
+        self.assertEqual(got['gamma-c3-ship'][1:], (8, 'abyssal_altar', 900, [], False, 'deploy', 5, 0.1667))
+        self.assertEqual(got['beta-c2-dep'][4:], (['sealed'], False, 'dev', 1, 0.8333))
+        self.assertEqual(got['delta-c2-fail'][4:], (['cursed'], False, 'test', 2, 0.6667))
+        self.assertEqual(got['alpha-stalled'][4:], (['enraged'], False, 'dev', 1, 0.8333))
+        self.assertEqual(got['alpha-stale-q'][4:], ([], False, 'dev', 1, 0.8333), 'queued with no open dependency is not sealed')
+        self.assertEqual(got['beta-owner'][4:], ([], True, 'c3', 4, 0.3333))
+        self.assertEqual(got['alpha-c0-copy'][1:4], (1, 'crystal_grove', 15))
+        for m in summary['active_monsters']:
+            species = rpg.MONSTER_SPECIES[m['species_id']]
+            self.assertEqual((m['tier'], m['habitat']), (species['tier'], species['habitat']))
+            self.assertEqual(m['reward_xp'], m['xp_reward'])
+            self.assertEqual(m['reward_xp'], rpg.TIER_XP_REWARDS[m['tier']])
+            self.assertTrue(set(m['affixes']) <= rpg.VALID_AFFIXES)
+            self.assertEqual(m['stage_index'], rpg.STAGE_ORDER.index(m['stage']))
+        # What /api/tasks sends for the same rows classifies to the very same record: one truth, two readers
+        st, _, feed = _http(self.srv, 'GET', '/api/tasks')
+        self.assertEqual(st, 200)
+        for row in feed['tasks']:
+            if row['id'] in got:
+                record = rpg.classify_task_monster(row)
+                self.assertEqual((record['affixes'], record['stage'], record['awaiting_decision']),
+                                 (got[row['id']][4], got[row['id']][6], got[row['id']][5]), msg=row['id'])
+
+    def test_a_busy_task_load_is_a_503_never_a_silent_downgrade_to_raw_rows(self):
+        real_read = store_mod.read
+        mode = {'error': None, 'times': 0, 'raised': 0}
+
+        def read(db, key=None, view='tasks', **kwargs):
+            if mode['error'] is not None and mode['times'] > 0 and view == 'tasks' and key is None:
+                mode['times'] -= 1
+                mode['raised'] += 1
+                raise mode['error']
+            return real_read(db, key, view, **kwargs)
+
+        def busy_for(times):
+            mode.update(error=sqlite3.OperationalError('database is locked'), times=times, raised=0)
+
+        with mock.patch.object(store_mod, 'read', read):
+            # Lock contention while loading the enriched rows, past the whole backoff ladder:
+            # 503 + Retry-After, on the read and on the sync
+            busy_for(99)
+            st, hdrs, body = _http(self.srv, 'GET', '/api/rpg/state')
+            self.assertEqual((st, hdrs.get('retry-after'), body['code']), (503, '1', 'busy'))
+            self.assertEqual(hdrs.get('cache-control'), 'no-store')
+            self.assertEqual(mode['raised'], len(rpg.BUSY_BACKOFF_SEC), 'one load per step of the ladder')
+            busy_for(99)
+            st, hdrs, body = _http(self.srv, 'POST', '/api/rpg/sync-history', {'include_historical': True})
+            self.assertEqual((st, hdrs.get('retry-after'), body['code']), (503, '1', 'busy'))
+            self.assertEqual(mode['raised'], len(rpg.BUSY_BACKOFF_SEC))
+            db = self._db()
+            if rpg._all_rpg_tables_exist(db):
+                self.assertEqual(_ledger_rows(db, 'ship:%'), 0, 'nothing was settled from fallback rows')
+
+            # The lock clears: settled once, from the enriched rows (C3 -> T8), under ship:<task_id> for good
+            # A lock that clears within the ladder is simply waited out, and the rows are the enriched ones
+            busy_for(2)
+            st, _, state = _http(self.srv, 'GET', '/api/rpg/state')
+            self.assertEqual((st, mode['raised']), (200, 2))
+            boss = next(m for m in state['world_summary']['active_monsters'] if m['task_id'] == 'gamma-c3-boss')
+            self.assertEqual((boss['tier'], boss['stage']), (8, 'review'))
+            busy_for(2)
+            st, _, synced = _http(self.srv, 'POST', '/api/rpg/sync-history', {'include_historical': True})
+            self.assertEqual((st, mode['raised']), (200, 2))
+            tiers = {a['task_id']: a['tier'] for a in synced['awarded']}
+            self.assertEqual(tiers, {'alpha-hist-1': 3, 'zeta-hist-c3': 8})
+            self.assertEqual(db.execute(
+                "SELECT monster_tier, xp_delta FROM rpg_xp_ledger WHERE source_key='ship:zeta-hist-c3'").fetchone(), (8, 900))
+            # (the raw rows would have said T2: this is the tier the old fallback would have frozen in)
+            raw_row = next(t for t in rpg._load_db_tasks(db) if t['id'] == 'zeta-hist-c3')
+            self.assertEqual(rpg.classify_task_monster(raw_row)['tier'], 2)
+
+            # A database that simply lacks the enriched tables is still served from the plain rows
+            mode.update(error=sqlite3.OperationalError('no such table: task_draft'), times=99, raised=0)
+            st, _, state = _http(self.srv, 'GET', '/api/rpg/state')
+            self.assertEqual((st, mode['raised']), (200, 1), 'not lock contention: no retry, plain rows')
+            self.assertEqual(state['world_summary']['active_monster_count'], 9)
+
+    def test_s1_to_s4_over_http_keep_the_outer_guards(self):
+        def post(path, body, **kwargs):
+            return _http(self.srv, 'POST', path, body, **kwargs)
+
+        # S1 / S2
+        st, hdrs, body = post('/api/rpg/wild-kill', {'species_id': 'crystal_slime', 'tier': 8})
+        self.assertEqual((st, body['code'], hdrs.get('cache-control')), (400, 'invalid_tier', 'no-store'))
+        st, _, body = post('/api/rpg/wild-kill', {'species_id': 'astral_overlord', 'tier': 8})
+        self.assertEqual((st, body['code']), (400, 'not_wild_species'))
+        # S3
+        rid = str(uuid.uuid4())
+        kill = {'species_id': 'rune_skeleton', 'tier': 3, 'combo': 6, 'request_id': rid}
+        st, hdrs, first = post('/api/rpg/wild-kill', kill)
+        self.assertEqual((st, first['replayed'], hdrs.get('cache-control')), (200, False, 'no-store'))
+        st, _, again = post('/api/rpg/wild-kill', kill)
+        self.assertEqual((st, again['replayed'], again['player']['xp']), (200, True, first['player']['xp']))
+        st, _, other = post('/api/rpg/wild-kill', dict(kill, request_id=str(uuid.uuid4())))
+        self.assertEqual((st, other['replayed'], other['player']['xp']), (200, False, 2 * first['player']['xp']))
+        # S4
+        st, _, body = post('/api/rpg/assist', {'task_id': 'no-such-task-zzz'})
+        self.assertEqual((st, body['code']), (404, 'unknown_task'))
+        st, _, body = post('/api/rpg/assist', {'task_id': 'alpha-hist-1'})
+        self.assertEqual((st, body['code']), (409, 'task_closed'))
+        st, _, body = post('/api/rpg/assist', {'task_id': 'gamma-c3-boss', 'combo_peak': 12, 'shield_broken': True})
+        self.assertEqual((st, body['assist']['task_id']), (200, 'gamma-c3-boss'))
+        st, _, body = post('/api/rpg/adventurer', {'project_id': 'ghost_project_x'})
+        self.assertEqual((st, body['code']), (404, 'unknown_project'))
+        st, _, body = post('/api/rpg/adventurer', {'project_id': 'gamma', 'display_name': 'Gamma Runner'})
+        self.assertEqual((st, body['adventurer']['display_name']), (200, 'Gamma Runner'))
+        # The outer guards are untouched: CSRF, Host, body size
+        self.assertEqual(post('/api/rpg/wild-kill', kill, csrf=False)[0], 403)
+        st, _, body = post('/api/rpg/player', {'name': 'x' * 300000})
+        self.assertEqual(st, 413)
+        db = self._db()
+        self.assertEqual(_ledger_rows(db, 'wild:%'), 2)
+        self.assertEqual(self._non_rpg_digest(db), self.before_tt)
+
+    def test_concurrent_mixed_writes_lose_nothing_and_post_nothing_twice(self):
+        readers, writers, rounds = 6, 8, 30
+        stop = threading.Event()
+        lock = threading.Lock()
+        writes, reads, errors = [], [], []
+
+        def reader(idx):
+            paths = ('/api/rpg/state', '/api/tasks', '/api/rpg/leaderboard', '/api/rpg/bestiary')
+            n = 0
+            while not stop.is_set():
+                path = paths[(idx + n) % len(paths)]
+                try:
+                    st, _, _ = _http(self.srv, 'GET', path)
+                except Exception as exc:  # noqa: BLE001
+                    with lock:
+                        errors.append(repr(exc))
+                    return
+                with lock:
+                    reads.append((path, st))
+                n += 1
+
+        def writer(idx):
+            mine = []  # request ids this writer already had accepted
+            for j in range(rounds):
+                kind = ('wild', 'wild', 'assist', 'replay', 'player', 'wild', 'adventurer', 'sync')[(idx + j) % 8]
+                if kind == 'replay' and not mine:
+                    kind = 'wild'
+                if kind == 'wild':
+                    rid = str(uuid.uuid4())
+                    path, body = '/api/rpg/wild-kill', {
+                        'species_id': ('crystal_slime', 'rift_goblin', 'crystal_wolf', 'wild_mimic')[(idx + j) % 4],
+                        'combo': 1 + (j % 9), 'request_id': rid,
+                    }
+                elif kind == 'replay':
+                    path, body = '/api/rpg/wild-kill', mine[-1]
+                elif kind == 'assist':
+                    path, body = '/api/rpg/assist', {'task_id': ('gamma-c3-boss', 'delta-c2-fail')[j % 2], 'combo_peak': j}
+                elif kind == 'player':
+                    path, body = '/api/rpg/player', {'prefs': {'camera_zoom': 1.0 + (j % 5) / 10}}
+                elif kind == 'adventurer':
+                    path, body = '/api/rpg/adventurer', {'project_id': ('alpha', 'beta', 'gamma', 'delta')[j % 4], 'display_name': f'W{idx}-{j}'}
+                else:
+                    path, body = '/api/rpg/sync-history', {'include_historical': False}
+                try:
+                    st, _, res = _http(self.srv, 'POST', path, body)
+                except Exception as exc:  # noqa: BLE001
+                    with lock:
+                        errors.append(repr(exc))
+                    continue
+                if kind == 'wild' and st == 200:
+                    mine.append(body)
+                with lock:
+                    writes.append((kind, st, res if isinstance(res, dict) else {}))
+
+        r_threads = [threading.Thread(target=reader, args=(i,), daemon=True) for i in range(readers)]
+        w_threads = [threading.Thread(target=writer, args=(i,), daemon=True) for i in range(writers)]
+        started = time.monotonic()
+        for t in r_threads + w_threads:
+            t.start()
+        for t in w_threads:
+            t.join(180)
+        stop.set()
+        for t in r_threads:
+            t.join(30)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(writes), writers * rounds)
+        w_status = [st for _, st, _ in writes]
+        busy_writes = w_status.count(503)
+        r_status = [st for _, st in reads]
+        busy_reads = sorted(path for path, st in reads if st == 503)
+        self.assertEqual([st for st in w_status + r_status if st >= 500 and st != 503], [], 'never a 500')
+        self.assertEqual(sorted(set(w_status) - {200, 503}), [], 'every write is a 200 (or, at worst, a 503)')
+        self.assertLessEqual(busy_writes / len(writes), 0.005, f'{busy_writes} x 503 out of {len(writes)} writes')
+        self.assertEqual(sorted(set(r_status) - {200, 503}), [])
+        self.assertLessEqual((busy_writes + len(busy_reads)) / (len(writes) + len(reads)), 0.005,
+                             f'503 on {busy_writes} writes and on reads of {busy_reads}')
+
+        db = self._db()
+        fresh_kills = [res for kind, st, res in writes if kind == 'wild' and st == 200]
+        replays = [res for kind, st, res in writes if kind == 'replay' and st == 200]
+        self.assertTrue(all(res['replayed'] is False for res in fresh_kills))
+        self.assertTrue(replays and all(res['replayed'] is True for res in replays))
+        awarded = sum(res['awarded_count'] for kind, st, res in writes if kind == 'sync' and st == 200)
+        self.assertEqual(awarded, 0)
+        # The ledger holds exactly one row per accepted, non-replayed kill: nothing lost, nothing doubled
+        self.assertEqual(_ledger_rows(db, 'wild:%'), len(fresh_kills))
+        self.assertEqual(_ledger_rows(db), len(fresh_kills))
+        self.assertEqual(
+            {r[0] for r in db.execute('SELECT source_key FROM rpg_xp_ledger')},
+            {res['source_key'] for res in fresh_kills},
+        )
+        xp, gold, crystals = db.execute('SELECT xp, gold, crystals FROM rpg_player_profile').fetchone()
+        self.assertEqual((xp, gold, crystals), tuple(db.execute(
+            'SELECT SUM(xp_delta), SUM(gold_delta), SUM(crystal_delta) FROM rpg_xp_ledger').fetchone()))
+        self.assertEqual(xp, sum(res['reward']['xp_delta'] for res in fresh_kills))
+        self.assertEqual(db.execute('SELECT SUM(kill_count) FROM rpg_bestiary_kills').fetchone()[0], len(fresh_kills))
+        self.assertEqual(self._non_rpg_digest(db), self.before_tt, 'no non-RPG table changed')
+        print(
+            f'\n[rpg stress] {readers} readers + {writers} writers x {rounds}: {len(writes)} writes in {elapsed:.2f}s -> '
+            f'200={w_status.count(200)} 503={busy_writes} 500=0 | reads {len(reads)}: 200={r_status.count(200)} '
+            f'503={len(busy_reads)} {busy_reads or ""} | ledger rows={_ledger_rows(db)} = fresh kills={len(fresh_kills)} '
+            f'(replays={len(replays)})',
+            file=sys.stderr,
+        )
 
 
 if __name__ == '__main__':

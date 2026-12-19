@@ -92,6 +92,13 @@ function renderTaskRow(doc, t, { orderNum, groupProject, isBottleneck, isHighlig
   if (orderNum != null) left.append(el(doc, 'span', 'grp-pr-num', `#${orderNum}`));
   if (t.role && ROLE_ZH[t.role]) left.append(el(doc, 'span', 'grp-role', ROLE_ZH[t.role]));
   left.append(el(doc, 'strong', 'grp-pr-title', t.title || t.id), el(doc, 'span', 'grp-pr-id mono', t.id));
+  // Complexity tier (C0-C3), the same badge the flat list and the board carry; a task without one shows none
+  const tier = String(t.complexity || '').trim().toUpperCase();
+  if (/^C[0-3]$/.test(tier)) {
+    const cx = el(doc, 'span', `cx-badge is-${tier.toLowerCase()}`, tier);
+    cx.dataset.complexity = tier;
+    left.append(cx);
+  }
   if (groupProject && t.project !== groupProject) left.append(el(doc, 'span', 'grp-cross-proj', `[${t.project}]`));
   else if (!groupProject) left.append(el(doc, 'span', 'grp-proj-inline', t.project));
 
@@ -399,8 +406,10 @@ export function renderGroupsView(container, tree, uiState, handlers = {}) {
     root.append(sec);
   }
 
-  const ungroupedOpenCount = matchedInferred.reduce((s, x) => s + x.tasks.length, 0) + matchedStandalone.length;
-  if (ungroupedOpenCount > 0 || matchedClosed.length > 0) {
+  // A suggested group lists its finished members too (its progress); the heading counts the open ones only, so it
+  // agrees with the overview and the flat list.
+  const ungroupedOpenCount = matchedInferred.reduce((s, x) => s + x.tasks.filter(t => t.state !== 'closed').length, 0) + matchedStandalone.length;
+  if (matchedInferred.length > 0 || ungroupedOpenCount > 0 || matchedClosed.length > 0) {
     const isOpen = Boolean(drill || q || filters.state.length) || (uiState.ungroupedOpen == null ? matchedGroups.length === 0 : uiState.ungroupedOpen);
     const fold = el(doc, 'section', 'grp-ungrouped' + (isOpen ? ' is-open' : ''));
     fold.dataset.section = 'ungrouped';

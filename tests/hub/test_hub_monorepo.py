@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
+import io
 import json
 import os
 import secrets
@@ -165,6 +167,72 @@ class MemBrainTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "DECIDE_AND_NOTIFY")
         self.assertEqual(res["matches"][0]["id"], "dec_legacy_1")
         self.assertEqual(res["matches"][0]["category"], "general")
+        self.assertTrue(res["recorded_hit"])
+        self.assertFalse(res["hit_deduped"])
+        self.assertEqual(res["recommended_policy"]["hit_count"], 1)
+
+    def test_v24_missing_last_hit_query_hash_migration(self) -> None:
+        # Simulate an existing DB that has hit_count/last_hit_at (NULL) but lacks last_hit_query_hash.
+        conn = sqlite3.connect(str(self.hub_db))
+        conn.executescript(
+            """
+            CREATE TABLE decisions (
+              id TEXT PRIMARY KEY,
+              scope TEXT NOT NULL,
+              topic TEXT NOT NULL,
+              decision TEXT NOT NULL,
+              source TEXT NOT NULL DEFAULT '',
+              tags_json TEXT NOT NULL DEFAULT '[]',
+              status TEXT NOT NULL DEFAULT 'active',
+              supersedes_id TEXT,
+              cloud_sync INTEGER NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              policy_code TEXT NOT NULL DEFAULT '',
+              category TEXT NOT NULL DEFAULT 'general',
+              when_trigger TEXT NOT NULL DEFAULT '',
+              principle TEXT NOT NULL DEFAULT '',
+              default_action TEXT NOT NULL DEFAULT '',
+              authority TEXT NOT NULL DEFAULT 'decide_and_notify',
+              exceptions TEXT NOT NULL DEFAULT '',
+              evidence TEXT NOT NULL DEFAULT '',
+              ttl_class TEXT NOT NULL DEFAULT 'evergreen',
+              hit_count INTEGER NOT NULL DEFAULT 0,
+              last_hit_at INTEGER
+            );
+            INSERT INTO decisions VALUES (
+              'dec_v24_1', 'global', 'SQLite WAL mode', 'Use WAL mode for local SQLite',
+              'owner', '["sqlite"]', 'active', NULL, 1, 1700000000, 1700000000,
+              'DB01', 'arch', 'sqlite wal journal mode', 'Zero-dep local DB',
+              'Enable WAL pragma', 'auto_decide', '', '', 'evergreen', 0, NULL
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        first = store.mem_match(self.hub_db, "sqlite wal mode", category="arch", now=self.now, config=self.cfg)
+        self.assertEqual(first["verdict"], "AUTO_DECIDE")
+        self.assertTrue(first["recorded_hit"])
+        self.assertFalse(first["hit_deduped"])
+        self.assertEqual(first["primary_policy"]["hit_count"], 1)
+        self.assertEqual(first["primary_policy"]["last_hit_at"], self.now)
+
+        # Column must exist after migration and prevent immediate duplicate inflation.
+        with store.connect_hub(self.hub_db, config=self.cfg) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
+            self.assertIn("last_hit_query_hash", cols)
+            row = conn.execute(
+                "SELECT hit_count, last_hit_at, last_hit_query_hash FROM decisions WHERE id = 'dec_v24_1'"
+            ).fetchone()
+            self.assertEqual(row["hit_count"], 1)
+            self.assertEqual(row["last_hit_at"], self.now)
+            self.assertEqual(len(row["last_hit_query_hash"]), 16)
+
+        dup = store.mem_match(self.hub_db, "sqlite wal mode", category="arch", now=self.now + 5, config=self.cfg)
+        self.assertFalse(dup["recorded_hit"])
+        self.assertTrue(dup["hit_deduped"])
+        self.assertEqual(dup["primary_policy"]["hit_count"], 1)
 
     def test_six_step_mem_match_cjk_scope_redline_specificity_decay_and_hit(self) -> None:
         # 1. Superseded policy (must be pruned in Step 1)
@@ -204,7 +272,7 @@ class MemBrainTests(unittest.TestCase):
         )
 
         # 3. Global delivery policy vs project:my-api override (specificity x1.35)
-        store.mem_put(
+        global_rule = store.mem_put(
             self.hub_db,
             scope="global",
             topic="Default release cadence",
@@ -284,6 +352,13 @@ class MemBrainTests(unittest.TestCase):
         self.assertEqual(m_spec["recommended_policy"]["id"], proj_rule["id"])
         self.assertEqual(m_spec["recommended_policy"]["hit_count"], 1)
         self.assertEqual(m_spec["recommended_policy"]["last_hit_at"], self.now)
+        self.assertTrue(m_spec["recorded_hit"])
+        self.assertFalse(m_spec["hit_deduped"])
+        # Secondary match (global_rule) must NOT be incremented.
+        secondary_hits = [m for m in m_spec["matches"] if m["id"] == global_rule["id"]]
+        self.assertEqual(len(secondary_hits), 1)
+        self.assertEqual(secondary_hits[0]["hit_count"], 0)
+        self.assertIsNone(secondary_hits[0]["last_hit_at"])
         # Ensure my-web-app was excluded by scope pruning
         scopes = {m["scope"] for m in m_spec["matches"]}
         self.assertNotIn("project:my-web-app", scopes)
@@ -311,16 +386,19 @@ class MemBrainTests(unittest.TestCase):
         self.assertEqual(m_rev["verdict"], "AUTO_DECIDE")
         self.assertNotIn(old["id"], [m["id"] for m in m_rev["matches"]])
 
-        # Test D: 90-day seasonal decay + permanent non-decay + stale candidates listing
+        # Test D: 90-day seasonal decay + permanent non-decay + stale candidates listing (dry-run preserves staleness)
         m_decay = store.mem_match(
             self.hub_db,
             "feature flag rollout config",
             category="arch",
+            record_hit=False,
             now=self.now,
             config=self.cfg,
         )
         self.assertEqual(m_decay["matches"][0]["id"], old_seasonal["id"])
         self.assertTrue(m_decay["matches"][0]["decayed"])
+        self.assertFalse(m_decay["recorded_hit"])
+        self.assertFalse(m_decay["hit_deduped"])
 
         m_perm = store.mem_match(
             self.hub_db,
@@ -337,7 +415,7 @@ class MemBrainTests(unittest.TestCase):
         self.assertEqual([c["id"] for c in stale], [old_seasonal["id"]])
 
     def test_conflict_detection_and_no_match(self) -> None:
-        store.mem_put(
+        c1 = store.mem_put(
             self.hub_db,
             scope="global",
             category="arch",
@@ -348,7 +426,7 @@ class MemBrainTests(unittest.TestCase):
             now=self.now,
             config=self.cfg,
         )
-        store.mem_put(
+        c2 = store.mem_put(
             self.hub_db,
             scope="global",
             category="arch",
@@ -363,10 +441,133 @@ class MemBrainTests(unittest.TestCase):
         res_conflict = store.mem_match(self.hub_db, "orm sql query layer", category="arch", config=self.cfg)
         self.assertEqual(res_conflict["verdict"], "NO_MATCH_OR_CONFLICT")
         self.assertTrue(res_conflict["conflict"])
+        self.assertIsNone(res_conflict["recommended_policy"])
+        self.assertIsNone(res_conflict["primary_policy"])
+        self.assertFalse(res_conflict["recorded_hit"])
+        self.assertFalse(res_conflict["hit_deduped"])
+        with store.connect_hub(self.hub_db, config=self.cfg) as conn:
+            for cid in (c1["id"], c2["id"]):
+                row = conn.execute("SELECT hit_count, last_hit_at FROM decisions WHERE id = ?", (cid,)).fetchone()
+                self.assertEqual(row["hit_count"], 0)
+                self.assertIsNone(row["last_hit_at"])
 
         res_none = store.mem_match(self.hub_db, "unrelated quantum compiler", config=self.cfg)
         self.assertEqual(res_none["verdict"], "NO_MATCH_OR_CONFLICT")
         self.assertFalse(res_none["conflict"])
+        self.assertIsNone(res_none["recommended_policy"])
+        self.assertIsNone(res_none["primary_policy"])
+        self.assertFalse(res_none["recorded_hit"])
+        self.assertFalse(res_none["hit_deduped"])
+
+    def test_mem_match_default_hit_primary_only_and_dedupe_window(self) -> None:
+        primary = store.mem_put(
+            self.hub_db,
+            scope="project:my-api",
+            category="arch",
+            authority="auto_decide",
+            policy_code="DB01",
+            topic="SQLite storage engine",
+            when_trigger="sqlite local storage engine wal persistence",
+            default_action="Use SQLite WAL mode",
+            now=self.now - 100,
+            config=self.cfg,
+        )
+        secondary = store.mem_put(
+            self.hub_db,
+            scope="global",
+            category="arch",
+            authority="decide_and_notify",
+            policy_code="DB02",
+            topic="General storage guidance",
+            when_trigger="storage backup",
+            default_action="Keep regular local backups",
+            now=self.now - 100,
+            config=self.cfg,
+        )
+
+        # 1. Default record_hit=True increments only primary_policy.
+        r1 = store.mem_match(
+            self.hub_db,
+            "sqlite local storage",
+            project="my-api",
+            category="arch",
+            now=self.now,
+            config=self.cfg,
+        )
+        self.assertEqual(r1["verdict"], "AUTO_DECIDE")
+        self.assertEqual(r1["primary_policy"]["id"], primary["id"])
+        self.assertTrue(r1["recorded_hit"])
+        self.assertFalse(r1["hit_deduped"])
+        self.assertEqual(r1["primary_policy"]["hit_count"], 1)
+        self.assertEqual(r1["primary_policy"]["last_hit_at"], self.now)
+        self.assertGreaterEqual(len(r1["matches"]), 2)
+        sec_in_res = next(m for m in r1["matches"] if m["id"] == secondary["id"])
+        self.assertEqual(sec_in_res["hit_count"], 0)
+        self.assertIsNone(sec_in_res["last_hit_at"])
+
+        # 2. Same normalized query (case + collapsed whitespace) within 30s is deduped.
+        r2 = store.mem_match(
+            self.hub_db,
+            "  SQLite   LOCAL   Storage ",
+            project="api",  # alias -> my-api
+            category="arch",
+            now=self.now + 10,
+            config=self.cfg,
+        )
+        self.assertFalse(r2["recorded_hit"])
+        self.assertTrue(r2["hit_deduped"])
+        self.assertEqual(r2["primary_policy"]["hit_count"], 1)
+        self.assertEqual(r2["primary_policy"]["last_hit_at"], self.now)
+
+        # 3. Different query hitting the same primary policy within 30s increments immediately.
+        r3 = store.mem_match(
+            self.hub_db,
+            "sqlite wal persistence",
+            project="my-api",
+            category="arch",
+            now=self.now + 12,
+            config=self.cfg,
+        )
+        self.assertTrue(r3["recorded_hit"])
+        self.assertFalse(r3["hit_deduped"])
+        self.assertEqual(r3["primary_policy"]["hit_count"], 2)
+        self.assertEqual(r3["primary_policy"]["last_hit_at"], self.now + 12)
+
+        # 4. Dry-run (record_hit=False) never increments and sets both flags False.
+        r4 = store.mem_match(
+            self.hub_db,
+            "sqlite engine wal",
+            project="my-api",
+            category="arch",
+            record_hit=False,
+            now=self.now + 15,
+            config=self.cfg,
+        )
+        self.assertFalse(r4["recorded_hit"])
+        self.assertFalse(r4["hit_deduped"])
+        self.assertEqual(r4["primary_policy"]["hit_count"], 2)
+
+        # 5. After dedupe window (>= 30s) expires, same query increments again.
+        r5 = store.mem_match(
+            self.hub_db,
+            "sqlite wal persistence",
+            project="my-api",
+            category="arch",
+            now=self.now + 12 + store.HIT_DEDUPE_WINDOW_SEC,
+            config=self.cfg,
+        )
+        self.assertTrue(r5["recorded_hit"])
+        self.assertFalse(r5["hit_deduped"])
+        self.assertEqual(r5["primary_policy"]["hit_count"], 3)
+        self.assertEqual(r5["primary_policy"]["last_hit_at"], self.now + 12 + store.HIT_DEDUPE_WINDOW_SEC)
+
+        # Verify DB state: primary=3, secondary=0.
+        with store.connect_hub(self.hub_db, config=self.cfg) as conn:
+            p_row = conn.execute("SELECT hit_count FROM decisions WHERE id = ?", (primary["id"],)).fetchone()
+            s_row = conn.execute("SELECT hit_count, last_hit_at FROM decisions WHERE id = ?", (secondary["id"],)).fetchone()
+            self.assertEqual(p_row["hit_count"], 3)
+            self.assertEqual(s_row["hit_count"], 0)
+            self.assertIsNone(s_row["last_hit_at"])
 
     def test_secret_block_and_confidential_local_only(self) -> None:
         with self.assertRaises(store.SecretLeakError):
@@ -426,6 +627,71 @@ class MemBrainTests(unittest.TestCase):
             ["--db", str(self.hub_db), "--config", str(EXAMPLE_TOML), "match", "sqlite storage", "--record-hit", "--json"]
         )
         self.assertEqual(rc2, 0)
+
+    def test_mem_cli_hit_flags_default_compat_dry_run_and_mutex(self) -> None:
+        store.mem_put(
+            self.hub_db,
+            scope="global",
+            category="arch",
+            authority="auto_decide",
+            topic="SQLite preference",
+            when_trigger="database storage sqlite saas local engine",
+            principle="Prefer self-hosted SQLite over external SaaS",
+            now=self.now - 100,
+            config=self.cfg,
+        )
+
+        def _run_match_json(extra_args: list[str]) -> dict:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mem_cli.main(
+                    [
+                        "--db",
+                        str(self.hub_db),
+                        "--config",
+                        str(EXAMPLE_TOML),
+                        "match",
+                        *extra_args,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            return json.loads(buf.getvalue())
+
+        # Default (no flag) automatically records hit.
+        d1 = _run_match_json(["sqlite storage", "--now", str(self.now)])
+        self.assertTrue(d1["recorded_hit"])
+        self.assertFalse(d1["hit_deduped"])
+        self.assertEqual(d1["primary_policy"]["hit_count"], 1)
+
+        # Backward-compatible --record-hit records hit.
+        d2 = _run_match_json(["database sqlite", "--record-hit", "--now", str(self.now + 1)])
+        self.assertTrue(d2["recorded_hit"])
+        self.assertFalse(d2["hit_deduped"])
+        self.assertEqual(d2["primary_policy"]["hit_count"], 2)
+
+        # Dry-run --no-record-hit does not increment hit_count.
+        d3 = _run_match_json(["local sqlite engine", "--no-record-hit", "--now", str(self.now + 2)])
+        self.assertFalse(d3["recorded_hit"])
+        self.assertFalse(d3["hit_deduped"])
+        self.assertEqual(d3["primary_policy"]["hit_count"], 2)
+
+        # Mutually exclusive flags fail with SystemExit(2).
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
+            mem_cli.main(
+                [
+                    "--db",
+                    str(self.hub_db),
+                    "--config",
+                    str(EXAMPLE_TOML),
+                    "match",
+                    "sqlite storage",
+                    "--record-hit",
+                    "--no-record-hit",
+                ]
+            )
+        self.assertEqual(cm.exception.code, 2)
 
 
 class MailAndMcpTests(unittest.TestCase):
@@ -567,15 +833,19 @@ class MailAndMcpTests(unittest.TestCase):
             },
         )
 
+        match_tool = next(t for t in tools if t["name"] == "mem_match")
+        self.assertIs(match_tool["inputSchema"]["properties"]["record_hit"]["default"], True)
+
         match_payload = json.loads(resps[2]["result"]["content"][0]["text"])
         self.assertFalse(resps[2]["result"]["isError"])
         self.assertEqual(match_payload["verdict"], "AUTO_DECIDE")
         self.assertEqual(match_payload["recommended_policy"]["policy_code"], "REV01")
+        self.assertTrue(match_payload["recorded_hit"])
+        self.assertEqual(match_payload["recommended_policy"]["hit_count"], 1)
 
         # Also verify Content-Length (LSP) framing directly via mcp_server
         cl_msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {}}).encode("utf-8")
         raw_in = f"Content-Length: {len(cl_msg)}\r\n\r\n".encode("ascii") + cl_msg
-        import io
 
         out_buf = io.BytesIO()
         mcp_server.serve_stdio(
@@ -587,6 +857,56 @@ class MailAndMcpTests(unittest.TestCase):
         )
         out_raw = out_buf.getvalue()
         self.assertTrue(out_raw.startswith(b"Content-Length: "))
+
+    def test_mcp_mem_match_default_hit_none_and_dry_run(self) -> None:
+        store.mem_put(
+            self.hub_db,
+            scope="global",
+            category="test_review",
+            authority="auto_decide",
+            policy_code="REV02",
+            topic="Merge severity rule",
+            when_trigger="merge review severity findings high blocking",
+            default_action="Block only on HIGH findings",
+            config=self.cfg,
+        )
+
+        # Omitted record_hit defaults to True.
+        r1, err1 = mcp_server.call_tool(
+            "mem_match",
+            {"query": "merge review severity"},
+            str(self.hub_db),
+            str(self.tasks_db),
+            config=self.cfg,
+        )
+        self.assertFalse(err1)
+        self.assertTrue(r1["recorded_hit"])
+        self.assertEqual(r1["primary_policy"]["hit_count"], 1)
+
+        # Explicit record_hit=None also defaults to True.
+        r2, err2 = mcp_server.call_tool(
+            "mem_match",
+            {"query": "findings high blocking", "record_hit": None},
+            str(self.hub_db),
+            str(self.tasks_db),
+            config=self.cfg,
+        )
+        self.assertFalse(err2)
+        self.assertTrue(r2["recorded_hit"])
+        self.assertEqual(r2["primary_policy"]["hit_count"], 2)
+
+        # Explicit record_hit=False is dry-run.
+        r3, err3 = mcp_server.call_tool(
+            "mem_match",
+            {"query": "merge high findings", "record_hit": False},
+            str(self.hub_db),
+            str(self.tasks_db),
+            config=self.cfg,
+        )
+        self.assertFalse(err3)
+        self.assertFalse(r3["recorded_hit"])
+        self.assertFalse(r3["hit_deduped"])
+        self.assertEqual(r3["primary_policy"]["hit_count"], 2)
 
 
 class HubdAndSyncTests(unittest.TestCase):
@@ -800,6 +1120,140 @@ class HubdAndSyncTests(unittest.TestCase):
         self.assertEqual(b_match["recommended_policy"]["policy_code"], "DEL01")
         b_all = store.mem_list(self.client_b_db, include_inactive=True, config=self.cfg)
         self.assertFalse(any("private-finance-app" in d["scope"] for d in b_all))
+
+    def test_hubd_mem_match_default_hit_dry_run_get_post_and_mcp(self) -> None:
+        st_put, _ = _http_call(
+            f"{self.base_url}/api/mem",
+            method="POST",
+            bearer=self.secret_val,
+            payload={
+                "scope": "global",
+                "category": "arch",
+                "authority": "auto_decide",
+                "policy_code": "ARCH02",
+                "topic": "SQLite WAL default",
+                "when_trigger": "sqlite wal storage database local disk engine",
+                "default_action": "Use SQLite WAL mode locally",
+            },
+        )
+        self.assertEqual(st_put, 200)
+
+        # MCP tools/list exposes record_hit default True.
+        st_tl, tl_body = _http_call(
+            f"{self.base_url}/mcp",
+            method="POST",
+            bearer=self.secret_val,
+            payload={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+        )
+        self.assertEqual(st_tl, 200)
+        mm_tool = next(t for t in tl_body["result"]["tools"] if t["name"] == "mem_match")
+        self.assertIs(mm_tool["inputSchema"]["properties"]["record_hit"]["default"], True)
+
+        # 1. POST /api/mem/match without record_hit auto-records hit (1).
+        st1, b1 = _http_call(
+            f"{self.base_url}/api/mem/match",
+            method="POST",
+            bearer=self.secret_val,
+            payload={"query": "sqlite wal storage", "category": "arch"},
+        )
+        self.assertEqual(st1, 200)
+        self.assertTrue(b1["recorded_hit"])
+        self.assertFalse(b1["hit_deduped"])
+        self.assertEqual(b1["primary_policy"]["hit_count"], 1)
+
+        # 2. Immediate duplicate query on POST /api/mem/match is deduped.
+        st1d, b1d = _http_call(
+            f"{self.base_url}/api/mem/match",
+            method="POST",
+            bearer=self.secret_val,
+            payload={"query": "  SQLite   WAL   storage ", "category": "arch"},
+        )
+        self.assertEqual(st1d, 200)
+        self.assertFalse(b1d["recorded_hit"])
+        self.assertTrue(b1d["hit_deduped"])
+        self.assertEqual(b1d["primary_policy"]["hit_count"], 1)
+
+        # 3. POST /api/mem/match with record_hit=false is dry-run (stays 1).
+        st2, b2 = _http_call(
+            f"{self.base_url}/api/mem/match",
+            method="POST",
+            bearer=self.secret_val,
+            payload={"query": "sqlite database local", "category": "arch", "record_hit": False},
+        )
+        self.assertEqual(st2, 200)
+        self.assertFalse(b2["recorded_hit"])
+        self.assertFalse(b2["hit_deduped"])
+        self.assertEqual(b2["primary_policy"]["hit_count"], 1)
+
+        # 4. POST /api/mem/match with record_hit=null defaults to True (2).
+        st3, b3 = _http_call(
+            f"{self.base_url}/api/mem/match",
+            method="POST",
+            bearer=self.secret_val,
+            payload={"query": "sqlite database local", "category": "arch", "record_hit": None},
+        )
+        self.assertEqual(st3, 200)
+        self.assertTrue(b3["recorded_hit"])
+        self.assertEqual(b3["primary_policy"]["hit_count"], 2)
+
+        # 5. GET /api/mem/match without record_hit param defaults to True (3).
+        st4, b4 = _http_call(
+            f"{self.base_url}/api/mem/match?q=sqlite+disk+engine&category=arch",
+            method="GET",
+            bearer=self.secret_val,
+        )
+        self.assertEqual(st4, 200)
+        self.assertTrue(b4["recorded_hit"])
+        self.assertEqual(b4["primary_policy"]["hit_count"], 3)
+
+        # 6. GET /api/mem/match with record_hit=0 / false / no are all dry-run (stay 3).
+        for flag, q in (("0", "sqlite+wal+disk"), ("false", "sqlite+local+disk"), ("no", "sqlite+engine+wal")):
+            stg, bg = _http_call(
+                f"{self.base_url}/api/mem/match?q={q}&category=arch&record_hit={flag}",
+                method="GET",
+                bearer=self.secret_val,
+            )
+            self.assertEqual(stg, 200)
+            self.assertFalse(bg["recorded_hit"])
+            self.assertFalse(bg["hit_deduped"])
+            self.assertEqual(bg["primary_policy"]["hit_count"], 3)
+
+        # 7. POST /mcp tools/call without record_hit auto-records hit (4); with false stays 4.
+        st_m1, m1_wrap = _http_call(
+            f"{self.base_url}/mcp",
+            method="POST",
+            bearer=self.secret_val,
+            payload={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "mem_match", "arguments": {"query": "sqlite local engine", "category": "arch"}},
+            },
+        )
+        self.assertEqual(st_m1, 200)
+        m1 = json.loads(m1_wrap["result"]["content"][0]["text"])
+        self.assertTrue(m1["recorded_hit"])
+        self.assertEqual(m1["primary_policy"]["hit_count"], 4)
+
+        st_m2, m2_wrap = _http_call(
+            f"{self.base_url}/mcp",
+            method="POST",
+            bearer=self.secret_val,
+            payload={
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "mem_match",
+                    "arguments": {"query": "sqlite wal database", "category": "arch", "record_hit": False},
+                },
+            },
+        )
+        self.assertEqual(st_m2, 200)
+        m2 = json.loads(m2_wrap["result"]["content"][0]["text"])
+        self.assertFalse(m2["recorded_hit"])
+        self.assertFalse(m2["hit_deduped"])
+        self.assertEqual(m2["primary_policy"]["hit_count"], 4)
 
 
 if __name__ == "__main__":

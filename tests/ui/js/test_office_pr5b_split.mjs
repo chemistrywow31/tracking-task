@@ -86,7 +86,8 @@ test('PR-5b family: every office module is either an engine module or a listed m
 });
 
 test('PR-5b hygiene: every file of the family has zero innerHTML, zero Unicode So emoji, zero native <select>, and no URL beyond the ones the single file already had', () => {
-  // Only the two files that inherited the lounge TV code spell out a URL at all
+  // Only the two files that inherited the lounge TV code spell out a URL at all. The divergence meter's "open the
+  // site" link has no URL in the source: its href comes from the Office preferences
   const ALLOWED_URLS = {
     [DEFS]: ['http://www.w3.org/2000/svg', 'https://www.youtube.com/watch?v=', 'https://www.youtube-nocookie.com/embed/'],
     'office-popovers.js': ['https://youtu.be/jfKfPfyJRdk'],

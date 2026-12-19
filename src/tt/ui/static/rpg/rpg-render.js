@@ -4,7 +4,7 @@
 // 7-layer luminance-tinted offscreen paper-doll LRU cache, 18 monster/boss/chest sprites,
 // cinema-grade combat VFX pipeline, smooth damped camera, and interactive minimap.
 
-import { WORLD_W, WORLD_H } from './rpg-world.js';
+import { WORLD_W, WORLD_H, WILDERNESS_HABITATS, getStation } from './rpg-world.js';
 import {
   MONSTER_CATALOG,
   MONSTER_SPECIES_IDS,
@@ -36,7 +36,76 @@ export const CAMERA_LIMITS = Object.freeze({
   defaultZoom: 1.05,
 });
 
-const HERO_DRAW_SCALE = 0.68;
+// D3-A: the scale every adventurer, the Guild Master and the guild's staff are drawn at. Everything that sits on
+// or above a body (nameplate, carried chest, hit area, shadow, target ring) is derived from it.
+export const HERO_DRAW_SCALE = 0.88;
+const HERO_HEAD_PX = Math.round(100 * HERO_DRAW_SCALE); // from the feet up to where the nameplate starts
+const HERO_CHEST_PX = Math.round(50 * HERO_DRAW_SCALE);
+const HERO_HIT_CENTER_PX = Math.round(38 * HERO_DRAW_SCALE);
+const HERO_HIT_RADIUS_PX = Math.round(41 * HERO_DRAW_SCALE);
+const HERO_GROUND_SCALE = HERO_DRAW_SCALE / 0.68; // shadow and ground rings, relative to the size they were drawn for
+
+// The four status hues of the site (app.css --state-*, bright tier: the guild is a dark stage) plus the amber of
+// "waits on the owner". The view reads the live tokens off the page and hands them over with setTheme(); these
+// are what a renderer without a page (tests) draws with.
+export const RPG_STATE_COLORS = Object.freeze({
+  blocked: '#ff7a8a',
+  decision: '#f59e0b',
+  active: '#7cb2ff',
+  queued: '#f2c45a',
+  done: '#5ad19a',
+});
+export const RPG_CANVAS_FONTS = Object.freeze({
+  mono: 'ui-monospace, Menlo, Consolas, monospace',
+  sans: 'system-ui, -apple-system, sans-serif',
+});
+
+const ENRAGED_RING_COLOR = 'rgba(249, 115, 22, 0.85)';
+
+// D4-A: how many long title labels may stay on screen at once, however many tasks are open
+export const PERSISTENT_TITLE_LIMIT = 20;
+const TITLE_RANK = Object.freeze({ decision: 0, cursed: 1, enraged: 2, c3: 3 });
+export const STAGE_SEGMENTS = 6; // plan, dev, test, review, c3, deploy
+
+// Which status hue a monster wears on its health bar and on the minimap
+export function monsterStateKey(monster) {
+  if (!monster || monster.track !== 'real') return 'wild';
+  const affixes = Array.isArray(monster.affixes) ? monster.affixes : [];
+  if (monster.askPending || monster.awaitingDecision) return 'decision';
+  if (affixes.includes('cursed') || affixes.includes('enraged')) return 'blocked';
+  if (affixes.includes('sealed') || monster.stage === 'plan') return 'queued';
+  return 'active';
+}
+
+// How many of a real PR boss's six health segments still stand: what the server says is left of the pipeline
+export function stageSegmentsLeft(monster) {
+  const ratio = Number.isFinite(monster?.stageHpRatio)
+    ? monster.stageHpRatio
+    : (Number(monster?.hp) || 0) / Math.max(1, Number(monster?.maxHp) || 1);
+  return Math.max(1, Math.min(STAGE_SEGMENTS, Math.round(ratio * STAGE_SEGMENTS)));
+}
+
+// The monsters whose title stays on screen: the ones that need the owner's eye (waiting on a decision, cursed,
+// enraged, C3), most urgent first, and never more than the limit. A project's ordinary lead task and every wild
+// monster show a tier badge and a health bar; their title appears on hover or selection.
+export function pickPersistentTitles(monsters, limit = PERSISTENT_TITLE_LIMIT) {
+  const ranked = [];
+  const list = Array.isArray(monsters) ? monsters : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const m = list[i];
+    if (!m || m.alive === false) continue;
+    let rank = null;
+    if (m.track === 'real') {
+      if (m.askPending || m.awaitingDecision) rank = TITLE_RANK.decision;
+      else if (Object.prototype.hasOwnProperty.call(TITLE_RANK, m.lodReason)) rank = TITLE_RANK[m.lodReason];
+    } else if (m.isMimic) {
+      rank = 9;
+    }
+    if (rank !== null) ranked.push({ id: m.id, rank, tier: Number(m.tier) || 0 });
+  }
+  ranked.sort((a, b) => a.rank - b.rank || b.tier - a.tier || String(a.id).localeCompare(String(b.id)));
+  return new Set(ranked.slice(0, Math.max(0, Math.floor(limit))).map((r) => r.id));
+}
 const BODY_POSES = Object.freeze(['idle', 'walk_1', 'walk_2', 'attack', 'cast']);
 
 const TIER_COLORS = Object.freeze({
@@ -50,15 +119,61 @@ const TIER_COLORS = Object.freeze({
   8: '#eab308',
 });
 
-// Painted landmark focal points on world_map_night.png (2048x1280)
-const AMBIENT_LANDMARKS = Object.freeze({
-  portal: Object.freeze({ x: 546, y: 356, r: 92 }),
-  campfire: Object.freeze({ x: 204, y: 1152, r: 78 }),
-  bountyBoard: Object.freeze({ x: 712, y: 882, w: 126, h: 98 }),
-  anvilForge: Object.freeze({ x: 822, y: 1126, r: 58 }),
-  elderSpire: Object.freeze({ x: 1148, y: 1002, r: 64 }),
-  abyssalAltar: Object.freeze({ x: 1784, y: 1098, r: 108 }),
+// Ambient light focal points, anchored on the stations of the world being drawn. A painted station is the floor
+// point in front of its landmark, so each glow sits at a fixed offset from it (the portal vortex is up the arch,
+// the hologram hangs above the board's base); a procedural station is the prop itself and takes no offset.
+// No landmark position lives here: move a station in the walkmask and its glow follows.
+const AMBIENT_LANDMARK_SPECS = Object.freeze({
+  portal: Object.freeze({ station: 'citadel_gate', dx: 2, dy: -76, r: 92 }),
+  campfire: Object.freeze({ station: 'tavern_lounge', dx: -40, dy: -36, r: 78 }),
+  bountyBoard: Object.freeze({ station: 'bounty_board', dx: 20, dy: -94, w: 126, h: 98 }),
+  anvilForge: Object.freeze({ station: 'trial_anvil', dx: 38, dy: 22, r: 58 }),
+  elderSpire: Object.freeze({ station: 'elder_spire', dx: -4, dy: -10, r: 64 }),
+  abyssalAltar: Object.freeze({ habitat: 'abyssal_altar', dx: 0, dy: 6, r: 108 }),
 });
+
+const ambientLandmarkCache = new WeakMap();
+let defaultAmbientLandmarks = null;
+
+function computeAmbientLandmarks(world) {
+  const out = {};
+  for (const [key, spec] of Object.entries(AMBIENT_LANDMARK_SPECS)) {
+    let ax = 0;
+    let ay = 0;
+    let onFloor = true;
+    if (spec.habitat) {
+      const hab = world?.habitats?.[spec.habitat] || WILDERNESS_HABITATS[spec.habitat];
+      ax = Number(hab?.cx) || 0;
+      ay = Number(hab?.cy) || 0;
+      onFloor = Number(hab?.radius) > 0;
+    } else {
+      const st = getStation(world, spec.station) || getStation(null, spec.station);
+      ax = Number(st?.x) || 0;
+      ay = Number(st?.y) || 0;
+      onFloor = Boolean(st) && st.standX === st.x && st.standY === st.y;
+    }
+    const entry = { x: ax + (onFloor ? spec.dx : 0), y: ay + (onFloor ? spec.dy : 0) };
+    if (spec.r !== undefined) entry.r = spec.r;
+    if (spec.w !== undefined) entry.w = spec.w;
+    if (spec.h !== undefined) entry.h = spec.h;
+    out[key] = Object.freeze(entry);
+  }
+  return Object.freeze(out);
+}
+
+// The six ambient focal points for a world (computed once per world object)
+export function resolveAmbientLandmarks(world = null) {
+  if (!world || typeof world !== 'object') {
+    if (!defaultAmbientLandmarks) defaultAmbientLandmarks = computeAmbientLandmarks(null);
+    return defaultAmbientLandmarks;
+  }
+  let cached = ambientLandmarkCache.get(world);
+  if (!cached) {
+    cached = computeAmbientLandmarks(world);
+    ambientLandmarkCache.set(world, cached);
+  }
+  return cached;
+}
 
 // Deterministic NPC urban paper-dolls for stationary sanctuary/guild NPCs
 const NPC_PAPERDOLLS = Object.freeze({
@@ -136,6 +251,12 @@ export function createCameraState(options = {}) {
   };
 }
 
+// Screen pixels on the right of the canvas that an open drawer covers (never more than 70% of it)
+export function cameraInsetRight(cam, viewW) {
+  const inset = Number(cam?.insetRight) || 0;
+  return Math.max(0, Math.min(inset, (Number(viewW) || 0) * 0.7));
+}
+
 export function clampCameraTarget(cam, viewW, viewH) {
   if (!cam) return cam;
   const vw = Math.max(1, Number(viewW) || 1280);
@@ -145,11 +266,14 @@ export function clampCameraTarget(cam, viewW, viewH) {
 
   const halfW = vw / (2 * z);
   const halfH = vh / (2 * z);
+  // P1-8: an open drawer covers the right of the canvas. The stage that is left is what the camera frames, so
+  // the world may slide that far further left (its right edge then meets the drawer, not the canvas edge).
+  const insetW = cameraInsetRight(cam, vw) / z;
 
-  if (halfW * 2 >= WORLD_W) {
-    cam.targetX = WORLD_W * 0.5;
+  if (halfW * 2 - insetW >= WORLD_W) {
+    cam.targetX = WORLD_W * 0.5 + insetW * 0.5;
   } else {
-    cam.targetX = Math.max(halfW, Math.min(WORLD_W - halfW, cam.targetX));
+    cam.targetX = Math.max(halfW, Math.min(WORLD_W - halfW + insetW, cam.targetX));
   }
   if (halfH * 2 >= WORLD_H) {
     cam.targetY = WORLD_H * 0.5;
@@ -163,7 +287,9 @@ export function stepCamera(cam, dt, targetPos, viewW, viewH) {
   if (!cam) return cam;
   const stepDt = Math.max(0.001, Math.min(0.1, Number(dt) || 1 / 60));
   if (cam.followActive && targetPos && Number.isFinite(targetPos.x) && Number.isFinite(targetPos.y)) {
-    cam.targetX = targetPos.x;
+    // the followed actor sits in the middle of the stage the drawer leaves free, not of the whole canvas
+    const z = Math.max(CAMERA_LIMITS.minZoom, cam.targetZoom || cam.zoom || 1);
+    cam.targetX = targetPos.x + cameraInsetRight(cam, viewW) / (2 * z);
     cam.targetY = targetPos.y;
   }
   clampCameraTarget(cam, viewW, viewH);
@@ -214,7 +340,7 @@ export function fitWorldCamera(cam, viewW, viewH, margin = 0.96) {
   if (!cam) return cam;
   const vw = Math.max(1, Number(viewW) || 1280);
   const vh = Math.max(1, Number(viewH) || 720);
-  const fitZ = Math.min((vw / WORLD_W) * margin, (vh / WORLD_H) * margin);
+  const fitZ = Math.min(((vw - cameraInsetRight(cam, vw)) / WORLD_W) * margin, (vh / WORLD_H) * margin);
   cam.followActive = false;
   cam.targetZoom = Math.max(CAMERA_LIMITS.minZoom, Math.min(CAMERA_LIMITS.maxZoom, fitZ));
   cam.targetX = WORLD_W * 0.5;
@@ -306,11 +432,134 @@ export function resolveManifestAssets(manifest) {
     else missing.push(`monsters.${id}`);
   }
 
+  // World props (optional section: a manifest without it is still complete)
+  const props = manifest.props && typeof manifest.props === 'object' ? manifest.props : null;
+  if (props?.emergency_beacon) {
+    for (const key of ['idle', 'alert', 'mask']) {
+      if (props.emergency_beacon[key]) files.add(props.emergency_beacon[key]);
+      else missing.push(`props.emergency_beacon.${key}`);
+    }
+  }
+  if (props?.seal_stamp) {
+    if (props.seal_stamp.file) files.add(props.seal_stamp.file);
+    else missing.push('props.seal_stamp.file');
+  }
+  if (props?.project_banner) {
+    if (props.project_banner.file) files.add(props.project_banner.file);
+    else missing.push('props.project_banner.file');
+  }
+
   return {
     ok: missing.length === 0,
     files: [...files],
     missing,
   };
+}
+
+// ============================================================================
+// Emergency Bounty Beacon & Seal Stamp Geometry (Pure helpers for renderer + tests)
+// ============================================================================
+
+const BEACON_FALLBACK_META = Object.freeze({ width: 192, height: 320, scale: 0.5, anchorX: 0.5, anchorY: 0.9781 });
+const SEAL_FALLBACK_META = Object.freeze({ frameWidth: 192, frameHeight: 192, frames: 4, scale: 0.5 });
+const SEAL_ICON_CLEARANCE_PX = 26; // room above a nameplate for the 20 px seal icon and its bob
+
+// D4-A project banner (A3): one gray flag, tinted per project. 128x256 art drawn at half size, base on the ground.
+const BANNER_FALLBACK_META = Object.freeze({
+  width: 128,
+  height: 256,
+  scale: 0.5,
+  anchorX: 0.5,
+  anchorY: 0.9766,
+  clearZone: Object.freeze({ x: 32, y: 82, w: 64, h: 64 }),
+  tintZone: Object.freeze({ x: 22, y: 57, w: 86, h: 140 }),
+});
+const BANNER_TINT_STRENGTH = 0.86;
+const BANNER_FALLBACK_COLOR = '#8ea0bd';
+
+// Where a banner lands in the world, and the middle of the clear zone its count is written in
+export function resolveBannerGeometry(banner, meta = null) {
+  const m = meta || BANNER_FALLBACK_META;
+  const scale = Number(m.scale) || BANNER_FALLBACK_META.scale;
+  const w = (Number(m.width) || BANNER_FALLBACK_META.width) * scale;
+  const h = (Number(m.height) || BANNER_FALLBACK_META.height) * scale;
+  const left = banner.x - w * (Number.isFinite(m.anchorX) ? m.anchorX : BANNER_FALLBACK_META.anchorX);
+  const top = banner.y - h * (Number.isFinite(m.anchorY) ? m.anchorY : BANNER_FALLBACK_META.anchorY);
+  const cz = m.clearZone || BANNER_FALLBACK_META.clearZone;
+  return {
+    left,
+    top,
+    w,
+    h,
+    scale,
+    countX: left + (cz.x + cz.w * 0.5) * scale,
+    countY: top + (cz.y + cz.h * 0.5) * scale,
+    countW: cz.w * scale,
+    countH: cz.h * scale,
+  };
+}
+
+// Tint the cloth of the gray banner (RGBA buffer, in place) towards a project colour, keeping its shading. Only
+// the cloth takes the colour: the rows outside the tint zone (cross bar, pole, foot) and the dark iron trim stay
+// iron, so sixteen projects fly sixteen flags on the same stand.
+export function tintBannerCloth(rgba, width, height, hexColor, strength = BANNER_TINT_STRENGTH, zone = BANNER_FALLBACK_META.tintZone) {
+  const rgb = parseHexColor(hexColor);
+  const x0 = Math.max(0, Math.floor(zone.x));
+  const y0 = Math.max(0, Math.floor(zone.y));
+  const x1 = Math.min(width, Math.floor(zone.x + zone.w));
+  const y1 = Math.min(height, Math.floor(zone.y + zone.h));
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const i = (y * width + x) * 4;
+      if (rgba[i + 3] === 0) continue;
+      const lum = (0.2126 * rgba[i] + 0.7152 * rgba[i + 1] + 0.0722 * rgba[i + 2]) / 255;
+      const cloth = Math.max(0, Math.min(1, (lum - 0.22) / 0.16)); // 0 on the dark trim, 1 on the cloth
+      if (cloth <= 0) continue;
+      const [nr, ng, nb] = tintPixelLuminance(rgba[i], rgba[i + 1], rgba[i + 2], rgb, strength * cloth);
+      rgba[i] = nr;
+      rgba[i + 1] = ng;
+      rgba[i + 2] = nb;
+    }
+  }
+  return rgba;
+}
+
+// Where the beacon sprite lands in the world: its base anchor sits on the station point
+export function resolveBeaconGeometry(beacon, meta = null) {
+  const m = meta || BEACON_FALLBACK_META;
+  const scale = Number(m.scale) || 0.5;
+  const w = (Number(m.width) || 192) * scale;
+  const h = (Number(m.height) || 320) * scale;
+  const left = (Number(beacon?.x) || 0) - w * (Number(m.anchorX) || 0.5);
+  const top = (Number(beacon?.y) || 0) - h * (Number(m.anchorY) || 0.9781);
+  const cutPx = Number(m.maskTransparentBelowY) || Math.round((Number(m.height) || 320) * 0.8125);
+  return {
+    left,
+    top,
+    w,
+    h,
+    scale,
+    crystalX: left + (Number(m.crystal?.x) || (Number(m.width) || 192) * 0.49) * scale,
+    crystalY: top + (Number(m.crystal?.y) || (Number(m.height) || 320) * 0.2125) * scale,
+    maskCutPx: cutPx, // sprite rows below this are the tripod base, never part of the foreground mask
+  };
+}
+
+// Which of the seal's frames shows at progress p (0..1): each frame gets an equal share, the last one holds
+export function sealStampFrameIndex(progress, frames = 4) {
+  const n = Math.max(1, Math.floor(Number(frames) || 4));
+  const p = Math.max(0, Math.min(1, Number(progress) || 0));
+  return Math.min(n - 1, Math.floor(p * n));
+}
+
+// The hard-edged amber seal icon (a flat-top hexagon stamp) as polygon points around (cx, cy)
+export function sealIconPoints(cx, cy, r = 7) {
+  const x = Math.round(cx);
+  const y = Math.round(cy);
+  const half = Math.round(r * 0.5);
+  return [
+    [x - half, y - r], [x + half, y - r], [x + r, y], [x + half, y + r], [x - half, y + r], [x - r, y],
+  ];
 }
 
 // ============================================================================
@@ -387,6 +636,31 @@ export function createRpgRenderer(options = {}) {
   const compositeCache = new Map();
   const COMPOSITE_CACHE_LIMIT = 144;
   let skinMaskAlpha = null; // Uint8Array(128*128) cached once skin mask image loads
+  let beaconAlertForeground = null; // the alert sprite cut to the foreground mask's shape, built once
+  let bannerTintBuilds = 0; // how many tinted banners were ever built (one per project colour, not one per frame)
+
+  // Status hues and font stacks: the site's tokens once the view has read them off the page
+  const theme = {
+    state: { ...RPG_STATE_COLORS, ...(options.theme?.state || {}) },
+    fonts: { ...RPG_CANVAS_FONTS, ...(options.theme?.fonts || {}) },
+  };
+  function setTheme(next) {
+    for (const group of ['state', 'fonts']) {
+      const src = next && typeof next[group] === 'object' ? next[group] : null;
+      if (!src) continue;
+      for (const key of Object.keys(theme[group])) {
+        const value = typeof src[key] === 'string' ? src[key].trim() : '';
+        if (!value) continue;
+        if (group === 'state' && !/^#[0-9a-f]{6}$/i.test(value)) continue;
+        theme[group][key] = value;
+      }
+    }
+  }
+  const hudFont = (weight, px, family = 'sans') => `${weight} ${px}px ${theme.fonts[family] || theme.fonts.sans}`;
+  const stateRgba = (key, alpha) => {
+    const { r, g, b } = parseHexColor(theme.state[key] || theme.state.active);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  };
 
   // Active combat VFX state & ambient motion
   let vfxTime = 0;
@@ -405,7 +679,20 @@ export function createRpgRenderer(options = {}) {
     compositeCacheSize: 0,
     loadedAssets: 0,
     totalAssets: 0,
+    sealStampFrame: -1,
+    beaconAlert: false,
+    beaconForeground: false,
+    persistentTitles: 0,
+    transientTitles: 0,
+    monsterBars: 0,
+    bannersDrawn: 0,
+    bannerTintBuilds: 0,
   };
+  // What the frame being drawn showed of the seal (its sheet frame, -1 when none plays) and of the beacon's
+  // foreground pass; copied into the frame stats when the frame is done.
+  let frameSealStamp = -1;
+  let frameBeaconForeground = false;
+  const frameSealIcons = []; // seal icons of the adventurers whose project waits on the owner, this frame
 
   // --------------------------------------------------------------------------
   // Asset Loading
@@ -469,7 +756,7 @@ export function createRpgRenderer(options = {}) {
     const rest = [];
     for (let i = 0; i < resolved.files.length; i += 1) {
       const f = resolved.files[i];
-      if (f === manifest.worldMap || f.startsWith('masks/') || f.startsWith('paperdoll/body_')) {
+      if (f === manifest.worldMap || f.startsWith('masks/') || f.startsWith('props/beacon_') || f.startsWith('paperdoll/body_')) {
         priority.push(f);
       } else {
         rest.push(f);
@@ -841,12 +1128,13 @@ export function createRpgRenderer(options = {}) {
     }
   }
 
-  function drawAmbientLife(ctx, t) {
+  function drawAmbientLife(ctx, t, world) {
+    const landmarks = resolveAmbientLandmarks(world);
     ctx.save();
 
     // 1. Pulsing Violet Demon Citadel Portal Vortex
     {
-      const p = AMBIENT_LANDMARKS.portal;
+      const p = landmarks.portal;
       const pulse = 0.88 + Math.sin(t * 3.1) * 0.14;
       const grad = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, p.r * pulse);
       grad.addColorStop(0, 'rgba(233, 213, 255, 0.34)');
@@ -869,7 +1157,7 @@ export function createRpgRenderer(options = {}) {
 
     // 2. Flickering Warm Guild Campfire Light + Rising Embers
     {
-      const cf = AMBIENT_LANDMARKS.campfire;
+      const cf = landmarks.campfire;
       const flicker = 0.9 + Math.sin(t * 11.3) * 0.06 + Math.cos(t * 17.1) * 0.04;
       const grad = ctx.createRadialGradient(cf.x, cf.y, 4, cf.x, cf.y, cf.r * flicker);
       grad.addColorStop(0, 'rgba(253, 224, 71, 0.32)');
@@ -893,7 +1181,7 @@ export function createRpgRenderer(options = {}) {
 
     // 3. Cyan Scanline Pulse on Holographic Bounty Board
     {
-      const bb = AMBIENT_LANDMARKS.bountyBoard;
+      const bb = landmarks.bountyBoard;
       const scanY = bb.y - bb.h * 0.45 + ((t * 46) % bb.h);
       const bGrad = ctx.createRadialGradient(bb.x, bb.y, 6, bb.x, bb.y, 82);
       bGrad.addColorStop(0, `rgba(0, 229, 255, ${0.14 + Math.sin(t * 4.2) * 0.04})`);
@@ -913,7 +1201,7 @@ export function createRpgRenderer(options = {}) {
 
     // 4. Trial Anvil Forge Glow
     {
-      const af = AMBIENT_LANDMARKS.anvilForge;
+      const af = landmarks.anvilForge;
       const pulse = 0.85 + Math.sin(t * 6.5) * 0.12;
       const grad = ctx.createRadialGradient(af.x, af.y, 4, af.x, af.y, af.r * pulse);
       grad.addColorStop(0, 'rgba(251, 146, 60, 0.26)');
@@ -926,7 +1214,7 @@ export function createRpgRenderer(options = {}) {
 
     // 5. Softly Glowing Elder's Spire Runic Ring
     {
-      const es = AMBIENT_LANDMARKS.elderSpire;
+      const es = landmarks.elderSpire;
       const alpha = 0.22 + Math.sin(t * 2.3) * 0.08;
       ctx.strokeStyle = `rgba(56, 189, 248, ${alpha})`;
       ctx.lineWidth = 2;
@@ -942,7 +1230,7 @@ export function createRpgRenderer(options = {}) {
 
     // 6. Abyssal Altar Magenta Runic Pulse
     {
-      const aa = AMBIENT_LANDMARKS.abyssalAltar;
+      const aa = landmarks.abyssalAltar;
       const alpha = 0.18 + Math.sin(t * 2.0 + 1.1) * 0.08;
       ctx.strokeStyle = `rgba(232, 121, 249, ${alpha})`;
       ctx.lineWidth = 2;
@@ -985,7 +1273,7 @@ export function createRpgRenderer(options = {}) {
     ctx.lineWidth = 2.2;
     ctx.globalAlpha = 0.85;
     ctx.beginPath();
-    ctx.ellipse(x, y + 2, 22 * pulse, 9.5 * pulse, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, y + 2, 22 * HERO_GROUND_SCALE * pulse, 9.5 * HERO_GROUND_SCALE * pulse, 0, 0, Math.PI * 2);
     ctx.stroke();
 
     // Rotating 4 corner ticks
@@ -993,7 +1281,7 @@ export function createRpgRenderer(options = {}) {
     for (let i = 0; i < 4; i += 1) {
       const a = t * 1.4 + (i * Math.PI) / 2;
       ctx.beginPath();
-      ctx.ellipse(x, y + 2, 26 * pulse, 11.5 * pulse, 0, a, a + 0.45);
+      ctx.ellipse(x, y + 2, 26 * HERO_GROUND_SCALE * pulse, 11.5 * HERO_GROUND_SCALE * pulse, 0, a, a + 0.45);
       ctx.stroke();
     }
     ctx.restore();
@@ -1016,7 +1304,7 @@ export function createRpgRenderer(options = {}) {
     const drawX = actor.x + lungeX;
     const drawY = actor.y + lungeY + walkBob;
 
-    drawContactShadow(ctx, actor.x, actor.y, 16, 6.5);
+    drawContactShadow(ctx, actor.x, actor.y, 16 * HERO_GROUND_SCALE, 6.5 * HERO_GROUND_SCALE);
 
     if (isControlled) {
       drawControlledTargetRing(ctx, actor.x, actor.y, '#00e5ff', t);
@@ -1032,7 +1320,7 @@ export function createRpgRenderer(options = {}) {
       ctx.globalAlpha = 0.7;
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.ellipse(actor.x, actor.y + 1, 24, 10, 0, t * 2, t * 2 + Math.PI * 1.5);
+      ctx.ellipse(actor.x, actor.y + 1, 24 * HERO_GROUND_SCALE, 10 * HERO_GROUND_SCALE, 0, t * 2, t * 2 + Math.PI * 1.5);
       ctx.stroke();
       ctx.restore();
     }
@@ -1054,7 +1342,7 @@ export function createRpgRenderer(options = {}) {
       drawPaperdollFallback(ctx, actor.paperdoll, {
         x: drawX,
         y: drawY,
-        scale: 1.05,
+        scale: 1.05 * HERO_GROUND_SCALE,
         level,
         facing,
         pose: bodyKey,
@@ -1065,11 +1353,11 @@ export function createRpgRenderer(options = {}) {
     if (actor.carryingChest) {
       const chestMeta = manifest?.monsters?.loot_chest;
       const chestImg = chestMeta ? images.get(chestMeta.file) : null;
-      const cx = drawX + facing * 12;
-      const cy = drawY - 34 + Math.sin(t * 7) * 1.5;
+      const cx = drawX + facing * Math.round(12 * HERO_GROUND_SCALE);
+      const cy = drawY - HERO_CHEST_PX + Math.sin(t * 7) * 1.5;
       if (isImageDrawable(chestImg)) {
-        const cw = (chestMeta.width || 144) * 0.24;
-        const ch = (chestMeta.height || 144) * 0.24;
+        const cw = (chestMeta.width || 144) * 0.24 * HERO_GROUND_SCALE;
+        const ch = (chestMeta.height || 144) * 0.24 * HERO_GROUND_SCALE;
         ctx.drawImage(chestImg, cx - cw * 0.5, cy - ch * 0.5, cw, ch);
       } else {
         ctx.save();
@@ -1101,14 +1389,15 @@ export function createRpgRenderer(options = {}) {
     if (affixes.includes('cursed')) {
       ctx.save();
       const grad = ctx.createRadialGradient(monster.x, monster.y, 4, monster.x, monster.y, r + 18);
-      grad.addColorStop(0, 'rgba(127, 29, 29, 0.55)');
-      grad.addColorStop(0.65, 'rgba(239, 68, 68, 0.28)');
-      grad.addColorStop(1, 'rgba(239, 68, 68, 0)');
+      // cursed (CI / review failed) wears the site's "blocked" hue
+      grad.addColorStop(0, 'rgba(60, 12, 20, 0.55)');
+      grad.addColorStop(0.65, stateRgba('blocked', 0.3));
+      grad.addColorStop(1, stateRgba('blocked', 0));
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.ellipse(monster.x, monster.y, r + 18, (r + 18) * 0.5, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = 'rgba(248, 113, 113, 0.72)';
+      ctx.strokeStyle = stateRgba('blocked', 0.78);
       ctx.lineWidth = 1.8;
       ctx.beginPath();
       ctx.ellipse(monster.x, monster.y, r + 10, (r + 10) * 0.45, 0, t * 2.2, t * 2.2 + Math.PI * 1.4);
@@ -1119,7 +1408,8 @@ export function createRpgRenderer(options = {}) {
     if (affixes.includes('enraged')) {
       ctx.save();
       const pulse = 1 + Math.sin(t * 7.5) * 0.12;
-      ctx.strokeStyle = 'rgba(249, 115, 22, 0.85)';
+      // enraged (stalled / starved): warning orange, apart from both "blocked" and the owner's amber
+      ctx.strokeStyle = ENRAGED_RING_COLOR;
       ctx.lineWidth = 2.4;
       ctx.beginPath();
       ctx.ellipse(monster.x, monster.y, (r + 12) * pulse, (r + 12) * 0.48 * pulse, 0, 0, Math.PI * 2);
@@ -1128,7 +1418,7 @@ export function createRpgRenderer(options = {}) {
     }
 
     if (isHovered) {
-      drawControlledTargetRing(ctx, monster.x, monster.y, monster.track === 'real' ? '#f43f5e' : '#eab308', t);
+      drawControlledTargetRing(ctx, monster.x, monster.y, monster.track === 'real' ? theme.state.blocked : '#eab308', t);
     }
 
     // Subtle monster hover/breathe
@@ -1174,8 +1464,9 @@ export function createRpgRenderer(options = {}) {
       ctx.save();
       const cy = monster.y - r * 0.95;
       const br = r + 14;
-      ctx.fillStyle = 'rgba(168, 85, 247, 0.18)';
-      ctx.strokeStyle = 'rgba(192, 132, 252, 0.88)';
+      // sealed (waits on a dependency) wears the site's "queued" hue
+      ctx.fillStyle = stateRgba('queued', 0.16);
+      ctx.strokeStyle = stateRgba('queued', 0.9);
       ctx.lineWidth = 2;
       ctx.beginPath();
       for (let i = 0; i < 6; i += 1) {
@@ -1190,7 +1481,7 @@ export function createRpgRenderer(options = {}) {
       ctx.stroke();
 
       // 3 Orbiting Arcane Lock Diamonds
-      ctx.fillStyle = '#e9d5ff';
+      ctx.fillStyle = theme.state.queued;
       for (let k = 0; k < 3; k += 1) {
         const ang = t * 1.8 + (k * Math.PI * 2) / 3;
         const lx = monster.x + Math.cos(ang) * (br + 5);
@@ -1317,14 +1608,18 @@ export function createRpgRenderer(options = {}) {
   function drawAirship(ctx, ship, t) {
     if (!ship) return;
     ctx.save();
-    const bob = Math.sin(t * 2.5) * 3.5;
+    const departing = ship.state === 'departing';
+    const staging = ship.state === 'staging';
+    const stagingBlocked = Boolean(staging && ship.stagingBlocked);
+    const bobAmp = staging ? 4.8 : 3.5;
+    const bobFreq = staging ? (stagingBlocked ? 4.2 : 3.6) : 2.5;
+    const bob = Math.sin(t * bobFreq) * bobAmp;
     const sx = ship.x;
     const sy = ship.y - 24 + bob;
-    const departing = ship.state === 'departing';
 
     drawContactShadow(ctx, ship.x, ship.y + 8, 38, 12);
 
-    // Thruster flame when departing
+    // Thruster flame when departing OR magitech warm-up glow when staging
     if (departing) {
       ctx.fillStyle = 'rgba(0, 229, 255, 0.72)';
       ctx.beginPath();
@@ -1333,11 +1628,39 @@ export function createRpgRenderer(options = {}) {
       ctx.lineTo(sx - 66 - Math.sin(t * 32) * 8, sy + 6);
       ctx.closePath();
       ctx.fill();
+    } else if (staging) {
+      const pulse = 0.55 + 0.45 * Math.sin(t * (stagingBlocked ? 8.5 : 5.2));
+      const glowR = 22 + pulse * 10;
+      const glow = ctx.createRadialGradient(sx - 34, sy + 1, 2, sx - 34, sy + 1, glowR);
+      if (stagingBlocked) {
+        glow.addColorStop(0, `rgba(248, 113, 113, ${(0.72 * pulse + 0.18).toFixed(3)})`);
+        glow.addColorStop(0.55, `rgba(245, 158, 11, ${(0.38 * pulse + 0.10).toFixed(3)})`);
+        glow.addColorStop(1, 'rgba(239, 68, 68, 0)');
+      } else {
+        glow.addColorStop(0, `rgba(34, 211, 238, ${(0.68 * pulse + 0.18).toFixed(3)})`);
+        glow.addColorStop(0.55, `rgba(20, 184, 166, ${(0.36 * pulse + 0.10).toFixed(3)})`);
+        glow.addColorStop(1, 'rgba(6, 182, 212, 0)');
+      }
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(sx - 34, sy + 1, glowR, 0, Math.PI * 2);
+      ctx.fill();
+
+      const plumeLen = 14 + pulse * 9;
+      ctx.fillStyle = stagingBlocked
+        ? `rgba(251, 146, 60, ${(0.62 + 0.25 * pulse).toFixed(3)})`
+        : `rgba(45, 212, 191, ${(0.62 + 0.25 * pulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.moveTo(sx - 34, sy);
+      ctx.lineTo(sx - 34 - plumeLen, sy - 4.5);
+      ctx.lineTo(sx - 34 - plumeLen, sy + 4.5);
+      ctx.closePath();
+      ctx.fill();
     }
 
     // Sleek dark-obsidian magitech hull
     ctx.fillStyle = '#1e293b';
-    ctx.strokeStyle = '#38bdf8';
+    ctx.strokeStyle = stagingBlocked ? '#f87171' : (staging ? '#2dd4bf' : '#38bdf8');
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(sx + 38, sy);
@@ -1350,9 +1673,34 @@ export function createRpgRenderer(options = {}) {
     ctx.fill();
     ctx.stroke();
 
-    // Glowing cyan cabin strip
-    ctx.fillStyle = '#00e5ff';
+    // Glowing cabin strip
+    ctx.fillStyle = stagingBlocked ? '#f59e0b' : (staging ? '#2dd4bf' : '#00e5ff');
     ctx.fillRect(sx - 12, sy - 4, 28, 4);
+
+    // Crisp short status badge above the docked staging airship
+    if (staging) {
+      const count = Math.max(1, Math.floor(Number(ship.stagingCount) || 1));
+      const badgeText = stagingBlocked ? 'SRE 受阻' : `SRE 整備 ×${count}`;
+      ctx.font = hudFont('bold', 10, 'sans');
+      const measured = typeof ctx.measureText === 'function' ? ctx.measureText(badgeText)?.width : null;
+      const textW = Number.isFinite(measured) && measured > 0 ? measured : badgeText.length * 7.2;
+      const pillW = Math.max(58, Math.ceil(textW) + 14);
+      const pillH = 16;
+      const px = sx - pillW * 0.5;
+      const py = sy - 32;
+
+      ctx.fillStyle = stagingBlocked ? 'rgba(69, 10, 10, 0.90)' : 'rgba(8, 26, 36, 0.90)';
+      ctx.strokeStyle = stagingBlocked ? '#f87171' : '#2dd4bf';
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(px, py, pillW, pillH);
+      ctx.strokeRect(px, py, pillW, pillH);
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = stagingBlocked ? '#fecaca' : '#99f6e4';
+      ctx.fillText(badgeText, sx, py + pillH * 0.5 + 0.5);
+    }
+
     ctx.restore();
   }
 
@@ -1377,17 +1725,203 @@ export function createRpgRenderer(options = {}) {
   }
 
   // --------------------------------------------------------------------------
+  // Emergency Bounty Beacon (idle / alert tower, Y-sorted foreground, count badge) & Seal Icons
+  // --------------------------------------------------------------------------
+
+  function beaconMeta() {
+    return manifest?.props?.emergency_beacon || null;
+  }
+
+  // Amber-to-crimson alert pulse, 0..1, about once every 1.3 seconds
+  function beaconPulse(t) {
+    return 0.5 + 0.5 * Math.sin(t * 4.8);
+  }
+
+  // The whole tower, drawn under every actor. On alert a ground ring and a halo behind the crystal pulse with it.
+  function drawBeaconBase(ctx, beacon, t) {
+    const meta = beaconMeta();
+    const geo = resolveBeaconGeometry(beacon, meta);
+    const alert = Boolean(beacon.alert);
+    const pulse = beaconPulse(t);
+
+    ctx.save();
+    if (alert) {
+      const warm = pulse > 0.5 ? '244, 63, 94' : '245, 158, 11';
+      ctx.globalAlpha = 0.5 + pulse * 0.4;
+      ctx.strokeStyle = `rgb(${warm})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(beacon.x, beacon.y - 4, 34 + pulse * 10, 11 + pulse * 3, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const halo = ctx.createRadialGradient(geo.crystalX, geo.crystalY, 4, geo.crystalX, geo.crystalY, 46 + pulse * 14);
+      halo.addColorStop(0, `rgba(251, 191, 36, ${(0.5 + pulse * 0.3).toFixed(3)})`);
+      halo.addColorStop(0.55, `rgba(244, 63, 94, ${(0.16 + pulse * 0.16).toFixed(3)})`);
+      halo.addColorStop(1, 'rgba(244, 63, 94, 0)');
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(geo.crystalX, geo.crystalY, 62, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    drawContactShadow(ctx, beacon.x, beacon.y - 3, 26, 8);
+    const img = meta ? images.get(alert ? meta.alert : meta.idle) : null;
+    if (isImageDrawable(img)) {
+      ctx.globalAlpha = 1;
+      ctx.drawImage(img, geo.left, geo.top, geo.w, geo.h);
+    } else {
+      // Assets still loading (or none): a plain hard-edged tower with a crystal, in the same footprint
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#1f2937';
+      ctx.fillRect(beacon.x - 9, geo.top + 40, 18, geo.h - 52);
+      ctx.fillRect(beacon.x - 22, beacon.y - 14, 44, 8);
+      ctx.fillStyle = alert ? '#f59e0b' : '#2dd4bf';
+      ctx.fillRect(beacon.x - 8, geo.top + 4, 16, 36);
+      ctx.strokeStyle = '#0b1220';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(beacon.x - 8, geo.top + 4, 16, 36);
+    }
+    ctx.restore();
+  }
+
+  // The alert sprite cut to the shape of the foreground mask. The mask file carries the idle colours, so drawn
+  // as-is over an alert tower it would turn the crystal teal again.
+  function getBeaconAlertForeground(meta) {
+    if (beaconAlertForeground) return beaconAlertForeground;
+    const maskImg = images.get(meta.mask);
+    const alertImg = images.get(meta.alert);
+    if (!isImageDrawable(maskImg) || !isImageDrawable(alertImg)) return null;
+    const cv = makeOffscreenCanvas(Number(meta.width) || 192, Number(meta.height) || 320);
+    const cctx = cv && typeof cv.getContext === 'function' ? cv.getContext('2d') : null;
+    if (!cctx) return null;
+    cctx.drawImage(maskImg, 0, 0);
+    cctx.globalCompositeOperation = 'source-in';
+    cctx.drawImage(alertImg, 0, 0);
+    cctx.globalCompositeOperation = 'source-over';
+    beaconAlertForeground = cv;
+    return cv;
+  }
+
+  // The tower's upper body again, at the beacon's place in the Y-sort: whoever walks behind it is covered. On
+  // alert the crystal's own light pulses on top.
+  function drawBeaconForeground(ctx, beacon, t) {
+    const meta = beaconMeta();
+    if (!meta) return false;
+    const geo = resolveBeaconGeometry(beacon, meta);
+    let drawn = false;
+    if (!beacon.alert) {
+      const maskImg = images.get(meta.mask);
+      if (isImageDrawable(maskImg)) {
+        ctx.drawImage(maskImg, geo.left, geo.top, geo.w, geo.h);
+        drawn = true;
+      }
+    } else {
+      const fg = getBeaconAlertForeground(meta);
+      if (fg) {
+        ctx.drawImage(fg, geo.left, geo.top, geo.w, geo.h);
+        drawn = true;
+      } else {
+        // No offscreen canvas here: the alert sprite's rows above the mask's cut line stand in for it
+        const alertImg = images.get(meta.alert);
+        if (isImageDrawable(alertImg)) {
+          const srcW = Number(meta.width) || 192;
+          ctx.drawImage(alertImg, 0, 0, srcW, geo.maskCutPx, geo.left, geo.top, geo.w, geo.maskCutPx * geo.scale);
+          drawn = true;
+        }
+      }
+      const pulse = beaconPulse(t);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const core = ctx.createRadialGradient(geo.crystalX, geo.crystalY, 1, geo.crystalX, geo.crystalY, 20 + pulse * 6);
+      core.addColorStop(0, `rgba(253, 224, 71, ${(0.22 + pulse * 0.34).toFixed(3)})`);
+      core.addColorStop(1, 'rgba(244, 63, 94, 0)');
+      ctx.fillStyle = core;
+      ctx.beginPath();
+      ctx.arc(geo.crystalX, geo.crystalY, 28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    return drawn;
+  }
+
+  // A hard-edged amber seal stamp: dark plate, gold hexagon, dark knot. Whole pixels only.
+  function drawSealIcon(ctx, cx, cy, t, r = 7) {
+    const bob = Math.round(Math.sin(t * 3.2 + cx * 0.05) * 1.5);
+    const x = Math.round(cx);
+    const y = Math.round(cy) + bob;
+    ctx.save();
+    ctx.fillStyle = '#1a1206';
+    ctx.fillRect(x - r - 3, y - r - 3, (r + 3) * 2, (r + 3) * 2);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x - r - 3, y - r - 3, (r + 3) * 2, (r + 3) * 2);
+    const pts = sealIconPoints(x, y, r);
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(x - 3, y - 3, 6, 6);
+    ctx.fillStyle = '#fde68a';
+    ctx.fillRect(x - 1, y - 1, 2, 2);
+    ctx.restore();
+  }
+
+  // The count of asks that wait on the owner, on a hard-edged plate above the tower. Drawn with the overhead HUD,
+  // so no roof or actor ever covers it.
+  function drawBeaconBadge(ctx, beacon, t) {
+    if (!beacon.alert) return;
+    const geo = resolveBeaconGeometry(beacon, beaconMeta());
+    const label = String(Math.min(99, Math.max(1, Math.floor(Number(beacon.pendingCount) || 1))));
+    const pulse = beaconPulse(t);
+    const w = label.length > 1 ? 44 : 38;
+    const h = 20;
+    const x0 = Math.round(beacon.x - w * 0.5);
+    const y0 = Math.round(geo.top - h - 8) + Math.round(Math.sin(t * 3.2) * 1.5);
+    ctx.save();
+    ctx.fillStyle = '#1a1206';
+    ctx.fillRect(x0, y0, w, h);
+    ctx.strokeStyle = pulse > 0.5 ? '#f43f5e' : '#f59e0b';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x0, y0, w, h);
+    // little stem down to the crystal tip
+    ctx.fillStyle = pulse > 0.5 ? '#f43f5e' : '#f59e0b';
+    ctx.fillRect(Math.round(beacon.x) - 1, y0 + h, 2, 5);
+    const pts = sealIconPoints(x0 + 11, y0 + h * 0.5, 5);
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+    ctx.fill();
+    ctx.font = hudFont('bold', 13, 'mono');
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fde68a';
+    ctx.fillText(label, x0 + w - (label.length > 1 ? 14 : 11), y0 + h * 0.5 + 1);
+    ctx.restore();
+  }
+
+  // --------------------------------------------------------------------------
   // Overhead Entity HUD (Monsters HP/Shield/Tier, Heroes Nameplate & XP)
   // --------------------------------------------------------------------------
 
+  // Tier badge, health bar and shield bar of one monster. Returns where its title (if it gets one) starts.
+  //   real PR boss: six hard segments, one per pipeline stage still ahead (D2-A: the server's stage_index /
+  //                 stage_hp_ratio, never what was thrown at it), in the task's status hue; the shield the Guild
+  //                 Master can break is the thin cyan layer underneath, and stays there, empty, once broken.
+  //   wild monster: one plain bar that really drains.
   function drawMonsterHud(ctx, monster) {
     const r = monster.radius || 18;
-    const isBoss = Boolean(monster.isBoss || monster.tier >= 6);
+    const isReal = monster.track === 'real';
     const meta = manifest?.monsters?.[monster.speciesId];
     const spriteH = meta ? (meta.height || 160) * (meta.scale || 0.5) * (meta.anchorY || 0.93) : r * 2;
-    const barW = Math.max(46, Math.min(104, r * 2.4));
-    const x0 = monster.x - barW * 0.5;
-    const y0 = monster.y - Math.max(r * 2 + 12, spriteH * 0.92) - 8;
+    const barW = isReal ? Math.max(62, Math.min(104, Math.round(r * 2.4))) : Math.max(46, Math.min(104, r * 2.4));
+    const x0 = Math.round(monster.x - barW * 0.5);
+    const y0 = Math.round(monster.y - Math.max(r * 2 + 12, spriteH * 0.92) - 8);
 
     ctx.save();
 
@@ -1400,42 +1934,160 @@ export function createRpgRenderer(options = {}) {
     ctx.fillRect(x0 - 22, y0 - 2, 20, 13);
     ctx.strokeRect(x0 - 22, y0 - 2, 20, 13);
     ctx.fillStyle = tierCol;
-    ctx.font = 'bold 9px monospace';
+    ctx.font = hudFont('bold', 9, 'mono');
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(`T${tier}`, x0 - 12, y0 + 4.5);
 
-    // HP bar background
-    const hpRatio = Math.max(0, Math.min(1, (monster.hp || 0) / Math.max(1, monster.maxHp || 1)));
-    ctx.fillStyle = 'rgba(8, 12, 22, 0.9)';
-    ctx.fillRect(x0, y0, barW, 6);
-    ctx.fillStyle = monster.track === 'real' ? (isBoss ? '#f43f5e' : '#ec4899') : '#f59e0b';
-    ctx.fillRect(x0 + 1, y0 + 1, Math.max(0, (barW - 2) * hpRatio), 4);
+    if (isReal) {
+      const left = stageSegmentsLeft(monster);
+      const hue = theme.state[monsterStateKey(monster)] || theme.state.active;
+      const gap = 2;
+      const segW = (barW - 2 - gap * (STAGE_SEGMENTS - 1)) / STAGE_SEGMENTS;
+      ctx.fillStyle = 'rgba(8, 12, 22, 0.94)';
+      ctx.fillRect(x0, y0 - 1, barW, 9);
+      for (let i = 0; i < STAGE_SEGMENTS; i += 1) {
+        const sx = x0 + 1 + i * (segW + gap);
+        ctx.fillStyle = i < left ? hue : 'rgba(148, 163, 184, 0.2)';
+        ctx.fillRect(sx, y0, segW, 7);
+        if (i < left) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+          ctx.fillRect(sx, y0, segW, 2);
+        }
+      }
+    } else {
+      const hpRatio = Math.max(0, Math.min(1, (monster.hp || 0) / Math.max(1, monster.maxHp || 1)));
+      ctx.fillStyle = 'rgba(8, 12, 22, 0.9)';
+      ctx.fillRect(x0, y0, barW, 6);
+      ctx.fillStyle = monster.isMimic ? '#fde047' : '#f59e0b';
+      ctx.fillRect(x0 + 1, y0 + 1, Math.max(0, (barW - 2) * hpRatio), 4);
+    }
 
-    // Noise Shield bar (cyan) directly underneath HP when shield exists
-    if ((monster.maxShieldHp || 0) > 0 && (monster.shieldHp || 0) > 0) {
-      const shRatio = Math.max(0, Math.min(1, monster.shieldHp / monster.maxShieldHp));
+    // Noise Shield layer (cyan) directly underneath
+    if ((monster.maxShieldHp || 0) > 0 && (isReal || (monster.shieldHp || 0) > 0)) {
+      const shRatio = Math.max(0, Math.min(1, (monster.shieldHp || 0) / monster.maxShieldHp));
+      const sy = isReal ? y0 + 9 : y0 + 7;
       ctx.fillStyle = 'rgba(8, 14, 26, 0.88)';
-      ctx.fillRect(x0, y0 + 7, barW, 4);
+      ctx.fillRect(x0, sy, barW, 4);
       ctx.fillStyle = '#00e5ff';
-      ctx.fillRect(x0 + 1, y0 + 8, Math.max(0, (barW - 2) * shRatio), 2);
+      ctx.fillRect(x0 + 1, sy + 1, Math.max(0, (barW - 2) * shRatio), 2);
     }
 
-    // Compact PR / Boss title tag
-    if (monster.track === 'real' || monster.isMimic) {
-      const label = monster.isMimic
-        ? 'MIMIC'
-        : String(monster.title || monster.speciesName || '').slice(0, 18);
-      ctx.font = 'bold 10px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
-      ctx.fillStyle = 'rgba(8, 12, 22, 0.8)';
-      const tw = Math.min(130, label.length * 6.5 + 10);
-      ctx.fillRect(monster.x - tw * 0.5, y0 - 15, tw, 13);
-      ctx.fillStyle = monster.isMimic ? '#fde047' : '#f8fafc';
-      ctx.fillText(label, monster.x, y0 - 3);
-    }
+    ctx.restore();
+    return { titleBottom: y0 - 4 };
+  }
 
+  // A monster's title on a dark plate above its bars, moved up just far enough to clear every plate already
+  // down (the adventurers' nameplates first of all). Returns the top of the plate.
+  function drawMonsterTitle(ctx, monster, titleBottom, placedRects) {
+    const label = monster.isMimic ? 'MIMIC' : String(monster.title || monster.speciesName || '').slice(0, 18);
+    if (!label) return titleBottom;
+    ctx.save();
+    ctx.font = hudFont('bold', 10, 'sans');
+    const measured = typeof ctx.measureText === 'function' ? ctx.measureText(label)?.width : null;
+    const textW = Number.isFinite(measured) && measured > 0 ? measured : label.length * 6.5;
+    const tw = Math.min(140, Math.ceil(textW) + 10);
+    const th = 13;
+    const tx = Math.round(monster.x - tw * 0.5);
+    let ty = Math.round(titleBottom - th);
+    if (Array.isArray(placedRects)) {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        let hit = null;
+        for (let j = 0; j < placedRects.length; j += 1) {
+          const pr = placedRects[j];
+          if (tx < pr.x + pr.w + 2 && tx + tw + 2 > pr.x && ty < pr.y + pr.h + 1 && ty + th + 1 > pr.y) {
+            hit = pr;
+            break;
+          }
+        }
+        if (!hit) break;
+        ty = Math.round(hit.y - th - 2);
+      }
+      placedRects.push({ x: tx, y: ty, w: tw, h: th });
+    }
+    ctx.fillStyle = 'rgba(8, 12, 22, 0.86)';
+    ctx.fillRect(tx, ty, tw, th);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillStyle = monster.isMimic ? '#fde047' : '#f8fafc';
+    ctx.fillText(label, monster.x, ty + th - 1, tw - 6);
+    ctx.restore();
+    return ty;
+  }
+
+  // The banner's cloth in its project colour: built once per colour and kept (never per frame)
+  function bannerMeta() {
+    return manifest?.props?.project_banner || null;
+  }
+
+  function getTintedBannerCanvas(meta, color) {
+    const img = meta?.file ? images.get(meta.file) : null;
+    if (!isImageDrawable(img)) return null; // still loading: nothing is cached, the fallback flag is drawn
+    return layerTintCache.getOrCompute(`prop|${meta.file}`, color, BANNER_TINT_STRENGTH, () => {
+      const w = Number(meta.width) || BANNER_FALLBACK_META.width;
+      const h = Number(meta.height) || BANNER_FALLBACK_META.height;
+      const off = makeOffscreenCanvas(w, h);
+      const octx = off && typeof off.getContext === 'function' ? off.getContext('2d') : null;
+      if (!octx || typeof octx.getImageData !== 'function') return img;
+      try {
+        octx.clearRect(0, 0, w, h);
+        octx.drawImage(img, 0, 0, w, h);
+        const imgData = octx.getImageData(0, 0, w, h);
+        tintBannerCloth(imgData.data, w, h, color, BANNER_TINT_STRENGTH, meta.tintZone || BANNER_FALLBACK_META.tintZone);
+        octx.putImageData(imgData, 0, 0);
+        bannerTintBuilds += 1;
+        return off;
+      } catch {
+        return img;
+      }
+    });
+  }
+
+  // One project banner, at its place in the Y-sort
+  function drawProjectBanner(ctx, banner, isHovered, t) {
+    const meta = bannerMeta();
+    const geo = resolveBannerGeometry(banner, meta);
+    const color = /^#[0-9a-f]{6}$/i.test(String(banner.color || '')) ? banner.color : BANNER_FALLBACK_COLOR;
+    drawContactShadow(ctx, banner.x, banner.y - 2, 15, 5);
+    if (isHovered) drawControlledTargetRing(ctx, banner.x, banner.y - 2, color, t);
+    const tinted = meta ? getTintedBannerCanvas(meta, color) : null;
+    if (tinted) {
+      ctx.drawImage(tinted, geo.left, geo.top, geo.w, geo.h);
+    } else {
+      // Art still loading (or none): a hard-edged pole and pennant in the same footprint
+      ctx.save();
+      ctx.fillStyle = '#1f2937';
+      ctx.fillRect(Math.round(banner.x) - 2, Math.round(geo.top + geo.h * 0.14), 4, Math.round(geo.h * 0.84));
+      ctx.fillRect(Math.round(geo.left + geo.w * 0.1), Math.round(geo.top + geo.h * 0.17), Math.round(geo.w * 0.8), 4);
+      ctx.fillStyle = color;
+      ctx.fillRect(Math.round(geo.left + geo.w * 0.2), Math.round(geo.top + geo.h * 0.22), Math.round(geo.w * 0.6), Math.round(geo.h * 0.46));
+      ctx.strokeStyle = '#0b1220';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(Math.round(geo.left + geo.w * 0.2), Math.round(geo.top + geo.h * 0.22), Math.round(geo.w * 0.6), Math.round(geo.h * 0.46));
+      ctx.restore();
+    }
+  }
+
+  // "xN" in the banner's clear zone: light digits on a dark hard-edged plate, readable on any project colour
+  function drawBannerCount(ctx, banner) {
+    const geo = resolveBannerGeometry(banner, bannerMeta());
+    const label = `\u00d7${Math.min(999, Math.max(1, Math.floor(Number(banner.count) || 1)))}`;
+    const px = label.length > 3 ? 10 : 12;
+    const pw = Math.min(geo.countW, label.length > 3 ? 30 : (label.length > 2 ? 28 : 22));
+    const ph = 16;
+    const x0 = Math.round(geo.countX - pw * 0.5);
+    const y0 = Math.round(geo.countY - ph * 0.5);
+    ctx.save();
+    ctx.fillStyle = 'rgba(6, 9, 18, 0.9)';
+    ctx.fillRect(x0, y0, pw, ph);
+    ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x0 + 0.5, y0 + 0.5, pw - 1, ph - 1);
+    ctx.font = hudFont('bold', px, 'mono');
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(label, Math.round(geo.countX), y0 + ph * 0.5 + 1);
     ctx.restore();
   }
 
@@ -1447,21 +2099,24 @@ export function createRpgRenderer(options = {}) {
     const fullText = `${lvLabel} ${nameStr}`;
 
     ctx.save();
-    ctx.font = 'bold 9.5px sans-serif';
+    ctx.font = hudFont('bold', 9.5, 'sans');
     const measured = typeof ctx.measureText === 'function' ? ctx.measureText(fullText)?.width : null;
     const textW = Number.isFinite(measured) && measured > 0 ? measured : fullText.length * 5.4;
     const pillH = 15;
     const pillW = Math.max(44, Math.min(116, Math.ceil(textW) + 11));
     const x0 = actor.x - pillW * 0.5;
-    let y0 = actor.y - 68;
+    let y0 = actor.y - HERO_HEAD_PX;
 
+    // An adventurer that waits on the owner carries a seal icon above its plate. The two are placed as one
+    // box, so no other plate (the Guild Master's included) lands on the icon when they queue at the beacon.
+    const sealPad = actor.awaitingAsk ? SEAL_ICON_CLEARANCE_PX : 0;
     if (Array.isArray(placedRects)) {
       for (let attempt = 0; attempt < 4; attempt += 1) {
         let collided = false;
         for (let j = 0; j < placedRects.length; j += 1) {
           const r = placedRects[j];
           const overlapX = x0 < r.x + r.w + 3 && x0 + pillW + 3 > r.x;
-          const overlapY = y0 < r.y + r.h + 2 && y0 + pillH + 2 > r.y;
+          const overlapY = y0 - sealPad < r.y + r.h + 2 && y0 + pillH + 2 > r.y;
           if (overlapX && overlapY) {
             y0 = r.y - pillH - 3;
             collided = true;
@@ -1470,7 +2125,7 @@ export function createRpgRenderer(options = {}) {
         }
         if (!collided) break;
       }
-      placedRects.push({ x: x0, y: y0, w: pillW, h: pillH });
+      placedRects.push({ x: x0, y: y0 - sealPad, w: pillW, h: pillH + sealPad });
     }
 
     ctx.fillStyle = isControlled ? 'rgba(8, 22, 38, 0.90)' : 'rgba(10, 15, 28, 0.82)';
@@ -1495,6 +2150,10 @@ export function createRpgRenderer(options = {}) {
     ctx.fillRect(x0 + 3.5, y0 + 12.2, Math.max(2, (pillW - 5.5) * (prog.progress || 0)), 1.5);
 
     ctx.restore();
+
+    // This adventurer's project waits on the owner: the amber seal above its nameplate (drawn once every
+    // nameplate is down)
+    if (actor.awaitingAsk) frameSealIcons.push({ x: actor.x, y: y0 - 13 });
   }
 
   // --------------------------------------------------------------------------
@@ -1700,6 +2359,36 @@ export function createRpgRenderer(options = {}) {
           ctx.stroke();
           ctx.restore();
         }
+      } else if (v.type === 'seal_stamp') {
+        // The Guild Master's seal: four frames, each on screen for an equal share of the run
+        const meta = manifest?.props?.seal_stamp || SEAL_FALLBACK_META;
+        const frames = Number(meta.frames) || 4;
+        const fw = Number(meta.frameWidth) || 192;
+        const fh = Number(meta.frameHeight) || 192;
+        const scale = Number(meta.scale) || 0.5;
+        const frame = sealStampFrameIndex(p, frames);
+        frameSealStamp = frame;
+        const dw = fw * scale;
+        const dh = fh * scale;
+        const sheet = meta.file ? images.get(meta.file) : null;
+        ctx.globalAlpha = 1;
+        if (isImageDrawable(sheet)) {
+          ctx.drawImage(sheet, frame * fw, 0, fw, fh, v.x - dw * 0.5, v.y - dh * 0.5, dw, dh);
+        } else {
+          // Sheet not loaded: a hard-edged gold hexagon that drops, flares and fades over the same four beats
+          const r = frame === 0 ? 14 : frame === 1 ? 24 : frame === 2 ? 20 : 12;
+          const pts = sealIconPoints(v.x, v.y - (frame === 0 ? 10 : 0), r);
+          ctx.globalAlpha = frame === 3 ? 0.35 : 1;
+          ctx.fillStyle = '#fbbf24';
+          ctx.beginPath();
+          ctx.moveTo(pts[0][0], pts[0][1]);
+          for (let k = 1; k < pts.length; k += 1) ctx.lineTo(pts[k][0], pts[k][1]);
+          ctx.closePath();
+          ctx.fill();
+          ctx.strokeStyle = '#22d3ee';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
       } else if (v.type === 'level_up_pillar') {
         // Towering radiant golden-cyan ascension beam
         const col = v.color || '#eab308';
@@ -1721,7 +2410,7 @@ export function createRpgRenderer(options = {}) {
 
         // Banner text
         ctx.globalAlpha = Math.min(1, fade * 1.4);
-        ctx.font = 'bold 14px sans-serif';
+        ctx.font = hudFont('bold', 14, 'sans');
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.strokeStyle = '#090d18';
@@ -1737,7 +2426,7 @@ export function createRpgRenderer(options = {}) {
         ctx.translate(v.x, v.y - lift);
         ctx.scale(popScale, popScale);
         ctx.globalAlpha = fade > 0.25 ? 1 : fade * 4;
-        ctx.font = v.blocked ? 'bold 11px monospace' : 'bold 14px monospace';
+        ctx.font = v.blocked ? hudFont('bold', 11, 'mono') : hudFont('bold', 14, 'mono');
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.strokeStyle = '#070a14';
@@ -1786,13 +2475,21 @@ export function createRpgRenderer(options = {}) {
     }
 
     // 2. Animated Ambient Magitech Life (portal vortex, campfire, holo board, Elder Spire, motes)
-    drawAmbientLife(ctx, t);
+    drawAmbientLife(ctx, t, renderOpts.world || null);
 
     // 3. Ground AoE Telegraphs & Zones (below character feet)
     drawGroundZones(ctx, snapshot.zones, t);
 
+    // 3b. Emergency Bounty Beacon: the whole tower under every actor; its upper body returns in the Y-sort below
+    const beacon = snapshot.beacon || null;
+    frameSealStamp = -1;
+    frameBeaconForeground = false;
+    frameSealIcons.length = 0;
+    if (beacon) drawBeaconBase(ctx, beacon, t);
+
     // 4. Build unified Y-Sorted render queue (Entities + 9 Foreground Occlusion Masks!)
     const sortItems = [];
+    if (beacon) sortItems.push({ kind: 'beacon', entity: beacon, sortY: beacon.y, tie: 2 });
     const masks = Array.isArray(manifest?.masks) ? manifest.masks : [];
     for (let i = 0; i < masks.length; i += 1) {
       const m = masks[i];
@@ -1814,6 +2511,11 @@ export function createRpgRenderer(options = {}) {
           sortItems.push({ kind: 'monster', entity: m, sortY: m.y, tie: 0 });
         }
       }
+    }
+
+    const banners = Array.isArray(snapshot.banners) ? snapshot.banners : [];
+    for (let i = 0; i < banners.length; i += 1) {
+      if (banners[i]) sortItems.push({ kind: 'banner', entity: banners[i], sortY: banners[i].y, tie: 0 });
     }
 
     if (Array.isArray(snapshot.heroes)) {
@@ -1876,15 +2578,24 @@ export function createRpgRenderer(options = {}) {
         drawAirship(ctx, item.entity, t);
       } else if (item.kind === 'scroll') {
         drawBountyScroll(ctx, item.entity, t);
+      } else if (item.kind === 'banner') {
+        drawProjectBanner(ctx, item.entity, hoveredId === item.entity.id, t);
+      } else if (item.kind === 'beacon') {
+        frameBeaconForeground = drawBeaconForeground(ctx, item.entity, t);
       }
     }
 
     // 5. Crisp Overhead Entity HUD Bars & Nameplates (always readable above occlusion masks)
+    //    Order: bars, banner counts, adventurer nameplates, then the few titles (which step aside for the plates).
+    const hudMonsters = [];
     if (Array.isArray(snapshot.monsters)) {
       for (let i = 0; i < snapshot.monsters.length; i += 1) {
         const m = snapshot.monsters[i];
-        if (m && m.alive !== false) drawMonsterHud(ctx, m);
+        if (m && m.alive !== false) hudMonsters.push({ monster: m, titleBottom: drawMonsterHud(ctx, m).titleBottom });
       }
+    }
+    for (let i = 0; i < banners.length; i += 1) {
+      if (banners[i]) drawBannerCount(ctx, banners[i]);
     }
     const placedActorPlates = [];
     if (Array.isArray(snapshot.heroes)) {
@@ -1899,6 +2610,27 @@ export function createRpgRenderer(options = {}) {
     if (snapshot.player && snapshot.player.alive !== false) {
       drawActorNameplate(ctx, snapshot.player, controlledId === 'player', placedActorPlates);
     }
+    // Titles (D4-A): the persistent few, plus whatever is hovered or selected right now
+    const selectedId = renderOpts.selectedId || null;
+    const persistent = pickPersistentTitles(snapshot.monsters, PERSISTENT_TITLE_LIMIT);
+    let persistentTitles = 0;
+    let transientTitles = 0;
+    hudMonsters.sort((a, b) => a.monster.y - b.monster.y);
+    for (let i = 0; i < hudMonsters.length; i += 1) {
+      const { monster: m, titleBottom } = hudMonsters[i];
+      const isPersistent = persistent.has(m.id);
+      const isTransient = !isPersistent && (m.id === hoveredId || m.id === selectedId);
+      let top = titleBottom;
+      if (isPersistent || isTransient) {
+        top = drawMonsterTitle(ctx, m, titleBottom, placedActorPlates);
+        if (isPersistent) persistentTitles += 1;
+        else transientTitles += 1;
+      }
+      // An ask on this task waits on the owner: the amber seal above it
+      if (m.track === 'real' && m.askPending) frameSealIcons.push({ x: m.x, y: top - 14 });
+    }
+    for (let i = 0; i < frameSealIcons.length; i += 1) drawSealIcon(ctx, frameSealIcons[i].x, frameSealIcons[i].y, t);
+    if (beacon) drawBeaconBadge(ctx, beacon, t);
 
     // 6. Live Projectiles & Combat VFX Timeline
     drawLiveProjectiles(ctx, snapshot.projectiles, t);
@@ -1933,6 +2665,14 @@ export function createRpgRenderer(options = {}) {
       compositeCacheSize: compositeCache.size,
       loadedAssets,
       totalAssets,
+      sealStampFrame: frameSealStamp,
+      beaconAlert: Boolean(beacon?.alert),
+      beaconForeground: frameBeaconForeground,
+      persistentTitles,
+      transientTitles,
+      monsterBars: hudMonsters.length,
+      bannersDrawn: banners.length,
+      bannerTintBuilds,
     };
     return lastFrameStats;
   }
@@ -2018,17 +2758,60 @@ export function createRpgRenderer(options = {}) {
       ctx.strokeRect(2, 2, mmW - 4, mmH - 4);
     }
 
-    // Monsters: Real PR in violet/crimson, Wild in amber
+    // Project banners: a small hard-edged flag in the project's colour
+    if (Array.isArray(snapshot.banners)) {
+      for (let i = 0; i < snapshot.banners.length; i += 1) {
+        const b = snapshot.banners[i];
+        if (!b) continue;
+        const bx = Math.round(b.x * sx);
+        const by = Math.round(b.y * sy);
+        ctx.fillStyle = '#0b1220';
+        ctx.fillRect(bx - 2, by - 6, 5, 7);
+        ctx.fillStyle = /^#[0-9a-f]{6}$/i.test(String(b.color || '')) ? b.color : BANNER_FALLBACK_COLOR;
+        ctx.fillRect(bx - 1, by - 5, 3, 4);
+      }
+    }
+
+    // Monsters, in the site's status hues: blocked, waiting on the owner (amber), active, queued. Wild ones are
+    // small and muted. Whatever is blocked or waits on the owner is larger and pulses.
     if (Array.isArray(snapshot.monsters)) {
+      const pulse = beaconPulse(vfxTime);
+      const urgent = [];
       for (let i = 0; i < snapshot.monsters.length; i += 1) {
         const m = snapshot.monsters[i];
         if (!m || m.alive === false) continue;
-        ctx.fillStyle = m.track === 'real'
-          ? (m.tier >= 6 ? '#f43f5e' : '#c084fc')
-          : (m.isMimic ? '#fde047' : '#f59e0b');
-        const dotR = m.track === 'real' ? (m.tier >= 6 ? 3.6 : 2.8) : 2.1;
+        const key = monsterStateKey(m);
+        if (key === 'blocked' || key === 'decision') {
+          urgent.push({ m, key });
+          continue;
+        }
+        if (key === 'wild') {
+          ctx.globalAlpha = 0.75;
+          ctx.fillStyle = m.isMimic ? '#fde047' : '#8ea0bd';
+        } else {
+          ctx.fillStyle = theme.state[key];
+        }
         ctx.beginPath();
-        ctx.arc(m.x * sx, m.y * sy, dotR, 0, Math.PI * 2);
+        ctx.arc(m.x * sx, m.y * sy, key === 'wild' ? 1.7 : 2.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      for (let i = 0; i < urgent.length; i += 1) {
+        const { m, key } = urgent[i];
+        const cx = m.x * sx;
+        const cy = m.y * sy;
+        ctx.strokeStyle = stateRgba(key, 0.3 + pulse * 0.5);
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 5.6 + pulse * 1.8, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = '#0b1220';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = theme.state[key];
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -2043,6 +2826,16 @@ export function createRpgRenderer(options = {}) {
         ctx.arc(h.x * sx, h.y * sy, 2.8, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
+
+    // Emergency Bounty Beacon: a hard-edged amber square while asks wait on the owner
+    if (snapshot.beacon?.alert) {
+      const bx = Math.round(snapshot.beacon.x * sx);
+      const by = Math.round(snapshot.beacon.y * sy);
+      ctx.fillStyle = '#1a1206';
+      ctx.fillRect(bx - 4, by - 4, 8, 8);
+      ctx.fillStyle = beaconPulse(vfxTime) > 0.5 ? '#f43f5e' : '#f59e0b';
+      ctx.fillRect(bx - 3, by - 3, 6, 6);
     }
 
     // Controlled actor pulsing beacon (bright cyan + white ring)
@@ -2105,8 +2898,8 @@ export function createRpgRenderer(options = {}) {
       for (let i = 0; i < snapshot.heroes.length; i += 1) {
         const h = snapshot.heroes[i];
         if (!h || h.alive === false) continue;
-        const d = Math.hypot(worldX - h.x, worldY - (h.y - 26));
-        if (d <= 28 && d < bestDist) {
+        const d = Math.hypot(worldX - h.x, worldY - (h.y - HERO_HIT_CENTER_PX));
+        if (d <= HERO_HIT_RADIUS_PX && d < bestDist) {
           bestDist = d;
           best = { kind: 'hero', id: h.id, entity: h };
         }
@@ -2116,10 +2909,34 @@ export function createRpgRenderer(options = {}) {
     // 3. Check Guild Master
     if (snapshot.player && snapshot.player.alive !== false) {
       const p = snapshot.player;
-      const d = Math.hypot(worldX - p.x, worldY - (p.y - 26));
-      if (d <= 28 && d < bestDist) {
+      const d = Math.hypot(worldX - p.x, worldY - (p.y - HERO_HIT_CENTER_PX));
+      if (d <= HERO_HIT_RADIUS_PX && d < bestDist) {
         bestDist = d;
         best = { kind: 'player', id: p.id, entity: p };
+      }
+    }
+
+    // 4. A project banner (its cloth and pole), when nobody stands under the cursor
+    if (!best && Array.isArray(snapshot.banners)) {
+      const meta = bannerMeta();
+      for (let i = 0; i < snapshot.banners.length; i += 1) {
+        const b = snapshot.banners[i];
+        if (!b) continue;
+        const geo = resolveBannerGeometry(b, meta);
+        const d = Math.hypot(worldX - b.x, worldY - geo.countY);
+        if (Math.abs(worldX - b.x) <= geo.w * 0.42 && worldY >= geo.top + geo.h * 0.12 && worldY <= b.y + 4 && d < bestDist) {
+          bestDist = d;
+          best = { kind: 'banner', id: b.id, entity: b };
+        }
+      }
+    }
+
+    // 5. The Emergency Bounty Beacon, when nobody stands under the cursor
+    if (!best && snapshot.beacon) {
+      const geo = resolveBeaconGeometry(snapshot.beacon, beaconMeta());
+      const halfW = 26;
+      if (Math.abs(worldX - snapshot.beacon.x) <= halfW && worldY >= geo.top - 30 && worldY <= snapshot.beacon.y + 6) {
+        best = { kind: 'beacon', id: snapshot.beacon.id || 'emergency_beacon', entity: snapshot.beacon };
       }
     }
 
@@ -2129,6 +2946,7 @@ export function createRpgRenderer(options = {}) {
   function clearCaches() {
     compositeCache.clear();
     layerTintCache.clear();
+    beaconAlertForeground = null;
   }
 
   function dispose() {
@@ -2141,6 +2959,8 @@ export function createRpgRenderer(options = {}) {
   return {
     loadAssets,
     setManifest,
+    setTheme,
+    getTheme: () => ({ state: { ...theme.state }, fonts: { ...theme.fonts } }),
     getAssetStatus,
     ingestEvents,
     stepVfx,

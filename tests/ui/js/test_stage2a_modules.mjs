@@ -989,13 +989,13 @@ test('studio: demo preview cycles all 8 real handoffs and resets cleanly back to
   assert.deepEqual(toggleLog, [true]);
 
   // Render with demo=true: 7 active demo workstations + ribbon + org-true pins
-  // (1 Cmd + 5 product project bots + 1 Arch + 1 SRE + 1 Ship = 9; 'ops' & 'sre' do not take a Bay 1 desk!)
+  // (1 Disp + 1 Cmd + 5 product project bots + 1 Arch + 1 SRE + 1 Ship = 10; 'ops' & 'sre' do not take a dev desk!)
   const demoRoot = renderStudio(container, realTasks, { demo: true, demoStep: 0 }, {
     onToggleDemo: next => toggleLog.push(next),
   }, now);
   assert.equal(demoRoot.findAll(n => n.className.startsWith('st-station ')).length, 7);
   assert.equal(demoRoot.findAll(n => n.className === 'st-demo-ribbon').length, 1);
-  assert.equal(demoRoot.findAll(n => n.className.startsWith('st-pin ')).length, 9);
+  assert.equal(demoRoot.findAll(n => n.className.startsWith('st-pin ')).length, 10);
   const backBtn = demoRoot.findAll(n => n.className === 'st-demo-back')[0];
   assert.ok(backBtn);
   backBtn.click();
@@ -1193,7 +1193,7 @@ test('studio: shelf inspector popover, quick dispatch bar, ticker, theater mode,
   const events = [
     { id: 1, task_id: 't-run', project: 'alpha', title: '進行中開發任務', kind: 'dispatch', happened_at: now - 60, summary: '' },
   ];
-  const root = renderStudio(container, sample, { events, openShelf: 1, dispatchOpen: true, theater: true }, {
+  const root = renderStudio(container, sample, { events, openShelf: 2, dispatchOpen: true, theater: true }, {
     onPromoteP0: t => promoted.push(t.id),
     onNudgeTask: t => nudged.push(t.id),
     onTogglePause: t => paused.push(t.id),
@@ -1379,8 +1379,8 @@ test('studio: live multi-worker concurrency (×2 badge, worktree list, live-only
   assert.equal(lay.bays[1].hasAlert, false);
 
   // 3) Render check: alpha nameplate shows ×2, workstation card & hover popover list BOTH worktrees,
-  //    ONLY 1 active workstation card (alpha), 2 beta starved tasks sit on Shelf 1 with amber '待開工' badge!
-  const root = renderStudio(container, tasks, { senseData, openShelf: 1 }, {}, now);
+  //    ONLY 1 active workstation card (alpha), 2 beta starved tasks sit on Shelf 2 with amber '待開工' badge!
+  const root = renderStudio(container, tasks, { senseData, openShelf: 2 }, {}, now);
   const stations = root.findAll(n => n.className.startsWith('st-station '));
   assert.equal(stations.length, 1);
   assert.equal(stations[0].dataset.id, 'alpha-420-pr1');
@@ -1464,7 +1464,7 @@ test('studio: employee command card, one-click state transitions, shelf/card but
     projectMeta,
     archivedProjects: ['delta'],
     senseData: { active_workers: [{ project: 'alpha', worktree: 'alpha-wt-1' }, { project: 'alpha', worktree: 'alpha-wt-2' }] },
-    openShelf: 1,
+    openShelf: 2,
   }, {
     onSelectEmp: p => { selectedEmp = p; },
     onToggleDispatch: (open, stage, proj) => { dispatchState = { open, stage, proj }; },
@@ -1513,7 +1513,7 @@ test('studio: employee command card, one-click state transitions, shelf/card but
   assert.equal(empPop.findAll(n => n.className.startsWith('st-emp-task ')).length, 3);
   const handoffSec = empPop.findAll(n => n.className === 'st-emp-handoff')[0];
   assert.ok(handoffSec && handoffSec.textContent.includes('已交棒他站（1）'));
-  assert.ok(handoffSec.textContent.includes('04 審查關'));
+  assert.ok(handoffSec.textContent.includes('05 審查關'));
   assert.ok(handoffSec.textContent.includes('alpha-rev'));
   assert.equal(empPop.findAll(n => n.dataset && n.dataset.taskId === 'alpha-rev' && n.dataset.empState).length, 0);
 
@@ -2297,23 +2297,23 @@ test('studio: pr_ci=pending routes to Bay 2 CI test bay without reviewer, promot
   assert.ok(c1Card.findAll(n => n.className.includes('st-tier-c1') && n.textContent === 'C1').length === 1);
   const c1Pipe = c1Card.findAll(n => n.className.includes('st-pipe'))[0];
   assert.equal(c1Pipe.dataset.pipelineMode, 'fast');
-  assert.deepEqual(c1Pipe.findAll(n => n.className === 'st-step-lbl').map(n => n.textContent), ['規劃', '開發', '測試', '交付']);
+  assert.deepEqual(c1Pipe.findAll(n => n.className === 'st-step-lbl').map(n => n.textContent), ['派工', '規劃', '開發', '測試', '交付']);
   assert.ok(c1Pipe.findAll(n => n.className === 'st-pipe-fast-tag' && n.textContent === '精簡直出').length === 1);
   assert.equal(c1Pipe.findAll(n => n.className.includes('is-now'))[0].textContent, '測試');
 
-  // C0 station card: C0 capsule + 4-step fast-track pipeline + 精簡直出
+  // C0 station card: C0 capsule + 5-step fast-track pipeline + 精簡直出
   const c0Card = root.findAll(n => n.className.startsWith('st-station ') && n.dataset.id === 'alpha-dev-c0')[0];
   assert.ok(c0Card.findAll(n => n.className.includes('st-tier-c0') && n.textContent === 'C0').length === 1);
   const c0Pipe = c0Card.findAll(n => n.className.includes('st-pipe'))[0];
   assert.equal(c0Pipe.dataset.pipelineMode, 'fast');
-  assert.deepEqual(c0Pipe.findAll(n => n.className === 'st-step-lbl').map(n => n.textContent), ['規劃', '開發', '測試', '交付']);
+  assert.deepEqual(c0Pipe.findAll(n => n.className === 'st-step-lbl').map(n => n.textContent), ['派工', '規劃', '開發', '測試', '交付']);
 
-  // C3 & C2 station cards: C3/C2 capsules + full 6-step pipeline (with 審查 + 部署, NO 精簡直出)
+  // C3 & C2 station cards: C3/C2 capsules + full 7-step pipeline (with 派工 + 審查 + 部署, NO 精簡直出)
   const c3Card = root.findAll(n => n.className.startsWith('st-station ') && n.dataset.id === 'beta-rev-c3')[0];
   assert.ok(c3Card.findAll(n => n.className.includes('st-tier-c3') && n.textContent === 'C3').length === 1);
   const c3Pipe = c3Card.findAll(n => n.className.includes('st-pipe'))[0];
   assert.equal(c3Pipe.dataset.pipelineMode, 'full');
-  assert.deepEqual(c3Pipe.findAll(n => n.className === 'st-step-lbl').map(n => n.textContent), ['規劃', '開發', '測試', '審查', '部署', '交付']);
+  assert.deepEqual(c3Pipe.findAll(n => n.className === 'st-step-lbl').map(n => n.textContent), ['派工', '規劃', '開發', '測試', '審查', '部署', '交付']);
   assert.equal(c3Pipe.findAll(n => n.className === 'st-pipe-fast-tag').length, 0);
 
   const c2Card = root.findAll(n => n.className.startsWith('st-station ') && n.dataset.id === 'gamma-dev-c2')[0];
@@ -2983,7 +2983,7 @@ test('studio: buildSplitEpicMap hides split waiting/ready parents from Shelf 0 &
 
   // 3) Full renderStudio check: top 待命 count excludes alpha-epic; running parent stays in Bay 0;
   //    subtask station card, shelf popover item, and employee command card all show 母單 1/3 progress!
-  const root = renderStudio(container, tasks, { openShelf: 1 }, {}, now);
+  const root = renderStudio(container, tasks, { openShelf: 2 }, {}, now);
   const summaryPills = root.findAll(n => n.className && n.className.startsWith('st-pill'));
   const queuePill = summaryPills.find(p => p.textContent.startsWith('待命 '));
   assert.equal(queuePill.textContent, '待命 2');
@@ -3095,6 +3095,126 @@ test('studio: projectUntrackedLiveWorkers projects dev/review live workers onto 
   assert.deepEqual(dispatchLog, { open: true, stage: 'review', proj: 'beta' });
   assert.equal(root.findAll(n => n.className === 'st-df-proj')[0].value, 'beta');
   assert.equal(root.findAll(n => n.className === 'st-df-stage')[0].value, 'review');
+  destroyStudio(container);
+});
+
+test('studio: two projects sharing a worktree name are two workers (project::worktree), neither is swallowed', () => {
+  const now = 1_800_000_000;
+  const sameName = [
+    { worktree: 'dev-1', project: 'alpha', stage: 'dev', agent: 'claude' },
+    { worktree: 'dev-1', project: 'beta', stage: 'dev', agent: 'codex' },
+  ];
+  const ws = new Set(['alpha', 'beta']);
+
+  // 1) Pure projection: one item per worker, told apart by project; a matched key hides that worker only
+  const both = projectUntrackedLiveWorkers(sameName, new Set(), ws, DEFAULT_SOFTWARE_BLUEPRINT);
+  assert.deepEqual(both.map(p => [p.id, p.project]), [['__live__:alpha::dev-1', 'alpha'], ['__live__:beta::dev-1', 'beta']]);
+  const betaOnly = projectUntrackedLiveWorkers(sameName, new Set(['alpha::dev-1']), ws, DEFAULT_SOFTWARE_BLUEPRINT);
+  assert.deepEqual(betaOnly.map(p => p.project), ['beta']);
+  assert.equal(betaOnly[0].title, 'dev-1');
+  // A caller that still passes a bare name hides every worker by that name, as before
+  assert.deepEqual(projectUntrackedLiveWorkers(sameName, new Set(['dev-1']), ws, DEFAULT_SOFTWARE_BLUEPRINT), []);
+  // A name only one worker carries keeps its plain id
+  assert.equal(projectUntrackedLiveWorkers([sameName[1]], new Set(), ws, DEFAULT_SOFTWARE_BLUEPRINT)[0].id, '__live__:dev-1');
+
+  // 2) Full render: alpha's task carries the name; beta's worker by the same name still lights beta's bot
+  const { container } = makeFakeDoc();
+  const tasks = [
+    { id: 'A-1', project: 'alpha', title: '核心模組', state: 'running', stage: 'dev', segment: 'dev', priority: 1,
+      last_at: now - 30, live_state: 'live', live_worker: 'dev-1' },
+  ];
+  const root = renderStudio(container, tasks, {
+    senseData: { last_sense_at: now - 4, active_workers_count: 2, active_workers: sameName },
+  }, {}, now);
+  const betaPin = root.findAll(n => n.dataset && n.dataset.agentId === 'proj:beta')[0];
+  assert.ok(betaPin && !betaPin.className.includes('is-standby'), 'beta has an active worker: its bot is not on standby');
+  const liveCards = root.findAll(n => n.dataset && n.dataset.untrackedLive === '1');
+  assert.equal(liveCards.length, 1, 'beta\'s worker is shown once; alpha\'s is its task\'s worker');
+  const devHead = root.findAll(n => n.dataset && n.dataset.bayKey === 'dev')[0];
+  assert.equal(devHead.findAll(n => n.className === 'st-bay-num')[0].textContent, '2', 'two workers, two items on the dev line');
+  destroyStudio(container);
+});
+
+test('studio: a worker on another project\'s task is counted once, at that task (not again as its own project\'s live worker)', () => {
+  const now = 1_800_000_000;
+  // The sensor files the worker under the repository it runs in (alpha); the task it is on belongs to beta
+  const draw = (workers, tasks) => {
+    const { container } = makeFakeDoc();
+    const root = renderStudio(container, tasks, {
+      senseData: { last_sense_at: now - 4, active_workers_count: workers.length, active_workers: workers },
+    }, {}, now);
+    const pin = id => root.findAll(n => n.dataset && n.dataset.agentId === id)[0];
+    const out = {
+      devHead: root.findAll(n => n.dataset && n.dataset.bayKey === 'dev')[0].findAll(n => n.className === 'st-bay-num')[0].textContent,
+      running: root.findAll(n => n.className === 'st-pill is-live')[0].textContent,
+      untracked: root.findAll(n => n.dataset && n.dataset.untrackedLive === '1').length,
+      alphaStandby: Boolean(pin('proj:alpha') && pin('proj:alpha').className.includes('is-standby')),
+    };
+    destroyStudio(container);
+    return out;
+  };
+  const betaTask = { id: 'B-1', project: 'beta', title: '跨專案執行', state: 'running', stage: 'dev', segment: 'dev', priority: 1,
+    last_at: now - 30, live_state: 'live', live_stage: 'dev', live_worker: 'ops-run' };
+  const alphaWaiting = { id: 'A-9', project: 'alpha', title: '等待中', state: 'waiting', stage: 'spec', segment: 'spec', priority: 2, last_at: now - 90 };
+
+  // By name: beta's task names the worker, beta has no worker so named, alpha's worker is the one
+  assert.deepEqual(draw([{ worktree: 'ops-run', project: 'alpha', stage: 'dev', agent: 'claude' }], [betaTask, alphaWaiting]),
+    { devHead: '1', running: '運作中 1', untracked: 0, alphaStandby: true });
+  // By task id: the sensor names the task itself
+  assert.deepEqual(draw([{ worktree: 'wt-7', project: 'alpha', stage: 'dev', agent: 'claude', task_id: 'B-1' }],
+    [{ ...betaTask, live_worker: '' }, alphaWaiting]),
+    { devHead: '1', running: '運作中 1', untracked: 0, alphaStandby: true });
+  // beta has its own worker by that name: alpha's is somebody else and stays alpha's live worker
+  assert.deepEqual(draw([
+    { worktree: 'ops-run', project: 'beta', stage: 'dev', agent: 'codex' },
+    { worktree: 'ops-run', project: 'alpha', stage: 'dev', agent: 'claude' },
+  ], [betaTask, alphaWaiting]), { devHead: '2', running: '運作中 2', untracked: 1, alphaStandby: false });
+  // A worker nobody names is still its project's live worker
+  assert.deepEqual(draw([{ worktree: 'solo', project: 'alpha', stage: 'dev', agent: 'claude' }], [betaTask, alphaWaiting]),
+    { devHead: '2', running: '運作中 2', untracked: 1, alphaStandby: false });
+});
+
+test('studio: a sensor that stopped reporting lights nothing (its last worker list is not shown as live)', () => {
+  const now = 1_800_000_000;
+  const workers = [{ worktree: 'gamma-feat-sync', project: 'gamma', stage: 'dev', agent: 'codex', age_text: '9m' }];
+  const draw = (senseData) => {
+    const { container } = makeFakeDoc();
+    const root = renderStudio(container, [], { senseData }, {}, now);
+    const out = {
+      cards: root.findAll(n => n.dataset && n.dataset.untrackedLive === '1').length,
+      devCount: root.findAll(n => n.dataset && n.dataset.bayKey === 'dev')[0].findAll(n => n.className === 'st-bay-num')[0].textContent,
+      gammaLit: root.findAll(n => n.dataset && n.dataset.agentId === 'proj:gamma').some(n => !n.className.includes('is-standby')),
+    };
+    destroyStudio(container);
+    return out;
+  };
+  const snapshot = { last_sense_at: now - 4, active_workers_count: 1, active_workers: workers };
+  assert.deepEqual(draw({ ...snapshot, stale_sensor: false }), { cards: 1, devCount: '1', gammaLit: true }, 'fresh: projected');
+  assert.deepEqual(draw(snapshot), { cards: 1, devCount: '1', gammaLit: true }, 'no flag (an older server): treated as fresh');
+  assert.deepEqual(draw({ ...snapshot, last_sense_at: now - 600, stale_sensor: true }), { cards: 0, devCount: '0', gammaLit: false },
+    'stale: nobody can vouch for the list any more');
+});
+
+test('studio: a waiting-shelf row carries its task\'s C0-C3 complexity badge, like the station cards', () => {
+  const now = 1_800_000_000;
+  const { container } = makeFakeDoc();
+  const queued = (id, complexity, extra = {}) => ({
+    id, project: 'alpha', title: `排隊 ${id}`, state: 'ready', priority: 2, segment: 'dev', last_at: now - 60, complexity, ...extra,
+  });
+  const root = renderStudio(container, [
+    queued('q-c0', 'C0'), queued('q-c1', 'C1'), queued('q-c2', 'C2'), queued('q-c3', 'C3'), queued('q-none', ''),
+    queued('q-dep', 'C2', { state: 'waiting', live_state: 'queued', unmet_deps: ['q-c3'] }),
+  ], {}, {}, now);
+  const shown = {};
+  for (const row of root.findAll(n => n.className && n.className.startsWith('st-q-row'))) {
+    const badges = row.findAll(n => n.dataset && n.dataset.complexity);
+    assert.ok(badges.length <= 1, 'one badge at most');
+    shown[row.dataset.id] = badges.length ? `${badges[0].textContent}|${badges[0].className}` : '';
+  }
+  assert.deepEqual(shown, {
+    'q-c0': 'C0|st-tier st-tier-c0', 'q-c1': 'C1|st-tier st-tier-c1', 'q-c2': 'C2|st-tier st-tier-c2', 'q-c3': 'C3|st-tier st-tier-c3',
+    'q-none': '', 'q-dep': 'C2|st-tier st-tier-c2',
+  });
   destroyStudio(container);
 });
 
@@ -3656,7 +3776,7 @@ test('studio: Employee Command Card isolates review worker & task into read-only
   const hRows = handoff.findAll(n => n.className === 'st-emp-handoff-row');
   assert.equal(hRows.length, 1);
   assert.equal(hRows[0].dataset.taskId, 'alpha-pr10');
-  assert.equal(hRows[0].findAll(n => n.className && n.className.startsWith('st-emp-handoff-bay'))[0].textContent, '04 審查關');
+  assert.equal(hRows[0].findAll(n => n.className && n.className.startsWith('st-emp-handoff-bay'))[0].textContent, '05 審查關');
   assert.ok(hRows[0].textContent.includes('alpha-pr10'));
   assert.ok(hRows[0].textContent.includes('PR-10 核心同步模組'));
   const hBtns = hRows[0].findAll(n => n.tag === 'button');
@@ -3688,8 +3808,8 @@ test('studio: Employee Command Card isolates review worker & task into read-only
   assert.ok(calmEmpty && calmEmpty.textContent === '本工位目前空閒，專案任務已交棒至其他站點。');
   const awayHandoff = awayPop.findAll(n => n.className === 'st-emp-handoff')[0];
   assert.ok(awayHandoff && awayHandoff.textContent.includes('已交棒他站（2）'));
-  assert.ok(awayHandoff.textContent.includes('04 審查關'));
-  assert.ok(awayHandoff.textContent.includes('01 指揮官室'));
+  assert.ok(awayHandoff.textContent.includes('05 審查關'));
+  assert.ok(awayHandoff.textContent.includes('02 指揮官室'));
   destroyStudio(container);
 
   // Mixed live dev + test + review: .st-emp-workers shows ONLY dev worker, .st-emp-handoff shows 04 審查關 & 03 測試台
@@ -3717,8 +3837,8 @@ test('studio: Employee Command Card isolates review worker & task into read-only
   assert.ok(!mixedStrip.textContent.includes('alpha-rev-pr10'));
   const mixedHandoff = mixedPop.findAll(n => n.className === 'st-emp-handoff')[0];
   assert.ok(mixedHandoff && mixedHandoff.textContent.includes('已交棒他站（2）'));
-  assert.ok(mixedHandoff.textContent.includes('04 審查關'));
-  assert.ok(mixedHandoff.textContent.includes('03 測試台'));
+  assert.ok(mixedHandoff.textContent.includes('05 審查關'));
+  assert.ok(mixedHandoff.textContent.includes('04 測試台'));
   destroyStudio(container);
 
   // Hover card for live-only non-dev external worker aligns stage badge, card class, and chip text
@@ -3915,7 +4035,7 @@ test('studio-scene & studio: 6-stage SRE deploy routing, Bay 4 pin/card/buttons,
     { id: 'alpha-dep', state: 'closed', stage: 'done' },
   ]);
 
-  // Bay 1 alpha employee card isolates alpha-dep into read-only .st-emp-handoff ("05 SRE 部署")
+  // Dev bay alpha employee card isolates alpha-dep into read-only .st-emp-handoff ("06 SRE 部署")
   const alphaPin = root.findAll(n => n.className.includes('is-bay1') && n.dataset?.project === 'alpha')[0];
   assert.ok(alphaPin);
   alphaPin.click();
@@ -3923,7 +4043,7 @@ test('studio-scene & studio: 6-stage SRE deploy routing, Bay 4 pin/card/buttons,
   assert.ok(empPop && !empPop.hidden);
   assert.equal(empPop.findAll(n => n.className.startsWith('st-emp-task ') && n.dataset?.taskId === 'alpha-dep').length, 0);
   const handoff = empPop.findAll(n => n.className === 'st-emp-handoff')[0];
-  assert.ok(handoff && handoff.textContent.includes('05 SRE 部署') && handoff.textContent.includes('alpha-dep'));
+  assert.ok(handoff && handoff.textContent.includes('06 SRE 部署') && handoff.textContent.includes('alpha-dep'));
   assert.equal(handoff.findAll(n => n.dataset && n.dataset.empState).length, 0);
   destroyStudio(container);
 
@@ -4040,6 +4160,9 @@ test('app.js PR-4b B3: a heartbeat refetches /api/sense only, keeps each task\'s
   const from = appJs.indexOf('const VOLATILE_KEY=');
   const to = appJs.indexOf('async function refresh(', from);
   assert.ok(from > 0 && to > from && appJs.slice(from, to).includes('async function senseBeat('));
+  // senseBeat stores what it fetched through the page's one sense setter (declared beside senseData): run the real one
+  const senseSetter = (/let senseArrivedAt=0;\nfunction setSense\(data\)\{[^\n]*\}/.exec(appJs) || [''])[0];
+  assert.ok(senseSetter, 'app.js declares setSense next to senseArrivedAt');
   let clock = 5_000_000;
   const calls = [];
   const drawn = [];
@@ -4055,6 +4178,7 @@ test('app.js PR-4b B3: a heartbeat refetches /api/sense only, keeps each task\'s
   let typingNow = false;
   const env = new Function('Date', 'api', 'renderSenseBar', 'task', 'typing', 'drawStudio', 'drawOffice', 'drawRpg', 'draw', `
     let senseData = null, view = 'studio';
+    ${senseSetter}
     ${appJs.slice(from, to)}
     return { senseBeat, setView: v => { view = v; }, setSense: v => { senseData = v; }, getSense: () => senseData, drawnData, LIVE_REDRAW_MAX_AGE_MS };`)(
     { now: () => clock },

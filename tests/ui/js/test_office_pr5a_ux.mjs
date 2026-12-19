@@ -67,6 +67,8 @@ const ROUTER_JS = read('router.js');
 const LIVE_JS = read('live.js');
 const VIEW_SRC = readOfficeViewFamily();
 const SIM_SRC = read('office/office-sim.js');
+// PR-R5: the request-id helpers moved, unchanged, into the leaf the office and the guild share
+const SHARED_SRC = read('rpg/shared-command-defs.js');
 const OFFICE_CSS = read('office/office.css');
 const RPG_CSS = read('rpg/rpg.css');
 
@@ -959,11 +961,15 @@ test('app.js senseBeat: a heartbeat redraw drops the drawn fingerprint, so a lat
   const from = APP_JS.indexOf('const VOLATILE_KEY=');
   const to = APP_JS.indexOf('async function refresh(', from);
   assert.ok(from > 0 && to > from);
+  // senseBeat stores what it fetched through the page's one sense setter (declared beside senseData): run the real one
+  const senseSetter = (/let senseArrivedAt=0;\nfunction setSense\(data\)\{[^\n]*\}/.exec(APP_JS) || [''])[0];
+  assert.ok(senseSetter, 'app.js declares setSense next to senseArrivedAt');
   let clock = 9_000_000;
   let next = null;
   const drawn = [];
   const env = new Function('Date', 'api', 'renderSenseBar', 'task', 'typing', 'drawStudio', 'drawOffice', 'drawRpg', 'draw', `
     let senseData = null, view = 'office';
+    ${senseSetter}
     ${APP_JS.slice(from, to)}
     return { senseBeat, sameAsDrawn, dataFingerprint, drawnData, setSense: v => { senseData = v; }, getSense: () => senseData };`)(
     { now: () => clock }, async () => next, () => {}, () => null, () => false,
@@ -1007,7 +1013,7 @@ test('PR-5a hygiene: no innerHTML, no native <select>, no external URL and no pi
     ['live.js withTimeout', sliceBetween(LIVE_JS, 'export const PROBE_TIMEOUT_MS = 4000;', 'const MAX_BACKOFF_MS = 30000;')],
     ['office scene + verbs', sliceBetween(VIEW_SRC, '// ---------------------------------------------------------------- U5-2 scene memory', 'export function mergeHandoffHistory(')],
     ['office focus + verbs wiring', sliceBetween(VIEW_SRC, '  function focusProjectRoom(projectId) {', '  function roomDisplayLabel(room) {')],
-    ['request id helpers', sliceBetween(VIEW_SRC, '// P2-10: one request id per draft.', '// Options grouped by the sub-question')],
+    ['request id helpers', sliceBetween(SHARED_SRC, '// P2-10: one request id per draft.', '// Options grouped by the sub-question')],
     ['sim placeBossStanding', sliceBetween(SIM_SRC, '  function placeBossStanding(wx, wy, facing = null) {', '  function setFloor(index) {')],
     ['app.js routing', sliceBetween(APP_JS, 'async function closeDrawer(opts){', "$('drawer').oncancel=")],
     ['app.js palette', sliceBetween(APP_JS, 'const paletteSources=new Map();', "$('find').oninput=commandsView;")],

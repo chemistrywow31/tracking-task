@@ -19,6 +19,7 @@ import {
   SIGNBOARD_RECT,
   LOUNGE_TV_RECT,
   WAR_SCREEN_RECT,
+  DIVERGENCE_METER_RECT,
   REVIEW_BOARD_RECT,
   getRoomAtWorldPos,
   findInteractiveStationAt,
@@ -131,6 +132,9 @@ const V2_PROP_KEYS = Object.freeze([
   ...BOSS_INBOX_PROP_KEYS,
   'war_command_screen',
   'holo_conference_table',
+  // Side table with the 8-tube divergence meter clock by the Boss suite doorway (96 x 84, drawn 1:1)
+  'divergence_table_day',
+  'divergence_table_night',
 ]);
 
 function buildPropManifest() {
@@ -168,10 +172,11 @@ export const OFFICE_ASSET_MANIFEST = Object.freeze({
 // roughly its own size instead of a full 13 MB frame.
 export const DIORAMA_MASKS = Object.freeze([
   Object.freeze({ id: 'v2_boss_desk', x: 780, y: 358, w: 238, h: 116, sortY: 474, fallbackColor: '#7a4b32' }),
-  // Solid honey-walnut tables: drawn at full alpha so a seated commander / reviewer shows head and shoulders above
-  // the tabletop while the legs stay hidden behind the wood.
+  // Solid tables (honey-walnut review table, dark tactical console in the Command Room): drawn at full alpha so a
+  // seated commander / reviewer shows head and shoulders above the tabletop while the legs stay hidden behind it.
+  // A table sorts on the south edge of its collider, so whoever stands in front of it is drawn in front of it.
   Object.freeze({ id: 'v2_review_table', x: 1236, y: 376, w: 232, h: 118, sortY: 488, fallbackColor: '#b9824f' }),
-  Object.freeze({ id: 'v2_war_table', x: 348, y: 342, w: 192, h: 154, sortY: 490, fallbackColor: '#b9824f' }),
+  Object.freeze({ id: 'v2_war_table', x: 352, y: 342, w: 196, h: 154, sortY: 476, fallbackColor: '#2b323d' }),
   Object.freeze({ id: 'v2_top_glass', x: 246, y: 312, w: 1784, h: 264, sortY: 574, fallbackColor: 'rgba(165, 214, 240, 0.22)' }),
   Object.freeze({ id: 'v2_coffee_bar', x: 1282, y: 762, w: 146, h: 282, sortY: 810, fallbackColor: '#262f3e' }),
   Object.freeze({ id: 'v2_tv_monolith', x: 1556, y: 616, w: 326, h: 222, sortY: 834, fallbackColor: '#5c3c28' }),
@@ -1403,6 +1408,10 @@ function renderSreRoomLivingFx(ctx, fplan, simState, tick, isDark, view) {
     Number(simState?.sreDeployFlash) || 0,
     sreMetrics && sreMetrics.deployFlash > 0 ? Math.min(1.6, sreMetrics.deployFlash / 60) : 0,
   );
+  const sreActive = Boolean(sreMetrics && sreMetrics.activeCount > 0);
+  const sreBlocked = Boolean(sreMetrics && (sreMetrics.blockedCount > 0 || sreMetrics.alertCount > 0));
+  const activityPulse = 0.55 + 0.45 * Math.sin(tick * 0.14);
+  const alertBlink = ((tick >> 3) & 1) === 0;
 
   // 1. Curved 3-Monitor SRE Console: strictly clipQuad() telemetry waveforms inside each of the 3 screens!
   for (let qi = 0; qi < SRE_MONITOR_QUADS.length; qi += 1) {
@@ -1422,56 +1431,116 @@ function renderSreRoomLivingFx(ctx, fplan, simState, tick, isDark, view) {
 
     safeSave(ctx);
     clipQuad(ctx, quad);
-    ctx.fillStyle = sreFlash > 0 ? 'rgba(6, 78, 59, 0.52)' : (isDark ? 'rgba(8, 28, 44, 0.56)' : 'rgba(10, 34, 52, 0.44)');
+    if (sreFlash > 0) {
+      ctx.fillStyle = 'rgba(6, 78, 59, 0.52)';
+    } else if (sreBlocked && !sreActive) {
+      ctx.fillStyle = isDark ? 'rgba(69, 10, 10, 0.56)' : 'rgba(84, 18, 18, 0.44)';
+    } else if (sreActive) {
+      ctx.fillStyle = isDark ? 'rgba(6, 44, 58, 0.58)' : 'rgba(8, 50, 64, 0.46)';
+    } else {
+      ctx.fillStyle = isDark ? 'rgba(8, 28, 44, 0.56)' : 'rgba(10, 34, 52, 0.44)';
+    }
     ctx.fillRect(minX, minY, qw, qh);
 
     if (qi === 1) {
       // Center monitor: live animated telemetry waveform
       const midY = minY + qh * 0.52;
+      const waveRate = sreActive ? 1.9 : 1.4;
+      const waveColor = sreFlash > 0
+        ? '#6ee7b7'
+        : (sreBlocked && !sreActive)
+          ? (alertBlink ? '#f87171' : '#fbbf24')
+          : (sreActive ? '#22d3ee' : '#38bdf8');
       for (let x = 0; x < qw - 4; x += 5) {
-        const y1 = midY + Math.sin((x + tick * 1.4) * 0.16) * 8;
-        const y2 = midY + Math.sin((x + 5 + tick * 1.4) * 0.16) * 8;
-        drawLineSafe(ctx, minX + x, y1, minX + x + 5, y2, sreFlash > 0 ? '#6ee7b7' : '#38bdf8', 1.6);
+        const y1 = midY + Math.sin((x + tick * waveRate) * 0.16) * 8;
+        const y2 = midY + Math.sin((x + 5 + tick * waveRate) * 0.16) * 8;
+        drawLineSafe(ctx, minX + x, y1, minX + x + 5, y2, waveColor, 1.6);
       }
     } else {
       // Left & Right monitors: live vertical deployment throughput bars
       const bars = 6;
       const bw = Math.max(3, (qw - 10) / bars - 2);
       for (let b = 0; b < bars; b += 1) {
-        const frac = 0.25 + 0.65 * Math.abs(Math.sin(tick * 0.09 + qi * 2.1 + b * 0.85));
+        const baseFloor = sreActive ? 0.40 : 0.25;
+        const frac = baseFloor + (1 - baseFloor - 0.08) * Math.abs(Math.sin(tick * (sreActive ? 0.13 : 0.09) + qi * 2.1 + b * 0.85));
         const bh = Math.max(4, (qh - 14) * frac);
-        ctx.fillStyle = sreFlash > 0 ? '#34d399' : (b % 2 === 0 ? '#22d3ee' : '#34d399');
+        ctx.fillStyle = sreFlash > 0
+          ? '#34d399'
+          : (sreBlocked && !sreActive)
+            ? (b % 2 === 0 ? '#f87171' : '#fbbf24')
+            : (sreActive
+              ? (b % 2 === 0 ? '#34d399' : '#22d3ee')
+              : (b % 2 === 0 ? '#22d3ee' : '#34d399'));
         ctx.fillRect(minX + 5 + b * (bw + 2), maxY - 6 - bh, bw, bh);
       }
     }
     safeRestore(ctx);
   }
 
-  // 2. East-Wall Server Racks blinking teal / amber / emerald LEDs
+  // 2. East-Wall Server Racks blinking activity / alert / celebration LEDs & top rack beacons
   const rackBases = [
     [2006, 1142],
     [2036, 1188],
     [2068, 1236],
     [2104, 1284],
   ];
+  const ledShift = sreFlash > 0 ? 1 : (sreActive ? 2 : 3);
   for (let rk = 0; rk < rackBases.length; rk += 1) {
     const [rx, ry] = rackBases[rk];
     for (let row = 0; row < 7; row += 1) {
-      const wave = ((tick >> (sreFlash > 0 ? 1 : 3)) + rk * 3 + row) % 5;
-      const col = sreFlash > 0
-        ? (wave < 3 ? '#34d399' : '#67e8f9')
-        : (wave === 0 ? '#2dd4bf' : wave === 1 ? '#38bdf8' : wave === 2 ? '#fbbf24' : null);
+      const wave = ((tick >> ledShift) + rk * 3 + row) % 5;
+      let col = null;
+      if (sreFlash > 0) {
+        col = wave < 3 ? '#34d399' : '#67e8f9';
+      } else if (sreBlocked && !sreActive) {
+        col = wave === 0 ? '#ef4444' : wave === 1 ? '#f59e0b' : wave === 2 ? '#f87171' : null;
+      } else if (sreActive) {
+        col = wave === 0 ? '#34d399' : wave === 1 ? '#22d3ee' : wave === 2 ? '#67e8f9' : (wave === 3 ? '#2dd4bf' : null);
+      } else {
+        col = wave === 0 ? '#2dd4bf' : wave === 1 ? '#38bdf8' : wave === 2 ? '#fbbf24' : null;
+      }
       if (!col) continue;
       ctx.fillStyle = col;
       ctx.fillRect(rx + (row % 2) * 8, ry + row * 12, 3.2, 2.2);
     }
+
+    // Server rack top beacon: blinking red/amber on blocked ops, steady pulsing emerald/cyan during live deploy!
+    if (sreBlocked) {
+      drawCircleSafe(
+        ctx,
+        rx + 4,
+        ry - 8,
+        alertBlink ? 3.2 : 2.3,
+        alertBlink ? '#ef4444' : '#f59e0b',
+      );
+    } else if (sreActive || sreFlash > 0) {
+      drawCircleSafe(
+        ctx,
+        rx + 4,
+        ry - 8,
+        2.2 + activityPulse * 0.7,
+        sreFlash > 0 ? '#34d399' : '#22d3ee',
+      );
+    }
   }
 
-  // 3. Celebratory green/cyan deploy flash on ship!
+  // 3. Console & rack ambient status glows (live deploy pulse, blocked alert blink, and ship celebration flash!)
   if (sreFlash > 0) {
     const intensity = Math.min(1, sreFlash / 0.8);
     drawRadialGlow(ctx, 1680, 1270, 180, `rgba(52, 211, 153, ${(0.28 * intensity).toFixed(3)})`);
     drawRadialGlow(ctx, 1540, 1170, 110, `rgba(34, 211, 238, ${(0.24 * intensity).toFixed(3)})`);
+  } else if (sreActive) {
+    const consoleAlpha = (isDark ? 0.16 : 0.11) + 0.08 * activityPulse;
+    const rackAlpha = (isDark ? 0.12 : 0.08) + 0.07 * activityPulse;
+    drawRadialGlow(ctx, 1540, 1175, 108, `rgba(34, 211, 238, ${consoleAlpha.toFixed(3)})`);
+    drawRadialGlow(ctx, 2056, 1214, 96, `rgba(52, 211, 153, ${rackAlpha.toFixed(3)})`);
+  }
+
+  if (sreBlocked && sreFlash <= 0) {
+    const alertColor = alertBlink
+      ? `rgba(239, 68, 68, ${(isDark ? 0.24 : 0.16).toFixed(3)})`
+      : `rgba(245, 158, 11, ${(isDark ? 0.18 : 0.12).toFixed(3)})`;
+    drawRadialGlow(ctx, 2056, 1180, 92, alertColor);
   }
 }
 
@@ -1732,13 +1801,14 @@ function getAmbientTintForPos(fplan, x, y, isDark) {
 function getScreenGlowForEntity(entity, fplan, litRooms) {
   if (entity.pose === 'tv') return '#38bdf8';
   if (entity.pose !== 'sit_type' && entity.pose !== 'boss_desk' && entity.pose !== 'work') return null;
+  if (entity.role === 'dispatcher') return '#f59e0b';
   const pos = resolveEntityPos(entity);
   if (!pos) return null;
   const room = getRoomAtWorldPos(fplan, pos.x, pos.y);
   if (!room) return null;
   if (room.kind === 'boss') return '#4ade80';
   if (!litRooms.has(room.id) && room.kind === 'project') return null;
-  if (room.wing === 'bottom_right') return '#34d399';
+  if (room.wing === 'bottom_right') return entity.activity === 'alert' ? '#f87171' : '#34d399';
   if (room.wing === 'top_right') return '#fbbf24';
   return '#38bdf8';
 }
@@ -1791,6 +1861,13 @@ function renderPass3YSortedLayer(ctx, fplan, palette, simState, ui, litRooms, ti
     sortY: 834,
     tie: 31,
   });
+
+  // 2e. Divergence meter side table on the concourse, Y-sorted at its feet: in front of the suite glass (574) and
+  //     behind anyone standing south of it.
+  const meterRect = fplan.divergenceMeterRect || DIVERGENCE_METER_RECT;
+  if (rectsIntersect(meterRect.x - 40, meterRect.y - 40, meterRect.w + 80, meterRect.h + 60, view.x, view.y, view.w, view.h)) {
+    drawItems.push({ kind: 'divergence_meter', sortY: meterRect.sortY, tie: 31.5, rect: meterRect });
+  }
 
   // 2d. Smooth Proximity Frameless Tempered Glass Sliding Double-Doors on all 5 glass doorways!
   const doorMap = simState && simState.doorOpen && typeof simState.doorOpen === 'object' ? simState.doorOpen : null;
@@ -1949,6 +2026,8 @@ function renderPass3YSortedLayer(ctx, fplan, palette, simState, ui, litRooms, ti
       }
     } else if (it.kind === 'lounge_tv') {
       drawLoungeCinemaTv(ctx, fplan, palette, simState, ui, tick, view);
+    } else if (it.kind === 'divergence_meter') {
+      drawDivergenceMeterTable(ctx, it.rect, isDark, ui, tick, assets, frame);
     } else if (it.kind === 'glass_door') {
       drawFramelessGlassDoor(ctx, it.door, it.openFrac, isDark, view);
     } else if (it.kind === 'empty_chair') {
@@ -2024,6 +2103,93 @@ function renderPass3YSortedLayer(ctx, fplan, palette, simState, ui, litRooms, ti
   }
 
   return overlayEntities;
+}
+
+// ============================================================================
+// Divergence Meter Side Table (8 Nixie tubes) by the Boss suite doorway
+// ============================================================================
+
+// Prop-local geometry of the eight tubes in divergence_table_{day,night}.png: glass columns, and the 3 x 5 digit cell
+// inside each. The art carries a painted reading; the live one is drawn over it pixel for pixel.
+const DIVERGENCE_TUBE_COLS = Object.freeze([[20, 24], [27, 32], [34, 39], [42, 46], [49, 53], [56, 61], [63, 68], [71, 75]]);
+const DIVERGENCE_DIGIT_X = Object.freeze([21, 28, 35, 43, 50, 57, 64, 72]);
+const DIVERGENCE_DIGIT_Y = 11;
+// 3 x 5 pixel numerals, one 3-bit row per line (a Nixie decimal point sits at the foot of its tube)
+const DIVERGENCE_GLYPHS = Object.freeze({
+  0: [7, 5, 5, 5, 7],
+  1: [2, 6, 2, 2, 7],
+  2: [7, 1, 7, 4, 7],
+  3: [7, 1, 7, 1, 7],
+  4: [5, 5, 7, 1, 1],
+  5: [7, 4, 7, 1, 7],
+  6: [7, 4, 7, 5, 7],
+  7: [7, 1, 1, 1, 1],
+  8: [7, 5, 7, 5, 7],
+  9: [7, 5, 7, 1, 7],
+  '.': [0, 0, 0, 0, 2],
+});
+const DIVERGENCE_READING_RE = /^\d\.\d{6}$/;
+
+// The table and its clock. `ui.divergenceMeter` is what the meter really shows right now ({ mode, reading, still }):
+// the local time as 0.HHMMSS or the last observed worldline. Without it only the painted art is drawn. The tubes
+// are a lit clock, so their glow is always on; it breathes gently unless the user asked for reduced motion.
+function drawDivergenceMeterTable(ctx, rect, isDark, ui, tick, assets, frame = null) {
+  const key = `divergence_table_${isDark ? 'night' : 'day'}`;
+  const img = assets ? assets.getProp(key) : null;
+  const drawn = Boolean(img && typeof ctx.drawImage === 'function');
+  if (drawn) ctx.drawImage(img, rect.x, rect.y, rect.w, rect.h);
+
+  const meter = ui && ui.divergenceMeter && typeof ui.divergenceMeter === 'object' ? ui.divergenceMeter : null;
+  const reading = meter && DIVERGENCE_READING_RE.test(String(meter.reading || '')) ? String(meter.reading) : '';
+  const breath = meter && meter.still ? 1 : 0.84 + 0.16 * Math.sin(tick * 0.05);
+  const hovered = Boolean(ui && ui.hoverDivergenceMeter);
+
+  if (drawn) {
+    // Soft halo around the tube row and its bounce on the tabletop
+    drawRadialGlow(ctx, rect.x + 48, rect.y + 13, 30, rgbaHex('#ff7418', (isDark ? 0.26 : 0.1) * breath));
+    drawRadialGlow(ctx, rect.x + 48, rect.y + 25, 22, rgbaHex('#ffc072', (isDark ? 0.14 : 0.05) * breath));
+    if (reading && frame && frame.tier === 'detail') {
+      for (let i = 0; i < DIVERGENCE_TUBE_COLS.length; i += 1) {
+        const col = DIVERGENCE_TUBE_COLS[i];
+        const glyph = DIVERGENCE_GLYPHS[reading[i]];
+        // Unlit tube interior over the painted numeral, then the cathode glow and the lit numeral
+        ctx.fillStyle = isDark ? '#6a4332' : '#75543e';
+        ctx.fillRect(rect.x + col[0], rect.y + DIVERGENCE_DIGIT_Y - 1, col[1] - col[0] + 1, 7);
+        ctx.fillStyle = rgbaHex('#ff7418', (isDark ? 0.5 : 0.36) * breath);
+        ctx.fillRect(rect.x + col[0], rect.y + DIVERGENCE_DIGIT_Y - 1, col[1] - col[0] + 1, 7);
+        ctx.fillStyle = isDark ? '#ffd9a0' : '#ffc072';
+        for (let row = 0; row < 5; row += 1) {
+          for (let bit = 0; bit < 3; bit += 1) {
+            if (glyph[row] & (4 >> bit)) ctx.fillRect(rect.x + DIVERGENCE_DIGIT_X[i] + bit, rect.y + DIVERGENCE_DIGIT_Y + row, 1, 1);
+          }
+        }
+      }
+    }
+  }
+
+  if (hovered) {
+    // Thin warm frame and a small tag: the meter opens on click, or with E from the floor in front of it
+    drawStrokeBox(ctx, rect.x - 2, rect.y - 2, rect.w + 4, rect.h + 4, '#704126', 1);
+    drawStrokeBox(ctx, rect.x - 1, rect.y - 1, rect.w + 2, rect.h + 2, '#ff7418', 1);
+    if (frame && frame.tier === 'detail' && typeof ctx.fillText === 'function') {
+      const tagW = 86;
+      const tagX = rect.x + (rect.w - tagW) * 0.5;
+      const tagY = rect.y - 18;
+      ctx.fillStyle = '#070807';
+      ctx.fillRect(tagX, tagY, tagW, 13);
+      drawStrokeBox(ctx, tagX, tagY, tagW, 13, '#ff7418', 1);
+      ctx.font = '700 8px "PingFang TC", "Noto Sans TC", ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#ffc072';
+      ctx.fillText('世界線探測儀', tagX + tagW * 0.5, tagY + 7);
+    }
+  }
+  if (frame) {
+    frame.divergenceMeter = {
+      key, drawn, hovered, reading, mode: meter ? String(meter.mode || '') : '', x: rect.x, y: rect.y, w: rect.w, h: rect.h,
+    };
+  }
 }
 
 // ============================================================================
@@ -2771,6 +2937,137 @@ function renderDeskCounterStands(ctx, fplan, simState, ui, view) {
   }
 }
 
+// Dual-seat War Table desk nameplates & active seat console glow (drawn on honey-walnut tabletop front strip,
+// strictly inside wood bounds x=351..513 and above glass door handles y=463).
+//   - Left plate  (x=356..430): Chief Dispatcher (#f59e0b amber accent, dynamic dispatcherLabel + 受理・分流・派工)
+//   - Right plate (x=434..508): Commander        (#38bdf8 cyan accent,  指揮官 + 規劃・切 PR)
+function renderWarRoomDeskNameplates(ctx, fplan, palette, simState, ui, tick, view, showText = true) {
+  const warRoom = fplan && Array.isArray(fplan.rooms) ? fplan.rooms.find((r) => r.wing === 'top_left') : null;
+  if (!warRoom || !warRoom.hasDualSeats) return;
+  if (!rectsIntersect(344, 384, 200, 96, view.x, view.y, view.w, view.h)) return;
+
+  const isDark = palette.id === 'dark';
+  const agents = Array.isArray(simState?.agents) ? simState.agents : [];
+  const dispatcherAgent = agents.find((a) => a && a.homeRoomId === warRoom.id && a.role === 'dispatcher') || null;
+  const commanderAgent = agents.find((a) => a && a.homeRoomId === warRoom.id && a.role === 'commander') || null;
+  const selectedAgentId = ui?.selectedAgentId ? String(ui.selectedAgentId) : '';
+  const hoverAgentId = ui?.hoverAgentId ? String(ui.hoverAgentId) : '';
+  const canText = showText && typeof ctx.fillText === 'function';
+
+  const dispActive = Boolean(
+    dispatcherAgent && (dispatcherAgent.pose === 'sit_type' || dispatcherAgent.activity === 'working'),
+  );
+  const cmdActive = Boolean(
+    commanderAgent && (commanderAgent.pose === 'sit_type' || commanderAgent.activity === 'working'),
+  );
+
+  // Subtle tabletop console work glow ONLY when the corresponding seat is actively working from real signals!
+  const pulse = 0.78 + 0.22 * Math.sin(tick * 0.1);
+  if (dispActive) {
+    drawRadialGlow(
+      ctx,
+      414,
+      414,
+      isDark ? 68 : 42,
+      rgbaHex('#f59e0b', (isDark ? 0.44 : 0.20) * pulse),
+    );
+    drawRadialGlow(
+      ctx,
+      424,
+      392,
+      isDark ? 36 : 22,
+      rgbaHex('#fbbf24', (isDark ? 0.30 : 0.14) * pulse),
+    );
+  }
+  if (cmdActive) {
+    drawRadialGlow(
+      ctx,
+      496,
+      414,
+      isDark ? 56 : 36,
+      rgbaHex('#38bdf8', (isDark ? 0.32 : 0.15) * pulse),
+    );
+  }
+
+  if (!showText) return;
+
+  const dispLabel = String(
+    dispatcherAgent?.label || simState?.dispatcherLabel || '總指揮',
+  ).trim() || '總指揮';
+
+  const plates = [
+    {
+      x: 356,
+      y: 430,
+      w: 78,
+      h: 25,
+      accent: '#f59e0b',
+      subColor: dispActive ? '#fde68a' : '#cbd5e1',
+      title: dispLabel,
+      subtitle: '受理・分流・派工',
+      active: dispActive,
+      selected: Boolean(dispatcherAgent && selectedAgentId && selectedAgentId === dispatcherAgent.id),
+      hovered: Boolean(dispatcherAgent && hoverAgentId && hoverAgentId === dispatcherAgent.id),
+    },
+    {
+      x: 438,
+      y: 430,
+      w: 78,
+      h: 25,
+      accent: '#38bdf8',
+      subColor: cmdActive ? '#bae6fd' : '#cbd5e1',
+      title: '指揮官',
+      subtitle: '規劃・切 PR',
+      active: cmdActive,
+      selected: Boolean(commanderAgent && selectedAgentId && selectedAgentId === commanderAgent.id),
+      hovered: Boolean(commanderAgent && hoverAgentId && hoverAgentId === commanderAgent.id),
+    },
+  ];
+
+  for (let i = 0; i < plates.length; i += 1) {
+    const p = plates[i];
+    // Cast shadow + walnut stand foot + crisp obsidian plate
+    ctx.fillStyle = 'rgba(20, 12, 6, 0.42)';
+    ctx.fillRect(p.x + 1.5, p.y + 1.5, p.w, p.h + 1);
+    ctx.fillStyle = '#6f4526';
+    ctx.fillRect(p.x + 5, p.y + p.h, p.w - 10, 2);
+    ctx.fillStyle = p.active ? '#1a202c' : '#141922';
+    ctx.fillRect(p.x, p.y, p.w, p.h);
+
+    const borderCol = p.selected
+      ? '#fde047'
+      : p.hovered
+        ? '#7dd3fc'
+        : p.active
+          ? p.accent
+          : rgbaHex(p.accent, 0.65);
+    drawStrokeBox(ctx, p.x, p.y, p.w, p.h, borderCol, p.selected ? 1.4 : 1);
+    ctx.fillStyle = p.accent;
+    ctx.fillRect(p.x + 1, p.y + 1, p.w - 2, 1.5);
+
+    // Status LED in upper-left corner of nameplate
+    const ledCol = p.active ? p.accent : '#475569';
+    drawCircleSafe(ctx, p.x + 6.5, p.y + 8.5, 2.0, ledCol);
+    if (p.active) {
+      drawRadialGlow(ctx, p.x + 6.5, p.y + 8.5, 7, rgbaHex(p.accent, 0.48 * pulse));
+    }
+
+    if (canText) {
+      ctx.font = '700 8px "PingFang TC", "Noto Sans TC", ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(fitTextToWidth(ctx, p.title, p.w - 14, 8), p.x + 11, p.y + 8.5);
+
+      ctx.font = '600 6.5px "PingFang TC", "Noto Sans TC", ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = p.subColor;
+      ctx.fillText(fitTextToWidth(ctx, p.subtitle, p.w - 6, 6.5), p.x + p.w * 0.5, p.y + 18.8);
+    }
+  }
+}
+
 function drawDocStack(ctx, x, y, count, kind, pulse, palette, showCount = true) {
   const safeCount = Math.max(0, Math.floor(Number(count) || 0));
   if (safeCount === 0) return;
@@ -3093,7 +3390,7 @@ function renderCharacterOverlays(ctx, overlayEntities, palette, simState = null)
       const bText = typeof rawBubble === 'object' ? String(rawBubble.text || '') : String(rawBubble);
       if (bText) {
         const tone = typeof rawBubble === 'object' ? rawBubble.tone : '';
-        const border = tone === 'alert' || bText === '!'
+        const border = tone === 'alert' || bText === '!' || entity.activity === 'alert'
           ? palette.blockedFolder
           : tone === 'success'
             ? palette.activeGreen
@@ -3550,6 +3847,7 @@ export function createOfficeRenderer(options = {}) {
   // click hit-testing and for inspection (canvas text cannot be read back from the DOM).
   let lastFrame = {
     zoom: 0, tier: 'detail', beacons: [], emptyHint: null, warBoard: null, reviewBoard: null, bossInbox: null, bossSprite: null,
+    divergenceMeter: null,
   };
 
   function resolveCustomPackBg(officePack, dTheme) {
@@ -3636,7 +3934,7 @@ export function createOfficeRenderer(options = {}) {
     // Pass 2: Pre-Character Pixel-Locked Living FX + Open-Plan Back-to-Back 4-Desk Islands + Pack Zone Tints
     const frame = {
       zoom: cam.zoom, tier: resolveZoomTier(cam.zoom), beacons: [], emptyHint: null, warBoard: null, reviewBoard: null,
-      bossInbox: null, bossSprite: null,
+      bossInbox: null, bossSprite: null, divergenceMeter: null,
     };
     renderPass2LivingAnimations(ctx, fplan, palette, state, ui, litRooms, tick, assets, view, frame);
 
@@ -3652,6 +3950,7 @@ export function createOfficeRenderer(options = {}) {
     // of the building and stay at every zoom.
     const detailTier = frame.tier === 'detail';
     if (detailTier) renderDeskCounterStands(ctx, fplan, state, ui, view);
+    renderWarRoomDeskNameplates(ctx, fplan, palette, state, ui, tick, view, detailTier);
     renderDocStacksLayer(ctx, fplan, palette, state, view, detailTier);
     renderLivingForegroundFx(ctx, fplan, state, tick, view);
     renderParticles(ctx, palette, state, view);
@@ -3698,6 +3997,8 @@ export function createOfficeRenderer(options = {}) {
       // Which inbox tray and which Boss sheet (chair-actor or stand / walk sprite) the frame really painted
       bossInbox: lastFrame.bossInbox ? { ...lastFrame.bossInbox } : null,
       bossSprite: lastFrame.bossSprite ? { ...lastFrame.bossSprite } : null,
+      // The side-table clock: which art, and the reading its eight tubes showed
+      divergenceMeter: lastFrame.divergenceMeter ? { ...lastFrame.divergenceMeter } : null,
     };
   }
 
@@ -3853,7 +4154,27 @@ export function createOfficeRenderer(options = {}) {
       return { wx, wy, tx, ty, kind: null, rect: null, room: null, agent: null, courier: null, stackKind: null, station: null };
     }
 
-    // 0. Interactive Wall Fixtures: Rooftop Skyline Signboard, Cinema TV & Glass Scenic Elevator!
+    // 0. Interactive fixtures: divergence meter side table, Rooftop Skyline Signboard, Cinema TV & Scenic Elevator
+    const meterRect = fplan.divergenceMeterRect || DIVERGENCE_METER_RECT;
+    if (
+      wx >= meterRect.x && wx <= meterRect.x + meterRect.w &&
+      wy >= meterRect.y && wy <= meterRect.y + meterRect.h
+    ) {
+      return {
+        wx,
+        wy,
+        tx,
+        ty,
+        kind: 'divergence_meter',
+        rect: { x: meterRect.x, y: meterRect.y, w: meterRect.w, h: meterRect.h },
+        room: null,
+        agent: null,
+        courier: null,
+        stackKind: null,
+        station: null,
+      };
+    }
+
     const signRect = fplan.signboardRect || fplan.dioramaMeta?.signboardRect || SIGNBOARD_RECT;
     if (
       wx >= signRect.x && wx <= signRect.x + signRect.w &&
@@ -3950,6 +4271,14 @@ export function createOfficeRenderer(options = {}) {
             agent = a;
           }
         }
+      }
+    }
+
+    if (!agent && room && room.wing === 'top_left' && room.hasDualSeats && Array.isArray(state.agents)) {
+      if (wx >= 356 && wx <= 434 && wy >= 430 && wy <= 457) {
+        agent = state.agents.find((a) => a && a.homeRoomId === room.id && a.role === 'dispatcher') || null;
+      } else if (wx >= 438 && wx <= 516 && wy >= 430 && wy <= 457) {
+        agent = state.agents.find((a) => a && a.homeRoomId === room.id && a.role === 'commander') || null;
       }
     }
 

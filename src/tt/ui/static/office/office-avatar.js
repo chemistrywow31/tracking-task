@@ -243,12 +243,22 @@ const ROLE_PRESETS = Object.freeze({
     accessory: 'cap',
     accentColor: '#e07a22',
   }),
+  dispatcher: Object.freeze({
+    topStyle: 'blazer',
+    topColor: '#b45309',
+    pantsStyle: 'slacks',
+    pantsColor: '#263142',
+    shoeStyle: 'dress',
+    accessory: 'headphones',
+    accentColor: '#f59e0b',
+  }),
   commander: Object.freeze({
     topStyle: 'blazer',
+    topColor: '#2b5ca8',
     pantsStyle: 'slacks',
     shoeStyle: 'dress',
     accessory: 'badge',
-    accentColor: '#5750a8',
+    accentColor: '#38bdf8',
   }),
   qa: Object.freeze({
     topStyle: 'lab_coat',
@@ -610,7 +620,7 @@ export function preloadAvatarSprites(options = {}) {
   if (typeof globalThis === 'undefined' || typeof globalThis.Image !== 'function') {
     return { supported: false, total: SPRITE_POSE_NAMES.length, loaded: 0 };
   }
-  // Automatically preload all 65 special character PNGs + all 70 Chair-Actors + 5 Empty Chair PNGs!
+  // Also preload every special character sheet, the Chair-Actors and the empty chair props
   preloadSpecialCharacterSprites();
   preloadRigAssets();
   if (spriteBankState.started) {

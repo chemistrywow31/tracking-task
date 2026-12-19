@@ -38,6 +38,10 @@ def _make_custom_blueprint(pid='design-lab', name='設計研發工坊', stage_co
              state_hint='review', shelf_label='待評圖貨架', short_shelf_label='待評圖', keywords=['評圖', '審稿']),
         dict(key='handoff', label='交付切圖', short_label='切圖', room='studio_lab', staffing='singleton',
              state_hint='running', shelf_label='待切圖貨架', short_shelf_label='待切圖', keywords=['切圖']),
+        dict(key='qa_check', label='品質驗證', short_label='驗證', room='studio_lab', staffing='singleton',
+             state_hint='running', shelf_label='待驗證貨架', short_shelf_label='待驗證', keywords=['驗證']),
+        dict(key='stage_ops', label='上線整備', short_label='整備', room='studio_lab', staffing='singleton',
+             state_hint='running', shelf_label='待整備貨架', short_shelf_label='待整備', keywords=['整備']),
     ]
     terminal = dict(key='ship', label='定案發布', short_label='發布', room='publish_gate', staffing='terminal',
                     state_hint='closed', shelf_label='', short_shelf_label='', keywords=[])
@@ -123,28 +127,38 @@ class PipelinesApiTests(unittest.TestCase):
         by_id = {p['id']: p for p in snap['pipelines']}
         self.assertEqual(list(by_id.keys()), ['software-factory', 'content-studio', 'ops-desk'])
 
-        # 1) software-factory (6 stages including 05 SRE 部署)
+        # 1) software-factory (7 stages including 01 總指揮派工 and 06 SRE 部署)
         sw = by_id['software-factory']
         self.assertTrue(sw['builtin'])
         self.assertEqual(sw['name'], '軟體工程產線')
         self.assertEqual(sw['sensing'], dict(worktree_roles=True, pr_ci=True))
         self.assertEqual(sw['fast_tracks'], ['C0', 'C1'])
-        self.assertEqual([s['key'] for s in sw['stages']], ['spec', 'dev', 'test', 'review', 'deploy', 'done'])
+        self.assertEqual([s['key'] for s in sw['stages']], ['dispatch', 'spec', 'dev', 'test', 'review', 'deploy', 'done'])
         self.assertEqual(
             [s['room'] for s in sw['stages']],
-            ['exec_suite', 'multi_desk', 'studio_lab', 'review_gallery', 'studio_lab', 'publish_gate'],
+            ['exec_suite', 'exec_suite', 'multi_desk', 'studio_lab', 'review_gallery', 'studio_lab', 'publish_gate'],
         )
         self.assertEqual(
             [s['staffing'] for s in sw['stages']],
-            ['singleton', 'per_project', 'singleton', 'singleton', 'singleton', 'terminal'],
+            ['singleton', 'singleton', 'per_project', 'singleton', 'singleton', 'singleton', 'terminal'],
         )
-        dep = sw['stages'][4]
+        disp = sw['stages'][0]
+        self.assertEqual(disp['label'], '總指揮派工')
+        self.assertEqual(disp['short_label'], '派工')
+        self.assertEqual(disp['state_hint'], 'running')
+        self.assertEqual(disp['shelf_label'], '待派工貨架')
+        self.assertEqual(disp['short_shelf_label'], '待派工')
+        for kw in ('派工', '受理', '分流', '分派', 'dispatch', 'triage', 'assign'):
+            self.assertIn(kw, disp['keywords'])
+        dep = sw['stages'][5]
         self.assertEqual(dep['label'], 'SRE 部署')
         self.assertEqual(dep['short_label'], '部署')
         self.assertEqual(dep['shelf_label'], '待部署貨架')
         self.assertEqual(dep['short_shelf_label'], '待部署')
         self.assertIn('deploy', dep['keywords'])
         self.assertIn('sre', dep['keywords'])
+        self.assertEqual(snap['dispatcher_name'], '')
+        self.assertEqual(snap['dispatcher_label'], '總指揮')
 
         # 2) content-studio (5 stages, dual per_project)
         cs = by_id['content-studio']
@@ -166,9 +180,9 @@ class PipelinesApiTests(unittest.TestCase):
             ok, errs = pipelines_mod.validate_blueprint(preset)
             self.assertTrue(ok, f'{preset["id"]} failed validation: {errs}')
 
-    def test_validate_blueprint_enforces_3_to_6_stages_and_strict_schema(self):
-        # 3, 4, 5, 6 stage valid blueprints all pass
-        for n in (3, 4, 5, 6):
+    def test_validate_blueprint_enforces_3_to_8_stages_and_strict_schema(self):
+        # 3..8 stage valid blueprints all pass
+        for n in (3, 4, 5, 6, 7, 8):
             bp = _make_custom_blueprint(pid=f'flow-{n}', name=f'{n} 站流', stage_count=n)
             ok, errs = pipelines_mod.validate_blueprint(bp)
             self.assertTrue(ok, f'{n}-stage should pass: {errs}')
@@ -179,18 +193,20 @@ class PipelinesApiTests(unittest.TestCase):
         office_bp['theme'] = 'office'
         self.assertEqual(pipelines_mod.validate_blueprint(office_bp), (True, []))
 
-        # Reject <3 or >6 stages
+        # Reject <3 or >8 stages
         bp2 = _make_custom_blueprint(stage_count=3)
         bp2['stages'] = [bp2['stages'][0], bp2['stages'][-1]]
         ok, errs = pipelines_mod.validate_blueprint(bp2)
         self.assertFalse(ok)
-        self.assertTrue(any('3' in e and '6' in e for e in errs))
+        self.assertTrue(any('3' in e and '8' in e for e in errs))
 
-        bp7 = _make_custom_blueprint(stage_count=6)
-        extra = copy.deepcopy(bp7['stages'][0])
+        bp9 = _make_custom_blueprint(stage_count=8)
+        extra = copy.deepcopy(bp9['stages'][0])
         extra['key'] = 'extra_stage'
-        bp7['stages'].insert(1, extra)
-        self.assertFalse(pipelines_mod.validate_blueprint(bp7)[0])
+        bp9['stages'].insert(1, extra)
+        ok9, errs9 = pipelines_mod.validate_blueprint(bp9)
+        self.assertFalse(ok9)
+        self.assertTrue(any('3' in e and '8' in e for e in errs9))
 
         # Reject invalid id, reserved id, invalid theme, duplicate stage key, bad room/staffing/state_hint
         bad_secret = 'sk-' + 'q' * 16
@@ -454,6 +470,36 @@ class PipelinesApiTests(unittest.TestCase):
         self.assertEqual(app_out['bound_projects'], ['video', 'design_team'])
         self.assertEqual(app_out['project_bindings'], {'design_team': 'cli-studio', 'video': 'cli-studio'})
         self.assertEqual(stat.S_IMODE(self.pipe_path.stat().st_mode), 0o600)
+
+    def test_dispatcher_identity_from_local_profile_and_fallback(self):
+        from unittest.mock import patch
+
+        # 1) Unset driver -> fallback ('', '總指揮')
+        self.assertEqual(pipelines_mod.resolve_dispatcher_identity({}), ('', '總指揮'))
+        self.assertEqual(pipelines_mod.resolve_dispatcher_identity({'driver': '   '}), ('', '總指揮'))
+
+        # 2) Configured driver -> dynamic label
+        self.assertEqual(pipelines_mod.resolve_dispatcher_identity({'driver': 'Nova'}), ('Nova', 'Nova 總指揮'))
+        # Avoid duplicate suffix when driver already ends with 總指揮
+        self.assertEqual(pipelines_mod.resolve_dispatcher_identity({'driver': '總指揮'}), ('總指揮', '總指揮'))
+        self.assertEqual(pipelines_mod.resolve_dispatcher_identity({'driver': 'Nova 總指揮'}), ('Nova 總指揮', 'Nova 總指揮'))
+
+        # 3) Secret or path-like driver falls back cleanly
+        bad_tok = 'sk-' + 'k' * 16
+        self.assertEqual(pipelines_mod.resolve_dispatcher_identity({'driver': bad_tok}), ('', '總指揮'))
+        self.assertEqual(pipelines_mod.resolve_dispatcher_identity({'driver': '/var/tmp/driver'}), ('', '總指揮'))
+
+        # 4) Live /api/pipelines reflects TT_PROFILE local config dynamically
+        prof_path = Path(self.folder.name) / 'profile.json'
+        prof_path.write_text(json.dumps({'driver': 'Nova'}), encoding='utf-8')
+        prof_path.chmod(0o600)
+        srv = self._start_server()
+        with patch.dict(os.environ, {'TT_PROFILE': str(prof_path)}):
+            st, _, body = self._call(srv, 'GET', '/api/pipelines')
+        self.assertEqual(st, 200)
+        self.assertEqual(body['dispatcher_name'], 'Nova')
+        self.assertEqual(body['dispatcher_label'], 'Nova 總指揮')
+        self.assertEqual(body['pipelines'][0]['stages'][0]['key'], 'dispatch')
 
 
 if __name__ == '__main__':

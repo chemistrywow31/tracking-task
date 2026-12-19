@@ -54,7 +54,7 @@ export function createOfficePanels(ctx) {
   // Owned by sibling modules. The modules call each other in cycles, so these are bound by link() once all exist.
   let fetchBlockedAsks, ensureBlockedAsksFresh, renderDeckAsks, renderDrawerAsks, buildTaskReplyControls,
     closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openTvPopover, seatBossAtDesk,
-    closeBotDialogue, openBotDialogue, cancelPendingTalk;
+    closeBotDialogue, openBotDialogue, cancelPendingTalk, closeDivergenceMeter;
 
   let bossHudTab = 'overview';
   let drawerRoomId = null;
@@ -76,7 +76,7 @@ export function createOfficePanels(ctx) {
       ({
         fetchBlockedAsks, ensureBlockedAsksFresh, renderDeckAsks, renderDrawerAsks, buildTaskReplyControls,
         closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openTvPopover, seatBossAtDesk,
-        closeBotDialogue, openBotDialogue, cancelPendingTalk,
+        closeBotDialogue, openBotDialogue, cancelPendingTalk, closeDivergenceMeter,
       } = ctx);
     },
     api: {
@@ -108,6 +108,7 @@ export function createOfficePanels(ctx) {
     state.selectedAgentId = null;
     cancelPendingTalk();
     closeBotDialogue();
+    closeDivergenceMeter();
     renderRoomDrawer();
     syncOverlayVisibility();
     const roomObj = sim.state.floorplan?.roomsById?.[roomId];
@@ -163,8 +164,9 @@ export function createOfficePanels(ctx) {
     // Header
     const head = el(doc, 'div', 'of-drawer-head');
     const titleWrap = el(doc, 'div', 'of-drawer-title-wrap');
-    const badgeText = info.blockedCount > 0 ? '有卡住' : info.activeCount > 0 ? '運作中' : info.isLit ? '亮燈待命' : '暗燈閒置';
-    const badgeCls = info.blockedCount > 0 ? 'is-block' : info.activeCount > 0 ? 'is-work' : 'is-idle';
+    const isLiveWorking = info.activeCount > 0 || (info.wing === 'top_left' && info.dispatcherActive);
+    const badgeText = info.blockedCount > 0 ? '有卡住' : isLiveWorking ? '運作中' : info.isLit ? '亮燈待命' : '暗燈閒置';
+    const badgeCls = info.blockedCount > 0 ? 'is-block' : isLiveWorking ? 'is-work' : 'is-idle';
     titleWrap.append(
       el(doc, 'h2', 'of-drawer-title', drawerTitle),
       el(doc, 'span', `of-pill ${badgeCls}`, badgeText),
@@ -270,20 +272,26 @@ export function createOfficePanels(ctx) {
           const talkAgentBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '交代任務');
           talkAgentBtn.type = 'button';
           talkAgentBtn.dataset.action = 'drawer-bot-talk';
+          const talkRole = a.role === 'dispatcher'
+            ? 'dispatcher'
+            : (a.role === 'commander' ? 'spec' : (a.role || roomMeta.role || 'dev'));
           talkAgentBtn.addEventListener('click', () => {
             openBotDialogue({
               id: a.id,
               name: a.label,
               project: info.projectId || 'general',
-              role: a.role || roomMeta.role || 'dev',
+              role: talkRole,
               roomId: info.roomId,
               homeRoomId: a.homeRoomId || info.roomId,
             });
           });
           charRow.append(talkAgentBtn);
+          const roleLine = a.role === 'dispatcher'
+            ? '總指揮 · 受理／分流／派工'
+            : (a.role === 'commander' && info.hasDualSeats ? '指揮官 · 規劃與切 PR' : '');
           meta.append(
-            el(doc, 'strong', null, a.label),
-            el(doc, 'span', 'of-agent-loc', `${loc} · ${a.activityLabel || '待命中'}`),
+            el(doc, 'strong', null, roleLine ? `${a.label}（${a.role === 'dispatcher' ? '受理派工' : '規劃切 PR'}）` : a.label),
+            el(doc, 'span', 'of-agent-loc', `${roleLine ? roleLine + ' · ' : loc + ' · '}${a.activityLabel || '待命中'}`),
             el(doc, 'p', 'of-agent-quote', quote),
             charRow,
           );
@@ -530,6 +538,7 @@ export function createOfficePanels(ctx) {
     closeSignPopover({ revert: true });
     closeTvPopover({ revert: true });
     closeTheaterLightbox();
+    closeDivergenceMeter();
     state.audioPopoverOpen = false;
     state.scenePopoverOpen = false;
     renderBossHud();

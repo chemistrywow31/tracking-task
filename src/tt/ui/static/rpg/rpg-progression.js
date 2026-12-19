@@ -675,7 +675,7 @@ export function getMonsterSpecies(speciesId) {
 const C3_TITLE_RE = /\bC3\b|架構|核心|遷移|重構|安全|全量|dragon|titan|boss|epic|migration|architect/i;
 const C2_TITLE_RE = /\bC2\b|功能|引擎|系統|模組|整合|feature|engine|service|pipeline/i;
 const C0_TITLE_RE = /\bC0\b|typo|文檔|註解|文案|微調|chore|lint|doc/i;
-const DEPLOY_RE = /deploy|release|prod|發版|部署|上線/i;
+const DEPLOY_RE = /deploy|release|prod|sre|rollout|發版|發布|部署|上線|維運/i;
 
 function parseRiskTier(task) {
   const raw = String(task?.risk_tier ?? task?.riskTier ?? task?.complexity ?? task?.tier ?? '').trim().toUpperCase();
@@ -698,6 +698,34 @@ function parseRiskTier(task) {
   return 'C1';
 }
 
+// The sense record of ONE task, or null. /api/sense is a factory-wide summary ({ ok, stalled_count, ... }) with no
+// per-task entries, so the whole payload must never stand in for a task: a top-level key such as `stalled` or
+// `sealed` would then mark every monster at once.
+export function resolveTaskSense(senseData, taskId) {
+  if (!senseData || typeof senseData !== 'object') return null;
+  const idStr = String(taskId ?? '');
+  if (!idStr) return null;
+  const own = (holder) => (
+    holder && typeof holder === 'object' && Object.prototype.hasOwnProperty.call(holder, idStr)
+      ? holder[idStr]
+      : null
+  );
+  const hit = own(senseData) || own(senseData.tasks);
+  return hit && typeof hit === 'object' && !Array.isArray(hit) ? hit : null;
+}
+
+// A dependency / failure signal that may arrive as a list or as a plain flag. An empty list is "nothing":
+// /api/tasks sends `unmet: []` and `unmet_deps: []` on every task that has no open dependency.
+function signalOn(value) {
+  return Array.isArray(value) ? value.length > 0 : Boolean(value);
+}
+
+function lowerText(value) {
+  return String(value ?? '').trim().toLowerCase();
+}
+
+const CI_FAILED_VALUES = Object.freeze(['fail', 'failed', 'failure']);
+
 export function classifyTaskToMonster(task, senseData = null) {
   const t = task && typeof task === 'object' ? task : {};
   const idStr = String(t.id ?? t.task_id ?? t.title ?? 'task');
@@ -705,9 +733,7 @@ export function classifyTaskToMonster(task, senseData = null) {
   const hash = hashString(idStr);
   const riskTier = parseRiskTier(t);
   const pri = Number.isFinite(Number(t.priority)) ? Number(t.priority) : 2;
-  const sense = senseData && typeof senseData === 'object'
-    ? (senseData[idStr] || senseData.tasks?.[idStr] || senseData)
-    : null;
+  const sense = resolveTaskSense(senseData, idStr);
 
   let monsterTier;
   if (Number.isFinite(Number(t.monsterTier))) {
@@ -738,18 +764,30 @@ export function classifyTaskToMonster(task, senseData = null) {
     }
   }
 
+  // Affixes follow the fields /api/tasks really sends (unmet_deps, live_state, pr_ci, state, wait_for); the older
+  // flag names stay as a fallback for the demo scenario and hand-built tasks.
+  const stateStr = lowerText(t.state);
+  const liveState = lowerText(t.live_state ?? sense?.live_state);
+  const prCi = lowerText(t.pr_ci ?? sense?.pr_ci);
+
   const affixes = [];
+  // The dependency list decides when the row has one: a `queued` left over from an older sensing pass must not
+  // seal a monster whose dependencies are all met (the same rule as classify_task_monster in rpg.py).
+  const hasDepList = Array.isArray(t.unmet_deps);
   const hasUnmetDep = Boolean(
-    t.sealed ||
-    t.unmet ||
-    t.waiting_dep ||
-    (Array.isArray(t.after) && t.after.length > 0 && t.state === 'waiting') ||
-    (Array.isArray(t.blocked_by) && t.blocked_by.length > 0) ||
-    sense?.sealed,
+    signalOn(t.unmet_deps) ||
+    (!hasDepList && liveState === 'queued') ||
+    signalOn(t.sealed) ||
+    signalOn(t.unmet) ||
+    signalOn(t.waiting_dep) ||
+    (signalOn(t.after) && stateStr === 'waiting') ||
+    signalOn(t.blocked_by) ||
+    signalOn(sense?.sealed),
   );
   if (hasUnmetDep) affixes.push('sealed');
 
   const isCursed = Boolean(
+    CI_FAILED_VALUES.includes(prCi) ||
     t.cursed ||
     t.test_failed ||
     t.ci_failed ||
@@ -762,15 +800,50 @@ export function classifyTaskToMonster(task, senseData = null) {
   if (isCursed) affixes.push('cursed');
 
   const isEnraged = Boolean(
+    stateStr === 'blocked' ||
+    liveState === 'stalled' ||
+    liveState === 'starved' ||
     t.enraged ||
     t.overdue ||
-    t.state === 'blocked' ||
     sense?.overdue ||
     sense?.stalled,
   );
   if (isEnraged) affixes.push('enraged');
 
-  const deployed = Boolean(t.deployed || sense?.deployed || (t.state === 'closed' && DEPLOY_RE.test(title)));
+  // Someone is waiting for the owner to decide. Not an affix (it changes nothing in combat): a plain flag the
+  // quest scroll shows and the later beacon reads.
+  const awaitingDecision = stateStr === 'decision' || lowerText(t.wait_for) === 'owner';
+
+  const isClosed = stateStr === 'closed' || stateStr === 'done' || stateStr === 'shipped';
+  const rawExplicitStage = String(t.stage ?? sense?.stage ?? '').trim().toLowerCase();
+  const rawLiveStage = String(t.live_stage ?? sense?.live_stage ?? '').trim().toLowerCase();
+
+  let stage = rawExplicitStage || rawLiveStage;
+  if (stage === 'sre' || stage === 'deploy' || (stage === 'ship' && !isClosed)) {
+    stage = 'deploy';
+  }
+  const liveStageNorm = (rawLiveStage === 'sre' || rawLiveStage === 'deploy' || (rawLiveStage === 'ship' && !isClosed))
+    ? 'deploy'
+    : rawLiveStage;
+
+  const deployStaging = Boolean(
+    !isClosed && (stage === 'deploy' || liveStageNorm === 'deploy'),
+  );
+
+  const isDeployOrigin =
+    rawExplicitStage === 'deploy' ||
+    rawExplicitStage === 'sre' ||
+    rawExplicitStage === 'ship' ||
+    rawLiveStage === 'deploy' ||
+    rawLiveStage === 'sre' ||
+    rawLiveStage === 'ship' ||
+    DEPLOY_RE.test(title);
+
+  const deployed = Boolean(
+    t.deployed ||
+    sense?.deployed ||
+    (isClosed && isDeployOrigin),
+  );
 
   return {
     species,
@@ -778,7 +851,10 @@ export function classifyTaskToMonster(task, senseData = null) {
     tier: monsterTier,
     riskTier,
     habitat: species.habitat,
+    stage: stage || null,
     affixes,
+    awaitingDecision,
+    deployStaging,
     deployed,
     maxHp: species.maxHp,
     shieldHp: species.shieldHp,
@@ -786,4 +862,62 @@ export function classifyTaskToMonster(task, senseData = null) {
     goldReward: species.goldReward,
     crystalReward: species.crystalReward,
   };
+}
+
+// ============================================================================
+// Server Classification (the single source of truth)
+// ============================================================================
+
+// The six stage segments of a task monster, in order: the same list as STAGE_ORDER in rpg_data.py
+export const TASK_STAGE_ORDER = Object.freeze(['plan', 'dev', 'test', 'review', 'c3', 'deploy']);
+
+// Where a stage sits on the six-segment boss bar, and the share of the bar still standing (plan 1 ... deploy 1/6,
+// ship 0). The same arithmetic as stage_progress() in rpg.py.
+export function stageProgress(stage) {
+  const count = TASK_STAGE_ORDER.length;
+  if (stage === 'ship') return { stageIndex: count - 1, stageHpRatio: 0 };
+  const at = TASK_STAGE_ORDER.indexOf(stage);
+  const stageIndex = at >= 0 ? at : 0;
+  return { stageIndex, stageHpRatio: Math.round(((count - stageIndex) / count) * 10000) / 10000 };
+}
+
+function finiteOr(value, fallback) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+// /api/rpg/state classifies every open task once, on the server (world_summary.active_monsters), and Ship XP is
+// settled from that same record. Where a record exists it replaces what classifyTaskToMonster worked out here:
+// species, tier, habitat, rewards, affixes and stage progress, so the quest scroll can never promise a reward the
+// ledger will not pay. The local result stays for what the server does not send (deploy staging), and for a task
+// the server has not classified yet.
+export function applyServerClassification(local, record) {
+  if (!record || typeof record !== 'object') return local;
+  const species = MONSTER_CATALOG[record.species_id];
+  if (!species) return local;
+  const complexity = String(record.complexity || '').toUpperCase();
+  const out = {
+    ...local,
+    species,
+    speciesId: species.id,
+    tier: Math.max(1, Math.min(8, Math.floor(finiteOr(record.tier, species.tier)))),
+    riskTier: ['C0', 'C1', 'C2', 'C3'].includes(complexity) ? complexity : local.riskTier,
+    habitat: typeof record.habitat === 'string' && record.habitat ? record.habitat : species.habitat,
+    affixes: Array.isArray(record.affixes) ? record.affixes.filter((id) => MONSTER_AFFIXES[id]) : local.affixes,
+    awaitingDecision: typeof record.awaiting_decision === 'boolean' ? record.awaiting_decision : local.awaitingDecision,
+    maxHp: species.maxHp,
+    shieldHp: species.shieldHp,
+    xpReward: finiteOr(record.reward_xp ?? record.xp_reward, species.xpReward),
+    goldReward: finiteOr(record.gold_reward, species.goldReward),
+    crystalReward: finiteOr(record.crystal_reward, species.crystalReward),
+    fromServer: true,
+  };
+  const stageIndex = finiteOr(record.stage_index, null);
+  const stageHpRatio = finiteOr(record.stage_hp_ratio, null);
+  if (stageIndex !== null && stageHpRatio !== null) {
+    out.stageIndex = Math.max(0, Math.min(TASK_STAGE_ORDER.length - 1, Math.floor(stageIndex)));
+    out.stageHpRatio = Math.max(0, Math.min(1, stageHpRatio));
+  }
+  return out;
 }

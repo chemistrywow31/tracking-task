@@ -17,6 +17,7 @@ import threading
 import unicodedata
 import uuid
 
+from .. import paths as paths_module
 from . import projects as projects_module, store as store_module
 
 SCHEMA_VERSION = 1
@@ -35,7 +36,7 @@ VALID_ROOMS = frozenset({'exec_suite', 'multi_desk', 'studio_lab', 'review_galle
 VALID_STAFFING = frozenset({'singleton', 'per_project', 'terminal'})
 VALID_STATE_HINTS = frozenset({'running', 'review', 'closed'})
 MIN_STAGES = 3
-MAX_STAGES = 6
+MAX_STAGES = 8
 MIN_WEIGHT = 0.7
 MAX_WEIGHT = 2.2
 MAX_KEYWORDS = 32
@@ -61,6 +62,17 @@ BUILTIN_PIPELINES = (
         'sensing': {'worktree_roles': True, 'pr_ci': True},
         'fast_tracks': ['C0', 'C1'],
         'stages': [
+            {
+                'key': 'dispatch',
+                'label': '總指揮派工',
+                'short_label': '派工',
+                'room': 'exec_suite',
+                'staffing': 'singleton',
+                'state_hint': 'running',
+                'shelf_label': '待派工貨架',
+                'short_shelf_label': '待派工',
+                'keywords': ['派工', '受理', '分流', '分派', 'dispatch', 'triage', 'assign'],
+            },
             {
                 'key': 'spec',
                 'label': '指揮官室',
@@ -561,11 +573,37 @@ def _merge_state(stored):
     return [by_id[i] for i in ordered_ids], bindings, by_id
 
 
+def resolve_dispatcher_identity(profile=None):
+    """Derive public-safe (dispatcher_name, dispatcher_label) from local config 'driver'."""
+    data = profile
+    if data is None:
+        try:
+            data = paths_module.load_profile()
+        except (OSError, ValueError):
+            data = {}
+    raw = data.get('driver') if isinstance(data, dict) else None
+    name = ''
+    if isinstance(raw, str):
+        cand = ' '.join(raw.splitlines()).strip()
+        if (
+            cand
+            and not _has_control_chars(cand)
+            and not projects_module.PATHLIKE.search(cand)
+            and not store_module.scan(cand)
+        ):
+            name = cand[:32]
+    if not name:
+        return '', '總指揮'
+    label = name if name.endswith('總指揮') else f'{name} 總指揮'
+    return name, label
+
+
 def load_pipelines(path=None):
     """Load merged built-in presets, custom pipelines, and project bindings."""
     target = default_pipelines_path(path)
     stored = _read_store_file(target)
     merged, bindings, _ = _merge_state(stored)
+    dispatcher_name, dispatcher_label = resolve_dispatcher_identity()
     return {
         'ok': True,
         'version': SCHEMA_VERSION,
@@ -573,6 +611,8 @@ def load_pipelines(path=None):
         'pipelines': merged,
         'project_bindings': bindings,
         'builtin_ids': [p['id'] for p in BUILTIN_PIPELINES],
+        'dispatcher_name': dispatcher_name,
+        'dispatcher_label': dispatcher_label,
     }
 
 

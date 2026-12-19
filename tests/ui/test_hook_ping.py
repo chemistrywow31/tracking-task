@@ -305,6 +305,195 @@ class HookPingTests(unittest.TestCase):
         self.assertEqual(snap_stopped['active_workers_count'], 0)
         self.assertEqual(snap_stopped['active_workers'], [])
 
+    def _beat(self, wt_dir, session_id, event, at, runtime='claude'):
+        return hook_ping.record_heartbeat(
+            runtime=runtime, event=event, cwd=str(wt_dir), session_id=session_id,
+            db_path=str(self.db_path), now=at,
+        )
+
+    def test_last_heartbeat_is_reported_after_the_worker_list_window(self):
+        """Hook-only install: once the last agent stops, /api/sense keeps saying when it last heard from one.
+        Reporting "never sensed" instead made the page fall back to the ledger and animate every running task
+        exactly when everybody had stopped."""
+        def read(at):
+            return sense.read_hub_sense(hub_path=self.hub_path, now=at, tt_db_path=self.db_path)
+
+        t0 = self.now
+
+        # Nothing has ever reported: no sensing at all
+        never = read(t0)
+        self.assertIsNone(never['last_sense_at'])
+        self.assertIsNone(never['sensor_age_s'])
+        self.assertTrue(never['stale_sensor'])
+
+        # Scenario A (a session row): an agent on an open task, then silent without a stop
+        self._add_task('alpha-1', 'alpha', 'running')
+        wt_a = self.root / 'workspaces' / 'alpha' / 'alpha-dev-1'
+        wt_a.mkdir(parents=True)
+        self.assertEqual(self._beat(wt_a, 's-a', 'session_start', t0)['scenario'], 'A')
+        live = read(t0 + 30)
+        self.assertEqual((live['last_sense_at'], live['stale_sensor'], live['active_workers_count']), (t0, False, 1))
+        silent = read(t0 + 150)  # past the 120s worker-list window, inside the 180s stale limit
+        self.assertEqual((silent['last_sense_at'], silent['sensor_age_s'], silent['stale_sensor']), (t0, 150, False))
+        self.assertEqual(silent['active_workers'], [])
+        gone = read(t0 + 181)
+        self.assertEqual((gone['last_sense_at'], gone['sensor_age_s'], gone['stale_sensor']), (t0, 181, True))
+        self.assertEqual(gone['active_workers'], [])
+        much_later = read(t0 + 6 * 3600)
+        self.assertEqual(much_later['last_sense_at'], t0, 'it went quiet; it did not become "never sensed"')
+        self.assertTrue(much_later['stale_sensor'])
+
+        # A stop is a heartbeat too: the agent said it stopped at that moment
+        self._beat(wt_a, 's-a', 'stop', t0 + 400)
+        stopped = read(t0 + 410)
+        self.assertEqual((stopped['last_sense_at'], stopped['stale_sensor']), (t0 + 400, False))
+        self.assertEqual(stopped['active_workers'], [])
+        self.assertTrue(read(t0 + 400 + 181)['stale_sensor'])
+
+        # Scenario B (no open task, heartbeat rows only) keeps the same record
+        wt_b = self.root / 'workspaces' / 'solo-app' / 'solo-test-e2e'
+        wt_b.mkdir(parents=True)
+        self.assertEqual(self._beat(wt_b, 's-b', 'session_start', t0 + 1000, runtime='grok')['scenario'], 'B')
+        self._beat(wt_b, 's-b', 'stop', t0 + 1010, runtime='grok')
+        after_b = read(t0 + 1010 + 500)
+        self.assertEqual((after_b['last_sense_at'], after_b['sensor_age_s'], after_b['stale_sensor']),
+                         (t0 + 1010, 500, True))
+
+        # Rows that are not agent heartbeats do not count: the sensor's own orca sessions, a lease session a plain
+        # claim wrote, and a heartbeat stamped in the future
+        db = sqlite3.connect(self.db_path)
+        db.execute(
+            """INSERT INTO harness_session(session_key, task_id, harness, handle, state, started_at, last_seen_at)
+               VALUES ('orca:alpha-1', 'alpha-1', 'codex', 'alpha-orca-wt', 'idle', ?, ?)""",
+            (t0 + 5000, t0 + 5000),
+        )
+        db.execute(
+            """INSERT INTO harness_session(session_key, task_id, run_id, harness, handle, state, started_at, last_seen_at)
+               VALUES ('hs_lease000001', 'alpha-1', 'run-1', 'claude', 'term-1', 'completed', ?, ?)""",
+            (t0 + 5000, t0 + 5000),
+        )
+        db.execute(
+            """INSERT INTO harness_session(session_key, task_id, harness, substrate, handle, state, started_at, last_seen_at)
+               VALUES ('claude:from-the-future', 'alpha-1', 'claude', 'hook', 'term-2', 'idle', ?, ?)""",
+            (t0 + 5000, t0 + 10 ** 7),
+        )
+        db.commit()
+        db.close()
+        self.assertEqual(read(t0 + 5100)['last_sense_at'], t0 + 1010)
+
+    def test_an_install_without_sensing_stays_on_the_ledger_whatever_lease_sessions_it_has(self):
+        """A plain claim writes a lease session even where nothing senses anything. Such a row, however old, must
+        not make the install read as "a sensor that went quiet": the page would stop following the ledger."""
+        self._add_task('alpha-1', 'alpha', 'running')
+        t0 = self.now
+        db = sqlite3.connect(self.db_path)
+        db.execute(
+            """INSERT INTO harness_session(session_key, task_id, run_id, harness, substrate, handle, state,
+                                           lease_until, started_at, last_seen_at)
+               VALUES ('hs_lease000002', 'alpha-1', 'run-1', 'claude', 'cli', 'term-1', 'active', ?, ?, ?)""",
+            (t0 + 900, t0, t0),
+        )
+        db.commit()
+        db.close()
+
+        def read(at):
+            return sense.read_hub_sense(hub_path=self.hub_path, now=at, tt_db_path=self.db_path)
+
+        # Inside the worker-list window the active session is listed, as it always was
+        listed = read(t0 + 30)
+        self.assertEqual((listed['active_workers_count'], listed['last_sense_at'], listed['stale_sensor']), (1, t0, False))
+        # Past it there is no heartbeat to speak of: no sensing, not "quiet"
+        for later in (t0 + 121, t0 + 600, t0 + 30 * 86400):
+            snap = read(later)
+            self.assertIsNone(snap['last_sense_at'], later - t0)
+            self.assertIsNone(snap['sensor_age_s'])
+            self.assertTrue(snap['stale_sensor'])
+            self.assertEqual(snap['active_workers'], [])
+
+    def test_a_heartbeat_does_not_revive_what_a_stopped_sensor_left_behind(self):
+        """The sensor stopped ten minutes ago and an agent heartbeat is recent: the snapshot is fresh because of
+        the heartbeat, so the workers, bots and dispatcher status the stopped sensor wrote must not ride along."""
+        t0 = self.now
+        hub = self.root / 'hub_sensor.sqlite3'
+        bots = [{'name': 'lead-bot', 'role': 'project_bot', 'project': 'alpha', 'agent': 'claude'}]
+        dispatcher = {'active': True, 'bot_working': True, 'bot_name': 'chief', 'active_dispatch_tasks': [],
+                      'recent_dispatches': []}
+
+        def seed(last_run):
+            _seed_minimal_hub_db(hub, t0, active_workers=[
+                {'worktree': 'alpha-shared-wt', 'project': 'alpha', 'agent': 'claude'},
+                {'worktree': 'sensor-only-wt', 'project': 'beta', 'agent': 'codex'},
+            ])
+            db = sqlite3.connect(hub)
+            db.executemany(
+                'INSERT OR REPLACE INTO sense_state(key, value, updated_at) VALUES (?, ?, ?)',
+                [('last_run_at', str(last_run), last_run),
+                 ('active_bots_json', json.dumps(bots), last_run),
+                 ('dispatcher_status_json', json.dumps(dispatcher), last_run),
+                 ('mac_mini_online', '1', last_run)],
+            )
+            db.execute('UPDATE sense_state SET updated_at = ?', (last_run,))
+            db.commit()
+            db.close()
+
+        def read(at):
+            return sense.read_hub_sense(hub_path=hub, now=at, tt_db_path=self.db_path)
+
+        def names(snap):
+            return sorted(w['worktree'] for w in snap['active_workers'])
+
+        # Control: the sensor is fresh -> everything it wrote is served
+        seed(t0 - 10)
+        fresh = read(t0)
+        self.assertFalse(fresh['stale_sensor'])
+        self.assertEqual(names(fresh), ['alpha-shared-wt', 'sensor-only-wt'])
+        self.assertEqual([b['name'] for b in fresh['active_bots']], ['lead-bot'])
+        self.assertTrue(fresh['dispatcher_status']['active'])
+        self.assertTrue(fresh['mac_mini_online'])
+
+        # Control: the sensor stopped and no agent reports -> flagged stale, as before
+        seed(t0 - 600)
+        dead = read(t0)
+        self.assertTrue(dead['stale_sensor'])
+        self.assertEqual(dead['last_sense_at'], t0 - 600)
+
+        # The sensor stopped; two agents report. One of them is in a worktree the stopped sensor also listed.
+        wt_shared = self.root / 'workspaces' / 'alpha' / 'alpha-shared-wt'
+        wt_unique = self.root / 'workspaces' / 'delta' / 'delta-dev-solo'
+        wt_shared.mkdir(parents=True)
+        wt_unique.mkdir(parents=True)
+        self._beat(wt_shared, 's-shared', 'session_start', t0 - 5)
+        self._beat(wt_unique, 's-unique', 'session_start', t0 - 5, runtime='codex')
+        mixed = read(t0)
+        self.assertFalse(mixed['stale_sensor'], 'the heartbeat is fresh')
+        self.assertEqual(mixed['last_sense_at'], t0 - 5)
+        self.assertEqual(names(mixed), ['alpha-shared-wt', 'delta-dev-solo'], 'only the agents that report')
+        self.assertEqual({w.get('source') for w in mixed['active_workers']}, {'hook'},
+                         'the reporting agent in the shared worktree is its own entry, not the stopped sensor\'s')
+        self.assertEqual(mixed['active_workers_count'], 2)
+        self.assertEqual(mixed['active_bots'], [])
+        self.assertEqual(mixed['active_bots_count'], 0)
+        self.assertEqual(mixed['dispatcher_status'], {
+            'active': False, 'bot_working': False, 'bot_name': '', 'active_dispatch_tasks': [],
+            'recent_dispatches': []})
+        self.assertFalse(mixed['mac_mini_online'])
+        self.assertFalse(mixed['mac_mini_reported'])
+
+        # A heartbeat that only says "stopped" masks the stopped sensor just the same
+        self._beat(wt_shared, 's-shared', 'stop', t0 + 200)
+        self._beat(wt_unique, 's-unique', 'stop', t0 + 200, runtime='codex')
+        after_stop = read(t0 + 210)
+        self.assertFalse(after_stop['stale_sensor'])
+        self.assertEqual(after_stop['active_workers'], [])
+        self.assertEqual(after_stop['active_bots'], [])
+        self.assertFalse(after_stop['dispatcher_status']['active'])
+
+        # The sensor comes back: its word is used again, next to the agents'
+        seed(t0 + 300)
+        back = read(t0 + 305)
+        self.assertEqual(names(back), ['alpha-shared-wt', 'sensor-only-wt'])
+        self.assertEqual([b['name'] for b in back['active_bots']], ['lead-bot'])
+
     def test_tool_use_15s_throttle_and_non_throttled_lifecycle_events(self):
         wt_dir = self.root / 'workspaces' / 'gamma' / 'gamma-dev-1'
         wt_dir.mkdir(parents=True)

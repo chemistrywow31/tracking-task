@@ -3,10 +3,14 @@
 #
 # Links `tt`, hyphenated factory CLIs (`tt-sync`, `tt-sense`, `tt-hook-ping`, `tt-sre`,
 # `tt-verify-merge`, `tt-gc`, `tt-mem`, `tt-mail`, `tt-mcp`, `tt-hub-mcp`, `tt-hubd`,
-# `tt-hub-sync`, `tt-serve`, `tt-track`, `tt-hook-ping.sh`, `tt-hub-webhook-pusher`) into
-# <prefix>/bin (default: $HOME/.local/bin), optionally initializes 0600 generic configs in
-# ~/.config/tt/ (NEVER overwriting existing files), and optionally symlinks portable skills.
-# NEVER modifies or overwrites existing user hook JSON/TOML files.
+# `tt-hub-sync`, `tt-serve`, `tt-track`, `tt-onboard`, `tt-doctor`, `tt-hook-ping.sh`,
+# `tt-hub-webhook-pusher`) into <prefix>/bin (default: $HOME/.local/bin), optionally initializes
+# 0600 generic configs in ~/.config/tt/ (NEVER overwriting existing files), and optionally
+# symlinks portable skills.
+#
+# Harness hook / MCP files are touched only on request (--with-hooks), and then only by
+# `tt onboard install`: it adds the entries that are missing, keeps every existing one, backs the
+# file up before it changes, and leaves a file it cannot parse untouched. --doctor verifies the result.
 set -euo pipefail
 
 usage() {
@@ -23,6 +27,14 @@ Options:
   --with-claude   Also symlink skills into $HOME/.claude/skills/
   --with-codex    Also symlink skills into $HOME/.codex/skills/
   --with-grok     Also symlink skills into $HOME/.grok/skills/
+  --with-hooks    Merge heartbeat hooks + the Hub MCP entry into the harness configs via
+                  `tt onboard install` (adds what is missing, keeps existing entries, backs up
+                  each file before changing it; honours --dry-run)
+  --harness LIST  Harnesses for --with-hooks / --doctor: auto (installed ones, default), all,
+                  or a comma list of claude,codex,gemini,antigravity,grok
+  --rules-file F  With --with-hooks: also add the managed tt rules block to F (AGENTS.md,
+                  CLAUDE.md, ...) for harnesses that have no hooks; repeatable
+  --doctor        Run `tt doctor` after installing (exit status follows the doctor result)
   -h, --help      Show this help message
 EOF
 }
@@ -35,6 +47,10 @@ WITH_SKILLS=0
 WITH_CLAUDE=0
 WITH_CODEX=0
 WITH_GROK=0
+WITH_HOOKS=0
+RUN_DOCTOR=0
+HARNESS="auto"
+RULES_FILES=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -49,6 +65,16 @@ while [ $# -gt 0 ]; do
     --with-claude) WITH_CLAUDE=1; WITH_SKILLS=1; shift ;;
     --with-codex) WITH_CODEX=1; WITH_SKILLS=1; shift ;;
     --with-grok) WITH_GROK=1; WITH_SKILLS=1; shift ;;
+    --with-hooks) WITH_HOOKS=1; shift ;;
+    --doctor) RUN_DOCTOR=1; shift ;;
+    --harness)
+      [ $# -ge 2 ] || { echo "ERROR: --harness requires a value" >&2; exit 2; }
+      HARNESS="$2"; shift 2
+      ;;
+    --rules-file)
+      [ $# -ge 2 ] || { echo "ERROR: --rules-file requires a path" >&2; exit 2; }
+      RULES_FILES+=("$2"); shift 2
+      ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -163,7 +189,8 @@ for exe in "$TT_BIN" "${REPO_ROOT}/bin/serve" "${REPO_ROOT}/bin/track" \
 done
 
 for cmd in tt tt-sync tt-sense tt-sre tt-verify-merge tt-gc \
-           tt-mem tt-mail tt-mcp tt-hub-mcp tt-hubd tt-hub-sync tt-serve; do
+           tt-mem tt-mail tt-mcp tt-hub-mcp tt-hubd tt-hub-sync tt-serve \
+           tt-onboard tt-doctor; do
   link_item "$TT_BIN" "${BIN_DIR}/${cmd}"
 done
 
@@ -209,10 +236,27 @@ else
 fi
 echo ""
 
-echo "[4/4] Runtime Heartbeat Hooks & MCP (NEVER auto-overwritten)"
-echo "Merge heartbeat hook snippets manually from: ${REPO_ROOT}/hooks/"
-echo "See pairing guide (with F-Team):             ${REPO_ROOT}/docs/PAIRING-WITH-F-TEAM.md"
-echo "See 9-tool Hub MCP client snippets:          ${REPO_ROOT}/examples/hub-mcp-client-configs.json"
+echo "[4/4] Runtime Heartbeat Hooks & Hub MCP (merged, never overwritten)"
+ONBOARD_RC=0
+if [ "$WITH_HOOKS" = "1" ]; then
+  ONBOARD_ARGS=(onboard install --prefix "$PREFIX" --harness "$HARNESS")
+  if [ "${#RULES_FILES[@]}" -gt 0 ]; then
+    for rules_file in "${RULES_FILES[@]}"; do
+      ONBOARD_ARGS+=(--rules-file "$rules_file")
+    done
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    ONBOARD_ARGS+=(--dry-run)
+  fi
+  "$TT_BIN" "${ONBOARD_ARGS[@]}" || ONBOARD_RC=$?
+else
+  echo "  [skip] Re-run with --with-hooks to merge heartbeat hooks + the Hub MCP entry into your"
+  echo "         harness configs (existing entries are kept; each changed file is backed up first)."
+  echo "         Preview first: tt onboard install --dry-run"
+  echo "  Templates to merge by hand instead: ${REPO_ROOT}/hooks/"
+  echo "  9-tool Hub MCP client snippets:      ${REPO_ROOT}/examples/hub-mcp-client-configs.json"
+  echo "  Pairing guide (with F-Team):         ${REPO_ROOT}/docs/PAIRING-WITH-F-TEAM.md"
+fi
 echo ""
 
 case ":${PATH}:" in
@@ -225,7 +269,26 @@ case ":${PATH}:" in
     ;;
 esac
 
+if [ "$RUN_DOCTOR" = "1" ]; then
+  echo "[doctor] Verifying the install"
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "  [dry-run] $TT_BIN doctor --prefix $PREFIX --harness $HARNESS"
+  else
+    DOCTOR_RC=0
+    "$TT_BIN" doctor --prefix "$PREFIX" --harness "$HARNESS" || DOCTOR_RC=$?
+    [ "$ONBOARD_RC" -ne 0 ] && exit "$ONBOARD_RC"
+    exit "$DOCTOR_RC"
+  fi
+  echo ""
+fi
+
+if [ "$ONBOARD_RC" -ne 0 ]; then
+  echo "ERROR: tt onboard install reported a file it could not merge (left untouched); see above." >&2
+  exit "$ONBOARD_RC"
+fi
+
 echo "Done! Quick verification:"
+echo "  tt doctor"
 echo "  tt --help"
 echo "  tt-sync board"
 echo "  tt-sync pipelines list"

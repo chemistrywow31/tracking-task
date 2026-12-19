@@ -30,22 +30,27 @@ cd "$HOME/workspaces/F-Team"
 cp templates/pattern-b/LOCAL-FACTORY-POINTER.md.example "$HOME/.config/f-team/LOCAL-FACTORY-POINTER.md"
 f-bootstrap --link-rules "$HOME/.config/f-team/LOCAL-FACTORY-POINTER.md"
 
-# 3. Install tracking-task CLIs, 0600 configs & canonical pipeline-builder skill
-#    (safely auto-upgrades F-Team's pipeline-builder symlink without --force)
+# 3. Install tracking-task CLIs, 0600 configs & canonical pipeline-builder skill, wire the
+#    heartbeat hooks + Hub MCP of every harness found under $HOME, create the databases, and verify.
+#    (--with-hooks merges: existing hook / MCP entries are kept and each changed file is backed up first.
+#     Preview with --dry-run. It safely auto-upgrades F-Team's pipeline-builder symlink without --force.)
 cd "$HOME/workspaces/tracking-task"
-./scripts/install-cli --init-config --with-skills
+./scripts/install-cli --init-config --with-skills --with-hooks --doctor
 
-# 4. Enforce strict owner-only 0600 permissions, initialize tasks.sqlite3, and start the loopback Web UI
+# 4. Enforce strict owner-only 0600 permissions and start the loopback Web UI
 chmod 600 "$HOME/.config/tt/factory.toml" "$HOME/.config/tt/local.json" "$HOME/.config/tt/pipelines.json"
 tt-sync board
 tt-serve --port 8764 &
 ```
 
-**Verify end-to-end (all 3 checks must succeed):**
+**Verify end-to-end (all 4 checks must succeed):**
 
 ```bash
 # A. F-Team read-only workstation verifier -> 0 FAIL
 f-verify
+
+# A2. tt self-check -> "result: PASS" (WARN names something optional; FAIL prints the fix and exits 1)
+tt doctor
 
 # B. 7-stage tt-sync smoke test (isolated temp DB so live state stays clean)
 (SMOKE_DIR="$(mktemp -d)" && trap 'rm -rf "$SMOKE_DIR"' EXIT && SMOKE_DB="$SMOKE_DIR/tasks.sqlite3" && \
@@ -113,7 +118,8 @@ flowchart TB
 ## 2. Four Subsystems in Plain Language
 
 ### 1. Local Task Tracker & 8-bit Live Studio (`src/tt/` + `src/tt/ui/`)
-- **Anti-drop task ledger**: Register multi-slice work immediately with `tt sync add`, group tasks by user requirement, and chain serial PRs with `--after`.
+- **Anti-drop task ledger**: Register multi-slice work immediately with `tt sync add`, group tasks by user requirement, chain serial PRs with `--after`, and cut a parent into serial or parallel slices with `tt sync split`.
+- **Edit in place, do not duplicate**: `tt sync update <id> --title "..." --append-note "..."` (no state argument) changes a task's title and appends to its note history without moving it, restarting its clocks, or waking anyone. **When appending requirements to an unstarted/queued task (`waiting`/`ready`/`todo`) on the same topic, prefer `tt-sync update` in-place rather than creating duplicate `tt-sync add` tasks.**
 - **Loopback Web UI (`bin/serve`)**: Bound strictly to `127.0.0.1` with Origin + per-launch CSRF protection. Includes both a requirement-group kanban board and an **8-bit Live Studio** showing active workers, shelf queues, and pipeline flow in real time.
 - **Deterministic merge & cleanup**: `tt verify-merge` proves a commit SHA actually landed on `origin/main` first-parent history before closing a task; `tt gc` removes merged squash branches and clean worktrees without ever running `git worktree prune` or touching dirty/live worktrees.
 
@@ -137,7 +143,7 @@ flowchart TB
   3. **Weighted field scoring**: `when_trigger` > `tags` > `topic` > `principle`/`default_action` > `decision`/`exceptions`.
   4. **Specificity, red-line boost & decay**: project-specific rules (`×1.35`), `must_ask` red-line supremacy boost, and 90-day `seasonal` decay (`×0.6`) if unused.
   5. **Deterministic verdict**: returns `MUST_ASK`, `AUTO_DECIDE`, `DECIDE_AND_NOTIFY`, or `NO_MATCH_OR_CONFLICT` (with same-tier conflict detection).
-  6. **Constant O(1) compact output**: top `K = 5` compact policy cards with optional `--record-hit` usage tracking and `tt mem stale` hygiene checks.
+  6. **Constant O(1) compact output**: top `K = 5` compact policy cards. Each primary match counts itself (`hit_count`, `last_hit_at`) by default, with a 30s same-query dedupe window; pass `--no-record-hit` to look without counting. `tt mem stale` lists rules nobody has hit.
 
 ```mermaid
 flowchart LR
@@ -196,6 +202,10 @@ Three open-source presets ship out of the box:
 - Run live worker sensing **without an external orchestrator or Hub DB** via the `tt hook-ping` entrypoint.
 - [`hooks/`](hooks/README.md) provides depersonalized templates for **Claude Code**, **Gemini / Antigravity**, **Codex**, **Grok**, and **Git `post-commit`**, wired through `hooks/tt-hook-ping.sh`.
 - Pure Python stdlib (`<30ms`, 0 LLM tokens, always exits `0` so host tools never block): writes heartbeats straight to `tasks.sqlite3` and triggers `0.25s` Live Studio SSE updates.
+- **Install them with one command**: `tt onboard install` (or `./scripts/install-cli --with-hooks`) merges the heartbeat hooks and the `tt-hub` MCP entry into the configs of the harnesses it finds (`--harness claude,codex,gemini,antigravity,grok`, `all`, or `auto`). It adds only what is missing, keeps every existing entry, backs each file up before changing it (`<file>.bak-tt-onboard-<timestamp>`), and leaves a file it cannot parse untouched. Running it again changes nothing. `--dry-run` previews.
+- **It also creates what the hooks write to**: heartbeats need the `harness_session` / `hook_delivery` tables (additive migration `005_ai_native_harness`). Without them a hook exits `0` and records nothing. `tt onboard install` applies that migration (the ledger is backed up first); by hand it is `tt-track migrate --ai-native`.
+- **No hooks in your harness?** `tt onboard install --rules-file <AGENTS.md|CLAUDE.md|...>` maintains a marker-delimited rules block with the same operating rules (`tt onboard rules` prints it).
+- **Check the result**: `tt doctor` verifies CLI links, configs, databases, each harness's hooks and MCP entry, and runs heartbeat / MCP / `tt sync` self-tests against a temp database. It writes nothing to your state and exits `1` on any `FAIL`.
 
 ---
 
@@ -203,12 +213,12 @@ Three open-source presets ship out of the box:
 
 | Path | Responsibility |
 |---|---|
-| `bin/tt` | Unified CLI entry point (`mem`, `mail`, `mcp`, `hubd`, `hub-sync`, `sync`, `sense`, `hook-ping`, `sre`, `verify-merge`, `gc`, `serve`, `track`; also supports hyphenated `tt-*` symlinks) |
-| `scripts/install-cli` | Idempotent CLI, `0600` config template, and `skills/pipeline-builder` installer into `~/.local/bin` (`--dry-run`, `--init-config`, `--with-skills`) |
+| `bin/tt` | Unified CLI entry point (`mem`, `mail`, `mcp`, `hubd`, `hub-sync`, `sync`, `sense`, `hook-ping`, `sre`, `verify-merge`, `gc`, `onboard`, `doctor`, `serve`, `track`; also supports hyphenated `tt-*` symlinks) |
+| `scripts/install-cli` | Idempotent CLI, `0600` config template, and `skills/pipeline-builder` installer into `~/.local/bin` (`--dry-run`, `--init-config`, `--with-skills`); `--with-hooks` / `--doctor` run `tt onboard install` and `tt doctor` |
 | `bin/track`, `bin/serve` | Direct core task-register CLI and loopback Web UI launcher |
 | `src/tt/config.py` | Externalized Python 3.9+ stdlib `factory.toml` / JSON config loader |
 | `src/tt/hub/` | Shared Decision Brain (`store.py`, `mem_cli.py`), Mailbox (`mail_cli.py`), Stdio MCP (`mcp_server.py`), Self-Hosted Daemon (`hubd.py`), Sync Client (`sync_client.py`) |
-| `src/tt/ops/` | Factory operations: `sync_cli.py`, `sense_cli.py`, `hook_ping.py`, `sre_cli.py`, `verify_merge.py`, `gc_cli.py` |
+| `src/tt/ops/` | Factory operations: `sync_cli.py`, `sense_cli.py`, `hook_ping.py`, `sre_cli.py`, `verify_merge.py`, `gc_cli.py`, `onboard_cli.py` |
 | `src/tt/ui/` | Loopback Web UI server, store, dynamic pipeline blueprints (`pipelines.py`), requirement-group API, real-time sensing bridge, and 8-bit Live Studio static assets |
 | `src/tt/` | Core task register (`cli.py`, `core_ops.py`, `schema.sql`, `migrate.py`, `migrations/`, `groups.py`, `metrics.py`, `merge.py`, `deps.py`) |
 | `skills/pipeline-builder/` | 5-question interview skill (`SKILL.md`) for designing and applying custom 3–6 stage pipeline blueprints |
@@ -226,16 +236,17 @@ Three open-source presets ship out of the box:
 
 | Command / Interface | Purpose | Key Operations |
 |---|---|---|
-| **`tt sync`** (`tt-sync`) | 7-stage task ledger & auto-relay | `board`, `add --state dispatch --after <id> --complexity C0..C3`, `update <id> <state> [--stage <slug>]`, `reconcile`, `archive-stale`, `sense`, `pipelines` |
+| **`tt sync`** (`tt-sync`) | 7-stage task ledger & auto-relay | `board`, `add --state dispatch --after <id> --complexity C0..C3`, `update <id> <state> [--stage <slug>]`, `update <id> --title "..." --append-note "..."` (in place, state kept), `split <parent_id> "<title>" ... [--parallel]`, `reconcile`, `archive-stale`, `sense`, `pipelines` |
 | **`tt sense`** (`tt-sense`) | 0-token live pulse & anti-stall | `--dry-run --no-nudge --json`, live worker matching, PR CI checks, cooldown-guarded wake & escalation |
 | **`tt hook-ping`** (`tt-hook-ping.sh`) | Standalone 0-token heartbeat | `<30ms` non-blocking hook (`--runtime claude\|gemini\|codex\|grok\|git --event ...`); see [`hooks/README.md`](hooks/README.md) |
 | **`tt sre`** (`tt-sre`) | Cross-machine SRE dispatch & writeback | `dispatch` (enqueues `[tt-sre:dispatch]` for `hub-webhook-pusher`), `start`, `update`, `block`, `done` (local SQLite or `--remote` to `tt hubd`) |
 | **`tt verify-merge`** (`tt-verify-merge`) | Post-merge proof | `<repo> <sha> [--ref origin/main] [--no-fetch]` — deterministic first-parent check before marking `done` |
 | **`tt gc`** (`tt-gc`) | Squash-safe repo cleanup | `<repo> --pr <N> \| --all-merged [--delete-remote] [--dry-run]` (never runs `git worktree prune`) |
-| **`tt mem`** (`tt-mem`) | Anti-rot shared decision brain | `match "<query>" --project <p> --record-hit`, `put`, `search`, `list`, `supersede`, `stale`, `export-summary` |
+| **`tt mem`** (`tt-mem`) | Anti-rot shared decision brain | `match "<query>" --project <p>` (counts the hit by default; `--no-record-hit` to inspect), `put`, `search`, `list`, `supersede`, `stale`, `export-summary` |
 | **`tt mail`** (`tt-mail`) | Durable cross-agent mailbox | `send [--wake]`, `inbox`, `claim`, `ack`, `reply`, `status`, `flush-offline` |
 | **`tt mcp`** (`tt-mcp`) | Stdio JSON-RPC 2.0 MCP server | 9 tools: `mem_match`, `mem_search`, `mem_put`, `mem_list`, `mail_send`, `mail_inbox`, `mail_claim`, `mail_ack`, `sense_status` |
 | **`tt hubd` / `tt hub-sync`** | Self-hosted LAN/Tailscale hub | `hubd --host <tailscale-ip> --token-file ...`; `hub-sync status\|push\|pull\|sync` |
+| **`tt onboard`** / **`tt doctor`** (`tt-onboard`, `tt-doctor`) | Harness wiring & self-check | `onboard install [--harness ...] [--rules-file <file>] [--dry-run]` (merge, never overwrite), `onboard rules`, `doctor [--strict] [--json]` (exit `1` on `FAIL`) |
 | **`bin/serve`** (`tt-serve`) | Loopback Web UI & Live Studio | `bin/serve --fixtures` (demo) or `bin/serve` (local DB on `127.0.0.1:8764`) |
 | **`python3 -m tt.ui.pipelines`** | Dynamic pipeline blueprints | `list`, `validate <file>`, `apply <file> [--bind proj-a,proj-b]` (writes `~/.config/tt/pipelines.json`) |
 
@@ -246,15 +257,20 @@ Three open-source presets ship out of the box:
 All personal paths, repositories, owner bots, confidential scopes, and hub sync URLs stay **outside git** in `~/.config/tt/` (`factory.toml`, `local.json`, `pipelines.json`):
 
 ```sh
-# 0. Idempotently expose `tt` + `tt-*` CLIs in ~/.local/bin, initialize 0600 configs, and link pipeline-builder
-./scripts/install-cli --dry-run --init-config --with-skills
-./scripts/install-cli --init-config --with-skills
+# 0. Idempotently expose `tt` + `tt-*` CLIs in ~/.local/bin, initialize 0600 configs, link pipeline-builder,
+#    merge heartbeat hooks + Hub MCP into the harnesses found under $HOME, create the databases, and verify.
+#    Existing hook / MCP entries are kept; each changed file is backed up first. Re-running changes nothing.
+./scripts/install-cli --dry-run --init-config --with-skills --with-hooks
+./scripts/install-cli --init-config --with-skills --with-hooks --doctor
+bin/tt doctor          # any time later: "result: PASS", or the fix for whatever is not
 
 # 1. Start the loopback Web UI with synthetic demo data
 bin/serve --fixtures
 
 # 2. Register and track tasks
-bin/tt sync add my-api "Add healthcheck endpoint" --complexity C1 --state ready --no-wake
+bin/tt sync add my-api "Add healthcheck endpoint" --id my-api-1 --complexity C1 --state ready --no-wake
+#    More requirements for the same, not-yet-started task: edit it in place instead of adding a duplicate
+bin/tt sync update my-api-1 --title "Add healthcheck + readiness endpoints" --append-note "readiness must check the DB"
 bin/tt sync board my-api
 
 # 3. Store & match reusable engineering policies
@@ -275,15 +291,16 @@ deploy/selfhost-hub/install-hubd.sh --dry-run --host 100.64.0.10
 All tests run in isolated temporary directories and never touch live state or ports:
 
 ```sh
-# Hub & Ops suites (isolated temp DBs)
+# Hub & Ops suites (isolated temp DBs; includes the Blank-HOME quickstart in tests/ops/test_onboard_blank_home.py)
 pytest tests/hub tests/ops
 
 # Sandboxed Core + UI suites (temporary HOME & synthetic profile)
 ./scripts/test --core-python /usr/bin/python3 --ui-python "$(which python3)"
 
 # Frontend UI & 8-bit Studio module tests
-node --test tests/ui/js/test_stage2a_modules.mjs
+node --test tests/ui/js/test_*.mjs
 
-# Public hygiene audit
+# Public hygiene audit (both must report 0 findings / no leaks before anything is published)
 scripts/audit-public --tree --index
+gitleaks detect --no-git --source . --redact
 ```

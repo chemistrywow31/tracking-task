@@ -69,7 +69,7 @@ export const EMPTY_CHAIR_MANIFEST = Object.freeze({
 
 // Complete Unified Hand-Drawn Chair-Actor Manifest (/assets/office/sprites/chair_actions/**)
 // - Base recolorable: 5 emotions x 2 dirs x (base + _z) = 20 PNGs
-// - 5 Special Chars (cloud/tifa/mj/heisenberg/saul): 5 chars x 5 emotions x 2 dirs = 50 PNGs
+// - 5 Special Chars (CHAIR_ACTION_CHARS without 'base'): 5 chars x 5 emotions x 2 dirs = 50 PNGs
 // - Left-facing Window-Column seated Chair-Actors (base + 5 special chars): 6 PNGs
 // - Default Boss recolorable: 7 actions x (base + _z) = 14 PNGs
 function buildChairActionManifest() {

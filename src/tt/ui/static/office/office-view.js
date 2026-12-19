@@ -165,6 +165,10 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     projects: initialProjects,
     bossAvatarOverrides: bossPrefsToAvatarOverrides(bossAvatarDraft),
     agentCharacters: prefs.agent_characters,
+    dispatcherLabel: options.dispatcherLabel || options.senseData?.dispatcher_label || '',
+    dispatcherName: options.dispatcherName || options.senseData?.dispatcher_name || '',
+    // Server-aligned clock from the host: lets the sim tell a fresh courier event from an old one
+    wallClock: typeof options.serverNow === 'function' ? options.serverNow : null,
   });
   sim.syncWorldData({
     tasks,
@@ -172,6 +176,8 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     blueprint: initialBlueprint,
     projects: initialProjects,
     activeProjectsOnly,
+    dispatcherLabel: options.dispatcherLabel || options.senseData?.dispatcher_label || '',
+    dispatcherName: options.dispatcherName || options.senseData?.dispatcher_name || '',
   });
   if (Array.isArray(options.handoffs) && options.handoffs.length > 0) {
     sim.ingestHandoffs(options.handoffs);
@@ -1022,6 +1028,13 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   audioPopEl.setAttribute('aria-label', '辦公室音效與 Lo-Fi BGM 設定');
   audioPopEl.hidden = true;
 
+  const divergencePopEl = el(doc, 'section', 'of-divergence');
+  divergencePopEl.dataset.panel = 'divergence-pop';
+  divergencePopEl.setAttribute('role', 'dialog');
+  divergencePopEl.setAttribute('aria-modal', 'true');
+  divergencePopEl.setAttribute('aria-label', '世界線探測儀');
+  divergencePopEl.hidden = true;
+
   const scenePopEl = el(doc, 'section', 'of-popover of-scene-pop');
   scenePopEl.dataset.panel = 'scene-pop';
   scenePopEl.setAttribute('role', 'dialog');
@@ -1105,6 +1118,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     scenePopEl,
     botDialogueEl,
     tvLightboxEl,
+    divergencePopEl,
   );
   root.append(hudTop, stageWrap);
   container.replaceChildren(root);
@@ -1151,7 +1165,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     seatCam, root, stageWrap, stageCanvas, ytScreenEl, ytFrameSlot, ytTitleEl, ytMiniChangeBtn, signBtn, tvBtn,
     tickerBtn, sceneBtn, commandStrip, demoBar, demoBadge, demoText, roomCard, controlsHint, helpBtn, minimapBox,
     zoomLabel, followBtn, minimapCanvas, drawerEl, bossHudEl, customizerPopEl, signPopEl, tvPopEl, audioPopEl,
-    scenePopEl, botDialogueEl, tvLightboxEl,
+    scenePopEl, botDialogueEl, tvLightboxEl, divergencePopEl,
     getCurrentOfficePack, readCsrfToken, fetchDecisions, submitBotTalkRequest, getActiveCompanySign,
     getActiveLoungeTv, resolveRenderTheme, closeScenePopover, persistPrefs, showFloorToast, switchOfficeFloor,
     toggleMinimap, setHotkeysOpen, updateTopHudStates, syncOverlayVisibility, zoomByFactor, flyCameraToRoom,
@@ -1176,7 +1190,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   const {
     closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openSignPopover, openTvPopover,
     openTheaterLightbox, renderCustomizerPopover, unmountWallYouTubeIframe, syncLoungeTvOverlay,
-    disableLoungeTvPlayback, renderAudioPopover,
+    disableLoungeTvPlayback, renderAudioPopover, tickDivergenceMeter,
   } = popovers.api;
   const {
     onStagePointerDown, onStagePointerMove, onStagePointerUp, onStageDblClick, onStagePointerLeave,
@@ -1345,6 +1359,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     scenePopEl.hidden = !scenePopoverOpen;
     botDialogueEl.hidden = !state.botDialogueTarget;
     tvLightboxEl.hidden = !state.theaterLightboxOpen;
+    divergencePopEl.hidden = !state.divergenceOpen;
     stageWrap.classList.toggle('has-drawer', Boolean(state.drawerRoomId));
     stageWrap.classList.toggle('has-boss-hud', Boolean(bossHudOpen));
     refreshStageLayoutCache();
@@ -1369,6 +1384,8 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       blueprint: bp,
       projects,
       activeProjectsOnly,
+      dispatcherLabel: options.dispatcherLabel || options.senseData?.dispatcher_label || '',
+      dispatcherName: options.dispatcherName || options.senseData?.dispatcher_name || '',
     });
     syncCameraBounds();
   }
@@ -1735,7 +1752,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     if (bossSeated !== prevBossSeated) {
       prevBossSeated = bossSeated;
       const popoverOpen = scenePopoverOpen || state.customizerOpen || state.signPopoverOpen || state.tvPopoverOpen || audioPopoverOpen
-        || state.theaterLightboxOpen;
+        || state.theaterLightboxOpen || state.divergenceOpen;
       const busyElsewhere = hudDismissedOnWayToSeat
         || Boolean(state.drawerRoomId || state.botDialogueTarget || popoverOpen);
       if (bossSeated && !bossHudOpen && !busyElsewhere && !sim.state.demoMode) {
@@ -1806,10 +1823,13 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     const currentCompanySign = getActiveCompanySign();
     const currentLoungeTv = getActiveLoungeTv();
     const currentOfficePack = getCurrentOfficePack();
+    tickDivergenceMeter(); // the side-table clock and its modal read the same eight tubes
     const uiState = {
       theme: renderTheme,
       hoverRoomId: state.hoverRoomId,
+      hoverAgentId: state.hoverAgentId || null,
       selectedRoomId: activeFlash || selectedRoomId || state.drawerRoomId,
+      selectedAgentId: state.selectedAgentId || null,
       proximityRoomId: sim.state.boss.nearRoomId,
       showPathPreview,
       showWalkways,
@@ -1819,6 +1839,8 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       hoverLoungeTv: state.hoverLoungeTv,
       hoverCompanySign: state.hoverCompanySign,
       hoverElevator: state.hoverElevator,
+      hoverDivergenceMeter: state.hoverDivergenceMeter,
+      divergenceMeter: state.divergenceMeter,
       sceneStats: resolveSceneStats(),
       overlayRects: state.cachedObstacles,
     };
@@ -2016,6 +2038,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
             bgmVolume: prefs.audio.bgm_volume,
           });
         }
+        prefs.divergence_meter = incoming.divergence_meter;
         prefs.office_type = incoming.office_type;
         prefs.floor_packs = incoming.floor_packs;
       }

@@ -19,6 +19,10 @@
   --st-deploy-soft: #d4eff2;
   --st-deploy-hi: #2cb6c4;
 
+  --st-dispatch: #a82835;
+  --st-dispatch-soft: #f7dfe2;
+  --st-dispatch-hi: #e35d6a;
+
   --st-spec: #484ba6;
   --st-spec-soft: #e3e4f8;
   --st-spec-hi: #7c80e0;
@@ -69,6 +73,10 @@
   --st-deploy: #43d4e0;
   --st-deploy-soft: #133138;
   --st-deploy-hi: #8cf2fa;
+
+  --st-dispatch: #e85d6c;
+  --st-dispatch-soft: #381920;
+  --st-dispatch-hi: #ff9ea8;
 
   --st-spec: #a3a8ff;
   --st-spec-soft: #23254a;
@@ -722,12 +730,52 @@
   background: var(--bg-elevated);
 }
 
-/* 6-Bay Proportional Retina Zone Header Bar aligned 1-to-1 over BAY_RECTS (68+128+70+72+74+68=480) */
+/* Proportional Retina Zone Header Bar aligned 1-to-1 over geom.bayRects (supports 3..8 stages) */
 .st-bay-headers {
   display: grid;
-  grid-template-columns: 68fr 128fr 70fr 72fr 74fr 68fr;
+  grid-template-columns: 58fr 56fr 120fr 62fr 62fr 62fr 60fr;
   border-bottom: 2px solid var(--border);
   background: var(--bg-surface);
+}
+
+.st-bay-headers.is-dense-bays .st-bay-head {
+  padding: 6px 5px;
+  gap: 3px;
+}
+
+.st-bay-headers.is-dense-bays .st-bay-title {
+  gap: 3px;
+}
+
+.st-bay-headers.is-dense-bays .st-bay-code {
+  font-size: 10px;
+}
+
+.st-bay-headers.is-dense-bays .st-bay-name {
+  font-size: 11.5px;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.st-bay-headers.is-dense-bays .st-bay-meta {
+  gap: 3px;
+}
+
+.st-bay-headers.is-dense-bays .st-bay-num {
+  font-size: 11px;
+  padding: 0 4px;
+}
+
+.st-bay-head.is-working {
+  background: var(--bay-soft);
+}
+
+.st-bay-live-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  display: inline-block;
+  background: var(--bay-accent);
 }
 
 .st-bay-head {
@@ -816,6 +864,8 @@
 .st-bay-head.st-acc-4 { --bay-accent: var(--st-done); --bay-soft: var(--st-done-soft); }
 .st-bay-head.st-acc-5 { --bay-accent: var(--st-extra); --bay-soft: var(--st-extra-soft); }
 .st-bay-head.st-acc-6 { --bay-accent: var(--st-deploy); --bay-soft: var(--st-deploy-soft); }
+.st-bay-head.st-acc-7 { --bay-accent: var(--st-dispatch); --bay-soft: var(--st-dispatch-soft); }
+.st-bay-dispatch { --bay-accent: var(--st-dispatch); --bay-soft: var(--st-dispatch-soft); }
 .st-bay-spec { --bay-accent: var(--st-spec); --bay-soft: var(--st-spec-soft); }
 .st-bay-dev { --bay-accent: var(--st-dev); --bay-soft: var(--st-dev-soft); }
 .st-bay-test { --bay-accent: var(--st-test); --bay-soft: var(--st-test-soft); }
@@ -842,6 +892,8 @@
   font-family: var(--font-pix);
   font-size: 14px;
   color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .st-bay-meta {
@@ -1087,6 +1139,8 @@ button.st-pin:active:not(:disabled) {
 .st-pin.st-acc-4 { --pin-accent: var(--st-done); }
 .st-pin.st-acc-5 { --pin-accent: var(--st-extra); }
 .st-pin.st-acc-6 { --pin-accent: var(--st-deploy); }
+.st-pin.st-acc-7 { --pin-accent: var(--st-dispatch); }
+.st-pin.st-pin-dispatch { --pin-accent: var(--st-dispatch); }
 .st-pin.st-pin-spec { --pin-accent: var(--st-spec); }
 .st-pin.st-pin-dev { --pin-accent: var(--st-dev); }
 .st-pin.st-pin-test { --pin-accent: var(--st-test); }
@@ -1198,6 +1252,8 @@ button.st-pin.is-standby.is-open {
 .st-shelf-pin.st-acc-4 { --shelf-accent: var(--st-done); --shelf-soft: var(--st-done-soft); }
 .st-shelf-pin.st-acc-5 { --shelf-accent: var(--st-extra); --shelf-soft: var(--st-extra-soft); }
 .st-shelf-pin.st-acc-6 { --shelf-accent: var(--st-deploy); --shelf-soft: var(--st-deploy-soft); }
+.st-shelf-pin.st-acc-7 { --shelf-accent: var(--st-dispatch); --shelf-soft: var(--st-dispatch-soft); }
+.st-shelf-dispatch { --shelf-accent: var(--st-dispatch); --shelf-soft: var(--st-dispatch-soft); }
 .st-shelf-spec { --shelf-accent: var(--st-spec); --shelf-soft: var(--st-spec-soft); }
 .st-shelf-dev { --shelf-accent: var(--st-dev); --shelf-soft: var(--st-dev-soft); }
 .st-shelf-test { --shelf-accent: var(--st-test); --shelf-soft: var(--st-test-soft); }
@@ -1907,6 +1963,7 @@ button.st-shelf-pin.is-left:active:not(:disabled) {
 .st-emp-handoff-bay.st-acc-4 { --ho-accent: var(--st-done); --ho-soft: var(--st-done-soft); }
 .st-emp-handoff-bay.st-acc-5 { --ho-accent: var(--st-extra); --ho-soft: var(--st-extra-soft); }
 .st-emp-handoff-bay.st-acc-6 { --ho-accent: var(--st-deploy); --ho-soft: var(--st-deploy-soft); }
+.st-emp-handoff-bay.st-acc-7 { --ho-accent: var(--st-dispatch); --ho-soft: var(--st-dispatch-soft); }
 .st-emp-handoff-bay.is-alert { --ho-accent: var(--st-alert); --ho-soft: var(--st-alert-soft); }
 
 .st-emp-handoff-info {
@@ -3427,6 +3484,7 @@ button.st-pin.is-standby.is-open .st-pin-stage {
 .st-stage-pill.st-acc-4 { --st-card-accent: var(--st-done); --st-card-soft: var(--st-done-soft); }
 .st-stage-pill.st-acc-5 { --st-card-accent: var(--st-extra); --st-card-soft: var(--st-extra-soft); }
 .st-stage-pill.st-acc-6 { --st-card-accent: var(--st-deploy); --st-card-soft: var(--st-deploy-soft); }
+.st-stage-pill.st-acc-7 { --st-card-accent: var(--st-dispatch); --st-card-soft: var(--st-dispatch-soft); }
 .st-stage-pill.st-sc-dev { --st-card-accent: var(--st-dev); --st-card-soft: var(--st-dev-soft); }
 .st-stage-pill.st-sc-test { --st-card-accent: var(--st-test); --st-card-soft: var(--st-test-soft); }
 .st-stage-pill.st-sc-review { --st-card-accent: var(--st-review); --st-card-soft: var(--st-review-soft); }
@@ -3566,6 +3624,8 @@ button.st-pin.is-standby.is-open .st-pin-stage {
 .st-acc-4 { --st-stage: var(--st-done); --st-stage-soft: var(--st-done-soft); --st-stage-hi: var(--st-done); }
 .st-acc-5 { --st-stage: var(--st-extra); --st-stage-soft: var(--st-extra-soft); --st-stage-hi: var(--st-extra-hi); }
 .st-acc-6 { --st-stage: var(--st-deploy); --st-stage-soft: var(--st-deploy-soft); --st-stage-hi: var(--st-deploy-hi); }
+.st-acc-7 { --st-stage: var(--st-dispatch); --st-stage-soft: var(--st-dispatch-soft); --st-stage-hi: var(--st-dispatch-hi); }
+.st-stage-dispatch { --st-stage: var(--st-dispatch); --st-stage-soft: var(--st-dispatch-soft); --st-stage-hi: var(--st-dispatch-hi); }
 .st-stage-dev { --st-stage: var(--st-dev); --st-stage-soft: var(--st-dev-soft); --st-stage-hi: var(--st-dev-hi); }
 .st-stage-test { --st-stage: var(--st-test); --st-stage-soft: var(--st-test-soft); --st-stage-hi: var(--st-test-hi); }
 .st-stage-review { --st-stage: var(--st-review); --st-stage-soft: var(--st-review-soft); --st-stage-hi: var(--st-review-hi); }
@@ -4377,6 +4437,12 @@ button.st-pin.is-standby.is-open .st-pin-stage {
 .st-pulse-row.st-acc-4 .st-pulse-badge { background: var(--st-done-soft); color: var(--st-done); border-color: var(--st-done); }
 .st-pulse-row.st-acc-5 .st-pulse-badge { background: var(--st-extra-soft); color: var(--st-extra); border-color: var(--st-extra); }
 .st-pulse-row.st-acc-6 .st-pulse-badge { background: var(--st-deploy-soft); color: var(--st-deploy); border-color: var(--st-deploy); }
+.st-pulse-row.st-acc-7 .st-pulse-badge { background: var(--st-dispatch-soft); color: var(--st-dispatch); border-color: var(--st-dispatch); }
+.st-pulse-dispatch .st-pulse-badge {
+  background: var(--st-dispatch-soft);
+  color: var(--st-dispatch);
+  border-color: var(--st-dispatch);
+}
 
 .st-pulse-done .st-pulse-badge {
   background: var(--st-done-soft);

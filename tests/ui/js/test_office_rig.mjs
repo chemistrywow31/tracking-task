@@ -189,7 +189,7 @@ test('office-rig v8: inChair draws unified Chair-Actor (single cohesive drawImag
   const baseAv = composeAvatar('dev-chair-v8', { role: 'dev' });
 
   // 1. All 5 Special Characters x 5 emotions x down/up draw EXACTLY ONE unified Chair-Actor sprite!
-  for (const cid of ['cloud', 'tifa', 'mj', 'heisenberg', 'saul']) {
+  for (const cid of VALID_CHARACTER_IDS) {
     const skin = resolveRigSkin({ characterId: cid });
     assert.equal(skin.isSpecial, true);
     assert.equal(OFFICE_RIG_SKINS[cid].id, cid);
@@ -243,7 +243,7 @@ test('office-rig v8: inChair draws unified Chair-Actor (single cohesive drawImag
     true,
   );
   assert.deepEqual(ctxLeftBase.draws.map((d) => d.key), ['chair_actions/base_work_left']);
-  for (const cid of ['cloud', 'tifa', 'mj', 'heisenberg', 'saul']) {
+  for (const cid of VALID_CHARACTER_IDS) {
     const ctxLeftSp = makeRecordingCtx();
     assert.equal(
       drawRigCharacter(ctxLeftSp, 330, 832, { characterId: cid }, {

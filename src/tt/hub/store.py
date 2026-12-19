@@ -6,6 +6,7 @@ scopes, and sync rules are loaded from ``tt.config`` (never hardcoded).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,7 @@ SEASONAL_DECAY_FACTOR = 0.6
 PROJECT_SPECIFICITY_MULTIPLIER = 1.35
 MUST_ASK_MULTIPLIER = 1.25
 MUST_ASK_BONUS = 2.0
+HIT_DEDUPE_WINDOW_SEC = 30
 
 _EN_STOPWORDS = frozenset(
     {
@@ -154,7 +157,8 @@ CREATE TABLE IF NOT EXISTS decisions (
   evidence TEXT NOT NULL DEFAULT '',
   ttl_class TEXT NOT NULL DEFAULT 'evergreen',
   hit_count INTEGER NOT NULL DEFAULT 0,
-  last_hit_at INTEGER
+  last_hit_at INTEGER,
+  last_hit_query_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_scope_status ON decisions(scope, status, updated_at);
 
@@ -219,6 +223,7 @@ _DECISION_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("ttl_class", "TEXT NOT NULL DEFAULT 'evergreen'"),
     ("hit_count", "INTEGER NOT NULL DEFAULT 0"),
     ("last_hit_at", "INTEGER"),
+    ("last_hit_query_hash", "TEXT NOT NULL DEFAULT ''"),
 )
 
 AUTO_RELAY_READY_REASONS = frozenset({"new_ready", "dep_unlocked", "starved_project_idle"})
@@ -410,6 +415,7 @@ def _decision_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     d.setdefault("evidence", "")
     d.setdefault("ttl_class", "evergreen")
     d["hit_count"] = int(d.get("hit_count") or 0)
+    d.setdefault("last_hit_query_hash", "")
     return d
 
 
@@ -747,6 +753,14 @@ def _compact_match_item(d: dict[str, Any], *, score: float, decayed: bool) -> di
     }
 
 
+def _hit_query_fingerprint(project: str | None, category: str | None, query: str) -> str:
+    norm_proj = str(project or "").strip().lower()
+    norm_cat = str(category or "").strip().lower()
+    norm_q = " ".join(str(query or "").strip().lower().split())
+    raw = f"{norm_proj}|{norm_cat}|{norm_q}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def mem_match(
     db_path: Path | str | None,
     query: str,
@@ -755,7 +769,8 @@ def mem_match(
     scope: str | None = None,
     category: str | None = None,
     limit: int = 5,
-    record_hit: bool = False,
+    record_hit: bool = True,
+    dedupe_window_sec: int = HIT_DEDUPE_WINDOW_SEC,
     now: int | None = None,
     config: FactoryConfig | None = None,
 ) -> dict[str, Any]:
@@ -846,6 +861,7 @@ def mem_match(
 
     # Step 5: Deterministic verdict & conflict detection
     conflict = False
+    primary_policy: dict[str, Any] | None = None
     if not top_items:
         verdict = "NO_MATCH_OR_CONFLICT"
         reason = "no_matching_policy"
@@ -861,30 +877,67 @@ def mem_match(
             if best["authority"] != "must_ask":
                 winner = must_ask_hits[0]
                 top_items = [winner, *[m for m in top_items if m["id"] != winner["id"]]]
+            primary_policy = top_items[0]
         elif _detect_conflict(best, contenders):
             verdict = "NO_MATCH_OR_CONFLICT"
             conflict = True
             reason = "conflicting_policies"
+            primary_policy = None
         elif best["authority"] == "auto_decide":
             verdict = "AUTO_DECIDE"
             reason = "auto_decide_policy_matched"
+            primary_policy = top_items[0]
         else:
             verdict = "DECIDE_AND_NOTIFY"
             reason = "decide_and_notify_policy_matched"
+            primary_policy = top_items[0]
 
-    # Step 6: Optional hit recording + O(1) compact response
-    if record_hit and top_items:
-        hit_ids = [m["id"] for m in top_items]
-        with connect_hub(db_path, config=cfg) as conn:
-            for mid in hit_ids:
-                conn.execute(
-                    "UPDATE decisions SET hit_count = COALESCE(hit_count, 0) + 1, last_hit_at = ? WHERE id = ?",
-                    (ts, mid),
+    # Step 6: Atomic primary-policy hit recording with lightweight anti-inflation dedupe
+    recorded_hit = False
+    hit_deduped = False
+    if record_hit and primary_policy is not None:
+        q_hash = _hit_query_fingerprint(norm_proj, cat_filter, raw_query)
+        win = max(0, int(dedupe_window_sec))
+        conn = connect_hub(db_path, config=cfg)
+        try:
+            if win > 0:
+                cur = conn.execute(
+                    """
+                    UPDATE decisions
+                    SET hit_count = COALESCE(hit_count, 0) + 1,
+                        last_hit_at = MAX(COALESCE(last_hit_at, 0), ?),
+                        last_hit_query_hash = ?
+                    WHERE id = ?
+                      AND NOT (
+                        COALESCE(last_hit_query_hash, '') = ?
+                        AND COALESCE(last_hit_at, 0) > 0
+                        AND ? >= COALESCE(last_hit_at, 0)
+                        AND (? - COALESCE(last_hit_at, 0)) < ?
+                      )
+                    """,
+                    (ts, q_hash, primary_policy["id"], q_hash, ts, ts, win),
                 )
-            conn.commit()
-        for m in top_items:
-            m["hit_count"] = int(m["hit_count"]) + 1
-            m["last_hit_at"] = ts
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE decisions
+                    SET hit_count = COALESCE(hit_count, 0) + 1,
+                        last_hit_at = MAX(COALESCE(last_hit_at, 0), ?),
+                        last_hit_query_hash = ?
+                    WHERE id = ?
+                    """,
+                    (ts, q_hash, primary_policy["id"]),
+                )
+            if cur.rowcount > 0:
+                conn.commit()
+                primary_policy["hit_count"] = int(primary_policy["hit_count"]) + 1
+                prev_hit = int(primary_policy.get("last_hit_at") or 0)
+                primary_policy["last_hit_at"] = max(prev_hit, ts)
+                recorded_hit = True
+            else:
+                hit_deduped = True
+        finally:
+            conn.close()
 
     return {
         "ok": True,
@@ -899,7 +952,10 @@ def mem_match(
         "total_candidates": len(candidates),
         "matched_count": len(scored),
         "matches": top_items,
-        "recommended_policy": top_items[0] if top_items else None,
+        "recommended_policy": primary_policy,
+        "primary_policy": primary_policy,
+        "recorded_hit": recorded_hit,
+        "hit_deduped": hit_deduped,
     }
 
 
@@ -1040,6 +1096,38 @@ def mem_export_summary(
     return "\n".join(lines)
 
 
+_RUNNER_SYSTEM_SENDER_RE = re.compile(r"^(?:sys|notify):[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def runner_system_sender(from_agent: str | None = None, *, config: FactoryConfig | None = None) -> str:
+    """Sender name for a wake-up sent outside a runner session.
+
+    A mail already written by a system sender (`sys:*` / `notify:*`) keeps its name; anything else
+    (a bot or person the scheduler must not impersonate) falls back to the configured `runner_sender`.
+    """
+    raw = (from_agent or "").strip()
+    if _RUNNER_SYSTEM_SENDER_RE.match(raw):
+        return raw
+    fallback = _cfg(config).runner_sender.strip()
+    return fallback if _RUNNER_SYSTEM_SENDER_RE.match(fallback) else ""
+
+
+def has_runner_identity(
+    *,
+    config: FactoryConfig | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool | None:
+    """Whether the calling process is inside a runner session that names the sender implicitly.
+
+    None when `runner_identity_env` is not configured: the caller cannot tell, so nothing changes.
+    """
+    names = _cfg(config).runner_identity_env
+    if not names:
+        return None
+    source = os.environ if env is None else env
+    return any((source.get(name) or "").strip() for name in names)
+
+
 def deliver_runner_handoff(
     *,
     to_agent: str,
@@ -1047,8 +1135,16 @@ def deliver_runner_handoff(
     body: str,
     dry_run: bool = False,
     config: FactoryConfig | None = None,
+    from_agent: str | None = None,
 ) -> tuple[str, str | None, bool]:
-    """Single non-blocking runner delivery attempt. Returns (delivery_state, error_or_detail, attempted)."""
+    """Single non-blocking runner delivery attempt. Returns (delivery_state, error_or_detail, attempted).
+
+    A runner CLI resolves the sender from the session it is called in. A scheduler has no session, so
+    the wake-up is refused before it reaches anyone. When `runner_identity_env` is configured and none
+    of those variables is set, the call names a system sender with `--from`; inside a session it never
+    does. If the runner answers with one of `runner_sender_retry_markers`, the call is retried once the
+    other way round, which covers a session the variable list does not know about.
+    """
     if dry_run:
         return "dry_run", "skipped (dry-run)", False
     if os.environ.get("TT_MAIL_SKIP_WAKE") == "1":
@@ -1077,20 +1173,36 @@ def deliver_runner_handoff(
     if not runner_bin:
         return "offline_queued", "runner CLI not found", True
 
-    full_cmd = [
-        runner_bin,
-        *cmd_args,
-        "--subject",
-        subject[:180],
-        "--body",
-        body[:3500],
-    ]
-    try:
+    cfg = _cfg(config)
+    sender = runner_system_sender(from_agent, config=cfg)
+    with_sender = bool(sender) and has_runner_identity(config=cfg) is False
+
+    def _send(use_sender: bool) -> tuple[bool, str]:
+        # `--from` goes last so the positional layout of the command stays what it has always been
+        full_cmd = [
+            runner_bin,
+            *cmd_args,
+            "--subject",
+            subject[:180],
+            "--body",
+            body[:3500],
+            *(["--from", sender] if use_sender else []),
+        ]
         proc = subprocess.run(full_cmd, capture_output=True, text=True, timeout=15, check=False)
         if proc.returncode == 0:
+            return True, ""
+        return False, (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+
+    try:
+        ok, detail = _send(with_sender)
+        if not ok and sender and any(m and m in detail for m in cfg.runner_sender_retry_markers):
+            first = detail
+            ok, detail = _send(not with_sender)
+            if not ok:
+                detail = f"{detail} (first attempt: {first[:120]})"
+        if ok:
             return "delivered", None, True
-        err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:300]
-        return "offline_queued", err, True
+        return "offline_queued", detail[:300], True
     except subprocess.TimeoutExpired:
         return "offline_queued", "runner wake delivery timed out (15s)", True
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1181,6 +1293,7 @@ def mail_send(
             body=wake_body,
             dry_run=dry_run,
             config=cfg,
+            from_agent=mail_preview["from_agent"],
         )
         attempts = 1 if attempted else 0
     elif dry_run:
@@ -1439,6 +1552,7 @@ def mail_flush_offline(
                 body=wake_body,
                 dry_run=False,
                 config=cfg,
+                from_agent=r["from_agent"],
             )
             new_attempts = int(r["delivery_attempts"]) + (1 if attempted else 0)
             if new_state == "delivered":
@@ -1621,8 +1735,16 @@ def check_and_record_auto_dispatch(
     burst_limit: int = 3,
     dry_run: bool = False,
     config: FactoryConfig | None = None,
+    max_nudges: int | None = None,
+    stop_after_escalation: bool = False,
 ) -> dict[str, Any]:
-    """Atomically enforce per-(task, reason) cooldown and global burst budget cap."""
+    """Atomically enforce per-(task, reason) cooldown and global burst budget cap.
+
+    `max_nudges` / `stop_after_escalation` bound one stall episode: once a (task, reason) key has been
+    nudged `max_nudges` times, or has been escalated, further calls are refused with
+    `skip_reason="escalated_capped"` and record nothing. Deleting the key (the task recovered) starts
+    a new episode.
+    """
     cfg = _cfg(config)
     ts = int(time.time()) if now is None else int(now)
     proj = cfg.norm_project(project)
@@ -1640,6 +1762,20 @@ def check_and_record_auto_dispatch(
             "SELECT last_nudged_at, nudge_count, escalated_gg FROM nudge_cooldown WHERE nudge_key = ?",
             (nudge_key,),
         ).fetchone()
+        if prev:
+            prev_count = int(prev["nudge_count"])
+            prev_escalated = int(prev["escalated_gg"])
+            count_capped = max_nudges is not None and int(max_nudges) > 0 and prev_count >= int(max_nudges)
+            if (stop_after_escalation and prev_escalated >= 1) or count_capped:
+                if not dry_run:
+                    conn.rollback()
+                return {
+                    "allowed": False,
+                    "skip_reason": "escalated_capped",
+                    "nudge_key": nudge_key,
+                    "nudge_count": prev_count,
+                    "escalated": prev_escalated,
+                }
         if prev and (ts - int(prev["last_nudged_at"])) < cd_sec:
             if not dry_run:
                 conn.rollback()

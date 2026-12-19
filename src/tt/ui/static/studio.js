@@ -12,8 +12,10 @@ import {
   DEV_FLOOR_SIZE,
   CATCHUP_STORAGE_KEY,
   DEFAULT_SOFTWARE_BLUEPRINT,
+  STUDIO_DEFAULT_SOFTWARE_BLUEPRINT,
   BUILTIN_BLUEPRINTS,
   computePipelineGeometry,
+  isDispatcherSignalActive,
   bayIndexForStage,
   classifyShelfForTask,
   inferWorkerStage,
@@ -23,11 +25,20 @@ import {
   isSplitEpicContainer,
   computeRecentCatchupTransitions,
   groupActiveWorkersByProject,
+  findLentWorkers,
   projectHelmetColor,
   createFactoryStage,
 } from './studio-scene.js';
 
-export { DEV_FLOOR_SIZE, CATCHUP_STORAGE_KEY, inferWorkerStage, computeRecentCatchupTransitions, buildSplitEpicMap };
+export {
+  DEV_FLOOR_SIZE,
+  CATCHUP_STORAGE_KEY,
+  STUDIO_DEFAULT_SOFTWARE_BLUEPRINT,
+  isDispatcherSignalActive,
+  inferWorkerStage,
+  computeRecentCatchupTransitions,
+  buildSplitEpicMap,
+};
 
 const ROOM_SCENE_KIND = Object.freeze({
   exec_suite: 'spec',
@@ -146,6 +157,7 @@ export const STALL_REASON_ZH = Object.freeze({
 });
 
 export const STAGE_META = Object.freeze({
+  dispatch: { key: 'dispatch', filter: 'dispatch', label: '派工中', short: '派工', stepIndex: 0, active: true },
   dev: { key: 'dev', filter: 'dev', label: '開發中', short: '開發', stepIndex: 1, active: true },
   test: { key: 'test', filter: 'test', label: '測試中', short: '測試', stepIndex: 2, active: true },
   review: { key: 'review', filter: 'review', label: '審查中', short: '審查', stepIndex: 3, active: true },
@@ -168,8 +180,15 @@ export const SUMMARY_STAGES = Object.freeze([
   { id: 'alert', label: '警示／受阻', sub: '卡住與需介入' },
 ]);
 
+export const SUMMARY_STAGES_7 = Object.freeze([
+  { id: 'dispatch', label: '派工中', sub: '總指揮分流派工', accentIndex: 7 },
+  ...SUMMARY_STAGES,
+]);
+
 const PIPE_STEPS = Object.freeze(['規劃', '開發', '測試', '審查', '部署', '交付']);
 const PIPE_STEPS_FAST = Object.freeze(['規劃', '開發', '測試', '交付']);
+const PIPE_STEPS_7 = Object.freeze(['派工', '規劃', '開發', '測試', '審查', '部署', '交付']);
+const PIPE_STEPS_FAST_7 = Object.freeze(['派工', '規劃', '開發', '測試', '交付']);
 const VALID_COMPLEXITIES = new Set(['C0', 'C1', 'C2', 'C3']);
 const COMPLEXITY_TITLES = Object.freeze({
   C0: 'C0 微小改動（精簡直出，過 CI 免獨立審）',
@@ -234,7 +253,7 @@ function getAvailableBlueprints(uiState = {}) {
 function resolveActiveBlueprint(uiState = {}) {
   const list = getAvailableBlueprints(uiState);
   const wantId = String(uiState?.pipelineId || uiState?.defaultPipeline || 'software-factory').trim();
-  return list.find(bp => bp.id === wantId) || list[0] || DEFAULT_SOFTWARE_BLUEPRINT;
+  return list.find(bp => bp.id === wantId) || list[0] || BUILTIN_BLUEPRINTS['software-factory'];
 }
 
 export function resolveProjectPipelineId(project, projectBindings = {}, defaultId = 'software-factory', validIds = null) {
@@ -1145,13 +1164,14 @@ export function extractCurrentStep(text) {
   return head.trim();
 }
 
-const WORK_STAGE_SET = new Set(['spec', 'dev', 'test', 'review', 'deploy']);
-const LIVE_STAGE_RANK = Object.freeze({ spec: 1, dev: 2, test: 3, review: 4, deploy: 5 });
+const WORK_STAGE_SET = new Set(['dispatch', 'spec', 'dev', 'test', 'review', 'deploy']);
+const LIVE_STAGE_RANK = Object.freeze({ dispatch: 1, spec: 2, dev: 3, test: 4, review: 5, deploy: 6 });
 const GENERIC_NEXT_RE = /^(?:待派工|推進中|可隨時派工|可立即派工|可派工|待領取|待處理|進行中)$/;
 const PR_NUM_RE = /(?:^|[^a-z0-9])pr[-_#\s]*(\d+)(?:$|[^0-9])/i;
 
 function normalizeWorkStage(raw) {
   let s = String(raw || '').trim().toLowerCase();
+  if (s === 'triage' || s === 'assign') s = 'dispatch';
   if (s === 'sre' || s === 'ship') s = 'deploy';
   return WORK_STAGE_SET.has(s) ? s : '';
 }
@@ -1165,6 +1185,12 @@ function workerNameOf(w) {
   if (!w) return '';
   if (typeof w === 'string') return w.trim();
   return String(w.worktree || w.worker || w.name || w.handle || w.label || '').trim();
+}
+
+// One worker is one (project, worktree) pair: two projects may each run a worktree of the same name.
+function workerKeyOf(w) {
+  const project = w && typeof w === 'object' && w.project ? String(w.project).trim() : '';
+  return `${project}::${workerNameOf(w)}`;
 }
 
 function workerStageOf(w) {
@@ -1188,6 +1214,7 @@ function matchWorkersForTask(task, activeWorkers) {
     : extractPrNum(`${tid} ${task?.title || ''} ${liveWorker} ${task?.next_action || ''}`);
 
   const exactMatches = [];
+  const namedMatches = [];
   const prMatches = [];
   const projMatches = [];
 
@@ -1200,8 +1227,12 @@ function matchWorkersForTask(task, activeWorkers) {
     const wRunner = isObj && w.runner ? String(w.runner).trim() : '';
     const sameTask = Boolean(tid && wTid && wTid === tid);
     const sameWorker = Boolean(liveWorker && ((wName && wName === liveWorker) || (wRunner && wRunner === liveWorker)));
-    if (sameTask || sameWorker) {
+    if (sameTask) {
       exactMatches.push(w);
+      continue;
+    }
+    if (sameWorker) {
+      namedMatches.push({ w, own: Boolean(proj && wProj === proj) });
       continue;
     }
     if (!proj || (wProj && wProj !== proj)) continue;
@@ -1226,12 +1257,19 @@ function matchWorkersForTask(task, activeWorkers) {
     }
   }
 
+  // The task's worker name in the task's own project is that worker; a worker by the same name in another
+  // project is somebody else, and counts only when the task's project has none by that name.
+  const ownNamed = namedMatches.filter(m => m.own);
+  for (const m of (ownNamed.length > 0 ? ownNamed : namedMatches)) exactMatches.push(m.w);
+
   const targeted = [...exactMatches, ...prMatches];
   return targeted.length > 0 ? targeted : projMatches;
 }
 
 // Platform-agnostic projection for live external workers that have no matching open active task yet.
 // Produces read-only live station items so the 8-bit stage & telemetry floor always reflect real execution.
+// matchedWorkerNames holds worker keys (project::worktree, see workerKeyOf); a bare name in it still hides every
+// worker by that name.
 export function projectUntrackedLiveWorkers(
   activeWorkers = [],
   matchedWorkerNames = new Set(),
@@ -1268,18 +1306,26 @@ export function projectUntrackedLiveWorkers(
     wsProjSet = new Set(workspaceProjects.map(p => String(p || '').trim()).filter(Boolean));
   }
 
-  const seenWorktrees = new Set();
+  const keysByName = new Map();
+  for (const raw of workers) {
+    const name = workerNameOf(raw);
+    if (!name) continue;
+    if (!keysByName.has(name)) keysByName.set(name, new Set());
+    keysByName.get(name).add(workerKeyOf(raw));
+  }
+  const seenWorkers = new Set();
   const projected = [];
   for (const raw of workers) {
     if (!raw) continue;
     const isObj = typeof raw === 'object';
     const worktree = workerNameOf(raw);
-    if (!worktree || seenWorktrees.has(worktree)) continue;
+    const workerKey = workerKeyOf(raw);
+    if (!worktree || seenWorkers.has(workerKey)) continue;
 
     const aliases = isObj
       ? [worktree, raw.worktree, raw.worker, raw.name, raw.handle, raw.label].map(v => String(v || '').trim()).filter(Boolean)
       : [worktree];
-    if (aliases.some(a => matchedSet.has(a))) continue;
+    if (matchedSet.has(workerKey) || aliases.some(a => matchedSet.has(a))) continue;
 
     const project = isObj && raw.project ? String(raw.project).trim() : '';
     if (!project) {
@@ -1293,21 +1339,26 @@ export function projectUntrackedLiveWorkers(
     }
 
     const rawStage = isObj && typeof raw.stage === 'string' ? raw.stage.trim().toLowerCase() : '';
-    const normRawStage = (rawStage === 'sre' || rawStage === 'ship') ? 'deploy' : rawStage;
+    const normRawStage = (rawStage === 'triage' || rawStage === 'assign')
+      ? 'dispatch'
+      : (rawStage === 'sre' || rawStage === 'ship')
+        ? 'deploy'
+        : rawStage;
     const candidateStage = (normRawStage && normRawStage !== 'none' && normRawStage !== 'null')
       ? normRawStage
       : inferWorkerStage(worktree);
     let stage = workKeySet.has(candidateStage) ? candidateStage : '';
     if (!stage) {
       if (candidateStage === 'review' || candidateStage === 'deploy') stage = reviewStage.key;
-      else if (candidateStage === 'spec') stage = workStages[0].key;
+      else if (candidateStage === 'dispatch' || candidateStage === 'spec') stage = workStages[0].key;
       else stage = primaryDevStage.key;
     }
 
-    seenWorktrees.add(worktree);
-    const segment = stage === 'spec' ? 'spec' : ((stage === 'review' || stage === 'deploy') ? 'ship' : 'dev');
+    seenWorkers.add(workerKey);
+    const segment = (stage === 'dispatch' || stage === 'spec') ? 'spec' : ((stage === 'review' || stage === 'deploy') ? 'ship' : 'dev');
     const item = {
-      id: '__live__:' + worktree,
+      // A name only one worker carries keeps its plain id; a shared one is told apart by its project
+      id: '__live__:' + (keysByName.get(worktree).size > 1 ? workerKey : worktree),
       project,
       title: worktree,
       state: 'running',
@@ -1372,7 +1423,7 @@ export function isFastTrackComplexity(raw) {
 
 function classifyWorkStage(task, options) {
   const liveStage = resolveLiveWorkerStage(task, options);
-  if (liveStage === 'deploy' || liveStage === 'review' || liveStage === 'test' || liveStage === 'spec') {
+  if (liveStage === 'deploy' || liveStage === 'review' || liveStage === 'test' || liveStage === 'spec' || liveStage === 'dispatch') {
     return liveStage;
   }
   const explicitStage = normalizeWorkStage(task.stage);
@@ -1625,6 +1676,16 @@ export function getBlueprintStageActions(task, stage, blueprint = DEFAULT_SOFTWA
         isReview: false,
         isDeploy: false,
       };
+    } else if (stage === 'dispatch') {
+      nextAction = {
+        label: '送往指揮官室',
+        state: 'running',
+        stage: 'spec',
+        fromStage: 'dispatch',
+        toastText: '已送往指揮官室規劃',
+        isReview: false,
+        isDeploy: false,
+      };
     }
   } else if (nextStage) {
     nextAction = {
@@ -1725,8 +1786,8 @@ export function buildBlueprintPayload(draft = {}) {
   }
 
   const rawStages = Array.isArray(draft.stages) ? draft.stages : [];
-  if (rawStages.length < 3 || rawStages.length > 6) {
-    errors.push(`流水線站點數量須介於 3 至 6 站之間（目前為 ${rawStages.length} 站）`);
+  if (rawStages.length < 3 || rawStages.length > 8) {
+    errors.push(`流水線站點數量須介於 3 至 8 站之間（目前為 ${rawStages.length} 站）`);
   }
 
   const stages = [];
@@ -2072,30 +2133,39 @@ export function filterRosterEntries(entries = [], query = '') {
   });
 }
 
-function stepIndexFor(task, stage) {
+function stepIndexFor(task, stage, isSeven = false) {
+  const off = isSeven ? 1 : 0;
+  if (stage === 'dispatch') return 0;
   if (stage === 'decision' || stage === 'blocked' || stage === 'alert') {
-    if (normalizeWorkStage(task?.live_stage || task?.stage) === 'deploy') return 4;
+    const taskSt = normalizeWorkStage(task?.live_stage || task?.stage);
+    if (taskSt === 'dispatch') return 0;
+    if (taskSt === 'deploy') return 4 + off;
     const seg = String(task?.segment || '');
-    if (seg === 'spec') return 0;
-    if (seg === 'ship') return 3;
-    return 1;
+    if (seg === 'spec') return off;
+    if (seg === 'ship') return 3 + off;
+    return 1 + off;
   }
-  return (STAGE_META[stage] && STAGE_META[stage].stepIndex) ?? 1;
+  const base = (STAGE_META[stage] && STAGE_META[stage].stepIndex) ?? 1;
+  return base + off;
 }
 
-function stepIndexForFast(task, stage) {
-  if (stage === 'spec') return 0;
-  if (stage === 'dev') return 1;
-  if (stage === 'test') return 2;
-  if (stage === 'review' || stage === 'deploy' || stage === 'done') return 3;
+function stepIndexForFast(task, stage, isSeven = false) {
+  const off = isSeven ? 1 : 0;
+  if (stage === 'dispatch') return 0;
+  if (stage === 'spec') return off;
+  if (stage === 'dev') return 1 + off;
+  if (stage === 'test') return 2 + off;
+  if (stage === 'review' || stage === 'deploy' || stage === 'done') return 3 + off;
   if (stage === 'decision' || stage === 'blocked' || stage === 'alert') {
+    const taskSt = normalizeWorkStage(task?.live_stage || task?.stage);
+    if (taskSt === 'dispatch') return 0;
     const seg = String(task?.segment || '');
-    if (seg === 'spec') return 0;
-    if (task?.pr_ci === 'fail' || task?.pr_ci === 'conflict') return 2;
-    if (seg === 'ship') return 3;
-    return 1;
+    if (seg === 'spec') return off;
+    if (task?.pr_ci === 'fail' || task?.pr_ci === 'conflict') return 2 + off;
+    if (seg === 'ship') return 3 + off;
+    return 1 + off;
   }
-  return 1;
+  return 1 + off;
 }
 
 // ---------------------------------------------------------------- DOM & SVG helpers
@@ -2236,7 +2306,7 @@ function buildSceneSvg(doc, kind, size = 60) {
     return svg;
   }
 
-  if (kind === 'spec') {
+  if (kind === 'dispatch' || kind === 'spec') {
     svg.append(
       pixelGroup(doc, null, [
         [12, 17, 1, 5, 'K'], [20, 17, 1, 5, 'K'], [16, 17, 1, 4, 'D'],
@@ -2579,9 +2649,10 @@ function renderPipeline(doc, task, stage, geom = null) {
   let idx;
   let fastTrack = false;
   if (isGolden) {
+    const isSeven = Boolean(geom?.isGoldenSoftware7);
     fastTrack = matchesFast && stage !== 'deploy';
-    steps = fastTrack ? PIPE_STEPS_FAST : PIPE_STEPS;
-    idx = fastTrack ? stepIndexForFast(task, stage) : stepIndexFor(task, stage);
+    steps = fastTrack ? (isSeven ? PIPE_STEPS_FAST_7 : PIPE_STEPS_FAST) : (isSeven ? PIPE_STEPS_7 : PIPE_STEPS);
+    idx = fastTrack ? stepIndexForFast(task, stage, isSeven) : stepIndexFor(task, stage, isSeven);
   } else {
     const reviewIdx = geom.stages.findIndex(s => s.staffing !== 'terminal' && s.state_hint === 'review');
     const canSkipReview = matchesFast && reviewIdx >= 0 && geom.stages.length > 3;
@@ -3237,6 +3308,11 @@ function renderQueueRow(doc, task, stage, handlers, uiState = null, splitEpicMap
   top.append(
     el(doc, 'span', 'st-q-state' + (stage === 'paused' ? ' is-paused' : ' is-' + task.state), stateLabel),
     el(doc, 'span', 'st-prio p' + task.priority, 'P' + task.priority),
+  );
+  // The complexity tier, as on the station cards: which waiting task to pick up next depends on it
+  const tierBadge = buildComplexityBadge(doc, task.complexity);
+  if (tierBadge) top.append(tierBadge);
+  top.append(
     el(doc, 'span', 'st-proj', task.project),
     el(doc, 'span', 'st-task-id mono', task.id),
   );
@@ -3347,7 +3423,15 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
     const isCiTest = !isUntracked && sensingCi && isCiTestingTask(task, stage, agent.liveWorkers);
     const stageLabel = isCiTest ? 'CI 測試中' : meta.label;
     const roleTag = activeGeom.isGoldenSoftware
-      ? (agent.role === 'commander' ? '總指揮' : agent.role === 'architect' ? '總架構師' : agent.role === 'sre' ? 'SRE 部署' : '專案工位')
+      ? (agent.role === 'dispatcher'
+        ? (agent.dispatcherLabel || '總指揮')
+        : agent.role === 'commander'
+          ? (activeGeom.isGoldenSoftware7 ? '指揮官' : '總指揮')
+          : agent.role === 'architect'
+            ? '總架構師'
+            : agent.role === 'sre'
+              ? 'SRE 部署'
+              : '專案工位')
       : (bayStage?.label || '工作站');
     const accCls = meta.accentIndex >= 0 ? ` st-acc-${meta.accentIndex}` : '';
     const head = el(doc, 'div', 'st-hc-head');
@@ -3405,13 +3489,15 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
     children.push(action);
     if (agent.queuedCount > 0) {
       const qLabel = activeGeom.isGoldenSoftware
-        ? (agent.role === 'commander'
-          ? `同區待切分：另有 ${agent.queuedCount} 筆規格任務排隊中`
-          : agent.role === 'architect'
-            ? `同區待審查：另有 ${agent.queuedCount} 筆 PR 疊放待審`
-            : agent.role === 'sre'
-              ? `同區待部署：另有 ${agent.queuedCount} 筆任務排隊上線`
-              : `同專案排隊：另有 ${agent.queuedCount} 筆開發任務`)
+        ? (agent.role === 'dispatcher'
+          ? `同區待派工：另有 ${agent.queuedCount} 筆待分流任務排隊中`
+          : agent.role === 'commander'
+            ? `同區待切分：另有 ${agent.queuedCount} 筆規格任務排隊中`
+            : agent.role === 'architect'
+              ? `同區待審查：另有 ${agent.queuedCount} 筆 PR 疊放待審`
+              : agent.role === 'sre'
+                ? `同區待部署：另有 ${agent.queuedCount} 筆任務排隊上線`
+                : `同專案排隊：另有 ${agent.queuedCount} 筆開發任務`)
         : `同站排隊：另有 ${agent.queuedCount} 筆「${bayStage?.label || ''}」任務`;
       children.push(el(doc, 'div', 'st-hc-queue', qLabel));
     }
@@ -3476,6 +3562,36 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
     return;
   }
 
+  // Active dispatcher driven by real dispatcher_status / active_bots signal without a tracked task yet
+  if (agent.role === 'dispatcher' && agent.status === 'working' && !agent.task) {
+    const dispLbl = String(agent.dispatcherLabel || '總指揮').trim() || '總指揮';
+    const ds = agent.dispatcherStatus || {};
+    const recentCount = Array.isArray(ds.recent_dispatches) ? ds.recent_dispatches.length : 0;
+    const activeDispCount = Array.isArray(ds.active_dispatch_tasks) ? ds.active_dispatch_tasks.length : 0;
+    const head = el(doc, 'div', 'st-hc-head');
+    head.append(
+      el(doc, 'span', 'st-hc-badge st-acc-7 st-stage-dispatch', `${dispLbl} · 派工中`),
+      el(doc, 'span', 'st-hc-time', 'LIVE'),
+    );
+    const metaParts = [];
+    if (ds.bot_working) metaParts.push('總指揮即時運作中');
+    if (activeDispCount > 0) metaParts.push(`${activeDispCount} 筆待分流任務`);
+    if (recentCount > 0) metaParts.push(`近期派工 ${recentCount} 筆`);
+    const desc = metaParts.length > 0
+      ? `真實感測訊號：${metaParts.join(' · ')}。`
+      : '即時感測偵測到總指揮受理與分流派工中。';
+    cardEl.className = 'st-hover-card st-acc-7 st-stage-dispatch';
+    cardEl.replaceChildren(
+      head,
+      el(doc, 'div', 'st-hc-title', `${dispLbl}（派工運作中）`),
+      el(doc, 'div', 'st-hc-action', desc),
+      el(doc, 'div', 'st-hc-foot', '點擊篩選派工階段任務'),
+    );
+    cardEl.hidden = false;
+    positionHoverCard(cardEl, agent.cx);
+    return;
+  }
+
   // Standby singleton role or resident project bot card
   const head = el(doc, 'div', 'st-hc-head');
   let titleText = '';
@@ -3483,11 +3599,21 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
   let footText = '';
   let stageCls = bayStage ? `st-acc-${bayStage.accentIndex}` : 'st-stage-dev';
 
-  if (activeGeom.isGoldenSoftware && agent.role === 'commander') {
+  if (agent.role === 'dispatcher') {
+    const dispLbl = String(agent.dispatcherLabel || '總指揮').trim() || '總指揮';
+    stageCls = 'st-acc-7 st-stage-dispatch';
+    head.append(el(doc, 'span', 'st-hc-badge st-acc-7 st-stage-dispatch', `${dispLbl} · 單一編制`));
+    titleText = `${dispLbl}（待命中）`;
+    descText = '負責受理需求、跨專案分流並派工至各產線；僅在偵測到真實派工訊號時亮起。';
+    footText = '點擊篩選派工階段任務';
+  } else if (activeGeom.isGoldenSoftware && agent.role === 'commander') {
     stageCls = 'st-stage-spec';
-    head.append(el(doc, 'span', 'st-hc-badge st-stage-spec', '總指揮 · 單一編制'));
+    const cmdTitle = activeGeom.isGoldenSoftware7 ? '指揮官 · 單一編制' : '總指揮 · 單一編制';
+    head.append(el(doc, 'span', 'st-hc-badge st-stage-spec', cmdTitle));
     titleText = '規劃與 PR 切分指揮官（待命中）';
-    descText = '全廠僅配置 1 位總指揮，負責拆解規格並透過輸送帶將任務箱派發給各專案機器人。';
+    descText = activeGeom.isGoldenSoftware7
+      ? '負責收單後拆解規格、切分 PR 並透過輸送帶派發任務箱給各專案機器人。'
+      : '全廠僅配置 1 位總指揮，負責拆解規格並透過輸送帶將任務箱派發給各專案機器人。';
     footText = '點擊篩選規劃階段任務';
   } else if (activeGeom.isGoldenSoftware && agent.role === 'architect') {
     stageCls = 'st-stage-review';
@@ -3558,18 +3684,31 @@ function buildAgentPinNode(doc, agent, pinOpts = false) {
   const sensingCi = geom.isGoldenSoftware || Boolean(geom.blueprint?.sensing?.pr_ci);
 
   const projDisplay = agent.project ? projectDisplayName(agent.project, projectMeta) : '';
-  const isLiveOnly = sensingRoles && !agent.task && agent.status === 'working' && (agent.workerCount || 0) > 0;
+  const testBayIdx = geom.isGoldenSoftware && geom.stageIndexByKey.has('test') ? geom.stageIndexByKey.get('test') : -1;
+  const isDispLiveOnly = agent.role === 'dispatcher' && !agent.task && agent.status === 'working';
+  const isLiveOnly = isDispLiveOnly || (sensingRoles && !agent.task && agent.status === 'working' && (agent.workerCount || 0) > 0);
   const isStandby = !agent.task && !isLiveOnly;
-  const isCiTest = Boolean(sensingCi && agent.task && geom.isGoldenSoftware && agent.bayIndex === 2 && isCiTestingTask(agent.task, agent.stage, agent.liveWorkers));
+  const isCiTest = Boolean(sensingCi && agent.task && geom.isGoldenSoftware && agent.bayIndex === testBayIdx && isCiTestingTask(agent.task, agent.stage, agent.liveWorkers));
   const accCls = (!isStageAlert(agent.stage) && bayStage) ? ` st-acc-${bayStage.accentIndex}` : '';
   const stageClass = isStandby
-    ? (agent.role === 'commander' ? 'st-pin-spec' : agent.role === 'architect' ? 'st-pin-review' : agent.role === 'sre' ? 'st-pin-deploy' : agent.role === 'shipper' ? 'st-pin-done' : 'st-pin-dev')
+    ? (agent.role === 'dispatcher'
+      ? 'st-pin-dispatch'
+      : agent.role === 'commander'
+        ? 'st-pin-spec'
+        : agent.role === 'architect'
+          ? 'st-pin-review'
+          : agent.role === 'sre'
+            ? 'st-pin-deploy'
+            : agent.role === 'shipper'
+              ? 'st-pin-done'
+              : 'st-pin-dev')
     : ('st-pin-' + (agent.stage || 'dev'));
   const pin = el(
     doc,
     'button',
     `st-pin${accCls} ${stageClass}`
       + (isStandby ? ' is-standby' : '')
+      + (isDispLiveOnly ? ' is-working' : '')
       + (isCiTest ? ' is-ci-testing' : '')
       + (isPerProjBay ? ' is-bay1' : '')
       + (isSelected ? ' is-open' : '')
@@ -3592,19 +3731,28 @@ function buildAgentPinNode(doc, agent, pinOpts = false) {
   dot.style.backgroundColor = (agent.projectHelmet || agent.helmet).fill;
   pin.append(dot);
 
-  if (agent.role === 'commander' || agent.role === 'architect' || agent.role === 'sre' || agent.role === 'specialist') {
-    const roleShort = geom.isGoldenSoftware
-      ? (agent.role === 'commander' ? '指揮官' : agent.role === 'architect' ? '架構師' : agent.role === 'sre' ? 'SRE' : (bayStage?.short_label || '專員'))
-      : (bayStage?.short_label || '專員');
-    const roleFull = geom.isGoldenSoftware
-      ? (agent.role === 'commander' ? '總指揮規劃中' : agent.role === 'architect' ? '總架構師審查中' : agent.role === 'sre' ? 'SRE 部署中' : `${bayStage?.label || '專員'}運作中`)
-      : `${bayStage?.label || roleShort}運作中`;
-    const roleIdle = geom.isGoldenSoftware
-      ? (agent.role === 'commander' ? '總指揮待命中' : agent.role === 'architect' ? '總架構師待命中' : agent.role === 'sre' ? 'SRE 部署待命中' : `${bayStage?.label || '專員'}待命中`)
-      : `${bayStage?.label || roleShort}待命中`;
-    const qSuffix = geom.isGoldenSoftware
-      ? (agent.role === 'commander' ? '待切' : agent.role === 'sre' ? '待部署' : '待審')
-      : '排隊';
+  if (agent.role === 'dispatcher' || agent.role === 'commander' || agent.role === 'architect' || agent.role === 'sre' || agent.role === 'specialist') {
+    const dispLbl = String(agent.dispatcherLabel || (typeof pinOpts === 'object' ? pinOpts.dispatcherLabel : '') || '總指揮').trim() || '總指揮';
+    const roleShort = agent.role === 'dispatcher'
+      ? dispLbl
+      : geom.isGoldenSoftware
+        ? (agent.role === 'commander' ? '指揮官' : agent.role === 'architect' ? '架構師' : agent.role === 'sre' ? 'SRE' : (bayStage?.short_label || '專員'))
+        : (bayStage?.short_label || '專員');
+    const roleFull = agent.role === 'dispatcher'
+      ? `${dispLbl}派工中`
+      : geom.isGoldenSoftware
+        ? (agent.role === 'commander' ? (geom.isGoldenSoftware7 ? '指揮官規劃中' : '總指揮規劃中') : agent.role === 'architect' ? '總架構師審查中' : agent.role === 'sre' ? 'SRE 部署中' : `${bayStage?.label || '專員'}運作中`)
+        : `${bayStage?.label || roleShort}運作中`;
+    const roleIdle = agent.role === 'dispatcher'
+      ? `${dispLbl}待命中`
+      : geom.isGoldenSoftware
+        ? (agent.role === 'commander' ? (geom.isGoldenSoftware7 ? '指揮官待命中' : '總指揮待命中') : agent.role === 'architect' ? '總架構師待命中' : agent.role === 'sre' ? 'SRE 部署待命中' : `${bayStage?.label || '專員'}待命中`)
+        : `${bayStage?.label || roleShort}待命中`;
+    const qSuffix = agent.role === 'dispatcher'
+      ? '待派'
+      : geom.isGoldenSoftware
+        ? (agent.role === 'commander' ? '待切' : agent.role === 'sre' ? '待部署' : '待審')
+        : '排隊';
     if (agent.task) {
       const workerCount = sensingRoles ? (Number(agent.workerCount) || 0) : 0;
       const sreRunner = agent.role === 'sre'
@@ -3633,6 +3781,13 @@ function buildAgentPinNode(doc, agent, pinOpts = false) {
       const multiAria = workerCount >= 2 ? ` · LIVE ×${workerCount}` : ((workerCount === 1 || (agent.role === 'sre' && agent.task.live_state === 'live')) ? ' · LIVE' : '');
       const runnerAria = sreRunner ? ` · ${sreRunner}` : '';
       pin.setAttribute('aria-label', `${roleFull} · ${projDisplay}${multiAria}${runnerAria} · ${agent.task.title}`);
+    } else if (isDispLiveOnly) {
+      pin.append(
+        el(doc, 'span', 'st-pin-stage', roleShort),
+        el(doc, 'span', 'st-pin-proj', '派工中'),
+        el(doc, 'span', 'st-pin-multi', 'LIVE'),
+      );
+      pin.setAttribute('aria-label', `${roleFull} · LIVE`);
     } else {
       pin.append(el(doc, 'span', 'st-pin-stage', roleShort), el(doc, 'span', 'st-pin-proj', '待命'));
       pin.setAttribute('aria-label', roleIdle);
@@ -3665,8 +3820,8 @@ function buildAgentPinNode(doc, agent, pinOpts = false) {
       el(doc, 'span', 'st-pin-stage' + (isCiTest ? ' is-ci-testing' : ''), isCiTest ? 'CI 測試中' : meta.short),
     );
     if (!isCiTest && workerCount >= 2) {
-      pin.append(el(doc, 'span', 'st-pin-multi', (geom.isGoldenSoftware && agent.bayIndex === 2) ? `LIVE ×${workerCount}` : `×${workerCount}`));
-    } else if (!isCiTest && geom.isGoldenSoftware && agent.bayIndex === 2 && workerCount === 1) {
+      pin.append(el(doc, 'span', 'st-pin-multi', (geom.isGoldenSoftware && agent.bayIndex === testBayIdx) ? `LIVE ×${workerCount}` : `×${workerCount}`));
+    } else if (!isCiTest && geom.isGoldenSoftware && agent.bayIndex === testBayIdx && workerCount === 1) {
       pin.append(el(doc, 'span', 'st-pin-multi', 'LIVE'));
     } else if (agent.queuedCount > 0) {
       pin.append(el(doc, 'span', 'st-pin-q', `+${agent.queuedCount}`));
@@ -3888,7 +4043,7 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
       acts.append(wakeBtn);
 
       if (t.state === 'ready') {
-        if ((!activeGeom.isGoldenSoftware || shelf.stage === 'deploy') && stageActions.startAction) {
+        if ((!activeGeom.isGoldenSoftware || shelf.stage === 'deploy' || shelf.stage === 'dispatch') && stageActions.startAction) {
           const sa = stageActions.startAction;
           const startBtn = el(doc, 'button', 'st-spop-btn ' + (shelf.stage === 'deploy' ? 'is-deploy' : 'is-next'), sa.label);
           startBtn.type = 'button';
@@ -4922,7 +5077,7 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
   const titleWrap = el(doc, 'div', 'st-pmod-title-wrap');
   titleWrap.append(
     el(doc, 'h3', 'st-pmod-title', '流水線設定'),
-    el(doc, 'span', 'st-pmod-sub', '管理內建與自訂工作坊藍圖（支援 3–6 站，立即熱更新）'),
+    el(doc, 'span', 'st-pmod-sub', '管理內建與自訂工作坊藍圖（支援 3–8 站，立即熱更新）'),
   );
   const closeBtn = el(doc, 'button', 'st-pmod-close', '×');
   closeBtn.type = 'button';
@@ -5160,13 +5315,13 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
     );
 
     const stagesHead = el(doc, 'div', 'st-pmod-stages-head');
-    stagesHead.append(el(doc, 'h4', 'st-pmod-stages-title', `站點設計（${draft.stages.length} / 6 站 · 末站固定為終點交付）`));
+    stagesHead.append(el(doc, 'h4', 'st-pmod-stages-title', `站點設計（${draft.stages.length} / 8 站 · 末站固定為終點交付）`));
     const addStageBtn = el(doc, 'button', 'st-pmod-btn is-add-stage', '＋ 新增站點');
     addStageBtn.type = 'button';
     addStageBtn.dataset.pipeAddStage = '1';
-    addStageBtn.disabled = draft.stages.length >= 6;
+    addStageBtn.disabled = draft.stages.length >= 8;
     addStageBtn.addEventListener('click', () => {
-      if (draft.stages.length >= 6) return;
+      if (draft.stages.length >= 8) return;
       const num = draft.stages.length;
       const newStage = {
         key: `stage_${num}`,
@@ -5705,7 +5860,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   const wsCounts = new Map();
   for (const bp of availableBlueprints) wsCounts.set(bp.id, { open: 0, active: 0 });
   const bpById = new Map(availableBlueprints.map(bp => [bp.id, bp]));
-  const rawAllWorkers = isDemo ? [] : (Array.isArray(uiState.senseData?.active_workers) ? uiState.senseData.active_workers : []);
+  // Only a fresh sensor's worker list is used (the same rule as the office): a sensor that stopped reporting
+  // cannot vouch for anybody, so its last list must not keep stations lit or add items nobody is working on.
+  const senseListsFresh = !isDemo && uiState.senseData?.stale_sensor !== true;
+  const rawAllWorkers = senseListsFresh && Array.isArray(uiState.senseData?.active_workers) ? uiState.senseData.active_workers : [];
   const realSplitEpicMap = buildSplitEpicMap(realTasks);
   for (const t of realTasks) {
     if (!t || t.state === 'closed') continue;
@@ -5802,20 +5960,17 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   const allRealActiveItems = allClassified.filter(item => isStageActiveInGeom(item.stage, geom)).sort(sortActive);
 
   // Collect worker names already matched to open active tasks so remaining live workers can be projected
+  // (as project::worktree keys: a worker by the same name in another project is not matched by this)
   const matchedWorkerNames = new Set();
   const activeRealTaskIds = new Set(allRealActiveItems.map(it => String(it.task.id)));
   for (const { task } of allRealActiveItems) {
-    const lw = String(task.live_worker || '').trim();
-    if (lw) matchedWorkerNames.add(lw);
     for (const mw of matchWorkersForTask(task, rawActiveWorkers)) {
-      const wn = workerNameOf(mw);
-      if (wn) matchedWorkerNames.add(wn);
+      if (workerNameOf(mw)) matchedWorkerNames.add(workerKeyOf(mw));
     }
   }
   for (const w of rawActiveWorkers) {
     if (w && typeof w === 'object' && w.task_id && activeRealTaskIds.has(String(w.task_id).trim())) {
-      const wn = workerNameOf(w);
-      if (wn) matchedWorkerNames.add(wn);
+      if (workerNameOf(w)) matchedWorkerNames.add(workerKeyOf(w));
     }
   }
   const workspaceProjectSet = new Set(filterProjects);
@@ -5840,16 +5995,18 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     ? allProjectedItems.filter(item => item.task.project === activeProject)
     : allProjectedItems;
 
-  const summaryStages = geom.isGoldenSoftware
-    ? SUMMARY_STAGES
-    : [
-      ...workStages.map(st => ({
-        id: st.key,
-        label: getStageVisualMeta(st.key, geom).label,
-        accentIndex: st.accentIndex,
-      })),
-      { id: 'alert', label: '警示／受阻', accentIndex: -1 },
-    ];
+  const summaryStages = geom.isGoldenSoftware7
+    ? SUMMARY_STAGES_7
+    : geom.isGoldenSoftware
+      ? SUMMARY_STAGES
+      : [
+        ...workStages.map(st => ({
+          id: st.key,
+          label: getStageVisualMeta(st.key, geom).label,
+          accentIndex: st.accentIndex,
+        })),
+        { id: 'alert', label: '警示／受阻', accentIndex: -1 },
+      ];
   const counts = {};
   for (const st of summaryStages) counts[st.id] = 0;
 
@@ -5917,6 +6074,15 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   if (doc?.body?.classList) doc.body.classList.toggle('st-theater', isTheater);
   if (container?.classList) container.classList.toggle('st-theater', isTheater);
 
+  const rawDispName = String(uiState.dispatcherName || uiState.senseData?.dispatcher_name || '').trim();
+  const rawDispLabel = String(uiState.dispatcherLabel || uiState.senseData?.dispatcher_label || '').trim();
+  const dispatcherLabel = rawDispLabel || (rawDispName ? (rawDispName.endsWith('總指揮') ? rawDispName : `${rawDispName} 總指揮`) : '總指揮');
+  const hasActiveDispatchTask = stageActiveItems.some(it => normalizeWorkStage(it.stage) === 'dispatch');
+  const freshSenseData = uiState.senseData && uiState.senseData.stale_sensor !== true ? uiState.senseData : null;
+  const dispatcherActive = isDemo
+    ? hasActiveDispatchTask
+    : isDispatcherSignalActive(freshSenseData, hasActiveDispatchTask ? [true] : []);
+
   const stageLayout = computeStageLayout(stageActiveItems, {
     isDark,
     projects: stageProjects,
@@ -5926,6 +6092,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     strictProjects: strictStageProjects,
     blueprint: activeBlueprint,
     geometry: geom,
+    dispatcherActive,
+    dispatcherLabel,
+    dispatcherStatus: isDemo ? null : (uiState.senseData?.dispatcher_status || null),
+    senseData: isDemo ? null : (uiState.senseData || null),
   });
   const shelfLayout = computeShelfLayout(stageTasks, stageActiveItems, {
     isDark,
@@ -6412,11 +6582,15 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     shell.append(ribbon);
   }
 
-  // Dynamic 3..6-Bay Proportional Retina Zone Header Bar aligned 1-to-1 over geom.bayRects (bayRect.w / STAGE_W * 100%)
-  const bayBar = el(doc, 'div', 'st-bay-headers');
+  // Dynamic 3..8-Bay Proportional Retina Zone Header Bar aligned 1-to-1 over geom.bayRects (bayRect.w / STAGE_W * 100%)
+  const bayBar = el(doc, 'div', 'st-bay-headers' + (geom.stageCount >= 7 ? ' is-dense-bays' : ''));
   bayBar.setAttribute('role', 'group');
-  bayBar.setAttribute('aria-label', geom.isGoldenSoftware ? '工坊六區產線分區' : `${activeBlueprint.name} ${geom.stageCount} 區產線分區`);
+  bayBar.setAttribute(
+    'aria-label',
+    geom.isGoldenSoftware7 ? '工坊七區產線分區' : (geom.isGoldenSoftware ? '工坊六區產線分區' : `${activeBlueprint.name} ${geom.stageCount} 區產線分區`),
+  );
   bayBar.style.gridTemplateColumns = geom.bayRects.map(r => `${r.w}fr`).join(' ');
+  const testBayIdx = geom.isGoldenSoftware && geom.stageIndexByKey.has('test') ? geom.stageIndexByKey.get('test') : -1;
   const floorTooltip = devPagination.floorMeta
     .map(fm => {
       const bits = [];
@@ -6426,6 +6600,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     })
     .join('｜');
 
+  const isLentWorker = findLentWorkers(allActiveItems, workersByProject);
   const projectedPerProjSet = new Set(
     allProjectedItems
       .filter(it => perProjBaySet.has(bayIndexForStage(it.task, it.stage, geom)) && it.task.project)
@@ -6441,7 +6616,8 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       ? fullStageProjectPool.filter(p => {
         if (projectedPerProjSet.has(p)) return false;
         const st = projectStats.get(p);
-        return st && st.liveWorkerCount > 0 && st.activeTaskCount === 0;
+        // A worker already standing for another project's task is not this project's "live with no task" worker
+        return st && st.activeTaskCount === 0 && (workersByProject.get(p) || []).some(w => !isLentWorker(p, w));
       }).length
       : (info?.liveOnlyCount || 0);
     const countVal = isTerminal
@@ -6547,16 +6723,39 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       return;
     }
 
-    const btn = el(doc, 'button', `st-bay-head ${accCls} st-bay-${b.key}` + (info?.hasAlert ? ' has-alert' : '') + (countVal === 0 && !isTerminal ? ' is-quiet' : ''));
+    const isDispatchBay = b.key === 'dispatch';
+    const isDispatchWorking = isDispatchBay && dispatcherActive;
+    const isQuietBay = !isTerminal && countVal === 0 && !isDispatchWorking;
+    const bayDisplayName = isDispatchBay
+      ? (dispatcherLabel === '總指揮' ? b.label : (dispatcherLabel.includes('派工') ? dispatcherLabel : `${dispatcherLabel}派工`))
+      : b.label;
+    const btn = el(
+      doc,
+      'button',
+      `st-bay-head ${accCls} st-bay-${b.key}`
+        + (info?.hasAlert ? ' has-alert' : '')
+        + (isDispatchWorking ? ' is-working' : '')
+        + (isQuietBay ? ' is-quiet' : ''),
+    );
     btn.type = 'button';
     btn.dataset.bayKey = b.key;
     btn.dataset.widthPct = widthPct;
+    if (isDispatchBay) {
+      btn.dataset.dispatcherLabel = dispatcherLabel;
+      btn.dataset.dispatcherActive = String(Boolean(isDispatchWorking));
+      btn.title = `${dispatcherLabel} · ${isDispatchWorking ? '即時派工運作中' : '待命中'}`;
+    }
     btn.setAttribute('aria-pressed', String(pressed));
     const left = el(doc, 'span', 'st-bay-title');
-    left.append(el(doc, 'span', 'st-bay-code', b.code), el(doc, 'span', 'st-bay-name', b.label));
+    left.append(el(doc, 'span', 'st-bay-code', b.code), el(doc, 'span', 'st-bay-name', bayDisplayName));
     const right = el(doc, 'span', 'st-bay-meta');
     if (info?.hasAlert) right.append(el(doc, 'span', 'st-bay-alert-dot', '!'));
-    if (geom.isGoldenSoftware && idx === 2 && info?.overflow > 0) {
+    if (isDispatchWorking && countVal === 0) {
+      const liveDot = el(doc, 'span', 'st-bay-live-dot');
+      liveDot.title = `${dispatcherLabel} 即時運作中`;
+      right.append(liveDot);
+    }
+    if (geom.isGoldenSoftware && idx === testBayIdx && info?.overflow > 0) {
       const ov = el(doc, 'span', 'st-bay-overflow', `+${info.overflow}`);
       ov.dataset.bayOverflow = 'test';
       ov.title = `測試台另有 ${info.overflow} 筆進行中任務`;
@@ -6835,6 +7034,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       targeted: isPerProjBot && activeProject === agent.project && selectedEmpProject !== agent.project,
       projectMeta,
       geometry: geom,
+      dispatcherLabel,
     });
     pin.addEventListener('mouseenter', () => syncHover(agent.id, true));
     pin.addEventListener('mouseleave', () => syncHover(null, false));
@@ -7166,6 +7366,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     shippedCount,
     blueprint: activeBlueprint,
     splitEpicMap,
+    dispatcherActive,
+    dispatcherLabel,
+    dispatcherStatus: isDemo ? null : (uiState.senseData?.dispatcher_status || null),
+    senseData: isDemo ? null : (uiState.senseData || null),
     events: isDemo ? [] : (Array.isArray(uiState.events) ? uiState.events : []),
     nowSec,
     catchupStorage: uiState.catchupStorage !== undefined ? uiState.catchupStorage : win?.sessionStorage,

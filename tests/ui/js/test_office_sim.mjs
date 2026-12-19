@@ -267,8 +267,37 @@ test('office-sim: real-data task classification, floorplan continuity, multi-sea
     },
   });
 
-  // Floorplan MUST NOT rebuild when blueprint, projects, and worker seat counts (1 each) did not change!
-  assert.equal(sim.state.floorplan, initialFp, 'floorplan must be preserved when layout signature is unchanged');
+  // T-1 (dev) and T-8 (project-tagged test) both sit in alpha's pod, so the pod is sized for two desks: every
+  // in-progress item routed to a pod gets a seat there (a test worker next to a dev worker used to have none).
+  assert.notEqual(sim.state.floorplan, initialFp, 'alpha grows to two desks for its dev + test work');
+  assert.equal(sim.state.agents.filter((a) => a.homeRoomId === 'project:dev:alpha').length, 2);
+  assert.equal(sim.state.agents.filter((a) => a.homeRoomId === 'project:dev:beta').length, 1);
+  assert.equal(sim.state.boss.x, bossXBefore, 'the Boss keeps its place across the rebuild');
+  assert.equal(sim.state.boss.y, bossYBefore);
+
+  // Floorplan MUST NOT rebuild when blueprint, projects, and worker seat counts did not change!
+  const sizedFp = sim.state.floorplan;
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta'],
+    tasks: [
+      { id: 'T-1', project: 'alpha', title: 'Core engine work', state: 'running', stage: 'dev', next_action: '實作核心模組 -> 測試' },
+      { id: 'T-2', project: 'alpha', title: 'Ready queued task', state: 'ready', stage: 'dev' },
+      { id: 'T-3', project: 'alpha', title: 'Blocked by dep', state: 'ready', stage: 'dev', unmet_deps: ['T-1'] },
+      { id: 'T-4', project: 'alpha', title: 'Waiting task', state: 'waiting', stage: 'dev' },
+      { id: 'T-5', project: 'alpha', title: 'Explicitly blocked', state: 'blocked', stage: 'dev' },
+      { id: 'T-6', project: 'beta', title: 'Draft spec', state: 'draft', stage: 'spec' },
+      { id: 'T-7', project: 'beta', title: 'Under review', state: 'review', stage: 'review', next_action: '架構審核邊界' },
+      { id: 'T-8', project: 'alpha', title: 'CI pending check', state: 'running', stage: 'dev', pr_ci: 'pending' },
+      { id: 'T-9', project: 'alpha', title: 'Already closed', state: 'closed', stage: 'done' },
+    ],
+    senseData: {
+      active_workers: [
+        { worktree: 'beta-live-dev', project: 'beta', stage: 'dev', agent: 'claude' },
+      ],
+    },
+  });
+  assert.equal(sim.state.floorplan, sizedFp, 'floorplan must be preserved when layout signature is unchanged');
   assert.equal(sim.state.boss.x, bossXBefore);
   assert.equal(sim.state.boss.y, bossYBefore);
 
@@ -315,7 +344,7 @@ test('office-sim: real-data task classification, floorplan continuity, multi-sea
     ],
     senseData: null,
   });
-  assert.notEqual(sim.state.floorplan, initialFp, 'floorplan should rebuild when alpha scales from 1 to 3 parallel seats');
+  assert.notEqual(sim.state.floorplan, sizedFp, 'floorplan should rebuild when alpha scales from 2 to 3 parallel seats');
   const alphaAgents = sim.state.agents.filter((a) => a.homeRoomId === 'project:dev:alpha');
   assert.equal(alphaAgents.length, 3);
   const avatarSeeds = new Set(alphaAgents.map((a) => a.avatar.seedKey));
@@ -419,7 +448,7 @@ test('office-sim: idle agents claim non-overlapping loungeSpots, emit steam/zzz/
   });
   smallSim.syncWorldData({ blueprint: bp, projects: ['alpha'], tasks: [], senseData: null });
   const smallActsByAgent = new Map();
-  for (let t = 0; t < 750; t += 1) {
+  for (let t = 0; t < 1050; t += 1) {
     smallSim.step(30);
     for (const a of smallSim.state.agents) {
       if (a.mode === 'lounge') {
@@ -887,21 +916,29 @@ test('office-sim v2 Wave B: 18-project 16-seat multi-floor setFloor(1), autonomo
   // Move Boss far away (and move agents/couriers away from boss door) -> doorOpen.boss must smoothly settle toward 0.0!
   sim.state.boss.x = 400;
   sim.state.boss.y = 716;
-  for (const c of sim.state.couriers) {
-    if (Math.hypot(c.x - 875, c.y - 574) < 160) {
-      c.x = 1520;
-      c.y = 864;
-      c.path = [];
+  // The door opens for anyone within its trigger radius of the doorway span (x 808..942 at y 574), a walker who
+  // is only passing included. "Nobody nearby" therefore has to hold for the whole settle time, not just at its start.
+  const nearBossDoor = (e) => Math.hypot(e.x - Math.max(808, Math.min(942, e.x)), e.y - 574) < 160;
+  const keepEveryoneAwayFromBossDoor = () => {
+    for (const c of sim.state.couriers) {
+      if (nearBossDoor(c)) {
+        c.x = 1520;
+        c.y = 864;
+        c.path = [];
+      }
     }
-  }
-  for (const a of sim.state.agents) {
-    if (Math.hypot(a.x - 875, a.y - 574) < 160) {
-      a.x = 448;
-      a.y = 448;
-      a.path = [];
+    for (const a of sim.state.agents) {
+      if (nearBossDoor(a)) {
+        a.x = 448;
+        a.y = 448;
+        a.path = [];
+      }
     }
+  };
+  for (let i = 0; i < 24; i += 1) {
+    keepEveryoneAwayFromBossDoor();
+    sim.step(25);
   }
-  for (let i = 0; i < 24; i += 1) sim.step(25);
   assert.ok(sim.state.doorOpen.boss <= 0.1, `doorOpen.boss must settle toward 0 when nobody is nearby (got ${sim.state.doorOpen.boss})`);
 
   // 5. Wave B nearbyBot detection & triggerBotReply ('收到，馬上處理！')
@@ -1123,6 +1160,190 @@ test('office-sim Route-A: 5-emotion state machine (rush/think/frustrated/happy/r
   sim.setBossKeys({});
   for (let i = 0; i < 12; i += 1) sim.step(25); // 300ms idle > 150ms reset threshold
   assert.equal(sim.state.boss.walkDistPx, 0, 'walkDistPx must reset smoothly to 0 after >0.15s idle');
+});
+
+test('office-sim: live SRE deploy routing, live SRE agent states, in-room deploy close flash without self-courier & standalone sre exclusion', () => {
+  const bp = BUILTIN_BLUEPRINTS['software-factory'];
+  const sim = createOfficeSim({
+    blueprint: bp,
+    projects: ['alpha', 'beta', 'ops', 'sre'],
+    rng: createSeededRng(4972),
+  });
+
+  // Standalone ops/sre projects must NOT spawn empty dev pods on startup
+  assert.ok(sim.state.floorplan.roomsById['project:dev:alpha']);
+  assert.ok(sim.state.floorplan.roomsById['project:dev:beta']);
+  assert.equal(sim.state.floorplan.roomsById['project:dev:ops'], undefined, 'ops must not spawn an empty dev pod');
+  assert.equal(sim.state.floorplan.roomsById['project:dev:sre'], undefined, 'sre must not spawn an empty dev pod');
+
+  const sreAgent = sim.state.agents.find((a) => a.homeRoomId === 'dept:done');
+  assert.ok(sreAgent && sreAgent.role === 'sre');
+
+  // 1. Live running deploy task for alpha + active worker stage inference (keeping -dev- priority over -test-)
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta', 'ops', 'sre'],
+    tasks: [
+      {
+        id: 'DEP-1',
+        project: 'alpha',
+        title: 'Rollout gateway v2',
+        state: 'running',
+        stage: 'deploy',
+        next_action: '執行正式機滾動部署',
+      },
+      {
+        id: 'DEV-TESTFIX',
+        project: 'beta',
+        title: 'Fix flaky test helper',
+        state: 'running',
+        live_worker: 'beta-dev-testfix',
+      },
+      {
+        id: 'SRE-READY',
+        project: 'sre',
+        title: 'Inspect remote node',
+        state: 'ready',
+      },
+    ],
+    senseData: {
+      active_workers: [
+        { worktree: 'beta-dev-testfix', project: 'beta', task_id: 'DEV-TESTFIX' },
+        { worktree: 'remote-sre', project: 'sre', task_id: 'DEP-1' },
+      ],
+    },
+  });
+
+  // Standalone "sre" project with non-dev tasks still does NOT spawn an empty dev pod
+  assert.equal(sim.state.floorplan.roomsById['project:dev:sre'], undefined);
+  assert.equal(sim.state.floorplan.roomsById['project:dev:ops'], undefined);
+
+  const mSre = sim.state.roomMetrics['dept:done'];
+  const mAlpha = sim.state.roomMetrics['project:dev:alpha'];
+  const mBeta = sim.state.roomMetrics['project:dev:beta'];
+
+  assert.equal(mSre.activeCount, 1, 'deploy task must light up SRE Server Room');
+  assert.equal(mSre.queuedCount, 1, 'standalone sre ready task must route to SRE queuedTasks');
+  assert.equal(mSre.isLit, true);
+  assert.equal(mSre.workingTasks[0].id, 'DEP-1');
+  assert.equal(mAlpha.activeCount, 0, 'alpha deploy task must route to SRE room, not alpha dev pod');
+  assert.equal(mBeta.activeCount, 1, 'explicit -dev- worker token must keep dev priority over incidental -test-');
+
+  // Live SRE agent binds working deploy task details & authentic bubble
+  assert.equal(sreAgent.taskId, 'DEP-1');
+  assert.equal(sreAgent.taskTitle, 'Rollout gateway v2');
+  assert.equal(sreAgent.mode, 'work');
+  assert.equal(sreAgent.pose, 'sit_type');
+  assert.equal(sreAgent.activity, 'work');
+  assert.ok(sreAgent.activityLabel.includes('執行正式機滾動部署'));
+  assert.equal(typeof sreAgent.speechBubble, 'string');
+  assert.ok(sreAgent.speechBubble.length > 0);
+
+  // 2. Closing a deploy task ALREADY inside SRE room must trigger sreDeployFlash + celebration with ZERO self-courier!
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta', 'ops', 'sre'],
+    tasks: [
+      {
+        id: 'DEP-1',
+        project: 'alpha',
+        title: 'Rollout gateway v2',
+        state: 'closed',
+        stage: 'deploy',
+      },
+      {
+        id: 'SRE-READY',
+        project: 'sre',
+        title: 'Inspect remote node',
+        state: 'ready',
+      },
+    ],
+    senseData: null,
+  });
+
+  assert.ok(sim.state.sreDeployFlash > 1.0, 'closing deploy task inside SRE room must trigger sreDeployFlash');
+  assert.ok(sim.state.roomMetrics['dept:done'].deployFlash > 0, 'closing deploy task inside SRE room must trigger metrics.deployFlash');
+  assert.equal(sreAgent.pose, 'celebrate', 'SRE agent must celebrate when in-room deploy task closes');
+  assert.equal(sreAgent.speechBubble, '上線完成!');
+  assert.equal(
+    sim.state.couriers.filter((c) => c.phase !== 'idle').length,
+    0,
+    'closing task already inside SRE room must NOT spawn a zero-distance self-courier',
+  );
+
+  // Advance past celebration timer -> SRE agent transitions cleanly to queued deploy count!
+  for (let i = 0; i < 70; i += 1) sim.step(25);
+  assert.equal(sreAgent.taskId, null);
+  assert.equal(sreAgent.activity, 'work');
+  assert.equal(sreAgent.activityLabel, '待部署佇列（1 筆）');
+  assert.equal(sreAgent.speechBubble, null);
+
+  // 3. Blocked deploy task sets SRE alert state & keeps SRE room lit
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta', 'ops', 'sre'],
+    tasks: [
+      {
+        id: 'SRE-BLK',
+        project: 'sre',
+        title: '憑證續期受阻',
+        state: 'blocked',
+        next_action: '重啟憑證代理',
+      },
+    ],
+    senseData: null,
+  });
+
+  const mSreBlocked = sim.state.roomMetrics['dept:done'];
+  assert.equal(mSreBlocked.activeCount, 0);
+  assert.equal(mSreBlocked.blockedCount, 1);
+  assert.equal(mSreBlocked.isLit, true, 'blocked deploy task must keep SRE room lit');
+  assert.equal(sreAgent.taskId, 'SRE-BLK');
+  assert.equal(sreAgent.taskTitle, '憑證續期受阻');
+  assert.equal(sreAgent.activity, 'alert');
+  assert.equal(sreAgent.activityLabel, 'SRE 維運受阻');
+  assert.equal(typeof sreAgent.speechBubble, 'string');
+  assert.ok(sreAgent.speechBubble.includes('重啟憑證代理'));
+
+  // 4. Completely idle SRE room returns to calm standby
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta', 'ops', 'sre'],
+    tasks: [],
+    senseData: null,
+  });
+  assert.equal(sreAgent.taskId, null);
+  assert.equal(sreAgent.taskTitle, '');
+  assert.equal(sreAgent.activity, 'work');
+  assert.equal(sreAgent.activityLabel, '監控正式機健康度');
+  assert.equal(sreAgent.speechBubble, null);
+
+  // 5. Transition review -> deploy spawns a real courier from dept:review -> dept:done,
+  // and explicit stage="dev" on project="sre" DOES allow an sre dev pod!
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta', 'sre'],
+    tasks: [
+      { id: 'FLOW-1', project: 'alpha', title: 'Alpha release', state: 'review', stage: 'review' },
+      { id: 'SRE-DEV', project: 'sre', title: 'Build SRE CLI tool', state: 'running', stage: 'dev' },
+    ],
+    senseData: null,
+  });
+  assert.ok(sim.state.floorplan.roomsById['project:dev:sre'], 'explicit dev task for sre must allocate dev pod');
+
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta', 'sre'],
+    tasks: [
+      { id: 'FLOW-1', project: 'alpha', title: 'Alpha release', state: 'running', stage: 'deploy', next_action: '正式機上線' },
+      { id: 'SRE-DEV', project: 'sre', title: 'Build SRE CLI tool', state: 'running', stage: 'dev' },
+    ],
+    senseData: null,
+  });
+  const deployCourier = sim.state.couriers.find((c) => c.taskId === 'FLOW-1');
+  assert.ok(deployCourier, 'review -> deploy transition must dispatch a courier');
+  assert.equal(deployCourier.sourceRoomId, 'dept:review');
+  assert.equal(deployCourier.targetRoomId, 'dept:done');
 });
 
 test('office-sim hygiene: zero innerHTML, zero external URLs, zero Unicode So emoji, zero DOM/Date.now reads', () => {
@@ -1348,4 +1569,396 @@ test('office-sim PR-2B S4 / PR-3E: seated action follows the desk state (rock + 
   assert.equal(boss.seatEmotion, 'stamp');
   for (let i = 0; i < 34; i += 1) sim.step(25);
   assert.equal(boss.seatEmotion, 'rock');
+});
+
+test('office-sim PR-D2: Chief Dispatcher real-signal active/idle/stale, recent_dispatches courier, dual War Room seats & customization', () => {
+  const bp = BUILTIN_BLUEPRINTS['software-factory'];
+  const sim = createOfficeSim({
+    blueprint: bp,
+    projects: ['alpha', 'beta'],
+    rng: createSeededRng(5332),
+  });
+
+  const getDisp = () => sim.state.agents.find((a) => a.id === 'agent:dept:dispatch');
+  const getCmd = () => sim.state.agents.find((a) => a.id === 'agent:dept:spec');
+
+  // 1. Default idle: both seated in War Room; Chief Dispatcher stays calm/idle
+  sim.syncWorldData({ blueprint: bp, projects: ['alpha', 'beta'], tasks: [], senseData: null });
+  const disp = getDisp();
+  const cmd = getCmd();
+  assert.ok(disp && cmd);
+  assert.equal(disp.homeRoomId, 'dept:spec');
+  assert.equal(cmd.homeRoomId, 'dept:spec');
+  assert.equal(disp.role, 'dispatcher');
+  assert.equal(cmd.role, 'commander');
+  assert.equal(disp.label, '總指揮');
+  assert.equal(disp.pose, 'idle');
+  assert.equal(cmd.pose, 'idle');
+  assert.equal(sim.state.dispatcherActive, false);
+  for (let i = 0; i < 20; i += 1) sim.step(30);
+  assert.equal(disp.mode, 'work', 'Chief Dispatcher stays on duty in War Room');
+  assert.equal(disp.pose, 'idle', 'Idle Chief Dispatcher has zero fake working animation');
+  assert.equal(disp.seatEmotion, 'rock');
+
+  // 2. Stale sensor MUST NOT animate Chief Dispatcher even if bot_working/active_bots look active
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta'],
+    tasks: [],
+    senseData: {
+      stale_sensor: true,
+      dispatcher_label: 'Pilot 總指揮',
+      dispatcher_status: {
+        active: true,
+        bot_working: true,
+        recent_dispatches: [{ id: 'hist-1', project: 'alpha', to_agent: 'dev-alpha', created_at: 100 }],
+      },
+      active_bots: [{ name: 'disp-bot', role: 'dispatcher', age_text: '5m' }],
+    },
+  });
+  sim.step(30);
+  assert.equal(disp.label, 'Pilot 總指揮');
+  assert.equal(sim.state.dispatcherActive, false);
+  assert.equal(disp.pose, 'idle', 'stale_sensor=true must keep Chief Dispatcher calm/idle');
+  assert.equal(sim.state.couriers.some((c) => c.phase !== 'idle'), false, 'initial recent_dispatches seed must NOT spawn couriers');
+
+  // 3. Fresh real bot_working=true activates Chief Dispatcher while Commander stays idle
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta'],
+    tasks: [],
+    senseData: {
+      stale_sensor: false,
+      dispatcher_label: 'Pilot 總指揮',
+      dispatcher_status: {
+        active: true,
+        bot_working: true,
+        recent_dispatches: [{ id: 'hist-1', project: 'alpha', to_agent: 'dev-alpha', created_at: 100 }],
+      },
+      active_bots: [],
+    },
+  });
+  sim.step(30);
+  assert.equal(sim.state.dispatcherActive, true);
+  assert.equal(disp.pose, 'sit_type');
+  assert.equal(cmd.pose, 'idle', 'Commander must stay idle when only Chief Dispatcher is active');
+  assert.equal(sim.state.couriers.some((c) => c.phase !== 'idle'), false, 'already-seeded hist-1 must NOT replay');
+
+  // 4. Genuine NEW live recent_dispatches event spawns a real amber courier from War Room -> target project pod!
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta'],
+    tasks: [],
+    senseData: {
+      stale_sensor: false,
+      dispatcher_label: 'Pilot 總指揮',
+      dispatcher_status: {
+        active: true,
+        bot_working: true,
+        recent_dispatches: [
+          { id: 'hist-1', project: 'alpha', to_agent: 'dev-alpha', created_at: 100 },
+          { id: 'live-2', project: 'alpha', to_agent: 'dev-alpha', created_at: 200 },
+        ],
+      },
+      active_bots: [],
+    },
+  });
+  const liveCourier = sim.state.couriers.find((c) => c.phase !== 'idle' && c.taskId === 'live-2');
+  assert.ok(liveCourier, 'new live recent_dispatch event must spawn a real courier');
+  assert.equal(liveCourier.sourceRoomId, 'dept:spec');
+  assert.equal(liveCourier.targetRoomId, 'project:dev:alpha');
+  assert.equal(liveCourier.docColor, '#f59e0b');
+
+  // 5. Real active stage=dispatch task activates Chief Dispatcher even when bot_working=false; stage=spec activates Commander independently
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta'],
+    tasks: [{ id: 'T-DISP-1', project: 'alpha', title: '分流新需求', state: 'running', stage: 'dispatch' }],
+    senseData: { stale_sensor: false, dispatcher_status: { active: false, bot_working: false, recent_dispatches: [] }, active_bots: [] },
+  });
+  sim.step(30);
+  assert.equal(sim.state.dispatcherActive, true);
+  assert.equal(disp.pose, 'sit_type');
+  assert.equal(disp.taskId, 'T-DISP-1');
+  assert.equal(cmd.pose, 'idle');
+
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta'],
+    tasks: [{ id: 'T-SPEC-1', project: 'alpha', title: '切 PR 規格', state: 'running', stage: 'spec' }],
+    senseData: { stale_sensor: false, dispatcher_status: { active: false, bot_working: false, recent_dispatches: [] }, active_bots: [] },
+  });
+  sim.step(30);
+  assert.equal(sim.state.dispatcherActive, false);
+  assert.equal(disp.pose, 'idle');
+  assert.equal(cmd.pose, 'sit_type');
+  assert.equal(cmd.taskId, 'T-SPEC-1');
+
+  // 6. Customization via agent_characters['dispatcher'] & agent_characters['dept:dispatch']
+  sim.setAgentCharacters({ dispatcher: 'saul' });
+  assert.equal(getDisp().avatar.characterId, 'saul');
+  sim.setAgentCharacters({ 'dept:dispatch': 'cloud' });
+  assert.equal(getDisp().avatar.characterId, 'cloud');
+
+  // 7. Distinct Boss walk-up proximity while both seated: west interactPt selects dispatcher, east interactPt selects spec (commander)
+  const warSeats = sim.state.floorplan.roomsById['dept:spec'].seats;
+  assert.equal(sim.placeBossStanding(warSeats[0].interactPt.wx, warSeats[0].interactPt.wy), true);
+  assert.equal(sim.state.nearbyBot?.id, 'agent:dept:dispatch');
+  assert.equal(sim.state.nearbyBot?.role, 'dispatcher');
+  assert.equal(sim.placeBossStanding(warSeats[1].interactPt.wx, warSeats[1].interactPt.wy), true);
+  assert.equal(sim.state.nearbyBot?.id, 'agent:dept:spec');
+  assert.equal(sim.state.nearbyBot?.role, 'spec');
+
+  // 8. Chief Dispatcher stays on duty even across 200 idle ticks (never leaves War Table for lounge)
+  sim.syncWorldData({ blueprint: bp, projects: ['alpha', 'beta'], tasks: [], senseData: null });
+  for (let i = 0; i < 200; i += 1) sim.step(30);
+  assert.equal(disp.mode, 'work', 'Chief Dispatcher must stay seated on duty in War Room');
+  assert.equal(disp.pose, 'idle');
+});
+
+test('office-sim PR-D2 regression (HIGH 1): spec handoffs and Commander triggerBotReply animate Commander only, keeping Chief Dispatcher idle even when stale', () => {
+  const bp = BUILTIN_BLUEPRINTS['software-factory'];
+  const sim = createOfficeSim({
+    blueprint: bp,
+    projects: ['alpha'],
+    rng: createSeededRng(5333),
+  });
+  const getDisp = () => sim.state.agents.find((a) => a.id === 'agent:dept:dispatch');
+  const getCmd = () => sim.state.agents.find((a) => a.id === 'agent:dept:spec');
+
+  const staleSense = {
+    stale_sensor: true,
+    dispatcher_label: 'Pilot 總指揮',
+    dispatcher_status: { active: true, bot_working: true, recent_dispatches: [] },
+    active_bots: [{ name: 'disp-bot', role: 'dispatcher', age_text: '2m' }],
+  };
+
+  // (a) Commander seated at desk on a running spec task + stale sensor; spec handoff arrives at War Room
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha'],
+    tasks: [{ id: 'SPEC-BASE', project: 'alpha', title: '規劃架構', state: 'running', stage: 'spec' }],
+    senseData: staleSense,
+  });
+  sim.step(25);
+  assert.equal(sim.state.dispatcherActive, false);
+  assert.equal(getDisp().pose, 'idle');
+  assert.equal(getCmd().pose, 'sit_type');
+
+  const accepted = sim.ingestHandoffs([
+    {
+      id: 9101,
+      task_id: 'SPEC-NEW',
+      project: 'alpha',
+      title: '新規格交付',
+      priority: 1,
+      from_stage: 'boss',
+      to_stage: 'spec',
+      direction: 'dispatch',
+    },
+  ]);
+  assert.equal(accepted, 1);
+
+  let sawCmdDropoff = false;
+  for (let i = 0; i < 900; i += 1) {
+    sim.step(25);
+    const disp = getDisp();
+    const cmd = getCmd();
+    assert.equal(sim.state.dispatcherActive, false);
+    assert.equal(disp.pose, 'idle', `spec delivery must NEVER animate Chief Dispatcher (step ${i})`);
+    assert.equal(disp.activity, 'idle', `spec delivery must keep Chief Dispatcher activity=idle (step ${i})`);
+    assert.equal(disp.taskId, null, `spec delivery must NOT stamp taskId onto Chief Dispatcher (step ${i})`);
+    assert.equal(disp.speechBubble, null, `spec delivery must NOT put bubble on Chief Dispatcher (step ${i})`);
+    if (cmd.taskId === 'SPEC-NEW' && cmd.speechBubble === '收到新件') {
+      sawCmdDropoff = true;
+    }
+    if (i === 400) {
+      // Re-sync mid-grace window: Chief Dispatcher must NEVER show 即時分流派工中
+      sim.syncWorldData({
+        blueprint: bp,
+        projects: ['alpha'],
+        tasks: [{ id: 'SPEC-BASE', project: 'alpha', title: '規劃架構', state: 'running', stage: 'spec' }],
+        senseData: staleSense,
+      });
+      assert.equal(getDisp().pose, 'idle');
+      assert.equal(getDisp().activity, 'idle');
+      assert.notEqual(getDisp().activityLabel, '即時分流派工中');
+    }
+  }
+  assert.equal(sawCmdDropoff, true, 'spec handoff must land on Commander');
+
+  // (b) Explicit dispatch handoff while stale / dispatcherActive=false must ALSO keep Chief Dispatcher idle
+  sim.syncWorldData({ blueprint: bp, projects: ['alpha'], tasks: [], senseData: staleSense });
+  sim.ingestHandoffs([
+    {
+      id: 9102,
+      task_id: 'DISP-STALE',
+      project: 'alpha',
+      title: '無訊號派工',
+      priority: 1,
+      from_stage: 'boss',
+      to_stage: 'dispatch',
+      direction: 'dispatch',
+    },
+  ]);
+  for (let i = 0; i < 650; i += 1) {
+    sim.step(25);
+    const disp = getDisp();
+    assert.equal(disp.pose, 'idle', `stale dispatch courier must NOT animate Chief Dispatcher (step ${i})`);
+    assert.equal(disp.activity, 'idle');
+    assert.equal(disp.speechBubble, null);
+  }
+
+  // (c) triggerBotReply on Commander animates Commander only (and its courier dropoff lands on Commander, never Dispatcher)
+  sim.syncWorldData({ blueprint: bp, projects: ['alpha'], tasks: [], senseData: staleSense });
+  const cmd = getCmd();
+  const okReply = sim.triggerBotReply(cmd.id, '收到，馬上切 PR！', { stage: 'spec', taskId: 'TALK-CMD-1' });
+  assert.equal(okReply, true);
+  assert.deepEqual(cmd.speechBubble, { text: '收到，馬上切 PR！', tone: 'success' });
+  assert.equal(getDisp().speechBubble, null);
+  assert.equal(getDisp().pose, 'idle');
+
+  for (let i = 0; i < 700; i += 1) {
+    sim.step(25);
+    const disp = getDisp();
+    assert.equal(disp.pose, 'idle', `Commander triggerBotReply must NEVER animate Chief Dispatcher (step ${i})`);
+    assert.equal(disp.activity, 'idle');
+    assert.equal(disp.taskId, null);
+    assert.equal(disp.speechBubble, null);
+  }
+
+  // (d) Lounge branch: when Commander is resting in the lounge, a stale dispatch delivery does NOT wake Commander
+  //     and does NOT animate Chief Dispatcher; a spec delivery wakes ONLY Commander!
+  sim.syncWorldData({ blueprint: bp, projects: ['alpha'], tasks: [], senseData: staleSense });
+  for (let i = 0; i < 900; i += 1) {
+    sim.step(30);
+    if (getCmd().mode === 'lounge' || getCmd().mode === 'to_lounge') break;
+  }
+  assert.ok(getCmd().mode === 'lounge' || getCmd().mode === 'to_lounge', 'idle Commander should head to lounge');
+  assert.equal(getDisp().mode, 'work', 'Chief Dispatcher stays seated on duty');
+
+  sim.ingestHandoffs([
+    {
+      id: 9103,
+      task_id: 'DISP-LOUNGE-NOOP',
+      project: 'alpha',
+      title: '離線派工不應喚醒指揮官',
+      priority: 1,
+      from_stage: 'boss',
+      to_stage: 'dispatch',
+      direction: 'dispatch',
+    },
+  ]);
+  for (let i = 0; i < 650; i += 1) {
+    sim.step(25);
+    assert.equal(getDisp().pose, 'idle', `lounge-branch dispatch delivery must NOT animate Chief Dispatcher (step ${i})`);
+    assert.notEqual(getCmd().mode, 'to_tray', `dispatch delivery must NOT wake resting Commander (step ${i})`);
+  }
+
+  sim.ingestHandoffs([
+    {
+      id: 9104,
+      task_id: 'SPEC-WAKE-CMD',
+      project: 'alpha',
+      title: '喚醒指揮官規劃',
+      priority: 1,
+      from_stage: 'boss',
+      to_stage: 'spec',
+      direction: 'dispatch',
+    },
+  ]);
+  let wokeCmd = false;
+  for (let i = 0; i < 750; i += 1) {
+    sim.step(25);
+    assert.equal(getDisp().pose, 'idle', `spec wakeup must keep Chief Dispatcher idle (step ${i})`);
+    assert.equal(getDisp().activity, 'idle');
+    if (getCmd().mode === 'to_tray' || getCmd().mode === 'to_desk' || getCmd().taskId === 'SPEC-WAKE-CMD') {
+      wokeCmd = true;
+    }
+  }
+  assert.equal(wokeCmd, true, 'spec handoff must wake resting Commander from lounge');
+});
+
+test('office-sim PR-D2 regression (HIGH 2): dispatch keywords in free text never hijack dev/review tasks; only explicit dispatch stage lights Chief Dispatcher', () => {
+  const bp = BUILTIN_BLUEPRINTS['software-factory'];
+  const sim = createOfficeSim({
+    blueprint: bp,
+    projects: ['alpha'],
+    rng: createSeededRng(5334),
+  });
+  const getDisp = () => sim.state.agents.find((a) => a.id === 'agent:dept:dispatch');
+  const staleSense = {
+    stale_sensor: true,
+    dispatcher_status: { active: false, bot_working: false, recent_dispatches: [] },
+    active_bots: [],
+  };
+
+  // (a) Running dev task with empty stage + "派工" in title/next_action stays on project dev pod with dispatcherActive=false
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha'],
+    tasks: [
+      {
+        id: 'DEV-KEYWORD-1',
+        project: 'alpha',
+        title: '修正派工清單的排序錯誤',
+        state: 'running',
+        stage: '',
+        segment: 'dev',
+        next_action: '修正派工清單的排序錯誤',
+      },
+    ],
+    senseData: staleSense,
+  });
+  sim.step(25);
+  assert.equal(sim.state.dispatcherActive, false, 'dev task mentioning 派工 must NOT activate Chief Dispatcher');
+  assert.equal(getDisp().pose, 'idle');
+  assert.equal(sim.state.roomMetrics['project:dev:alpha'].workingTasks.some((t) => t.id === 'DEV-KEYWORD-1'), true);
+  assert.equal(sim.state.roomMetrics['dept:spec'].dispatchWorkingTasks.length, 0);
+
+  // (b) Running task with empty stage + "受理審查意見並修復" routes to dept:review with dispatcherActive=false
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha'],
+    tasks: [
+      {
+        id: 'REV-KEYWORD-1',
+        project: 'alpha',
+        title: '審查修復',
+        state: 'running',
+        stage: '',
+        segment: 'dev',
+        next_action: '受理審查意見並修復',
+      },
+    ],
+    senseData: staleSense,
+  });
+  sim.step(25);
+  assert.equal(sim.state.dispatcherActive, false, 'review task mentioning 受理 must NOT activate Chief Dispatcher');
+  assert.equal(getDisp().pose, 'idle');
+  assert.equal(sim.state.roomMetrics['dept:review'].workingTasks.some((t) => t.id === 'REV-KEYWORD-1'), true);
+  assert.equal(sim.state.roomMetrics['dept:spec'].dispatchWorkingTasks.length, 0);
+
+  // (c) Explicit stage='dispatch' (and alias 'triage') running task lights up Chief Dispatcher cleanly
+  for (const explicitStage of ['dispatch', 'triage', 'assign']) {
+    sim.syncWorldData({
+      blueprint: bp,
+      projects: ['alpha'],
+      tasks: [
+        {
+          id: `DISP-EXPLICIT-${explicitStage}`,
+          project: 'alpha',
+          title: '分流新需求',
+          state: 'running',
+          stage: explicitStage,
+          segment: 'spec',
+        },
+      ],
+      senseData: staleSense,
+    });
+    sim.step(25);
+    assert.equal(sim.state.dispatcherActive, true, `explicit stage=${explicitStage} must activate Chief Dispatcher`);
+    assert.equal(getDisp().pose, 'sit_type');
+    assert.equal(getDisp().taskId, `DISP-EXPLICIT-${explicitStage}`);
+  }
 });

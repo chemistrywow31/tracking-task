@@ -43,7 +43,14 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Optional category slot (security_redline is always included)",
                 },
                 "limit": {"type": "integer", "default": 5},
-                "record_hit": {"type": "boolean", "default": False},
+                "record_hit": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "Automatically increment hit_count & last_hit_at on clear primary_policy match "
+                        "(set false for dry-run/read-only inspection)"
+                    ),
+                },
             },
             "required": ["query"],
         },
@@ -246,6 +253,8 @@ def call_tool(
     cfg = config if config is not None else cfg_mod.load_config()
     try:
         if name == "mem_match":
+            raw_record_hit = arguments.get("record_hit", True)
+            record_hit = True if raw_record_hit is None else bool(raw_record_hit)
             res = store.mem_match(
                 hub_db,
                 str(arguments["query"]),
@@ -253,7 +262,7 @@ def call_tool(
                 scope=arguments.get("scope"),
                 category=arguments.get("category"),
                 limit=int(arguments.get("limit", 5)),
-                record_hit=bool(arguments.get("record_hit", False)),
+                record_hit=record_hit,
                 config=cfg,
             )
             return res, False

@@ -954,6 +954,80 @@ test('office-core v2 Wave A: frameless glass behind-walk, exact 4px walkmask, 15
   assert.deepEqual([...recolored.subarray(20, 24)], [0x80, 0x20, 0x20, 255]);
 });
 
+test('office-layout: 6-stage software-factory routes deploy/sre/ship to bottom_right SRE room even with projectId while keeping test & 5-stage legacy intact', () => {
+  const bp6 = BUILTIN_BLUEPRINTS['software-factory'];
+  const fp6 = computeOfficeFloorplan(bp6, ['alpha', 'beta']);
+
+  const sreRoom6 = fp6.roomsById['dept:done'];
+  assert.ok(sreRoom6 && sreRoom6.wing === 'bottom_right');
+  assert.equal(fp6.stageRoomAliases.deploy, 'dept:done', '6-stage deploy singleton must alias to bottom_right SRE room');
+  assert.equal(fp6.stageRoomAliases.test, 'dept:review', 'test singleton must remain aliased to top_right Review Studio');
+  assert.ok(sreRoom6.sharedStageKeys.includes('deploy'));
+
+  // Project-tagged deploy/sre/ship tasks MUST route to SRE Server Room, NOT back to alpha dev pod!
+  assert.equal(getRoomForTask(fp6, 'deploy', 'alpha')?.id, 'dept:done');
+  assert.equal(getRoomForTask(fp6, 'sre', 'alpha')?.id, 'dept:done');
+  assert.equal(getRoomForTask(fp6, 'ship', 'alpha')?.id, 'dept:done');
+  assert.equal(getRoomForTask(fp6, 'deploy')?.id, 'dept:done');
+
+  // Non-deploy shared stage "test" preserves project-pod routing when projectId is set
+  assert.equal(getRoomForTask(fp6, 'test', 'alpha')?.id, 'project:dev:alpha');
+  assert.equal(getRoomForTask(fp6, 'test')?.id, 'dept:review');
+  assert.equal(getRoomForTask(fp6, 'dev', 'alpha')?.id, 'project:dev:alpha');
+
+  // PR-D2: canonical 7-stage software-factory seats BOTH dispatch and spec in top_left War Room (never pushing spec to top_right!)
+  assert.equal(bp6.stages.length, 7);
+  assert.deepEqual(bp6.stages.map((s) => s.key), ['dispatch', 'spec', 'dev', 'test', 'review', 'deploy', 'done']);
+  const warRoom7 = fp6.roomsById['dept:spec'];
+  const revRoom7 = fp6.roomsById['dept:review'];
+  assert.ok(warRoom7 && warRoom7.wing === 'top_left' && warRoom7.hasDualSeats === true);
+  assert.ok(revRoom7 && revRoom7.wing === 'top_right' && revRoom7.stageKey === 'review');
+  assert.equal(fp6.stageRoomAliases.dispatch, 'dept:spec');
+  assert.ok(warRoom7.sharedStageKeys.includes('dispatch'));
+  assert.equal(getRoomForTask(fp6, 'dispatch', 'alpha')?.id, 'dept:spec');
+  assert.equal(getRoomForTask(fp6, 'triage', 'alpha')?.id, 'dept:spec');
+  assert.equal(getRoomForTask(fp6, 'assign', 'alpha')?.id, 'dept:spec');
+  assert.equal(getRoomForTask(fp6, 'spec', 'alpha')?.id, 'dept:spec');
+
+  // Distinct visual identities: Chief Dispatcher warm amber (#f59e0b) vs Commander cyan (#38bdf8)
+  const dispAv = composeAvatar('dept:dispatcher:dispatch', { role: 'dispatcher' });
+  const cmdAv = composeAvatar('dept:commander:spec', { role: 'commander' });
+  assert.equal(dispAv.accentColor, '#f59e0b');
+  assert.equal(cmdAv.accentColor, '#38bdf8');
+  assert.notEqual(dispAv.topColor, cmdAv.topColor);
+  assert.notEqual(dispAv.accessory, cmdAv.accessory);
+
+  // Legacy 5-stage software-factory (without explicit deploy stage) still routes cleanly
+  const legacy5Bp = {
+    id: 'software-factory',
+    name: 'Legacy 5-Stage Factory',
+    stages: bp6.stages.filter((s) => s.key !== 'deploy'),
+  };
+  const fp5 = computeOfficeFloorplan(legacy5Bp, ['alpha', 'beta']);
+  assert.equal(fp5.stageRoomAliases.test, 'dept:review');
+  assert.equal(getRoomForTask(fp5, 'test', 'alpha')?.id, 'project:dev:alpha');
+  assert.equal(getRoomForTask(fp5, 'deploy', 'alpha')?.id, 'dept:done');
+  assert.equal(getRoomForTask(fp5, 'done', 'alpha')?.id, 'dept:done');
+
+  // Custom 6-stage blueprint with Chinese deploy label also routes to bottom_right terminal room
+  const customDeployBp = {
+    id: 'custom-ops-flow',
+    name: 'Custom Ops Flow',
+    stages: [
+      { key: 'plan', label: '規劃室', short_label: '規劃', room: 'exec_suite', staffing: 'singleton' },
+      { key: 'build', label: '開發線', short_label: '開發', room: 'multi_desk', staffing: 'per_project' },
+      { key: 'qa', label: '驗證台', short_label: '驗證', room: 'studio_lab', staffing: 'singleton' },
+      { key: 'audit', label: '審查室', short_label: '審查', room: 'review_gallery', staffing: 'singleton' },
+      { key: 'ops_rollout', label: '線上部署', short_label: '部署', room: 'studio_lab', staffing: 'singleton' },
+      { key: 'release', label: '發版機房', short_label: '發版', room: 'publish_gate', staffing: 'terminal' },
+    ],
+  };
+  const fpCustom = computeOfficeFloorplan(customDeployBp, ['alpha']);
+  assert.equal(fpCustom.stageRoomAliases.ops_rollout, 'dept:release');
+  assert.equal(getRoomForTask(fpCustom, 'ops_rollout', 'alpha')?.id, 'dept:release');
+  assert.equal(getRoomForTask(fpCustom, 'qa', 'alpha')?.id, 'project:build:alpha');
+});
+
 test('office-core hygiene: zero innerHTML, zero Unicode So emoji, zero external URLs, zero top-level DOM reads', () => {
   const files = ['office-layout.js', 'office-pathfind.js', 'office-avatar.js', 'office-camera.js'];
   for (const name of files) {

@@ -55,7 +55,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "scope": {"type": "string"},
                 "category": {"type": "string", "enum": [*store.VALID_CATEGORIES, "all"]},
                 "limit": {"type": "integer", "default": 5},
-                "record_hit": {"type": "boolean", "default": False},
+                "record_hit": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "Automatically increment hit_count & last_hit_at on clear primary_policy match "
+                        "(set false for dry-run/read-only inspection)"
+                    ),
+                },
             },
             "required": ["query"],
         },
@@ -356,8 +363,10 @@ class HubService:
         if self.config.is_confidential_scope(item.get("scope")) or self.config.is_confidential_project(item.get("project")):
             return 403, {"ok": False, "error": "red-line forbidden: confidential scope/project MUST remain local-only"}
         query = str(item.get("query") or item.get("q") or "").strip()
+        raw_record_hit = item.get("record_hit", True)
+        record_hit = True if raw_record_hit is None else bool(raw_record_hit)
         try:
-            with self._write_lock if item.get("record_hit") else _NullContext():
+            with self._write_lock if record_hit else _NullContext():
                 res = store.mem_match(
                     self.db_path,
                     query,
@@ -365,14 +374,23 @@ class HubService:
                     scope=item.get("scope"),
                     category=item.get("category"),
                     limit=int(item.get("limit", 5)),
-                    record_hit=bool(item.get("record_hit", False)),
+                    record_hit=record_hit,
                     config=self.config,
                 )
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}
         # Belt-and-suspenders filter on response matches.
-        res["matches"] = [m for m in res["matches"] if check_decision_redline(m, config=self.config) is None]
-        res["recommended_policy"] = res["matches"][0] if res["matches"] else None
+        safe_matches = [m for m in res.get("matches", []) if check_decision_redline(m, config=self.config) is None]
+        if len(safe_matches) != len(res.get("matches", [])):
+            res["matches"] = safe_matches
+            rec = res.get("recommended_policy")
+            if rec is not None and check_decision_redline(rec, config=self.config) is not None:
+                replacement = safe_matches[0] if safe_matches else None
+                res["recommended_policy"] = replacement
+                res["primary_policy"] = replacement
+                if replacement is None:
+                    res["verdict"] = "NO_MATCH_OR_CONFLICT"
+                    res["reason"] = "no_matching_policy"
         return 200, res
 
     def mem_put(self, item: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -986,13 +1004,20 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if path == "/api/mem/match":
+                raw_rh = (qs.get("record_hit") or [""])[0].strip().lower()
+                if not raw_rh:
+                    record_hit = True
+                elif raw_rh in ("0", "false", "no", "off"):
+                    record_hit = False
+                else:
+                    record_hit = raw_rh in ("1", "true", "yes", "on")
                 payload = {
                     "query": (qs.get("q") or qs.get("query") or [""])[0],
                     "project": (qs.get("project") or [""])[0] or None,
                     "scope": (qs.get("scope") or [""])[0] or None,
                     "category": (qs.get("category") or [""])[0] or None,
                     "limit": self._parse_int_param(qs, "limit", 5),
-                    "record_hit": (qs.get("record_hit") or ["0"])[0].lower() in ("1", "true", "yes"),
+                    "record_hit": record_hit,
                 }
                 status, body = self.server.service.mem_match(payload)
                 self._send_json(status, body)

@@ -2,7 +2,7 @@ import argparse
 import contextlib
 from email.utils import formatdate
 import errno
-import fcntl
+from tt import compat
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -519,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
         resolved = cur.resolve(strict=True)
         require(resolved.is_relative_to(base_resolved), 403, 'forbidden', '禁止存取路徑')
 
-        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        flags = os.O_RDONLY | compat.O_NOFOLLOW
         try:
             fd = os.open(str(cur), flags)
         except OSError as exc:
@@ -1118,7 +1118,7 @@ def checked(path, mode):
 def stop(root,record,control):
     checked(record,stat.S_ISREG)
     checked(control,stat.S_ISSOCK)
-    info = json.loads(record.read_text())
+    info = json.loads(record.read_text(encoding='utf-8'))
     pid = info['pid']
     require(type(pid) is int and pid>0 and info['script']==str(SCRIPT) and info['mode'] in ('production','fixtures'))
     cmd = ps(pid,'command')
@@ -1137,11 +1137,11 @@ def run(args):
     root.mkdir(mode=0o700,parents=True,exist_ok=True)
     checked(root,stat.S_ISDIR)
     record,control = root/'ui-instance.json',root/'ui-control.sock'
-    lock = os.open(root/'ui.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    lock = os.open(root/'ui.lock',os.O_RDWR|os.O_CREAT|compat.O_NOFOLLOW,0o600)
     try:
         checked(root/'ui.lock',stat.S_ISREG)
         try:
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            compat.flock(lock, nonblock=True)
         except BlockingIOError:
             if args.stop:
                 return stop(root,record,control)

@@ -5,7 +5,7 @@ Every query takes `now` (epoch seconds) so tests control time.
 """
 import copy
 import datetime as dt
-import fcntl
+from tt import compat
 import hashlib
 import json
 import os
@@ -229,7 +229,7 @@ def load(path=None):
     if info.st_size > MAX_BYTES:
         raise CatalogError('catalog_invalid', '模型目錄超過 256 KiB', dict(path='', path_hint=hint(path)))
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | compat.O_NOFOLLOW)
         with os.fdopen(fd, 'rb') as stream:
             raw = stream.read(MAX_BYTES+1)
     except OSError:
@@ -969,7 +969,7 @@ def _read_current(target):
             or info.st_mode & 0o022):
         raise CatalogError('catalog_permission', detail=dict(path_hint=hint(target)))
     try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(target, os.O_RDONLY | compat.O_NOFOLLOW)
         with os.fdopen(fd, 'rb') as stream:
             return stream.read(MAX_BYTES+1)
     except OSError:
@@ -977,7 +977,7 @@ def _read_current(target):
 
 
 def _write_new(path, raw):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | compat.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'wb') as stream:
         stream.write(raw)
         stream.flush()
@@ -1031,9 +1031,9 @@ def write_catalog(path, content, op, force=False, now=None):
     target = locate(path)
     folder = target.parent
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = os.open(folder/'.model-catalog.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock = os.open(folder/'.model-catalog.lock', os.O_RDWR | os.O_CREAT | compat.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        compat.flock(lock)
         old_raw = _read_current(target)
         old_data = None
         if old_raw is not None:

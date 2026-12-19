@@ -13,6 +13,7 @@ scanned in full via store.scan() (never sliced or truncated prior to scanning).
 """
 from __future__ import annotations
 
+from tt import compat
 from dataclasses import dataclass, field
 import errno
 import hashlib
@@ -379,8 +380,8 @@ class RuleSkillProjection:
 
 
 def _read_rel_nofollow(root_fd: int, rel_parts: Sequence[str], *, max_bytes: int = MAX_PROJECTION_FILE_BYTES) -> Optional[bytes]:
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-    dir_flags = flags | getattr(os, 'O_DIRECTORY', 0)
+    flags = os.O_RDONLY | compat.O_NOFOLLOW
+    dir_flags = flags | compat.O_DIRECTORY
     fds = []
     cur = root_fd
     try:
@@ -412,7 +413,7 @@ def discover_common_projection(workspace_root: Any) -> RuleSkillProjection:
     root_path = Path(workspace_root)
     if not root_path.is_absolute():
         raise SpiError('invalid_input', 'workspace_root must be an absolute path.')
-    dir_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_DIRECTORY', 0)
+    dir_flags = os.O_RDONLY | compat.O_NOFOLLOW | compat.O_DIRECTORY
     try:
         root_fd = os.open(str(root_path), dir_flags)
     except OSError as exc:

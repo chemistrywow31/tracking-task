@@ -1,4 +1,5 @@
 """Send a leased wake batch. HTTP acceptance and dispatcher acknowledgement are distinct."""
+from tt import compat
 import hashlib
 import hmac
 import http.client
@@ -19,7 +20,7 @@ def settings(path=None):
         # Resolved per call: explicit env (TT_* preferred, GG_TRACKING_* fallback), profile, neutral default.
         path = (paths.env_get('TT_WEBHOOK_CONFIG', 'GG_TRACKING_WEBHOOK_CONFIG') or paths.profile.get('webhook')
                 or Path.home()/'.config/tt/webhook.env')
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+    with os.fdopen(os.open(path, os.O_RDONLY | compat.O_NOFOLLOW | compat.O_NONBLOCK)) as stream:
         st = os.fstat(stream.fileno())
         if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid():
             raise ValueError('invalid configuration permissions')

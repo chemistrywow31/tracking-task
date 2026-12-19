@@ -3,6 +3,7 @@
 A session counts when its Orca agent is `working` or a saved task on its handle has runner='active'. read_orca() is
 the only Orca access (`agent list`, `terminal list`); compute() is pure over (db, snapshot, caps, now) so the panel can
 replay a saved snapshot and get the same numbers. Nothing here writes the DB."""
+from tt import compat
 import json
 import math
 import os
@@ -151,7 +152,7 @@ def save(snapshot, folder):
     fd, tmp = tempfile.mkstemp(prefix='.orca-snapshot.', dir=folder)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            compat.fchmod(stream.fileno(), 0o600)
             json.dump(snapshot, stream, ensure_ascii=False)
         os.replace(tmp, folder/'orca-snapshot.json')
     except BaseException:

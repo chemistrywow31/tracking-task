@@ -5,6 +5,7 @@ Implements packet creation/query/render (json|prompt|md), offline read-only Git 
 packet_sha256 verification, explicit not_run checks, high/advisory findings separation, and
 full-field secret scanning via store.scan().
 """
+from tt import compat
 import errno
 import hashlib
 import hmac
@@ -567,8 +568,8 @@ def read_artifact_nofollow(base_dir, rel_path):
     if not base_dir or rel_path.startswith('/') or '\\' in rel_path or any(p in ('', '.', '..') for p in parts):
         raise HandoffError('artifact_outside', 'Artifact path must stay within the configured repository root.')
     resolved_base = str(Path(base_dir).resolve())
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-    dir_flags = flags | getattr(os, 'O_DIRECTORY', 0)
+    flags = os.O_RDONLY | compat.O_NOFOLLOW
+    dir_flags = flags | compat.O_DIRECTORY
     fds = []
     try:
         fds.append(os.open(resolved_base, dir_flags))

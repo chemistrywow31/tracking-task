@@ -9,6 +9,7 @@ Features:
 """
 from __future__ import annotations
 
+from tt import compat
 from contextlib import contextmanager
 import errno
 import hashlib
@@ -168,7 +169,7 @@ class FileInboxNotifier:
         if not target.is_absolute():
             raise spi.SpiError('invalid_input', 'Notifier drop_dir must be an absolute path.')
         target.mkdir(mode=0o700, parents=True, exist_ok=True)
-        dir_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_DIRECTORY', 0)
+        dir_flags = os.O_RDONLY | compat.O_NOFOLLOW | compat.O_DIRECTORY
         try:
             fd = os.open(str(target), dir_flags)
         except OSError as exc:
@@ -180,7 +181,7 @@ class FileInboxNotifier:
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
                 raise spi.SpiError('unsafe_path', 'Notifier drop_dir ownership or type is invalid.')
             if info.st_mode & 0o077:
-                os.fchmod(fd, 0o700)
+                compat.fchmod(fd, 0o700)
         finally:
             os.close(fd)
         return target
@@ -192,7 +193,7 @@ class FileInboxNotifier:
         body = spi.canonical_json(item).encode('utf-8')
         fd, tmp = tempfile.mkstemp(prefix='.ntf-', suffix='.tmp', dir=str(folder))
         try:
-            os.fchmod(fd, 0o600)
+            compat.fchmod(fd, 0o600)
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(body)
                 stream.flush()

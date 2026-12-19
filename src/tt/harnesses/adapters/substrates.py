@@ -1,6 +1,7 @@
 """Safe process & optional substrate adapters (shell=False, start_new_session=True, os.killpg)."""
 from __future__ import annotations
 
+from tt import compat
 import json
 import os
 from pathlib import Path
@@ -110,10 +111,10 @@ def _materialize_handoff(argv: Tuple[str, ...], handoff_text: str) -> Tuple[Tupl
     tmp_dir = Path(tempfile.mkdtemp(prefix='tt-handoff-'))
     os.chmod(tmp_dir, 0o700)
     fpath = tmp_dir / 'handoff.txt'
-    fd = os.open(str(fpath), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    fd = os.open(str(fpath), os.O_WRONLY | os.O_CREAT | os.O_EXCL | compat.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, 'wb') as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            compat.fchmod(stream.fileno(), 0o600)
             stream.write(handoff_text.encode('utf-8'))
     except BaseException:
         shutil.rmtree(tmp_dir, ignore_errors=True)

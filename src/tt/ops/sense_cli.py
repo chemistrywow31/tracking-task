@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
+from tt import compat
 import json
 import os
 import re
@@ -555,7 +555,7 @@ def _try_acquire_lock(lock_path: Path) -> int | None:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        compat.flock(fd, nonblock=True)
     except OSError as exc:
         os.close(fd)
         if exc.errno in (errno.EACCES, errno.EAGAIN):
@@ -573,7 +573,7 @@ def _release_lock(fd: int | None) -> None:
     if fd is None:
         return
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        compat.funlock(fd)
     except OSError:
         pass
     try:

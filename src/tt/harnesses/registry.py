@@ -12,6 +12,7 @@ All file reads use O_NOFOLLOW + fstat (regular file, owner UID, mode & 0o022 == 
 """
 from __future__ import annotations
 
+from tt import compat
 import errno
 import json
 import os
@@ -137,7 +138,7 @@ def parse_strict_json(raw: bytes, *, max_bytes: int = MAX_CONFIG_BYTES, code: st
 def _read_config_file(path: Path) -> dict:
     """Open config file with O_NOFOLLOW, verify regular file / owner UID / non-group-world writable."""
     try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        fd = os.open(str(path), os.O_RDONLY | compat.O_NOFOLLOW)
     except FileNotFoundError:
         raise spi.SpiError('config_missing', 'Harnesses configuration file not found.', exit_code=3) from None
     except OSError as exc:

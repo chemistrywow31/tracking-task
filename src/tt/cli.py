@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
 """Local task register. All external receipts are supplied by the coordinator."""
+from tt import compat
 import argparse
 import datetime as dt
 import hashlib
@@ -30,7 +31,7 @@ DEFAULT_DB = paths.database
 WATCH = paths.watch
 TPE = dt.timezone(dt.timedelta(hours=8))
 LIMIT = dict(saved=0, running=7200, card=14400, poll=120, unknown=300, lease=300)
-SQL = [s.strip() for s in (HERE/'queries.sql').read_text().split(';') if s.strip()]
+SQL = [s.strip() for s in (HERE/'queries.sql').read_text(encoding='utf-8').split(';') if s.strip()]
 
 
 ui = vars(store)
@@ -55,7 +56,7 @@ def connect(path, readonly=False, migrate=True):
     db.execute('PRAGMA foreign_keys=ON')
     if not readonly and not db.execute("SELECT 1 FROM sqlite_master WHERE name='task'").fetchone():
         try:
-            db.executescript('BEGIN IMMEDIATE;'+(HERE/'schema.sql').read_text()+'COMMIT;')
+            db.executescript('BEGIN IMMEDIATE;'+(HERE/'schema.sql').read_text(encoding='utf-8')+'COMMIT;')
         except sqlite3.OperationalError:
             db.rollback()
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='task'").fetchone():
@@ -1739,7 +1740,7 @@ def model_main(a):
                 raise Refusal('catalog_exists','模型目錄已存在，不覆寫',dict(path=str(target)))
             target.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
             os.chmod(target.parent,0o700)
-            fd = os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            fd = os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|compat.O_NOFOLLOW,0o600)
             with os.fdopen(fd,'wb') as stream:
                 stream.write(catalog_module['EXAMPLE'].read_bytes())
             result = dict(path=str(target),status='created')
@@ -2852,10 +2853,10 @@ def log_exception(exc):
         folder = Path(paths.state)/'logs'
         folder.mkdir(parents=True,exist_ok=True,mode=0o700)
         os.chmod(folder,0o700)
-        fd = os.open(folder/'cli-errors.log',os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NONBLOCK
-                     |getattr(os,'O_NOFOLLOW',0),0o600)
+        fd = os.open(folder/'cli-errors.log',os.O_WRONLY|os.O_APPEND|os.O_CREAT|compat.O_NONBLOCK
+                     |compat.O_NOFOLLOW,0o600)
         with os.fdopen(fd,'a',encoding='utf-8') as stream:
-            os.fchmod(stream.fileno(),0o600)
+            compat.fchmod(stream.fileno(),0o600)
             stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
             text = ''.join(traceback.format_exception(type(exc),exc,exc.__traceback__))
             stream.write(stamp+' '+str(COMMAND)+'\n'+scrub(text[-40000:],None)[-20000:]+'\n')

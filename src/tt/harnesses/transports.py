@@ -9,6 +9,7 @@ Security guarantees:
 """
 from __future__ import annotations
 
+from tt import compat
 import errno
 import http.client
 import json
@@ -48,7 +49,7 @@ def read_regular_file_nofollow(path: Any, *, max_bytes: int, exact_mode: Optiona
                                require_owner: bool = True, disallow_group_world_write: bool = False) -> bytes:
     """Open path with O_NOFOLLOW, verify regular file/uid/mode via fstat, and read up to max_bytes."""
     try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        fd = os.open(str(path), os.O_RDONLY | compat.O_NOFOLLOW)
     except FileNotFoundError:
         raise spi.SpiError('file_missing', 'Input file does not exist.', exit_code=3, http_status=404) from None
     except OSError as exc:
@@ -112,7 +113,7 @@ class HookCliTransport:
 # ---------------------------------------------------------------- 2. file_inbox (O_NOFOLLOW + 256 KiB)
 
 def _open_safe_dir_fd(path: Path, *, parent_fd: Optional[int] = None, name: Optional[str] = None) -> int:
-    dir_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_DIRECTORY', 0)
+    dir_flags = os.O_RDONLY | compat.O_NOFOLLOW | compat.O_DIRECTORY
     try:
         fd = os.open(name if parent_fd is not None else str(path), dir_flags, dir_fd=parent_fd) if parent_fd is not None else os.open(str(path), dir_flags)
     except FileNotFoundError:
@@ -165,7 +166,7 @@ class FileInboxTransport:
         dest = root / hid / fname
         fd, tmp = tempfile.mkstemp(prefix='.inb-', suffix='.tmp', dir=str(root / hid))
         try:
-            os.fchmod(fd, 0o600)
+            compat.fchmod(fd, 0o600)
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(body)
                 stream.flush()
@@ -237,7 +238,7 @@ class FileInboxTransport:
                             rejected += 1
                             results.append(dict(harness=entry, file='[redacted]', ok=False, code='sensitive_input'))
                             continue
-                        file_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                        file_flags = os.O_RDONLY | compat.O_NOFOLLOW
                         try:
                             ffd = os.open(fname, file_flags, dir_fd=hfd)
                         except OSError as exc:

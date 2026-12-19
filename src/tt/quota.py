@@ -5,6 +5,7 @@ Loaded only by `track quota check` (runpy, inside that branch). Each adapter is 
 `ctx['catalog']` (this module never loads it itself). CLI output is parsed in memory only (first 64 KiB),
 never stored or printed; only contract fields leave this module.
 """
+from tt import compat
 import datetime as dt
 import json
 import os
@@ -149,7 +150,7 @@ def check_claude(ctx):
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
             or info.st_size > CAP):
         return [unknown(ctx, 'default', source, 'no_source')]
-    fd = os.open(sink, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(sink, os.O_RDONLY | compat.O_NOFOLLOW)
     with os.fdopen(fd, 'rb') as stream:
         raw = stream.read(CAP+1)
     try:

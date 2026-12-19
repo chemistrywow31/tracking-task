@@ -181,7 +181,7 @@ def difference(db, files, now, project_rules=None, default_project=None, driver=
 
 def inventory_from_json(path, sources=None):
     """Load a reviewed site inventory: {"tasks": [...], "refs": [...], "edges": [...]}."""
-    data = json.loads(Path(path).read_text())
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
     inv = Inventory(sources)
     for t in data.get('tasks', []):
         inv.tasks.setdefault(t['id'], (t['project'], t['title'], t.get('state', 'blocked'),

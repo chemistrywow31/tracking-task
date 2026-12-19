@@ -10,20 +10,20 @@ import uuid
 
 NAME = '001_ui_controls'
 SOURCE = Path(__file__).resolve().parent / 'migrations' / (NAME + '.sql')
-DDL = [s.strip() for s in SOURCE.read_text().split(';') if s.strip()]
+DDL = [s.strip() for s in SOURCE.read_text(encoding='utf-8').split(';') if s.strip()]
 NAME_002 = '002_model_routing'
 SOURCE_002 = Path(__file__).resolve().parent / 'migrations' / (NAME_002 + '.sql')
-DDL_002 = [s.strip() for s in SOURCE_002.read_text().split(';') if s.strip()]
+DDL_002 = [s.strip() for s in SOURCE_002.read_text(encoding='utf-8').split(';') if s.strip()]
 # A function, so every call sees DDL lists patched by tests.
 MIGRATIONS = lambda: [(NAME, DDL), (NAME_002, DDL_002)]
 # 003 is opt-in: only `track migrate --task-parallel` installs it; connect/serve and bare migrate never do.
 NAME_003 = '003_task_parallel'
 SOURCE_003 = Path(__file__).resolve().parent / 'migrations' / (NAME_003 + '.sql')
-DDL_003 = [s.strip() for s in SOURCE_003.read_text().split(';') if s.strip()]
+DDL_003 = [s.strip() for s in SOURCE_003.read_text(encoding='utf-8').split(';') if s.strip()]
 # 005_ai_native_harness is opt-in: only `track migrate --ai-native` installs it (5 side tables, zero ALTER TABLE task).
 NAME_005_AI = '005_ai_native_harness'
 SOURCE_005_AI = Path(__file__).resolve().parent / 'migrations' / (NAME_005_AI + '.sql')
-DDL_005_AI = [s.strip() for s in SOURCE_005_AI.read_text().split(';') if s.strip()]
+DDL_005_AI = [s.strip() for s in SOURCE_005_AI.read_text(encoding='utf-8').split(';') if s.strip()]
 
 
 def signature(sql):
@@ -162,7 +162,7 @@ def backup(path, number='001'):
                 dst.close()
         finally:
             src.close()
-        os.rename(tmp, directory / f'tasks.pre-{number}-{int(time.time())}-{uuid.uuid4()}.sqlite3')
+        os.replace(tmp, directory / f'tasks.pre-{number}-{int(time.time())}-{uuid.uuid4()}.sqlite3')
     finally:
         Path(tmp).unlink(missing_ok=True)
 

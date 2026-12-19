@@ -9,6 +9,7 @@ Provides read-only ``list_handoffs`` over SQLite ``event`` joined with ``task``,
 preferring structured ``office_handoff`` rows while gracefully inferring courier
 transitions for CLI and merge events without double-emitting paired Studio rows.
 """
+from tt import compat
 import contextlib
 import copy
 import errno
@@ -1775,7 +1776,7 @@ def _validate_external_pack_manifest(raw, expected_id, pack_dir_resolved):
 
 
 def _read_pack_json_safe(pack_json_path):
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    flags = os.O_RDONLY | compat.O_NOFOLLOW
     try:
         fd = os.open(str(pack_json_path), flags)
     except OSError as exc:
@@ -1930,7 +1931,7 @@ def resolve_pack_asset(pack_id, rel_path, packs_dir=None):
     resolved = cur.resolve(strict=True)
     store_module.require(resolved.is_relative_to(pack_resolved), 403, 'forbidden', '禁止存取路徑')
 
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    flags = os.O_RDONLY | compat.O_NOFOLLOW
     try:
         fd = os.open(str(cur), flags)
     except OSError as exc:

@@ -11,6 +11,7 @@ serialised as canonical UTF-8 JSON (sorted keys, no spaces):
 Until the owner chooses a signing key and channel, the only release path is `track spec gate resolve`
 with the challenge shown by `track spec gate show` and a reference to where the owner said it.
 """
+from tt import compat
 import hashlib
 import json
 import os
@@ -78,12 +79,12 @@ def artifact(config, root, rel):
     parts = rel.split('/')
     if not base or rel.startswith('/') or any(p in ('', '.', '..') for p in parts):
         raise SpecError('artifact_outside', '規格檔不在設定的工作根內')
-    flags = os.O_RDONLY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | compat.O_NOFOLLOW
     fds = []
     try:
-        fds.append(os.open(base, flags | os.O_DIRECTORY))
+        fds.append(os.open(base, flags | compat.O_DIRECTORY))
         for part in parts[:-1]:
-            fds.append(os.open(part, flags | os.O_DIRECTORY, dir_fd=fds[-1]))
+            fds.append(os.open(part, flags | compat.O_DIRECTORY, dir_fd=fds[-1]))
         fd = os.open(parts[-1], flags, dir_fd=fds[-1])
     except FileNotFoundError:
         raise SpecError('artifact_missing', '規格檔不存在') from None

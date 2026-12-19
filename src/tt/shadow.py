@@ -1,5 +1,5 @@
 """Poll an isolated SQLite snapshot and journal each simulated delivery once."""
-import fcntl
+from tt import compat
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ def poll(module, path, watch, now):
     os.umask(0o077)
     directory.mkdir(mode=0o700,exist_ok=True)
     with (directory/'poll.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+        compat.flock(lock)
         # Fresh snapshot includes operator actions during the comparison window.
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
             snapshot = Path(tmp)/'shadow.sqlite3'

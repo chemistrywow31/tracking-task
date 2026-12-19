@@ -14,7 +14,7 @@ from .ui import store
 Error, require = store.Error, store.require
 NAME = '006_req_groups'
 SOURCE = Path(__file__).resolve().parent / 'migrations' / (NAME + '.sql')
-DDL = [s.strip() for s in SOURCE.read_text().split(';') if s.strip()]
+DDL = [s.strip() for s in SOURCE.read_text(encoding='utf-8').split(';') if s.strip()]
 ID_RE, PROJECT_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}'), re.compile(r'[A-Za-z0-9_-]{1,64}')
 RESERVED = frozenset({'all', 'none', 'null', 'new', 'api', 'static', 'undefined', 'ungrouped', 'legacy', 'inferred'})
 STATUSES, CREATE_STATUSES = ('draft', 'active', 'done', 'archived'), ('draft', 'active')

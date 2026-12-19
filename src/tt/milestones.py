@@ -3,7 +3,7 @@ from tt, so cli and spec_delivery can both use it without an import cycle."""
 from pathlib import Path
 
 # Query ④ of queries.sql (same split as cli.SQL): which waiting children this milestone unlocks.
-UNLOCK = [s.strip() for s in (Path(__file__).resolve().parent/'queries.sql').read_text().split(';') if s.strip()][3]
+UNLOCK = [s.strip() for s in (Path(__file__).resolve().parent/'queries.sql').read_text(encoding='utf-8').split(';') if s.strip()][3]
 
 
 def milestone(db, t, kind, scope, at, evidence):

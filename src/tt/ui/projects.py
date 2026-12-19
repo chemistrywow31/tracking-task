@@ -23,7 +23,7 @@ scan = store['scan']
 
 NAME = '004_projects_ui'
 SOURCE = Path(__file__).resolve().parents[1] / 'migrations' / (NAME + '.sql')
-DDL = [s.strip() for s in SOURCE.read_text().split(';') if s.strip()]
+DDL = [s.strip() for s in SOURCE.read_text(encoding='utf-8').split(';') if s.strip()]
 ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 RESERVED = {'all', 'none', 'null', 'new', 'api', 'static', 'undefined'}
 LIMIT = 200

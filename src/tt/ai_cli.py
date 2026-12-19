@@ -1,4 +1,5 @@
 """AI-Native CLI commands and JSON/NDJSON RPC entrypoint backed by core_ops."""
+from tt import compat
 import argparse
 import errno
 import json
@@ -116,7 +117,7 @@ def _read_input_text(path, op, limit=MAX_INPUT_BYTES):
         raw = sys.stdin.buffer.read(limit + 1)
     else:
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            fd = os.open(path, os.O_RDONLY | compat.O_NOFOLLOW)
             with os.fdopen(fd, 'rb') as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise core_ops.OpError(op, 'invalid_input', 'Input file must be a regular file.')
@@ -339,7 +340,7 @@ def _run_rpc(args, *, connect_fn, scrub_fn, log_exc_fn):
             stream = sys.stdin
         else:
             try:
-                fd = os.open(args.input, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                fd = os.open(args.input, os.O_RDONLY | compat.O_NOFOLLOW)
                 stream = os.fdopen(fd, 'r', encoding='utf-8')
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise core_ops.OpError('rpc', 'invalid_input', 'RPC input must be a regular file.')

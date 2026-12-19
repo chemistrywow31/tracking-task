@@ -3,7 +3,7 @@ import argparse
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
-import fcntl
+from tt import compat
 import json
 import os
 from pathlib import Path
@@ -72,7 +72,7 @@ def keys(row):
 def run(watch, state, day, dry):
     receipt = watch/'cc-watch.log'
     try:
-        fd = os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(receipt, os.O_RDONLY | compat.O_NOFOLLOW | compat.O_NONBLOCK)
     except OSError:
         raise ReceiptUnavailable from None
     try:
@@ -103,7 +103,7 @@ def run(watch, state, day, dry):
         return summary(collect()[1])
     out.parent.mkdir(mode=0o700,exist_ok=True)
     with (out.parent/'legacy.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+        compat.flock(lock)
         old,new = collect()
         if new or not out.exists():
             with tempfile.NamedTemporaryFile(dir=out.parent,delete=False) as tmp:

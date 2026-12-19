@@ -5,6 +5,7 @@ import importlib
 import os
 from pathlib import Path
 import pkgutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -51,6 +52,25 @@ class CompatHelpers(unittest.TestCase):
             with open(os.path.join(d, 'y.lock'), 'a') as f:
                 compat.flock(f)
                 compat.funlock(f)
+
+
+class ServerEntryPoint(unittest.TestCase):
+    def test_help_runs_as_isolated_script(self):
+        server = Path(__file__).resolve().parents[2] / 'src' / 'tt' / 'ui' / 'server.py'
+        env = {name: value for name, value in os.environ.items() if not name.startswith('TT_')}
+        with tempfile.TemporaryDirectory() as home:
+            env['HOME'] = home
+            result = subprocess.run(
+                [sys.executable, '-IB', str(server), '--help'],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+                timeout=10,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('usage:', result.stdout)
 
 
 class EveryModuleImports(unittest.TestCase):

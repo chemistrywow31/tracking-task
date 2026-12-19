@@ -164,7 +164,7 @@ class MCPTestBase(unittest.TestCase):
         self.watch.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db_path = self.root / 'tasks.sqlite3'
         self.cat_path = self.root / 'cat.json'
-        self.cat_path.write_text(EXAMPLES.joinpath('model-catalog.example.json').read_text())
+        self.cat_path.write_text(EXAMPLES.joinpath('model-catalog.example.json').read_text(encoding='utf-8'))
         self.cat_path.chmod(0o600)
 
         self.profile_data = dict(

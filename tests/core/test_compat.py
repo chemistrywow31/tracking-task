@@ -68,12 +68,15 @@ class EveryModuleImports(unittest.TestCase):
 class ExplicitEncoding(unittest.TestCase):
     def test_no_bare_read_text_in_src(self):
         bad = []
-        for path in (SRC / 'tt').rglob('*.py'):
+        # PR1 scope: all of src/tt plus the test files already fixed; other tests/ files are tracked separately.
+        tests = Path(__file__).resolve().parent
+        files = list((SRC / 'tt').rglob('*.py')) + [tests / 'test_mcp_server.py', Path(__file__)]
+        for path in files:
             for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                         and node.func.attr == 'read_text' and not node.args
                         and not any(k.arg == 'encoding' for k in node.keywords)):
-                    bad.append(f'{path.relative_to(SRC)}:{node.lineno}')
+                    bad.append(f'{path.name}:{node.lineno}')
         self.assertEqual(bad, [])
 
     def test_no_bare_fcntl_import(self):

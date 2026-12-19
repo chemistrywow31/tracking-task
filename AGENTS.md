@@ -19,6 +19,7 @@ Always test inside temporary `HOME` / DB sandboxes (`TT_TEST_SANDBOX=1` or tempo
 - **Full Python suite**: `pytest -p no:cacheprovider -q`
 - **Sandboxed Core + UI suite**: `scripts/test --core-python /usr/bin/python3 --ui-python "$(which python3)"`
 - **Frontend JS module tests**: `node --test tests/ui/js/test_*.mjs`
+- **All-view browser walk (headless Chromium, own sandbox on port `0`, zero console/HTTP errors)**: `node tests/ui/js/all_views_e2e.mjs` (`TT_E2E_CHROME=<browser binary>` when Chrome is not at its default path)
 - **Syntax, lint & hook check**: `python3 -B -m py_compile src/tt/*.py src/tt/ui/*.py`, `ruff check --no-cache src/ tests/`, `python3 -m json.tool .agents/hooks.json`
 - **Isolated DB / UI smoke (never bind port `8764`)**: `TT_STATE_ROOT="$(mktemp -d)" bin/track migrate`, `bin/serve --fixtures --state-root "$(mktemp -d)" --port 0`
 - **Public hygiene audit**: `./scripts/audit-public --tree --index` and `gitleaks detect --no-git --source . --redact`

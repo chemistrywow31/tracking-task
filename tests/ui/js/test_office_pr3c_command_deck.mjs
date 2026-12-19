@@ -363,7 +363,8 @@ test('PR-3C status card dock: fixed in the stage bottom-left corner, the same nu
 });
 
 test('PR-3C card actions: one row of three keys, and the middle key always names what E does right now', () => {
-  assert.deepEqual(Object.keys(E_CARD_ACTIONS).sort(), ['elevator', 'room', 'sit']);
+  assert.deepEqual(Object.keys(E_CARD_ACTIONS).sort(), ['elevator', 'meter', 'room', 'sit']);
+  assert.equal(E_CARD_ACTIONS.meter.label, '觀測世界線 (E)');
   assert.equal(E_CARD_ACTIONS.room.label, '詳情 (E)');
   assert.equal(E_CARD_ACTIONS.sit.label, '入座 (E)');
   assert.equal(E_CARD_ACTIONS.elevator.label, '搭電梯 (E)');

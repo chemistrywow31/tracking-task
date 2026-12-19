@@ -244,7 +244,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("--scope", default=None, help="Explicit scope filter")
     p_match.add_argument("--category", choices=(*store.VALID_CATEGORIES, "all"), default=None)
     p_match.add_argument("--limit", type=int, default=5)
-    p_match.add_argument("--record-hit", action="store_true", help="Increment hit_count and refresh last_hit_at")
+    hit_grp = p_match.add_mutually_exclusive_group()
+    hit_grp.add_argument(
+        "--record-hit",
+        dest="record_hit",
+        action="store_true",
+        default=True,
+        help="Increment hit_count and refresh last_hit_at on primary policy match (default: enabled)",
+    )
+    hit_grp.add_argument(
+        "--no-record-hit",
+        dest="record_hit",
+        action="store_false",
+        help="Dry-run / inspection mode: do not increment hit_count or last_hit_at",
+    )
     p_match.add_argument("--now", type=int, default=None, help="Override unix timestamp (for deterministic checks)")
     p_match.add_argument("--json", action="store_true")
     p_match.set_defaults(func=cmd_match)

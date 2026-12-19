@@ -12,6 +12,14 @@ owner_bot = "bot:Lead"
 architect_bot = "bot:Architect"
 escalation_bot = "bot:Coordinator"
 remote_host = "hub-host"
+# Wake-ups sent by a scheduler (launchd, cron) have no runner session, so the runner CLI cannot tell
+# who is sending and refuses them. List the environment variables your runner sets inside an agent
+# session: when none of them is present, tt names `runner_sender` explicitly; inside a session it
+# never does. Leave `runner_identity_env` empty to keep the plain call.
+# runner_sender = "sys:tt"
+# runner_identity_env = ["MY_RUNNER_SESSION_ID"]
+# Error texts that mean "sender missing" / "sender not allowed here": retried once the other way.
+# runner_sender_retry_markers = ["sender_required", "sender_not_allowed"]
 
 [projects.my-web-app]
 repo = "acme-dev/my-web-app"
@@ -43,6 +51,11 @@ starved_min = 20
 aging_min = 240
 nudge_cooldown_min = 30
 burst_limit = 3
+# One stall episode gets at most `max_nudges` nudges (the 2nd one also escalates to `escalation_bot`);
+# after that the task is reported as capped instead of being nudged again every cooldown.
+# The count starts over once the task recovers. 0 = no count cap.
+max_nudges = 2
+stop_after_escalation = true
 
 [hub_sync]
 # Point to your always-on LAN/Tailscale self-hosted tt hubd instance.

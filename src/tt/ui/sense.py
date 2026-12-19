@@ -33,7 +33,7 @@ _STUDIO_DISPATCH_KEYS = frozenset({'request_id', 'project', 'title', 'priority',
 _STUDIO_TASK_STATE_KEYS = frozenset({'task_id', 'state', 'request_id', 'note', 'wait_for', 'stage'})
 _STUDIO_TASK_STATES = frozenset({'ready', 'waiting', 'running', 'review', 'closed'})
 _STUDIO_PROJECT_UPDATE_KEYS = frozenset({'id', 'create', 'label', 'description', 'archived', 'request_id'})
-_STUDIO_STAGES = ('spec', 'dev')
+_STUDIO_STAGES = ('dispatch', 'spec', 'dev')
 _STUDIO_STATE_ZH = {
     'draft': '草稿',
     'waiting': '待命',
@@ -47,32 +47,37 @@ _STUDIO_STATE_ZH = {
     'closed': '交付',
 }
 _TRANSIENT_SENSE_KEYS = frozenset({'live_state', 'stall_reason', 'live_worker', 'live_seen', 'live_stage'})
-VALID_STAGES = frozenset({'spec', 'dev', 'test', 'review', 'deploy'})
+VALID_STAGES = frozenset({'dispatch', 'spec', 'dev', 'test', 'review', 'deploy'})
 VALID_STAGE_SLUG_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,24}$')
 _STAGE_ALIASES = {
+    'triage': 'dispatch',
+    'assign': 'dispatch',
     'sre': 'deploy',
     'ship': 'deploy',
 }
-_STAGE_SEGMENT_SPEC = frozenset({'spec', 'plan', 'intake', 'research', 'brief'})
+_STAGE_SEGMENT_SPEC = frozenset({'dispatch', 'triage', 'assign', 'spec', 'plan', 'intake', 'research', 'brief'})
 _STAGE_SEGMENT_SHIP = frozenset({'review', 'approve', 'audit', 'deploy', 'sre', 'ship'})
 _STAGE_PLACEHOLDERS = frozenset({'none', 'null'})
 VALID_COMPLEXITIES = frozenset({'C0', 'C1', 'C2', 'C3'})
 _OFFICE_STAGE_ORDER = {
     'boss': 0,
-    'intake': 1,
-    'spec': 1,
-    'research': 1,
-    'dev': 2,
-    'draft': 2,
-    'execute': 2,
-    'produce': 3,
-    'test': 3,
-    'review': 4,
-    'approve': 4,
-    'deploy': 5,
-    'sre': 5,
-    'done': 6,
-    'publish': 6,
+    'dispatch': 1,
+    'triage': 1,
+    'assign': 1,
+    'intake': 2,
+    'spec': 2,
+    'research': 2,
+    'dev': 3,
+    'draft': 3,
+    'execute': 3,
+    'produce': 4,
+    'test': 4,
+    'review': 5,
+    'approve': 5,
+    'deploy': 6,
+    'sre': 6,
+    'done': 7,
+    'publish': 7,
 }
 
 
@@ -133,7 +138,7 @@ def is_valid_stage_slug(value):
 
 
 def normalize_stage_slug(value):
-    """Normalize a stage slug and map built-in aliases ('sre', 'ship' -> 'deploy')."""
+    """Normalize a stage slug and map built-in aliases ('triage'/'assign' -> 'dispatch', 'sre'/'ship' -> 'deploy')."""
     if not isinstance(value, str):
         return ''
     st = value.strip().lower()
@@ -176,6 +181,9 @@ STALL_REASON_ZH = {
 PROJECT_OWNER_BOTS = {}
 DEFAULT_OWNER_BOT = 'bot:Lead'
 STALE_SENSOR_SEC = 180
+# A task's live claim (live_state=live in handoff_ref, or an agent session left 'active') is trusted for as long
+# as a sensor counts as fresh. Past that, whoever made the claim has stopped reporting and nothing takes it back.
+LIVE_CLAIM_TTL_SEC = STALE_SENSOR_SEC
 SUBPROCESS_TIMEOUT = 15
 
 
@@ -405,6 +413,11 @@ def enrich_task(task_row, now, *, dep_unmet=(), session=None, task_states=None, 
     raw_live_state = kv.get('live_state')
     if raw_live_state in VALID_LIVE_STATES:
         live_state = raw_live_state
+        # The sensor files every waiting task as 'waiting'. Which of them a dependency still holds back is known
+        # here, from the dependency table as it is now, so that one is 'queued' (the same answer as the fallback
+        # below): the "waits for <parent>" mark must not vanish once the sensor has passed.
+        if live_state == 'waiting' and unmet_deps and not paused and state in ('waiting', 'ready', 'draft'):
+            live_state = 'queued'
     elif paused or state == 'decision':
         live_state = 'waiting'
     elif unmet_deps and state in ('waiting', 'ready', 'draft'):
@@ -434,6 +447,20 @@ def enrich_task(task_row, now, *, dep_unmet=(), session=None, task_states=None, 
 
     raw_reason = kv.get('stall_reason')
     stall_reason = raw_reason if raw_reason in VALID_STALL_REASONS else 'none'
+
+    # The task was last sighted at the newer of the sensor's note and its own active session's heartbeat. With
+    # only the former, a sensor that went quiet took a task off LIVE while the agent on it was still reporting.
+    if session and session.get('state') == 'active':
+        session_seen = _int_or_none(session.get('last_seen_at'))
+        if session_seen is not None and (live_seen_at is None or session_seen > live_seen_at):
+            live_seen_at = session_seen
+
+    # Expire a live claim nobody has renewed. Without this a sensor that stopped, or an agent that went away
+    # without closing its session, leaves the task reporting LIVE with its worker for good.
+    if live_state == 'live' and live_seen_at is not None and now - live_seen_at > LIVE_CLAIM_TTL_SEC:
+        live_state = 'idle'
+        live_worker = None
+        live_stage = ''
 
     return dict(
         live_state=live_state,
@@ -500,28 +527,56 @@ def _format_age_text(age_s):
 def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
     """Read live direct-hook sessions from tasks.sqlite3 (read-only).
 
-    Returns ``(workers, latest_seen_at, worker_paths)`` where ``workers`` are
-    normalized ``active_workers`` entries without raw filesystem paths.
+    Returns ``(workers, latest_seen_at, worker_paths, last_heartbeat_at)`` where ``workers`` are
+    normalized ``active_workers`` entries without raw filesystem paths. ``last_heartbeat_at`` is when an agent
+    heartbeat (active or a stop) last arrived, however long ago: the worker list forgets an agent after
+    ``ttl_sec``, but "it reported once and has been quiet since" is not the same as "nothing ever reported".
     """
     if not tt_db_path:
-        return [], None, []
+        return [], None, [], None
     now = int(time.time()) if now is None else int(now)
     cutoff = now - max(0, int(ttl_sec))
     try:
         db = _open_hub_ro(tt_db_path)
     except (OSError, sqlite3.Error):
-        return [], None, []
+        return [], None, [], None
     if db is None:
-        return [], None, []
+        return [], None, [], None
 
     workers = []
     worker_paths = []
     seen_session_keys = set()
     latest_seen = None
+    last_heartbeat = None
 
     try:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         has_task = 'task' in tables
+
+        # When an agent heartbeat last arrived, however long ago and whatever it said (active, idle, a stop).
+        # Only the rows `tt hook-ping` writes count: its sessions (substrate 'hook') and its heartbeat
+        # deliveries. A lease session written by a plain claim is not a heartbeat: counting it would leave an
+        # install with no sensing at all reading as "went quiet" for good, and its ledger would never drive
+        # the office again. The sensor's own orca sessions stay out too; a future timestamp is not believed.
+        heartbeat_times = []
+        if 'harness_session' in tables:
+            hs_cols = {r[1] for r in db.execute('PRAGMA table_info(harness_session)')}
+            if 'substrate' in hs_cols:
+                heartbeat_times.append(db.execute(
+                    """SELECT max(last_seen_at) FROM harness_session
+                       WHERE substrate = 'hook' AND session_key NOT LIKE 'orca:%' AND last_seen_at <= ?""",
+                    (now,),
+                ).fetchone()[0])
+        if 'hook_delivery' in tables:
+            heartbeat_times.append(db.execute(
+                """SELECT max(seen_at) FROM hook_delivery
+                   WHERE canonical_event IN ('heartbeat_active', 'heartbeat_idle') AND seen_at <= ?""",
+                (now,),
+            ).fetchone()[0])
+        for raw_seen in heartbeat_times:
+            seen = _int_or_none(raw_seen)
+            if seen is not None and (last_heartbeat is None or seen > last_heartbeat):
+                last_heartbeat = seen
 
         if 'harness_session' in tables:
             join_task = 'LEFT JOIN task t ON t.id = hs.task_id' if has_task else ''
@@ -636,16 +691,16 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                 ))
                 worker_paths.append('')
     except sqlite3.Error:
-        return workers, latest_seen, worker_paths
+        return workers, latest_seen, worker_paths, last_heartbeat
     finally:
         db.close()
 
-    return workers, latest_seen, worker_paths
+    return workers, latest_seen, worker_paths, last_heartbeat
 
 
 def read_direct_sessions(tt_db_path, now=None, ttl_sec=120):
     """Read active direct-hook sessions from tasks.sqlite3 as standard active_workers entries."""
-    workers, _, _ = _read_direct_sessions_meta(tt_db_path, now=now, ttl_sec=ttl_sec)
+    workers = _read_direct_sessions_meta(tt_db_path, now=now, ttl_sec=ttl_sec)[0]
     return workers
 
 
@@ -656,10 +711,100 @@ def _norm_worker_path(raw_path):
     return os.path.normpath(text)
 
 
+def _empty_dispatcher_status():
+    return dict(
+        active=False,
+        bot_working=False,
+        bot_name='',
+        active_dispatch_tasks=[],
+        recent_dispatches=[],
+    )
+
+
+def _normalize_dispatcher_status(raw):
+    """Normalize persisted dispatcher_status metadata safely, scrubbing strings and dropping unknown fields."""
+    if not isinstance(raw, dict):
+        return _empty_dispatcher_status()
+    bot_working = _bool_default(raw.get('bot_working'), False)
+    bot_name = _scrub(raw.get('bot_name') or '', limit=80)
+
+    tasks_out = []
+    raw_tasks = raw.get('active_dispatch_tasks')
+    if isinstance(raw_tasks, list):
+        for item in raw_tasks[:20]:
+            if not isinstance(item, dict):
+                continue
+            tid = _scrub(item.get('id') or '', limit=80)
+            if not tid:
+                continue
+            tasks_out.append(dict(
+                id=tid,
+                project=_scrub(item.get('project') or '', limit=64),
+                title=_scrub(item.get('title') or '', limit=120),
+                state=_scrub(item.get('state') or '', limit=32),
+            ))
+
+    recent_out = []
+    raw_recent = raw.get('recent_dispatches')
+    if isinstance(raw_recent, list):
+        for item in raw_recent[:20]:
+            if not isinstance(item, dict):
+                continue
+            rid = _scrub(item.get('id') or '', limit=80)
+            to_agent = _scrub(item.get('to_agent') or '', limit=80)
+            if not rid and not to_agent:
+                continue
+            entry = dict(
+                id=rid,
+                from_agent=_scrub(item.get('from_agent') or '', limit=80),
+                to_agent=to_agent,
+                project=_scrub(item.get('project') or '', limit=64),
+                status=_scrub(item.get('status') or '', limit=32),
+                created_at=_int_default(item.get('created_at'), 0),
+            )
+            # Present only when the task is known (named by the sensor here, or by the mail's mailbox row in
+            # `_name_dispatch_tasks`): lets the Office tell this mail from the same hand-over in the task event feed.
+            task_id = _scrub(item.get('task_id') or '', limit=128)
+            if task_id:
+                entry['task_id'] = task_id
+            recent_out.append(entry)
+
+    active = _bool_default(raw.get('active'), False) or bot_working or bool(tasks_out)
+    return dict(
+        active=bool(active),
+        bot_working=bool(bot_working),
+        bot_name=bot_name,
+        active_dispatch_tasks=tasks_out,
+        recent_dispatches=recent_out,
+    )
+
+
+def _name_dispatch_tasks(db, dispatches):
+    """Fill in `task_id` on mail signals the sensor reported without one, from the mail's own mailbox row."""
+    unnamed = {d['id']: d for d in dispatches if isinstance(d, dict) and d.get('id') and not d.get('task_id')}
+    if not unnamed:
+        return
+    try:
+        marks = ','.join('?' * len(unnamed))
+        found = db.execute(
+            f"SELECT id, task_id FROM mailbox WHERE id IN ({marks}) AND coalesce(task_id, '') != ''",
+            list(unnamed),
+        ).fetchall()
+    except sqlite3.Error:
+        return  # a mailbox without the column: the signals stay as the sensor sent them
+    for mail_id, raw_task_id in found:
+        task_id = _scrub(raw_task_id, limit=128)
+        if task_id and mail_id in unnamed:
+            unnamed[mail_id]['task_id'] = task_id
+
+
 def read_hub_sense(hub_path=None, now=None, tt_db_path=None):
     """Read real-time sensing state, mailbox pending count, and active decisions read-only."""
+    from . import pipelines as pipelines_module
+
     now = int(time.time()) if now is None else int(now)
     path = hub_db_path(hub_path)
+    dispatcher_name, dispatcher_label = pipelines_module.resolve_dispatcher_identity()
     out = dict(
         ok=True,
         last_sense_at=None,
@@ -674,6 +819,10 @@ def read_hub_sense(hub_path=None, now=None, tt_db_path=None):
         mail_pending_count=0,
         mem_count=0,
         mac_mini_online=False,
+        mac_mini_reported=False,
+        dispatcher_status=_empty_dispatcher_status(),
+        dispatcher_name=dispatcher_name,
+        dispatcher_label=dispatcher_label,
     )
     db = None
     try:
@@ -787,10 +936,25 @@ def read_hub_sense(hub_path=None, now=None, tt_db_path=None):
                     kv.get('remote_hub_online', summary.get('mac_mini_online', summary.get('remote_hub_online'))),
                 )
                 out['mac_mini_online'] = _bool_default(remote_online_val, False)
+                # False above is also what a sensor that never looks at the remote host yields; this tells them apart
+                out['mac_mini_reported'] = remote_online_val is not None
+
+                raw_dispatcher = None
+                if 'dispatcher_status_json' in kv and kv['dispatcher_status_json']:
+                    try:
+                        parsed_disp = json.loads(kv['dispatcher_status_json'])
+                        if isinstance(parsed_disp, dict):
+                            raw_dispatcher = parsed_disp
+                    except ValueError:
+                        raw_dispatcher = None
+                if raw_dispatcher is None and isinstance(summary.get('dispatcher_status'), dict):
+                    raw_dispatcher = summary['dispatcher_status']
+                out['dispatcher_status'] = _normalize_dispatcher_status(raw_dispatcher)
 
             if 'mailbox' in tables:
                 row = db.execute("SELECT count(*) FROM mailbox WHERE status='pending'").fetchone()
                 out['mail_pending_count'] = int(row[0]) if row else 0
+                _name_dispatch_tasks(db, out['dispatcher_status'].get('recent_dispatches') or [])
 
             if 'decisions' in tables:
                 row = db.execute("SELECT count(*) FROM decisions WHERE status='active'").fetchone()
@@ -801,7 +965,25 @@ def read_hub_sense(hub_path=None, now=None, tt_db_path=None):
             db.close()
 
     if tt_db_path:
-        direct_workers, direct_latest, direct_paths = _read_direct_sessions_meta(tt_db_path, now=now)
+        direct_workers, direct_latest, direct_paths, last_heartbeat = _read_direct_sessions_meta(tt_db_path, now=now)
+        # When the agents themselves were last heard from: a worker still in the list, a hook heartbeat past the
+        # list window, or a stop. Reporting it keeps a hook install whose agents all stopped on "went quiet"
+        # instead of sliding back to "never sensed", where the page follows the ledger and animates every
+        # running task.
+        heartbeat_at = max((t for t in (direct_latest, last_heartbeat) if t is not None), default=None)
+        heartbeat_fresh = heartbeat_at is not None and now - heartbeat_at <= STALE_SENSOR_SEC
+        # A fresh heartbeat makes the snapshot fresh below. If the sensor's own reading is stale, what it wrote
+        # must not ride along as fresh: drop its workers, bots, dispatcher status and remote-host flag here,
+        # before the agents' own entries are merged in (a reporting agent in a worktree the stopped sensor also
+        # listed then gets its own entry instead of being deduplicated against the dead one).
+        if heartbeat_fresh and out['last_sense_at'] is not None and out['stale_sensor']:
+            out['active_workers'] = []
+            out['active_workers_count'] = 0
+            out['active_bots'] = []
+            out['active_bots_count'] = 0
+            out['dispatcher_status'] = _empty_dispatcher_status()
+            out['mac_mini_online'] = False
+            out['mac_mini_reported'] = False
         if direct_workers:
             seen_wts = set()
             seen_paths = set()
@@ -832,11 +1014,11 @@ def read_hub_sense(hub_path=None, now=None, tt_db_path=None):
                     seen_paths.add(d_path)
 
             out['active_workers_count'] = len(out['active_workers'])
-            if direct_latest is not None and (out['last_sense_at'] is None or direct_latest > out['last_sense_at']):
-                age = max(0, int(now - direct_latest))
-                out['last_sense_at'] = direct_latest
-                out['sensor_age_s'] = age
-                out['stale_sensor'] = age > STALE_SENSOR_SEC
+        if heartbeat_at is not None and (out['last_sense_at'] is None or heartbeat_at > out['last_sense_at']):
+            age = max(0, int(now - heartbeat_at))
+            out['last_sense_at'] = heartbeat_at
+            out['sensor_age_s'] = age
+            out['stale_sensor'] = age > STALE_SENSOR_SEC
 
     return out
 
@@ -1103,8 +1285,9 @@ def _validate_dispatch_payload(data):
     priority = data.get('priority', 2)
     store.require(type(priority) is int and 0 <= priority <= 3, 422, 'invalid_priority', '優先度須為 P0–P3')
 
-    stage = data.get('stage', 'dev')
-    store.require(isinstance(stage, str) and stage in _STUDIO_STAGES, 422, 'invalid_stage', '起始階段須為 spec 或 dev')
+    raw_stage = data.get('stage', 'dev')
+    stage = normalize_stage_slug(raw_stage) if isinstance(raw_stage, str) else ''
+    store.require(stage in _STUDIO_STAGES, 422, 'invalid_stage', '起始階段須為 dispatch、spec 或 dev')
 
     raw_next = data.get('next_action')
     if raw_next is None:
@@ -1118,7 +1301,12 @@ def _validate_dispatch_payload(data):
         )
         store.require(not store.scan(next_action), 422, 'sensitive', '下一步說明含敏感資料')
     if not next_action:
-        next_action = '待指揮官拆解規劃' if stage == 'spec' else '待專案機器人接手開發'
+        if stage == 'dispatch':
+            next_action = '待總指揮受理分派'
+        elif stage == 'spec':
+            next_action = '待指揮官拆解規劃'
+        else:
+            next_action = '待專案機器人接手開發'
 
     wake = data.get('wake', True)
     store.require(type(wake) is bool, 400, 'invalid', 'wake 參數須為布林值')
@@ -1163,11 +1351,12 @@ def dispatch_studio_task(db_path, data, source='ui', now=None):
                 if previous:
                     store.require(previous['run_id'] == signature, 409, 'request_reused', '操作識別碼已使用')
                     row = db.execute(
-                        'SELECT id, project, title, state, priority, segment, next_action FROM task WHERE id=?',
+                        'SELECT id, project, title, state, priority, segment, handoff_ref, next_action FROM task WHERE id=?',
                         (previous['task_id'],),
                     ).fetchone()
                     store.require(row is not None, 409, 'request_reused', '操作識別碼已使用')
                     db.rollback()
+                    replayed_stage = normalize_stage_slug(parse_handoff_ref(row['handoff_ref']).get('stage') or '') or row['segment'] or stage
                     return 200, dict(
                         ok=True,
                         id=row['id'],
@@ -1175,7 +1364,7 @@ def dispatch_studio_task(db_path, data, source='ui', now=None):
                         title=row['title'],
                         priority=row['priority'],
                         state=row['state'],
-                        stage=row['segment'] or stage,
+                        stage=replayed_stage,
                         next_action=row['next_action'],
                         replayed=True,
                         relay=dict(relay_status='skipped', reason='replayed'),
@@ -1191,12 +1380,15 @@ def dispatch_studio_task(db_path, data, source='ui', now=None):
                 max_row = db.execute('SELECT max(sort_key) FROM task WHERE priority=?', (priority,)).fetchone()
                 sort_key = 0.0 if (max_row is None or max_row[0] is None) else float(max_row[0]) + 1024.0
 
+                segment = stage_to_segment(stage, 'ready')
+                base_handoff = 'complexity=C1|harness=orca'
+                handoff_ref = _upsert_handoff_key(base_handoff, 'stage', 'dispatch') if stage == 'dispatch' else base_handoff
                 db.execute(
                     """INSERT INTO task(
                          id, project, title, state, priority, sort_key, driver,
                          next_action, last_action, last_at, check_at, handoff_ref, segment, ui_rev
-                       ) VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, '工坊快速派單', ?, ?, 'complexity=C1|harness=orca', ?, 1)""",
-                    (task_id, project, title, priority, sort_key, paths.driver, next_action, ts, ts, stage),
+                       ) VALUES (?, ?, ?, 'ready', ?, ?, ?, ?, '工坊快速派單', ?, ?, ?, ?, 1)""",
+                    (task_id, project, title, priority, sort_key, paths.driver, next_action, ts, ts, handoff_ref, segment),
                 )
                 db.execute(
                     """INSERT INTO event(source, event_key, task_id, run_id, kind, happened_at, seen_at, evidence_ref)
@@ -1264,7 +1456,7 @@ def trigger_instant_relay(db_path, hub_path=None, task_id=None):
         with contextlib.closing(store.connection(db_path, True)) as db:
             db.execute('BEGIN')
             row = db.execute(
-                'SELECT id, project, title, state, priority, segment, paused, next_action FROM task WHERE id=?',
+                'SELECT id, project, title, state, priority, segment, handoff_ref, paused, next_action FROM task WHERE id=?',
                 (task_id,),
             ).fetchone()
             if row is None:
@@ -1274,7 +1466,7 @@ def trigger_instant_relay(db_path, hub_path=None, task_id=None):
                 if not project:
                     return dict(relay_status='skipped', reason='not_ready')
                 next_row = db.execute(
-                    """SELECT id, project, title, state, priority, segment, paused, next_action
+                    """SELECT id, project, title, state, priority, segment, handoff_ref, paused, next_action
                        FROM task
                        WHERE project=? AND state='ready' AND paused=0
                        ORDER BY priority, sort_key, id
@@ -1288,10 +1480,10 @@ def trigger_instant_relay(db_path, hub_path=None, task_id=None):
             elif row['state'] != 'ready' or row['paused']:
                 return dict(relay_status='skipped', reason='not_ready')
             project = str(row['project'] or '').strip()
-            stage = str(row['segment'] or 'dev').strip()
-            target_bot = _default_spec_bot() if stage == 'spec' else owner_bot_for(project)
+            stage = normalize_stage_slug(parse_handoff_ref(row['handoff_ref']).get('stage') or '') or str(row['segment'] or 'dev').strip()
+            target_bot = _default_spec_bot() if stage in ('dispatch', 'spec') else owner_bot_for(project)
             # Single-concurrency anti-waste guardrail: skip auto-wake if project already has an active run.
-            if stage != 'spec' and project:
+            if stage not in ('dispatch', 'spec') and project:
                 busy = db.execute(
                     """SELECT 1 FROM task
                        WHERE project=? AND id!=? AND paused=0
@@ -1303,7 +1495,7 @@ def trigger_instant_relay(db_path, hub_path=None, task_id=None):
                     return dict(relay_status='skipped', reason='project_busy', target_bot=target_bot)
 
         subject = f"[tt 派單] {task_id} ({project}): {_scrub(row['title'], limit=60)}"
-        stage_zh = '規劃／切分' if stage == 'spec' else '專案開發線'
+        stage_zh = '總指揮派工' if stage == 'dispatch' else ('規劃／切分' if stage == 'spec' else '專案開發線')
         body = '\n'.join([
             f"任務：{task_id}（{project}）— {_scrub(row['title'], limit=120)}",
             f"優先度：P{row['priority']}｜階段：{stage_zh}",
@@ -1571,6 +1763,10 @@ def update_studio_task_state(db_path, data, source='ui', now=None):
                     new_next = note
                 elif new_state == 'closed':
                     new_next = ''
+                elif explicit_stage == 'dispatch' and new_state == 'running' and prev_stage != 'dispatch':
+                    new_next = '總指揮分流派工中'
+                elif explicit_stage == 'dispatch' and new_state == 'ready' and prev_stage != 'dispatch':
+                    new_next = '待總指揮受理分派'
                 elif explicit_stage == 'deploy' and new_state == 'running' and prev_stage != 'deploy':
                     new_next = '執行 SRE 部署與上線驗證'
                 elif explicit_stage == 'deploy' and new_state == 'ready' and prev_stage != 'deploy':

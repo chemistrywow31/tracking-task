@@ -14,7 +14,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import sqlite3
 import tempfile
 import threading
@@ -23,831 +22,24 @@ import unicodedata
 from urllib.parse import parse_qsl
 import uuid
 
-from . import store as store_module
+from . import dbconn, store as store_module
 
-SCHEMA_VERSION = 1
-SKILL_SCHEMA_VERSION = 1
-
-MAX_LEVEL = 99
-PARAGON_STEP_XP = 250_000
-DEFAULT_ASSIST_BONUS_PCT = 15
-
-HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}$')
-PROJECT_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
-TASK_ID_RE = re.compile(r'^[A-Za-z0-9_.:@#/-]{1,128}$')
-SKILL_ID_RE = re.compile(r'^[a-z][a-z0-9_]{1,47}$')
-VFX_PRESET_RE = re.compile(r'^[a-z][a-z0-9_]{1,31}$')
-COMPLEXITY_RE = re.compile(r'(?:^|[|,\s\[\(])(?:complexity\s*=\s*)?(C[0-3])(?:$|[|,\s\]\)])', re.I)
-_PATHLIKE_RE = re.compile(r'/\S|\\|\.\.')
-_FORBIDDEN_TEXT_CATS = frozenset({'Cc', 'Cf', 'Zl', 'Zp', 'So'})
+# Static tables live in rpg_data.py; every name is re-exported here so ``rpg.<NAME>`` keeps working.
+from .rpg_data import (  # noqa: F401
+    SCHEMA_VERSION, SKILL_SCHEMA_VERSION, MAX_LEVEL, PARAGON_STEP_XP, DEFAULT_ASSIST_BONUS_PCT, HEX_COLOR_RE,
+    PROJECT_ID_RE, TASK_ID_RE, SKILL_ID_RE, VFX_PRESET_RE, COMPLEXITY_RE, _PATHLIKE_RE, _FORBIDDEN_TEXT_CATS,
+    JOB_TIER_THRESHOLDS, CLASS_ORDER, VALID_CLASSES, LOADOUT_SLOTS, VALID_LOADOUT_SLOTS, VALID_SLOT_HINTS,
+    BODY_STYLES, HAIR_STYLES, HEADWEAR_STYLES, TOP_STYLES, BOTTOM_STYLES, WEAPON_STYLES, AURA_STYLES, PAPERDOLL_ENUMS,
+    PAPERDOLL_COLOR_KEYS, PAPERDOLL_KEYS, CLASSES, DEFAULT_STARTER_COSMETICS, DEFAULT_PREFS, _USER_PREF_KEYS,
+    TIER_XP_REWARDS, TIER_GOLD_REWARDS, TIER_CRYSTAL_REWARDS, TIER_RADIUS, MONSTER_SPECIES_LIST, MONSTER_SPECIES,
+    _SPECIES_BY_TIER, VALID_AFFIXES, DELIVERY_PRIMITIVES, VALID_DELIVERY_PRIMITIVES, SKILL_EFFECTS,
+    VALID_SKILL_EFFECTS, _DELIVERY_PARAM_BOUNDS, _EFFECT_PARAM_BOUNDS, _DELIVERY_INT_PARAMS, _EFFECT_INT_PARAMS,
+    _VFX_KEYS, _SKILL_TOP_KEYS, BUILTIN_SKILLS, BUILTIN_SKILLS_BY_ID, _PROJECT_ACCENT_PALETTE, _FAIL_KEYWORDS,
+    _DEP_KEYWORDS, _HIGH_STAGES, _SCHEMA_DDL, REQUEST_ID_RE, WILD_BOSS_MIN_TIER, WILD_KILL_SPECIES, STAGE_ORDER,
+    _CI_FAILED_VALUES, _TEST_HINT_RE, _REVIEW_HINT_RE, _PLAN_HINT_RE, _RPG_TABLES, BUSY_BACKOFF_SEC,
+)
 
 _SKILLS_FILE_LOCK = threading.Lock()
-
-# ------------------------------------------------------------------ progression & classes
-
-JOB_TIER_THRESHOLDS = (
-    (1, 1, 14),
-    (2, 15, 34),
-    (3, 35, 59),
-    (4, 60, 84),
-    (5, 85, 99),
-)
-
-CLASS_ORDER = (
-    'street_blade',
-    'arcane_gent',
-    'neon_gunslinger',
-    'holo_mage',
-    'punk_brawler',
-    'void_reaper',
-)
-VALID_CLASSES = frozenset(CLASS_ORDER)
-
-LOADOUT_SLOTS = ('Q', 'W', 'E', 'R', 'Space')
-VALID_LOADOUT_SLOTS = frozenset(LOADOUT_SLOTS)
-VALID_SLOT_HINTS = frozenset((*LOADOUT_SLOTS, 'any'))
-
-# 7-layer Style C Modern Urban Paper-Doll enums (zero medieval armor).
-BODY_STYLES = frozenset({'athletic', 'slim', 'broad', 'tall'})
-HAIR_STYLES = frozenset({
-    'dreadlocks', 'neon_spiky', 'high_ponytail', 'sleek_parted',
-    'messy_bun', 'bob_cut', 'undercut', 'buzz',
-})
-HEADWEAR_STYLES = frozenset({
-    'none', 'fedora', 'punk_beanie', 'cyber_goggles', 'headphones',
-    'sunglasses', 'monocle', 'mask', 'halo_crown',
-})
-TOP_STYLES = frozenset({
-    'black_suit', 'punk_leather', 'rune_trench', 'street_hoodie',
-    'denim_vest', 'techwear_parka', 'sweater_vest', 'awakened_coat',
-})
-BOTTOM_STYLES = frozenset({
-    'ripped_jeans_boots', 'suit_slacks_shoes', 'cargo_sneakers',
-    'leather_boots', 'pleated_boots', 'tactical_pants',
-})
-WEAPON_STYLES = frozenset({
-    'neon_katana', 'runic_rapier', 'dual_revolvers',
-    'holo_grimoire', 'power_gauntlets', 'plasma_scythe',
-})
-AURA_STYLES = frozenset({
-    'auto', 'none', 'aura_ring_cyan', 'orbit_cards',
-    'aura_ring_gold', 'holo_wings', 'orbit_blades',
-})
-
-PAPERDOLL_ENUMS = {
-    'body_style': BODY_STYLES,
-    'hair_style': HAIR_STYLES,
-    'headwear': HEADWEAR_STYLES,
-    'top_style': TOP_STYLES,
-    'bottom_style': BOTTOM_STYLES,
-    'weapon_style': WEAPON_STYLES,
-    'aura_style': AURA_STYLES,
-}
-PAPERDOLL_COLOR_KEYS = frozenset({
-    'skin_color', 'hair_color', 'top_color', 'bottom_color', 'accent_color', 'weapon_glow',
-})
-PAPERDOLL_KEYS = frozenset(PAPERDOLL_ENUMS) | PAPERDOLL_COLOR_KEYS
-
-CLASSES = {
-    'street_blade': {
-        'id': 'street_blade',
-        'name': 'Street Blade',
-        'name_zh': '街頭刃客',
-        'archetype': 'melee_assassin',
-        'weapon_style': 'neon_katana',
-        'accent_color': '#38bdf8',
-        'ranks': (
-            {'tier': 1, 'min_level': 1, 'max_level': 14, 'title': 'Alley Ronin', 'title_zh': '巷弄浪刃', 'aura': 'none'},
-            {'tier': 2, 'min_level': 15, 'max_level': 34, 'title': 'Neon Duelist', 'title_zh': '霓虹決鬥者', 'aura': 'aura_ring_cyan'},
-            {'tier': 3, 'min_level': 35, 'max_level': 59, 'title': 'Circuit Blademaster', 'title_zh': '迴路劍豪', 'aura': 'orbit_blades'},
-            {'tier': 4, 'min_level': 60, 'max_level': 84, 'title': 'Phantom Overdrive', 'title_zh': '幻影超頻刃', 'aura': 'aura_ring_gold'},
-            {'tier': 5, 'min_level': 85, 'max_level': 99, 'title': 'Astral Edge Sovereign', 'title_zh': '星霓覺醒劍帝', 'aura': 'holo_wings'},
-        ),
-        'default_paperdoll': {
-            'body_style': 'athletic',
-            'skin_color': '#f0c4a0',
-            'hair_style': 'neon_spiky',
-            'hair_color': '#0ea5e9',
-            'headwear': 'cyber_goggles',
-            'top_style': 'techwear_parka',
-            'top_color': '#1e293b',
-            'bottom_style': 'ripped_jeans_boots',
-            'bottom_color': '#0f172a',
-            'weapon_style': 'neon_katana',
-            'accent_color': '#38bdf8',
-            'weapon_glow': '#22d3ee',
-            'aura_style': 'auto',
-        },
-        'default_loadout': {
-            'Q': 'neon_slash',
-            'W': 'flash_step_cut',
-            'E': 'guild_rally_banner',
-            'R': 'overdrive_blade_storm',
-            'Space': 'guild_dash',
-        },
-    },
-    'arcane_gent': {
-        'id': 'arcane_gent',
-        'name': 'Arcane Gent',
-        'name_zh': '秘術紳士',
-        'archetype': 'tactical_caster',
-        'weapon_style': 'runic_rapier',
-        'accent_color': '#f59e0b',
-        'ranks': (
-            {'tier': 1, 'min_level': 1, 'max_level': 14, 'title': 'Backstreet Trickster', 'title_zh': '暗街詭牌手', 'aura': 'none'},
-            {'tier': 2, 'min_level': 15, 'max_level': 34, 'title': 'Runic Broker', 'title_zh': '符文仲介紳士', 'aura': 'aura_ring_cyan'},
-            {'tier': 3, 'min_level': 35, 'max_level': 59, 'title': 'Velvet Arcanist', 'title_zh': '絲絨秘術師', 'aura': 'orbit_cards'},
-            {'tier': 4, 'min_level': 60, 'max_level': 84, 'title': 'Gilded Grandmaster', 'title_zh': '鎏金大魔導紳士', 'aura': 'aura_ring_gold'},
-            {'tier': 5, 'min_level': 85, 'max_level': 99, 'title': 'Sovereign of Sigils', 'title_zh': '聖印覺醒大公', 'aura': 'holo_wings'},
-        ),
-        'default_paperdoll': {
-            'body_style': 'tall',
-            'skin_color': '#ecc19c',
-            'hair_style': 'sleek_parted',
-            'hair_color': '#27272a',
-            'headwear': 'fedora',
-            'top_style': 'black_suit',
-            'top_color': '#312e81',
-            'bottom_style': 'suit_slacks_shoes',
-            'bottom_color': '#1e1b4b',
-            'weapon_style': 'runic_rapier',
-            'accent_color': '#f59e0b',
-            'weapon_glow': '#fbbf24',
-            'aura_style': 'auto',
-        },
-        'default_loadout': {
-            'Q': 'sigil_card_fan',
-            'W': 'velvet_arc_chain',
-            'E': 'guild_rally_banner',
-            'R': 'grand_ledger_domain',
-            'Space': 'guild_dash',
-        },
-    },
-    'neon_gunslinger': {
-        'id': 'neon_gunslinger',
-        'name': 'Neon Gunslinger',
-        'name_zh': '霓虹槍手',
-        'archetype': 'ranged_marksman',
-        'weapon_style': 'dual_revolvers',
-        'accent_color': '#f43f5e',
-        'ranks': (
-            {'tier': 1, 'min_level': 1, 'max_level': 14, 'title': 'Rooftop Deadeye', 'title_zh': '天台狙擊手', 'aura': 'none'},
-            {'tier': 2, 'min_level': 15, 'max_level': 34, 'title': 'Pulse Trigger', 'title_zh': '脈衝快槍手', 'aura': 'aura_ring_cyan'},
-            {'tier': 3, 'min_level': 35, 'max_level': 59, 'title': 'Railgun Maverick', 'title_zh': '磁軌遊俠', 'aura': 'orbit_blades'},
-            {'tier': 4, 'min_level': 60, 'max_level': 84, 'title': 'Starlight Desperado', 'title_zh': '星光雙槍客', 'aura': 'aura_ring_gold'},
-            {'tier': 5, 'min_level': 85, 'max_level': 99, 'title': 'Hypernova Marksman', 'title_zh': '超新星覺醒神槍', 'aura': 'holo_wings'},
-        ),
-        'default_paperdoll': {
-            'body_style': 'slim',
-            'skin_color': '#e8b896',
-            'hair_style': 'high_ponytail',
-            'hair_color': '#be123c',
-            'headwear': 'sunglasses',
-            'top_style': 'rune_trench',
-            'top_color': '#27272a',
-            'bottom_style': 'leather_boots',
-            'bottom_color': '#18181b',
-            'weapon_style': 'dual_revolvers',
-            'accent_color': '#f43f5e',
-            'weapon_glow': '#fb7185',
-            'aura_style': 'auto',
-        },
-        'default_loadout': {
-            'Q': 'rail_piercer',
-            'W': 'seeker_salvo',
-            'E': 'guild_rally_banner',
-            'R': 'auto_turret_drop',
-            'Space': 'guild_dash',
-        },
-    },
-    'holo_mage': {
-        'id': 'holo_mage',
-        'name': 'Holo Mage',
-        'name_zh': '全息魔導',
-        'archetype': 'prism_controller',
-        'weapon_style': 'holo_grimoire',
-        'accent_color': '#2dd4bf',
-        'ranks': (
-            {'tier': 1, 'min_level': 1, 'max_level': 14, 'title': 'Prism Caster', 'title_zh': '稜鏡術士', 'aura': 'none'},
-            {'tier': 2, 'min_level': 15, 'max_level': 34, 'title': 'Signal Weaver', 'title_zh': '訊號編織師', 'aura': 'aura_ring_cyan'},
-            {'tier': 3, 'min_level': 35, 'max_level': 59, 'title': 'Synth Archmage', 'title_zh': '合成大魔導', 'aura': 'orbit_cards'},
-            {'tier': 4, 'min_level': 60, 'max_level': 84, 'title': 'Chromatic Oracle', 'title_zh': '虹彩神諭師', 'aura': 'aura_ring_gold'},
-            {'tier': 5, 'min_level': 85, 'max_level': 99, 'title': 'Celestial Holo-Seraph', 'title_zh': '天界全息覺醒者', 'aura': 'holo_wings'},
-        ),
-        'default_paperdoll': {
-            'body_style': 'slim',
-            'skin_color': '#f3ccb0',
-            'hair_style': 'messy_bun',
-            'hair_color': '#14b8a6',
-            'headwear': 'headphones',
-            'top_style': 'awakened_coat',
-            'top_color': '#134e4a',
-            'bottom_style': 'pleated_boots',
-            'bottom_color': '#0f172a',
-            'weapon_style': 'holo_grimoire',
-            'accent_color': '#2dd4bf',
-            'weapon_glow': '#5eead4',
-            'aura_style': 'auto',
-        },
-        'default_loadout': {
-            'Q': 'prism_cascade',
-            'W': 'gravity_well_grid',
-            'E': 'guild_rally_banner',
-            'R': 'holo_clone_prism',
-            'Space': 'guild_dash',
-        },
-    },
-    'punk_brawler': {
-        'id': 'punk_brawler',
-        'name': 'Punk Brawler',
-        'name_zh': '龐克格鬥家',
-        'archetype': 'vanguard_breaker',
-        'weapon_style': 'power_gauntlets',
-        'accent_color': '#f97316',
-        'ranks': (
-            {'tier': 1, 'min_level': 1, 'max_level': 14, 'title': 'Underground Scrapper', 'title_zh': '地下街拳手', 'aura': 'none'},
-            {'tier': 2, 'min_level': 15, 'max_level': 34, 'title': 'Volt Striker', 'title_zh': '伏特重拳手', 'aura': 'aura_ring_cyan'},
-            {'tier': 3, 'min_level': 35, 'max_level': 59, 'title': 'Riot Breaker', 'title_zh': '暴走破盾者', 'aura': 'orbit_blades'},
-            {'tier': 4, 'min_level': 60, 'max_level': 84, 'title': 'Thunder Juggernaut', 'title_zh': '雷鳴狂戰士', 'aura': 'aura_ring_gold'},
-            {'tier': 5, 'min_level': 85, 'max_level': 99, 'title': 'Apex Kinetic Titan', 'title_zh': '極限動能覺醒王', 'aura': 'holo_wings'},
-        ),
-        'default_paperdoll': {
-            'body_style': 'broad',
-            'skin_color': '#d89b72',
-            'hair_style': 'dreadlocks',
-            'hair_color': '#1c1917',
-            'headwear': 'punk_beanie',
-            'top_style': 'punk_leather',
-            'top_color': '#431407',
-            'bottom_style': 'cargo_sneakers',
-            'bottom_color': '#292524',
-            'weapon_style': 'power_gauntlets',
-            'accent_color': '#f97316',
-            'weapon_glow': '#fb923c',
-            'aura_style': 'auto',
-        },
-        'default_loadout': {
-            'Q': 'volt_uppercut',
-            'W': 'riot_charge',
-            'E': 'guild_rally_banner',
-            'R': 'seismic_amp_slam',
-            'Space': 'guild_dash',
-        },
-    },
-    'void_reaper': {
-        'id': 'void_reaper',
-        'name': 'Void Reaper',
-        'name_zh': '虛空收割者',
-        'archetype': 'rift_skirmisher',
-        'weapon_style': 'plasma_scythe',
-        'accent_color': '#a855f7',
-        'ranks': (
-            {'tier': 1, 'min_level': 1, 'max_level': 14, 'title': 'Nightfall Stalker', 'title_zh': '夜幕潛行者', 'aura': 'none'},
-            {'tier': 2, 'min_level': 15, 'max_level': 34, 'title': 'Rift Harvester', 'title_zh': '裂隙收割者', 'aura': 'aura_ring_cyan'},
-            {'tier': 3, 'min_level': 35, 'max_level': 59, 'title': 'Eclipse Executioner', 'title_zh': '蝕月處刑官', 'aura': 'orbit_blades'},
-            {'tier': 4, 'min_level': 60, 'max_level': 84, 'title': 'Abyssal Phantom', 'title_zh': '深淵幻滅使', 'aura': 'aura_ring_gold'},
-            {'tier': 5, 'min_level': 85, 'max_level': 99, 'title': 'Singularity Seraph', 'title_zh': '奇點覺醒死神', 'aura': 'holo_wings'},
-        ),
-        'default_paperdoll': {
-            'body_style': 'tall',
-            'skin_color': '#e2c2ad',
-            'hair_style': 'undercut',
-            'hair_color': '#581c87',
-            'headwear': 'mask',
-            'top_style': 'street_hoodie',
-            'top_color': '#1e1b4b',
-            'bottom_style': 'tactical_pants',
-            'bottom_color': '#09090b',
-            'weapon_style': 'plasma_scythe',
-            'accent_color': '#a855f7',
-            'weapon_glow': '#c084fc',
-            'aura_style': 'auto',
-        },
-        'default_loadout': {
-            'Q': 'crescent_reap',
-            'W': 'rift_lance',
-            'E': 'guild_rally_banner',
-            'R': 'singularity_wraith',
-            'Space': 'guild_dash',
-        },
-    },
-}
-
-DEFAULT_STARTER_COSMETICS = (
-    'fedora', 'punk_beanie', 'cyber_goggles', 'headphones',
-    'black_suit', 'street_hoodie', 'punk_leather', 'techwear_parka',
-    'ripped_jeans_boots', 'suit_slacks_shoes', 'cargo_sneakers',
-    'neon_katana', 'runic_rapier', 'dual_revolvers',
-)
-
-DEFAULT_PREFS = {
-    'camera_zoom': 1.0,
-    'sfx_enabled': True,
-    'bgm_enabled': False,
-    'sfx_volume': 0.65,
-    'bgm_volume': 0.35,
-    'show_damage_numbers': True,
-    'show_minimap': True,
-    'follow_player': True,
-    'possessed_project_id': None,
-}
-_USER_PREF_KEYS = frozenset(DEFAULT_PREFS)
-
-# ------------------------------------------------------------------ monsters (8 tiers, 16 species)
-
-TIER_XP_REWARDS = {
-    1: 15,
-    2: 35,
-    3: 65,
-    4: 110,
-    5: 180,
-    6: 320,
-    7: 550,
-    8: 900,
-}
-TIER_GOLD_REWARDS = {
-    1: 12,
-    2: 28,
-    3: 55,
-    4: 95,
-    5: 160,
-    6: 290,
-    7: 500,
-    8: 850,
-}
-TIER_CRYSTAL_REWARDS = {
-    1: 1,
-    2: 2,
-    3: 4,
-    4: 7,
-    5: 12,
-    6: 22,
-    7: 38,
-    8: 65,
-}
-TIER_RADIUS = {
-    1: 14,
-    2: 17,
-    3: 20,
-    4: 24,
-    5: 28,
-    6: 33,
-    7: 38,
-    8: 42,
-}
-
-MONSTER_SPECIES_LIST = (
-    {'id': 'crystal_slime', 'tier': 1, 'name': 'Crystal Slime', 'name_zh': '結晶史萊姆', 'habitat': 'crystal_grove', 'wild_only': False},
-    {'id': 'glitch_wisp', 'tier': 1, 'name': 'Glitch Wisp', 'name_zh': '錯頻精靈', 'habitat': 'crystal_grove', 'wild_only': False},
-    {'id': 'rift_goblin', 'tier': 2, 'name': 'Rift Goblin', 'name_zh': '裂隙哥布林', 'habitat': 'crystal_grove', 'wild_only': False},
-    {'id': 'brass_sapper', 'tier': 2, 'name': 'Brass Sapper', 'name_zh': '黃銅爆破兵', 'habitat': 'crystal_grove', 'wild_only': False},
-    {'id': 'rune_skeleton', 'tier': 3, 'name': 'Rune Skeleton', 'name_zh': '符文骸骨', 'habitat': 'rune_ruins', 'wild_only': False},
-    {'id': 'crystal_wolf', 'tier': 3, 'name': 'Crystal Wolf', 'name_zh': '結晶蒼狼', 'habitat': 'rune_ruins', 'wild_only': False},
-    {'id': 'obsidian_golem', 'tier': 4, 'name': 'Obsidian Golem', 'name_zh': '黑曜魔像', 'habitat': 'rune_ruins', 'wild_only': False},
-    {'id': 'shadow_twinblade', 'tier': 4, 'name': 'Shadow Twinblade', 'name_zh': '影刃雙劍客', 'habitat': 'rune_ruins', 'wild_only': False},
-    {'id': 'abyssal_knight', 'tier': 5, 'name': 'Abyssal Knight', 'name_zh': '深淵騎士', 'habitat': 'rift_bridge', 'wild_only': False},
-    {'id': 'void_warlock', 'tier': 5, 'name': 'Void Warlock', 'name_zh': '虛空術士', 'habitat': 'rift_bridge', 'wild_only': False},
-    {'id': 'thunder_wyvern', 'tier': 6, 'name': 'Thunder Wyvern', 'name_zh': '雷霆飛龍', 'habitat': 'obsidian_wastes', 'wild_only': False},
-    {'id': 'inferno_mech', 'tier': 6, 'name': 'Inferno Mech', 'name_zh': '煉獄機甲', 'habitat': 'obsidian_wastes', 'wild_only': False},
-    {'id': 'void_dragon', 'tier': 7, 'name': 'Void Dragon', 'name_zh': '虛空巨龍', 'habitat': 'obsidian_wastes', 'wild_only': False},
-    {'id': 'crimson_archduke', 'tier': 7, 'name': 'Crimson Archduke', 'name_zh': '緋紅大公', 'habitat': 'obsidian_wastes', 'wild_only': False},
-    {'id': 'astral_overlord', 'tier': 8, 'name': 'Astral Overlord', 'name_zh': '星界霸主', 'habitat': 'abyssal_altar', 'wild_only': False},
-    {'id': 'wild_mimic', 'tier': 8, 'name': 'Wild Mimic', 'name_zh': '霓虹寶箱怪', 'habitat': 'abyssal_altar', 'wild_only': True},
-)
-MONSTER_SPECIES = {sp['id']: sp for sp in MONSTER_SPECIES_LIST}
-_SPECIES_BY_TIER = {}
-for _sp in MONSTER_SPECIES_LIST:
-    _SPECIES_BY_TIER.setdefault(_sp['tier'], []).append(_sp)
-
-VALID_AFFIXES = frozenset({'sealed', 'cursed', 'enraged', 'wild_arena'})
-
-# ------------------------------------------------------------------ skill registry (Schema v1)
-
-DELIVERY_PRIMITIVES = (
-    'melee_arc',
-    'line_pierce',
-    'projectile_homing',
-    'chain_jump',
-    'aoe_ground',
-    'dash_strike',
-    'aura_buff',
-    'summon_unit',
-)
-VALID_DELIVERY_PRIMITIVES = frozenset(DELIVERY_PRIMITIVES)
-
-SKILL_EFFECTS = (
-    'damage',
-    'shield_break',
-    'knockback',
-    'stun',
-    'burn_dot',
-    'ally_haste',
-    'boss_mark',
-)
-VALID_SKILL_EFFECTS = frozenset(SKILL_EFFECTS)
-
-_DELIVERY_PARAM_BOUNDS = {
-    'arc_deg': (15, 360),
-    'radius_px': (8, 420),
-    'width_px': (8, 240),
-    'speed_px_s': (40, 2400),
-    'max_targets': (1, 20),
-    'jumps': (1, 10),
-    'duration_ms': (100, 20000),
-    'dash_px': (24, 420),
-    'count': (1, 8),
-}
-_EFFECT_PARAM_BOUNDS = {
-    'power': (0.1, 10.0),
-    'duration_ms': (100, 20000),
-    'force': (10, 600),
-    'ticks': (1, 20),
-    'bonus_pct': (5, 100),
-}
-_DELIVERY_INT_PARAMS = frozenset({'arc_deg', 'radius_px', 'width_px', 'speed_px_s', 'max_targets', 'jumps', 'duration_ms', 'dash_px', 'count'})
-_EFFECT_INT_PARAMS = frozenset({'duration_ms', 'force', 'ticks', 'bonus_pct'})
-_VFX_KEYS = frozenset({'preset', 'color', 'hit_stop_ms', 'screen_shake'})
-_SKILL_TOP_KEYS = frozenset({
-    'id', 'name', 'name_zh', 'description', 'class_id', 'unlock_level',
-    'slot_hint', 'cooldown_ms', 'range_px', 'delivery', 'effects', 'vfx', 'source',
-})
-
-BUILTIN_SKILLS = (
-    # --- street_blade (Lv.1 / Lv.15 / Lv.45)
-    {
-        'id': 'neon_slash',
-        'name': 'Neon Slash',
-        'name_zh': '霓虹居合斬',
-        'description': 'Wide crescent plasma katana sweep that knocks back front-line foes.',
-        'class_id': 'street_blade',
-        'unlock_level': 1,
-        'slot_hint': 'Q',
-        'cooldown_ms': 1600,
-        'range_px': 96,
-        'delivery': {'type': 'melee_arc', 'arc_deg': 125, 'radius_px': 92, 'max_targets': 4},
-        'effects': [
-            {'type': 'damage', 'power': 1.35},
-            {'type': 'knockback', 'force': 130},
-        ],
-        'vfx': {'preset': 'neon_arc', 'color': '#38bdf8', 'hit_stop_ms': 40, 'screen_shake': 2.5},
-        'source': 'builtin',
-    },
-    {
-        'id': 'flash_step_cut',
-        'name': 'Flash Step Cut',
-        'name_zh': '瞬閃破盾斬',
-        'description': 'High-velocity blink dash that cleaves enemy shields cleanly.',
-        'class_id': 'street_blade',
-        'unlock_level': 15,
-        'slot_hint': 'W',
-        'cooldown_ms': 4200,
-        'range_px': 210,
-        'delivery': {'type': 'dash_strike', 'dash_px': 190, 'width_px': 44, 'max_targets': 5},
-        'effects': [
-            {'type': 'damage', 'power': 1.75},
-            {'type': 'shield_break', 'power': 2.0},
-        ],
-        'vfx': {'preset': 'cyber_dash', 'color': '#22d3ee', 'hit_stop_ms': 55, 'screen_shake': 4.0},
-        'source': 'builtin',
-    },
-    {
-        'id': 'overdrive_blade_storm',
-        'name': 'Overdrive Blade Storm',
-        'name_zh': '超頻星刃風暴',
-        'description': 'Deploys a holographic katana dome scorching and stunning all targets inside.',
-        'class_id': 'street_blade',
-        'unlock_level': 45,
-        'slot_hint': 'R',
-        'cooldown_ms': 11000,
-        'range_px': 160,
-        'delivery': {'type': 'aoe_ground', 'radius_px': 136, 'duration_ms': 2200, 'max_targets': 10},
-        'effects': [
-            {'type': 'damage', 'power': 2.8},
-            {'type': 'burn_dot', 'power': 0.55, 'duration_ms': 3000, 'ticks': 6},
-            {'type': 'stun', 'duration_ms': 900},
-        ],
-        'vfx': {'preset': 'holo_storm', 'color': '#0ea5e9', 'hit_stop_ms': 75, 'screen_shake': 6.5},
-        'source': 'builtin',
-    },
-    # --- arcane_gent (Lv.1 / Lv.15 / Lv.45)
-    {
-        'id': 'sigil_card_fan',
-        'name': 'Sigil Card Fan',
-        'name_zh': '秘印飛牌扇',
-        'description': 'Launches gilded homing rune cards that mark priority bosses.',
-        'class_id': 'arcane_gent',
-        'unlock_level': 1,
-        'slot_hint': 'Q',
-        'cooldown_ms': 1900,
-        'range_px': 260,
-        'delivery': {'type': 'projectile_homing', 'speed_px_s': 640, 'count': 3, 'max_targets': 3},
-        'effects': [
-            {'type': 'damage', 'power': 1.2},
-            {'type': 'boss_mark', 'bonus_pct': 20, 'duration_ms': 5000},
-        ],
-        'vfx': {'preset': 'gold_cards', 'color': '#f59e0b', 'hit_stop_ms': 25, 'screen_shake': 1.5},
-        'source': 'builtin',
-    },
-    {
-        'id': 'velvet_arc_chain',
-        'name': 'Velvet Arc Chain',
-        'name_zh': '絲絨雷印連鎖',
-        'description': 'Arcane lightning bounces between nearby monsters and stuns them.',
-        'class_id': 'arcane_gent',
-        'unlock_level': 15,
-        'slot_hint': 'W',
-        'cooldown_ms': 4600,
-        'range_px': 240,
-        'delivery': {'type': 'chain_jump', 'jumps': 4, 'radius_px': 140, 'max_targets': 5},
-        'effects': [
-            {'type': 'damage', 'power': 1.6},
-            {'type': 'stun', 'duration_ms': 800},
-        ],
-        'vfx': {'preset': 'amber_chain', 'color': '#fbbf24', 'hit_stop_ms': 35, 'screen_shake': 3.0},
-        'source': 'builtin',
-    },
-    {
-        'id': 'grand_ledger_domain',
-        'name': 'Grand Ledger Domain',
-        'name_zh': '鎏金契約領域',
-        'description': 'Projects an ornate floor rune ring hastening allies and shattering enemy shields.',
-        'class_id': 'arcane_gent',
-        'unlock_level': 45,
-        'slot_hint': 'R',
-        'cooldown_ms': 12500,
-        'range_px': 220,
-        'delivery': {'type': 'aura_buff', 'radius_px': 190, 'duration_ms': 6000, 'max_targets': 12},
-        'effects': [
-            {'type': 'ally_haste', 'bonus_pct': 30, 'duration_ms': 6000},
-            {'type': 'shield_break', 'power': 2.4},
-        ],
-        'vfx': {'preset': 'sigil_domain', 'color': '#f59e0b', 'hit_stop_ms': 50, 'screen_shake': 4.5},
-        'source': 'builtin',
-    },
-    # --- neon_gunslinger (Lv.1 / Lv.15 / Lv.45)
-    {
-        'id': 'rail_piercer',
-        'name': 'Rail Piercer',
-        'name_zh': '磁軌貫穿彈',
-        'description': 'High-caliber magitech slug piercing straight through armor lines.',
-        'class_id': 'neon_gunslinger',
-        'unlock_level': 1,
-        'slot_hint': 'Q',
-        'cooldown_ms': 2000,
-        'range_px': 340,
-        'delivery': {'type': 'line_pierce', 'width_px': 26, 'speed_px_s': 1100, 'max_targets': 6},
-        'effects': [
-            {'type': 'damage', 'power': 1.45},
-            {'type': 'shield_break', 'power': 1.6},
-        ],
-        'vfx': {'preset': 'crimson_beam', 'color': '#f43f5e', 'hit_stop_ms': 35, 'screen_shake': 3.5},
-        'source': 'builtin',
-    },
-    {
-        'id': 'seeker_salvo',
-        'name': 'Seeker Salvo',
-        'name_zh': '追蹤電漿齊射',
-        'description': 'Twin revolvers unleash plasma seekers that ignite targets over time.',
-        'class_id': 'neon_gunslinger',
-        'unlock_level': 15,
-        'slot_hint': 'W',
-        'cooldown_ms': 4800,
-        'range_px': 310,
-        'delivery': {'type': 'projectile_homing', 'speed_px_s': 760, 'count': 5, 'max_targets': 5},
-        'effects': [
-            {'type': 'damage', 'power': 1.7},
-            {'type': 'burn_dot', 'power': 0.5, 'duration_ms': 3200, 'ticks': 4},
-        ],
-        'vfx': {'preset': 'rose_salvo', 'color': '#fb7185', 'hit_stop_ms': 30, 'screen_shake': 3.0},
-        'source': 'builtin',
-    },
-    {
-        'id': 'auto_turret_drop',
-        'name': 'Auto-Turret Drop',
-        'name_zh': '全息機砲空投',
-        'description': 'Summons a compact street-tech turret that paints and hammers bosses.',
-        'class_id': 'neon_gunslinger',
-        'unlock_level': 45,
-        'slot_hint': 'R',
-        'cooldown_ms': 13000,
-        'range_px': 200,
-        'delivery': {'type': 'summon_unit', 'duration_ms': 9000, 'radius_px': 220, 'count': 1},
-        'effects': [
-            {'type': 'damage', 'power': 2.5},
-            {'type': 'boss_mark', 'bonus_pct': 25, 'duration_ms': 7000},
-        ],
-        'vfx': {'preset': 'turret_beacon', 'color': '#f43f5e', 'hit_stop_ms': 45, 'screen_shake': 4.0},
-        'source': 'builtin',
-    },
-    # --- holo_mage (Lv.1 / Lv.15 / Lv.45)
-    {
-        'id': 'prism_cascade',
-        'name': 'Prism Cascade',
-        'name_zh': '稜鏡折射脈衝',
-        'description': 'Refracts chromatic energy across linked monsters with trailing burn.',
-        'class_id': 'holo_mage',
-        'unlock_level': 1,
-        'slot_hint': 'Q',
-        'cooldown_ms': 2100,
-        'range_px': 270,
-        'delivery': {'type': 'chain_jump', 'jumps': 4, 'radius_px': 150, 'max_targets': 5},
-        'effects': [
-            {'type': 'damage', 'power': 1.3},
-            {'type': 'burn_dot', 'power': 0.45, 'duration_ms': 2800, 'ticks': 4},
-        ],
-        'vfx': {'preset': 'teal_prism', 'color': '#2dd4bf', 'hit_stop_ms': 25, 'screen_shake': 2.0},
-        'source': 'builtin',
-    },
-    {
-        'id': 'gravity_well_grid',
-        'name': 'Gravity Well Grid',
-        'name_zh': '重力網格塌縮',
-        'description': 'Drops a wireframe magitech zone that cracks shields and locks enemies.',
-        'class_id': 'holo_mage',
-        'unlock_level': 15,
-        'slot_hint': 'W',
-        'cooldown_ms': 5600,
-        'range_px': 260,
-        'delivery': {'type': 'aoe_ground', 'radius_px': 128, 'duration_ms': 2600, 'max_targets': 8},
-        'effects': [
-            {'type': 'damage', 'power': 1.85},
-            {'type': 'stun', 'duration_ms': 1100},
-            {'type': 'shield_break', 'power': 1.8},
-        ],
-        'vfx': {'preset': 'holo_grid', 'color': '#14b8a6', 'hit_stop_ms': 50, 'screen_shake': 4.5},
-        'source': 'builtin',
-    },
-    {
-        'id': 'holo_clone_prism',
-        'name': 'Holo Clone Prism',
-        'name_zh': '全息共鳴分身',
-        'description': 'Projects a luminous synth-clone that fires beams and hastens party attacks.',
-        'class_id': 'holo_mage',
-        'unlock_level': 45,
-        'slot_hint': 'R',
-        'cooldown_ms': 13500,
-        'range_px': 210,
-        'delivery': {'type': 'summon_unit', 'duration_ms': 8500, 'radius_px': 210, 'count': 1},
-        'effects': [
-            {'type': 'damage', 'power': 2.4},
-            {'type': 'ally_haste', 'bonus_pct': 25, 'duration_ms': 6000},
-        ],
-        'vfx': {'preset': 'holo_clone', 'color': '#5eead4', 'hit_stop_ms': 40, 'screen_shake': 3.5},
-        'source': 'builtin',
-    },
-    # --- punk_brawler (Lv.1 / Lv.15 / Lv.45)
-    {
-        'id': 'volt_uppercut',
-        'name': 'Volt Uppercut',
-        'name_zh': '伏特昇龍拳',
-        'description': 'Charged runic gauntlet strike launching and briefly stunning enemies.',
-        'class_id': 'punk_brawler',
-        'unlock_level': 1,
-        'slot_hint': 'Q',
-        'cooldown_ms': 1750,
-        'range_px': 84,
-        'delivery': {'type': 'melee_arc', 'arc_deg': 105, 'radius_px': 80, 'max_targets': 4},
-        'effects': [
-            {'type': 'damage', 'power': 1.4},
-            {'type': 'knockback', 'force': 190},
-            {'type': 'stun', 'duration_ms': 700},
-        ],
-        'vfx': {'preset': 'volt_smash', 'color': '#f97316', 'hit_stop_ms': 50, 'screen_shake': 4.0},
-        'source': 'builtin',
-    },
-    {
-        'id': 'riot_charge',
-        'name': 'Riot Charge',
-        'name_zh': '暴走破盾衝鋒',
-        'description': 'Kinetic shoulder rush that blasts through guards and shatters shields.',
-        'class_id': 'punk_brawler',
-        'unlock_level': 15,
-        'slot_hint': 'W',
-        'cooldown_ms': 4400,
-        'range_px': 200,
-        'delivery': {'type': 'dash_strike', 'dash_px': 180, 'width_px': 56, 'max_targets': 6},
-        'effects': [
-            {'type': 'damage', 'power': 1.75},
-            {'type': 'shield_break', 'power': 2.3},
-            {'type': 'knockback', 'force': 220},
-        ],
-        'vfx': {'preset': 'kinetic_rush', 'color': '#fb923c', 'hit_stop_ms': 60, 'screen_shake': 5.5},
-        'source': 'builtin',
-    },
-    {
-        'id': 'seismic_amp_slam',
-        'name': 'Seismic Amp Slam',
-        'name_zh': '重低音震地擊',
-        'description': 'Smashes runic gauntlets into the pavement for a massive shockwave ring.',
-        'class_id': 'punk_brawler',
-        'unlock_level': 45,
-        'slot_hint': 'R',
-        'cooldown_ms': 11500,
-        'range_px': 140,
-        'delivery': {'type': 'aoe_ground', 'radius_px': 152, 'duration_ms': 1500, 'max_targets': 12},
-        'effects': [
-            {'type': 'damage', 'power': 2.75},
-            {'type': 'stun', 'duration_ms': 1300},
-            {'type': 'knockback', 'force': 260},
-        ],
-        'vfx': {'preset': 'amp_quake', 'color': '#ea580c', 'hit_stop_ms': 85, 'screen_shake': 8.0},
-        'source': 'builtin',
-    },
-    # --- void_reaper (Lv.1 / Lv.15 / Lv.45)
-    {
-        'id': 'crescent_reap',
-        'name': 'Crescent Reap',
-        'name_zh': '虛空新月斬',
-        'description': 'Plasma scythe cleave inflicting lingering rift burn across a broad arc.',
-        'class_id': 'void_reaper',
-        'unlock_level': 1,
-        'slot_hint': 'Q',
-        'cooldown_ms': 1850,
-        'range_px': 108,
-        'delivery': {'type': 'melee_arc', 'arc_deg': 145, 'radius_px': 104, 'max_targets': 5},
-        'effects': [
-            {'type': 'damage', 'power': 1.4},
-            {'type': 'burn_dot', 'power': 0.5, 'duration_ms': 3000, 'ticks': 5},
-        ],
-        'vfx': {'preset': 'void_crescent', 'color': '#a855f7', 'hit_stop_ms': 45, 'screen_shake': 3.0},
-        'source': 'builtin',
-    },
-    {
-        'id': 'rift_lance',
-        'name': 'Rift Lance',
-        'name_zh': '裂隙貫穿槍',
-        'description': 'Fires a piercing dark-energy lance that breaks shields and marks bosses.',
-        'class_id': 'void_reaper',
-        'unlock_level': 15,
-        'slot_hint': 'W',
-        'cooldown_ms': 5000,
-        'range_px': 320,
-        'delivery': {'type': 'line_pierce', 'width_px': 34, 'speed_px_s': 960, 'max_targets': 6},
-        'effects': [
-            {'type': 'damage', 'power': 1.8},
-            {'type': 'shield_break', 'power': 1.9},
-            {'type': 'boss_mark', 'bonus_pct': 20, 'duration_ms': 6000},
-        ],
-        'vfx': {'preset': 'rift_beam', 'color': '#c084fc', 'hit_stop_ms': 45, 'screen_shake': 4.0},
-        'source': 'builtin',
-    },
-    {
-        'id': 'singularity_wraith',
-        'name': 'Singularity Wraith',
-        'name_zh': '奇點幽影召喚',
-        'description': 'Summons a spectral rift drone that orbits targets with burn and stun pulses.',
-        'class_id': 'void_reaper',
-        'unlock_level': 45,
-        'slot_hint': 'R',
-        'cooldown_ms': 13000,
-        'range_px': 220,
-        'delivery': {'type': 'summon_unit', 'duration_ms': 8500, 'radius_px': 185, 'count': 1},
-        'effects': [
-            {'type': 'damage', 'power': 2.6},
-            {'type': 'burn_dot', 'power': 0.6, 'duration_ms': 3500, 'ticks': 5},
-            {'type': 'stun', 'duration_ms': 900},
-        ],
-        'vfx': {'preset': 'void_wraith', 'color': '#9333ea', 'hit_stop_ms': 60, 'screen_shake': 5.5},
-        'source': 'builtin',
-    },
-    # --- universal Guild skills (2)
-    {
-        'id': 'guild_dash',
-        'name': 'Phase Dash',
-        'name_zh': '相位閃步',
-        'description': 'Universal magitech phase step that dodges hazards and shoves nearby threats.',
-        'class_id': 'universal',
-        'unlock_level': 1,
-        'slot_hint': 'Space',
-        'cooldown_ms': 2200,
-        'range_px': 150,
-        'delivery': {'type': 'dash_strike', 'dash_px': 140, 'width_px': 38, 'max_targets': 3},
-        'effects': [
-            {'type': 'knockback', 'force': 110},
-        ],
-        'vfx': {'preset': 'phase_step', 'color': '#38bdf8', 'hit_stop_ms': 15, 'screen_shake': 1.5},
-        'source': 'builtin',
-    },
-    {
-        'id': 'guild_rally_banner',
-        'name': 'Guild Rally Beacon',
-        'name_zh': '公會集結信標',
-        'description': 'Plants a holographic guild banner granting ally haste and boss focus mark.',
-        'class_id': 'universal',
-        'unlock_level': 1,
-        'slot_hint': 'E',
-        'cooldown_ms': 8500,
-        'range_px': 220,
-        'delivery': {'type': 'aura_buff', 'radius_px': 210, 'duration_ms': 7000, 'max_targets': 16},
-        'effects': [
-            {'type': 'ally_haste', 'bonus_pct': 20, 'duration_ms': 7000},
-            {'type': 'boss_mark', 'bonus_pct': 15, 'duration_ms': 7000},
-        ],
-        'vfx': {'preset': 'guild_beacon', 'color': '#eab308', 'hit_stop_ms': 25, 'screen_shake': 2.0},
-        'source': 'builtin',
-    },
-)
-BUILTIN_SKILLS_BY_ID = {sk['id']: sk for sk in BUILTIN_SKILLS}
 
 # ------------------------------------------------------------------ errors & helpers
 
@@ -957,20 +149,13 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 
 
 def _all_rpg_tables_exist(conn: sqlite3.Connection) -> bool:
-    required = {
-        'rpg_adventurers',
-        'rpg_xp_ledger',
-        'rpg_bestiary_kills',
-        'rpg_player_profile',
-        'rpg_assist_marks',
-    }
     found = {
         r[0]
         for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'rpg_%'"
         ).fetchall()
     }
-    return required <= found
+    return _RPG_TABLES <= found
 
 
 @contextlib.contextmanager
@@ -1092,11 +277,6 @@ def _class_for_project(project_id: str) -> str:
     return CLASS_ORDER[digest[0] % len(CLASS_ORDER)]
 
 
-_PROJECT_ACCENT_PALETTE = (
-    '#38bdf8', '#f59e0b', '#f43f5e', '#2dd4bf', '#f97316', '#a855f7', '#22c55e', '#ec4899',
-)
-
-
 def default_paperdoll_for_class(class_id: str, seed: str = '') -> dict:
     cls = CLASSES.get(class_id, CLASSES['street_blade'])
     doll = copy.deepcopy(cls['default_paperdoll'])
@@ -1134,9 +314,65 @@ def _unlock_cosmetics_for_state(current: list[str], level: int, *, wild_mimic_ki
 # ------------------------------------------------------------------ monster classifier
 
 
-_FAIL_KEYWORDS = ('fail', 'failed', 'error', 'reject', 'blocked', 'ci_fail', '失敗', '退回', '阻斷')
-_DEP_KEYWORDS = ('dep', 'wait', '前置', '依賴', 'upstream')
-_HIGH_STAGES = frozenset({'architect', 'elder', 'deploy', 'ship', 'release'})
+def _lower(value) -> str:
+    return str(value if value is not None else '').strip().lower()
+
+
+def _signal_on(value) -> bool:
+    """A dependency / failure signal that arrives as a list or as a plain flag: an empty list is "nothing"."""
+    return len(value) > 0 if isinstance(value, (list, tuple)) else bool(value)
+
+
+def derive_task_stage(task: dict) -> str:
+    """Where a task stands: one of ``STAGE_ORDER``, or ``'ship'`` once it is closed.
+
+    The same rule, line for line, as ``deriveTaskStage`` in ``static/rpg/rpg-sim.js``: the boss bar this feeds
+    and the station a hero walks to must never disagree.
+    """
+    state = _lower(task.get('state'))
+    if state in ('closed', 'done', 'shipped'):
+        return 'ship'
+    if _lower(task.get('live_stage')) in ('deploy', 'sre', 'ship'):
+        return 'deploy'
+    explicit = _lower(task.get('stage'))
+    if explicit in ('done', 'shipped'):
+        return 'ship'
+    if explicit in ('deploy', 'sre', 'ship'):
+        return 'deploy'
+    if explicit in ('c3', 'architect', 'elder'):
+        return 'c3'
+    if explicit == 'review':
+        return 'review'
+    if explicit in ('test', 'ci'):
+        return 'test'
+    if explicit in ('dev', 'build'):
+        return 'dev'
+    if explicit in ('plan', 'spec'):
+        return 'plan'
+    if state in ('draft', 'waiting', 'ready'):
+        return 'plan'
+    if state == 'decision':
+        return 'c3'
+    if state == 'review':
+        risk = str(task.get('risk_tier') or task.get('riskTier') or '').upper()
+        return 'c3' if risk == 'C3' or task.get('needs_architect') or task.get('c3_gate') else 'review'
+    segment = str(task.get('segment') or '')
+    if task.get('testing') or _TEST_HINT_RE.search(segment) or _TEST_HINT_RE.search(str(task.get('last_action') or '')):
+        return 'test'
+    if _REVIEW_HINT_RE.search(segment):
+        return 'review'
+    if _PLAN_HINT_RE.search(segment) and state == 'running':
+        return 'plan'
+    return 'dev'
+
+
+def stage_progress(stage: str) -> dict:
+    """Six-segment progress of a stage: its index in ``STAGE_ORDER`` and the share of the boss bar still
+    standing (plan 1.0 ... deploy 1/6, ship 0.0). An unknown stage counts as the first one."""
+    if stage == 'ship':
+        return {'stage_index': len(STAGE_ORDER) - 1, 'stage_hp_ratio': 0.0}
+    index = STAGE_ORDER.index(stage) if stage in STAGE_ORDER else 0
+    return {'stage_index': index, 'stage_hp_ratio': round((len(STAGE_ORDER) - index) / len(STAGE_ORDER), 4)}
 
 
 def _extract_complexity(task: dict) -> str | None:
@@ -1153,7 +389,11 @@ def _extract_complexity(task: dict) -> str | None:
 
 
 def classify_task_monster(task: dict, *, now: int | None = None) -> dict:
-    """Deterministically classify a task into 1..8 monster tier, canonical species, rewards, and affixes."""
+    """Deterministically classify a task into 1..8 monster tier, canonical species, rewards, affixes and stage.
+
+    This is the one classification that counts: Ship XP is settled from it, and ``/api/rpg/state`` hands it
+    to the page (``world_summary.active_monsters``), which shows it instead of classifying on its own.
+    """
     if not isinstance(task, dict):
         raise ValueError('task must be a dict')
 
@@ -1215,24 +455,33 @@ def classify_task_monster(task: dict, *, now: int | None = None) -> dict:
 
     tier = max(1, min(8, base_tier + bonus))
 
+    # Affixes follow the fields the tracker really sends on a task row (unmet_deps, live_state, pr_ci, state),
+    # exactly as classifyTaskToMonster in static/rpg/rpg-progression.js reads them. A row that carries none of
+    # them (a raw table row, a hand-built task) falls back on the older text and timing heuristics.
+    live_state = _lower(task.get('live_state'))
+    sensed = any(key in task for key in ('unmet_deps', 'live_state', 'pr_ci'))
+    unmet_deps = task.get('unmet_deps')
+    has_dep_list = isinstance(unmet_deps, (list, tuple))
+
     affixes = []
-    unmet = task.get('unmet')
-    has_unmet = (isinstance(unmet, (list, tuple)) and len(unmet) > 0) or (_is_int(unmet) and unmet > 0)
     if (
-        state == 'waiting'
-        or has_unmet
+        (has_dep_list and len(unmet_deps) > 0)
+        # The dependency list decides when the row has one: a `queued` left over from an older sensing pass
+        # must not seal a monster whose dependencies are all met.
+        or (not has_dep_list and live_state == 'queued')
+        or _signal_on(task.get('unmet'))
         or bool(task.get('has_unmet_deps'))
-        or bool(task.get('blocked_by'))
-        or any(k in wait_for for k in _DEP_KEYWORDS)
+        or _signal_on(task.get('blocked_by'))
+        or (not sensed and (state == 'waiting' or any(k in wait_for for k in _DEP_KEYWORDS)))
     ):
         affixes.append('sealed')
 
     if (
-        state == 'blocked'
+        _lower(task.get('pr_ci')) in _CI_FAILED_VALUES
         or bool(task.get('ci_failed'))
         or bool(task.get('review_failed'))
         or retries >= 2
-        or any(k in last_action or k in handoff_ref for k in _FAIL_KEYWORDS)
+        or (not sensed and any(k in last_action or k in handoff_ref for k in _FAIL_KEYWORDS))
     ):
         affixes.append('cursed')
 
@@ -1245,10 +494,14 @@ def classify_task_monster(task: dict, *, now: int | None = None) -> dict:
         and check_at <= float(now)
     )
     if (
-        bool(task.get('stalled'))
-        or (state in ('running', 'claiming', 'saved') and (task.get('term_idle') == 1 or task.get('runner') == 'idle'))
-        or overdue
+        state == 'blocked'
+        or live_state in ('stalled', 'starved')
+        or bool(task.get('stalled'))
         or retries >= 4
+        or (not sensed and (
+            (state in ('running', 'claiming', 'saved') and (task.get('term_idle') == 1 or task.get('runner') == 'idle'))
+            or overdue
+        ))
     ):
         affixes.append('enraged')
 
@@ -1269,6 +522,7 @@ def classify_task_monster(task: dict, *, now: int | None = None) -> dict:
         idx = hashlib.sha256(seed).digest()[0] % len(candidates)
         species = candidates[idx]
 
+    stage_name = derive_task_stage(task)
     return {
         'species_id': species['id'],
         'species_name': species['name'],
@@ -1277,79 +531,19 @@ def classify_task_monster(task: dict, *, now: int | None = None) -> dict:
         'tier': tier,
         'complexity': complexity,
         'xp_reward': TIER_XP_REWARDS[tier],
+        'reward_xp': TIER_XP_REWARDS[tier],
         'gold_reward': TIER_GOLD_REWARDS[tier],
         'crystal_reward': TIER_CRYSTAL_REWARDS[tier],
         'radius': TIER_RADIUS[tier],
         'affixes': affixes,
+        # Somebody waits for the owner to decide. Not an affix: it changes nothing in combat.
+        'awaiting_decision': state == 'decision' or wait_for == 'owner',
+        'stage': stage_name,
+        **stage_progress(stage_name),
     }
 
 
 # ------------------------------------------------------------------ schema & DB bootstrap
-
-_SCHEMA_DDL = (
-    """CREATE TABLE IF NOT EXISTS rpg_adventurers (
-        project_id TEXT PRIMARY KEY,
-        display_name TEXT,
-        class_id TEXT NOT NULL,
-        level INTEGER NOT NULL DEFAULT 1,
-        xp INTEGER NOT NULL DEFAULT 0,
-        paragon_level INTEGER NOT NULL DEFAULT 0,
-        paperdoll_json TEXT NOT NULL,
-        loadout_json TEXT NOT NULL,
-        kills_total INTEGER NOT NULL DEFAULT 0,
-        c3_kills INTEGER NOT NULL DEFAULT 0,
-        streak_count INTEGER NOT NULL DEFAULT 0,
-        gold INTEGER NOT NULL DEFAULT 0,
-        crystals INTEGER NOT NULL DEFAULT 0,
-        updated_at TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS rpg_xp_ledger (
-        source_key TEXT PRIMARY KEY,
-        target_type TEXT NOT NULL,
-        target_id TEXT NOT NULL,
-        xp_delta INTEGER NOT NULL,
-        gold_delta INTEGER NOT NULL DEFAULT 0,
-        crystal_delta INTEGER NOT NULL DEFAULT 0,
-        monster_species TEXT,
-        monster_tier INTEGER,
-        note TEXT,
-        created_at TEXT NOT NULL
-    )""",
-    """CREATE INDEX IF NOT EXISTS idx_rpg_xp_ledger_target
-       ON rpg_xp_ledger(target_type, target_id, created_at)""",
-    """CREATE INDEX IF NOT EXISTS idx_rpg_xp_ledger_created
-       ON rpg_xp_ledger(created_at DESC)""",
-    """CREATE TABLE IF NOT EXISTS rpg_bestiary_kills (
-        species_id TEXT PRIMARY KEY,
-        tier INTEGER NOT NULL,
-        kill_count INTEGER NOT NULL DEFAULT 0,
-        assisted_count INTEGER NOT NULL DEFAULT 0,
-        first_killed_at TEXT,
-        last_killed_at TEXT
-    )""",
-    """CREATE TABLE IF NOT EXISTS rpg_player_profile (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        name TEXT NOT NULL,
-        class_id TEXT NOT NULL,
-        level INTEGER NOT NULL DEFAULT 1,
-        xp INTEGER NOT NULL DEFAULT 0,
-        paragon_level INTEGER NOT NULL DEFAULT 0,
-        gold INTEGER NOT NULL DEFAULT 0,
-        crystals INTEGER NOT NULL DEFAULT 0,
-        paperdoll_json TEXT NOT NULL,
-        loadout_json TEXT NOT NULL,
-        unlocked_cosmetics_json TEXT NOT NULL,
-        prefs_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS rpg_assist_marks (
-        task_id TEXT PRIMARY KEY,
-        combo_peak INTEGER NOT NULL DEFAULT 0,
-        shield_broken INTEGER NOT NULL DEFAULT 0,
-        bonus_pct INTEGER NOT NULL DEFAULT 15,
-        marked_at TEXT NOT NULL
-    )""",
-)
 
 
 def _default_player_prefs(now_ts: int) -> dict:
@@ -1360,29 +554,144 @@ def _default_player_prefs(now_ts: int) -> dict:
     return prefs
 
 
+def _seed_player_profile(conn: sqlite3.Connection, ts: int) -> None:
+    default_class = 'arcane_gent'
+    conn.execute(
+        """INSERT OR IGNORE INTO rpg_player_profile(
+            id, name, class_id, level, xp, paragon_level, gold, crystals,
+            paperdoll_json, loadout_json, unlocked_cosmetics_json, prefs_json, updated_at
+        ) VALUES (1, ?, ?, 1, 0, 0, 0, 0, ?, ?, ?, ?, ?)""",
+        (
+            'Guild Master',
+            default_class,
+            json.dumps(default_paperdoll_for_class(default_class), ensure_ascii=False),
+            json.dumps(default_loadout_for_class(default_class), ensure_ascii=False),
+            json.dumps(list(DEFAULT_STARTER_COSMETICS), ensure_ascii=False),
+            json.dumps(_default_player_prefs(ts), ensure_ascii=False),
+            _iso_utc(ts),
+        ),
+    )
+
+
+def _create_schema(conn: sqlite3.Connection, ts: int) -> None:
+    for stmt in _SCHEMA_DDL:
+        conn.execute(stmt)
+    _seed_player_profile(conn, ts)
+
+
+def _schema_present(conn: sqlite3.Connection) -> bool:
+    """Read-only probe: the five tables and the singleton profile row are all there."""
+    return _all_rpg_tables_exist(conn) and conn.execute(
+        'SELECT 1 FROM rpg_player_profile WHERE id=1').fetchone() is not None
+
+
+# Database files whose RPG schema this process has already committed. The first write to a file runs the
+# idempotent DDL inside its own transaction; every later one skips it, so a POST takes the write lock once.
+_SCHEMA_READY: set = set()
+_SCHEMA_READY_LOCK = threading.Lock()
+
+
+def _schema_cache_key(conn: sqlite3.Connection):
+    """(real path, device, inode) of the main database file; None for a memory or temporary database, which
+    is never remembered. A file that is replaced gets a new inode, hence a new key."""
+    try:
+        row = next((r for r in conn.execute('PRAGMA database_list').fetchall() if r[1] == 'main'), None)
+        path = row[2] if row else ''
+        if not path:
+            return None
+        st = os.stat(path)
+        return (os.path.realpath(path), st.st_dev, st.st_ino)
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def _forget_schema(conn: sqlite3.Connection) -> None:
+    key = _schema_cache_key(conn)
+    if key is not None:
+        with _SCHEMA_READY_LOCK:
+            _SCHEMA_READY.discard(key)
+
+
+def _run_write(conn: sqlite3.Connection, ts: int, body):
+    """Run ``body()`` in ONE write transaction, schema included, with the backoff every UI write path uses.
+
+    A lock error leaves nothing behind: either ``BEGIN IMMEDIATE`` never started, or ``_write_tx`` rolled the
+    transaction back (a busy ``COMMIT`` included). ``body`` starts from scratch on each attempt, so a retry
+    can never post twice. When every attempt is busy the last error is re-raised as it is: the HTTP layer
+    answers 503 with ``Retry-After``.
+
+    Called inside a transaction the caller opened, it makes one attempt in a savepoint: the outcome is the
+    caller's, and nothing here may roll their work back or assume it will be committed.
+    """
+    nested = conn.in_transaction
+    last_exc = None
+    healed = False
+    for delay in ((0,) if nested else BUSY_BACKOFF_SEC):
+        if delay:
+            time.sleep(delay)
+        key = None if nested else _schema_cache_key(conn)
+        with _SCHEMA_READY_LOCK:
+            known = key is not None and key in _SCHEMA_READY
+        try:
+            with _write_tx(conn):
+                if not known:
+                    _create_schema(conn, ts)  # idempotent: IF NOT EXISTS + INSERT OR IGNORE
+                result = body()
+        except sqlite3.OperationalError as exc:
+            if not nested and conn.in_transaction:
+                conn.rollback()
+            last_exc = exc
+            if dbconn.busy(exc):
+                continue
+            if known and not healed and 'no such table: rpg_' in str(exc):
+                # The tables were dropped behind a remembered file: forget it and build them again.
+                healed = True
+                _forget_schema(conn)
+                continue
+            raise
+        if key is not None:
+            with _SCHEMA_READY_LOCK:
+                _SCHEMA_READY.add(key)
+        return result
+    raise last_exc
+
+
 def ensure_rpg_schema(conn: sqlite3.Connection, *, now: int | None = None) -> None:
-    """Create RPG tables idempotently and seed the singleton player profile."""
-    ts = _now_ts(now)
-    iso = _iso_utc(ts)
-    with _write_tx(conn):
-        for stmt in _SCHEMA_DDL:
-            conn.execute(stmt)
-        default_class = 'arcane_gent'
-        conn.execute(
-            """INSERT OR IGNORE INTO rpg_player_profile(
-                id, name, class_id, level, xp, paragon_level, gold, crystals,
-                paperdoll_json, loadout_json, unlocked_cosmetics_json, prefs_json, updated_at
-            ) VALUES (1, ?, ?, 1, 0, 0, 0, 0, ?, ?, ?, ?, ?)""",
-            (
-                'Guild Master',
-                default_class,
-                json.dumps(default_paperdoll_for_class(default_class), ensure_ascii=False),
-                json.dumps(default_loadout_for_class(default_class), ensure_ascii=False),
-                json.dumps(list(DEFAULT_STARTER_COSMETICS), ensure_ascii=False),
-                json.dumps(_default_player_prefs(ts), ensure_ascii=False),
-                iso,
-            ),
-        )
+    """Create RPG tables idempotently and seed the singleton player profile.
+
+    A read-only probe first: the write lock is taken only when something is actually missing.
+    """
+    if _schema_present(conn):
+        return
+    _forget_schema(conn)
+    _run_write(conn, _now_ts(now), lambda: None)
+
+
+def _player_row(conn: sqlite3.Connection, ts: int) -> dict:
+    """The singleton profile row, inside a write transaction. Seeds it again if it was deleted behind a
+    remembered schema."""
+    row = _fetch_one(conn, 'SELECT * FROM rpg_player_profile WHERE id=1')
+    if row is None:
+        _seed_player_profile(conn, ts)
+        row = _fetch_one(conn, 'SELECT * FROM rpg_player_profile WHERE id=1')
+    return row
+
+
+def _require_open_task(conn: sqlite3.Connection, task_id: str) -> None:
+    """An assist mark belongs to a task that exists and is still open."""
+    row = conn.execute('SELECT state FROM task WHERE id=?', (task_id,)).fetchone() if _has_table(conn, 'task') else None
+    _require(row is not None, 404, 'unknown_task', 'task_id does not match any task')
+    _require(not _is_shipped_task({'state': row[0]}), 409, 'task_closed', 'task is already closed')
+
+
+def _require_known_project(conn: sqlite3.Connection, project_id: str) -> None:
+    """An adventurer stands for a project the tracker knows: a ``project`` row, or a task of that project."""
+    known = False
+    if _has_table(conn, 'project'):
+        known = conn.execute('SELECT 1 FROM project WHERE id=?', (project_id,)).fetchone() is not None
+    if not known and _has_table(conn, 'task'):
+        known = conn.execute('SELECT 1 FROM task WHERE project=? LIMIT 1', (project_id,)).fetchone() is not None
+    _require(known, 404, 'unknown_project', 'project_id does not match any project')
 
 
 def _ensure_adventurer_row(conn: sqlite3.Connection, project_id: str, iso: str) -> dict:
@@ -2012,9 +1321,12 @@ def sync_shipped_tasks_xp(
     historically shipped tasks using ``source_key = f"ship:{task_id}"``.
     """
     ts = _now_ts(now)
-    iso = _iso_utc(ts)
-    ensure_rpg_schema(conn, now=ts)
+    return _run_write(conn, ts, lambda: _sync_shipped_tasks_xp_tx(conn, tasks, include_historical, ts))
 
+
+def _sync_shipped_tasks_xp_tx(conn: sqlite3.Connection, tasks, include_historical: bool, ts: int) -> dict:
+    iso = _iso_utc(ts)
+    _player_row(conn, ts)
     task_list = list(tasks) if tasks is not None else _load_db_tasks(conn)
     activated_ts = _get_activated_ts(conn, ts)
 
@@ -2027,122 +1339,121 @@ def sync_shipped_tasks_xp(
     touched_projects: set[str] = set()
     touched_player = False
 
-    with _write_tx(conn):
-        for task in task_list:
-            if not isinstance(task, dict) or not _is_shipped_task(task):
-                continue
-            task_id = str(task.get('id') or '').strip()
-            project_id = str(task.get('project') or task.get('project_id') or '').strip()
-            if not task_id or not project_id:
-                continue
+    for task in task_list:
+        if not isinstance(task, dict) or not _is_shipped_task(task):
+            continue
+        task_id = str(task.get('id') or '').strip()
+        project_id = str(task.get('project') or task.get('project_id') or '').strip()
+        if not task_id or not project_id:
+            continue
 
-            source_key = f'ship:{task_id}'
-            if conn.execute('SELECT 1 FROM rpg_xp_ledger WHERE source_key=?', (source_key,)).fetchone():
-                skipped_existing += 1
-                continue
+        source_key = f'ship:{task_id}'
+        if conn.execute('SELECT 1 FROM rpg_xp_ledger WHERE source_key=?', (source_key,)).fetchone():
+            skipped_existing += 1
+            continue
 
-            task_ts = _task_shipped_ts(task)
-            is_historical = task_ts is not None and task_ts < activated_ts
-            if is_historical and not include_historical:
-                skipped_pre_activation += 1
-                continue
+        task_ts = _task_shipped_ts(task)
+        is_historical = task_ts is not None and task_ts < activated_ts
+        if is_historical and not include_historical:
+            skipped_pre_activation += 1
+            continue
 
-            monster = classify_task_monster(task, now=ts)
-            assist = _fetch_one(conn, 'SELECT * FROM rpg_assist_marks WHERE task_id=?', (task_id,))
-            assisted = assist is not None
-            bonus_pct = int(assist['bonus_pct']) if assisted else 0
+        monster = classify_task_monster(task, now=ts)
+        assist = _fetch_one(conn, 'SELECT * FROM rpg_assist_marks WHERE task_id=?', (task_id,))
+        assisted = assist is not None
+        bonus_pct = int(assist['bonus_pct']) if assisted else 0
 
-            base_xp = int(monster['xp_reward'])
-            xp_delta = _apply_bonus_pct(base_xp, bonus_pct) if assisted else base_xp
-            gold_delta = int(monster['gold_reward'])
-            crystal_delta = int(monster['crystal_reward'])
+        base_xp = int(monster['xp_reward'])
+        xp_delta = _apply_bonus_pct(base_xp, bonus_pct) if assisted else base_xp
+        gold_delta = int(monster['gold_reward'])
+        crystal_delta = int(monster['crystal_reward'])
 
-            tag = 'historical_sync' if is_historical else 'ship_live'
-            note = f'{tag}:assist+{bonus_pct}%' if assisted else tag
+        tag = 'historical_sync' if is_historical else 'ship_live'
+        note = f'{tag}:assist+{bonus_pct}%' if assisted else tag
 
-            _ensure_adventurer_row(conn, project_id, iso)
-            cur = conn.execute(
+        _ensure_adventurer_row(conn, project_id, iso)
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO rpg_xp_ledger(
+                source_key, target_type, target_id, xp_delta, gold_delta, crystal_delta,
+                monster_species, monster_tier, note, created_at
+            ) VALUES (?, 'adventurer', ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                source_key, project_id, xp_delta, gold_delta, crystal_delta,
+                monster['species_id'], monster['tier'], note, iso,
+            ),
+        )
+        if cur.rowcount == 0:
+            skipped_existing += 1
+            continue
+
+        touched_projects.add(project_id)
+
+        # Award Guild Master assist bonus share when the player assisted this PR.
+        if assisted:
+            player_key = f'assist:{task_id}'
+            player_xp = max(5, xp_delta - base_xp)
+            player_crystals = max(1, crystal_delta // 2)
+            p_cur = conn.execute(
                 """INSERT OR IGNORE INTO rpg_xp_ledger(
                     source_key, target_type, target_id, xp_delta, gold_delta, crystal_delta,
                     monster_species, monster_tier, note, created_at
-                ) VALUES (?, 'adventurer', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ) VALUES (?, 'player', 'player', ?, 0, ?, ?, ?, ?, ?)""",
                 (
-                    source_key, project_id, xp_delta, gold_delta, crystal_delta,
+                    player_key, player_xp, player_crystals,
                     monster['species_id'], monster['tier'], note, iso,
                 ),
             )
-            if cur.rowcount == 0:
-                skipped_existing += 1
-                continue
+            if p_cur.rowcount > 0:
+                touched_player = True
 
-            touched_projects.add(project_id)
+        # Update bestiary kill & assist counters.
+        sp_id = monster['species_id']
+        sp_tier = int(monster['tier'])
+        assist_inc = 1 if assisted else 0
+        conn.execute(
+            """INSERT INTO rpg_bestiary_kills(
+                species_id, tier, kill_count, assisted_count, first_killed_at, last_killed_at
+            ) VALUES (?, ?, 1, ?, ?, ?)
+            ON CONFLICT(species_id) DO UPDATE SET
+                kill_count = kill_count + 1,
+                assisted_count = assisted_count + excluded.assisted_count,
+                first_killed_at = COALESCE(rpg_bestiary_kills.first_killed_at, excluded.first_killed_at),
+                last_killed_at = excluded.last_killed_at""",
+            (sp_id, sp_tier, assist_inc, iso, iso),
+        )
 
-            # Award Guild Master assist bonus share when the player assisted this PR.
-            if assisted:
-                player_key = f'assist:{task_id}'
-                player_xp = max(5, xp_delta - base_xp)
-                player_crystals = max(1, crystal_delta // 2)
-                p_cur = conn.execute(
-                    """INSERT OR IGNORE INTO rpg_xp_ledger(
-                        source_key, target_type, target_id, xp_delta, gold_delta, crystal_delta,
-                        monster_species, monster_tier, note, created_at
-                    ) VALUES (?, 'player', 'player', ?, 0, ?, ?, ?, ?, ?)""",
-                    (
-                        player_key, player_xp, player_crystals,
-                        monster['species_id'], monster['tier'], note, iso,
-                    ),
-                )
-                if p_cur.rowcount > 0:
-                    touched_player = True
+        total_xp_awarded += xp_delta
+        total_gold_awarded += gold_delta
+        total_crystals_awarded += crystal_delta
+        awarded.append({
+            'task_id': task_id,
+            'project_id': project_id,
+            'source_key': source_key,
+            'species_id': sp_id,
+            'tier': sp_tier,
+            'base_xp': base_xp,
+            'xp_delta': xp_delta,
+            'gold_delta': gold_delta,
+            'crystal_delta': crystal_delta,
+            'assisted': assisted,
+            'bonus_pct': bonus_pct,
+            'historical': is_historical,
+        })
 
-            # Update bestiary kill & assist counters.
-            sp_id = monster['species_id']
-            sp_tier = int(monster['tier'])
-            assist_inc = 1 if assisted else 0
-            conn.execute(
-                """INSERT INTO rpg_bestiary_kills(
-                    species_id, tier, kill_count, assisted_count, first_killed_at, last_killed_at
-                ) VALUES (?, ?, 1, ?, ?, ?)
-                ON CONFLICT(species_id) DO UPDATE SET
-                    kill_count = kill_count + 1,
-                    assisted_count = assisted_count + excluded.assisted_count,
-                    first_killed_at = COALESCE(rpg_bestiary_kills.first_killed_at, excluded.first_killed_at),
-                    last_killed_at = excluded.last_killed_at""",
-                (sp_id, sp_tier, assist_inc, iso, iso),
-            )
+    for pid in sorted(touched_projects):
+        _recompute_adventurer_from_ledger(conn, pid, iso)
+    if touched_player:
+        _recompute_player_from_ledger(conn, iso)
 
-            total_xp_awarded += xp_delta
-            total_gold_awarded += gold_delta
-            total_crystals_awarded += crystal_delta
-            awarded.append({
-                'task_id': task_id,
-                'project_id': project_id,
-                'source_key': source_key,
-                'species_id': sp_id,
-                'tier': sp_tier,
-                'base_xp': base_xp,
-                'xp_delta': xp_delta,
-                'gold_delta': gold_delta,
-                'crystal_delta': crystal_delta,
-                'assisted': assisted,
-                'bonus_pct': bonus_pct,
-                'historical': is_historical,
-            })
-
-        for pid in sorted(touched_projects):
-            _recompute_adventurer_from_ledger(conn, pid, iso)
-        if touched_player:
-            _recompute_player_from_ledger(conn, iso)
-
-        if include_historical:
-            prof = _fetch_one(conn, 'SELECT prefs_json FROM rpg_player_profile WHERE id=1')
-            prefs = _safe_json_loads(prof['prefs_json'], _default_player_prefs(ts)) if prof else _default_player_prefs(ts)
-            prefs['historical_synced'] = True
-            prefs['historical_synced_at'] = iso
-            conn.execute(
-                'UPDATE rpg_player_profile SET prefs_json=?, updated_at=? WHERE id=1',
-                (json.dumps(prefs, ensure_ascii=False), iso),
-            )
+    if include_historical:
+        prof = _fetch_one(conn, 'SELECT prefs_json FROM rpg_player_profile WHERE id=1')
+        prefs = _safe_json_loads(prof['prefs_json'], _default_player_prefs(ts)) if prof else _default_player_prefs(ts)
+        prefs['historical_synced'] = True
+        prefs['historical_synced_at'] = iso
+        conn.execute(
+            'UPDATE rpg_player_profile SET prefs_json=?, updated_at=? WHERE id=1',
+            (json.dumps(prefs, ensure_ascii=False), iso),
+        )
 
     return {
         'ok': True,
@@ -2160,77 +1471,17 @@ def sync_shipped_tasks_xp(
 def reset_history_sync(conn: sqlite3.Connection, *, now: int | None = None) -> dict:
     """Cleanly revert historical-only ledger entries without disturbing post-activation or wild progress."""
     ts = _now_ts(now)
+    return _run_write(conn, ts, lambda: _reset_history_sync_tx(conn, ts))
+
+
+def _reset_history_sync_tx(conn: sqlite3.Connection, ts: int) -> dict:
     iso = _iso_utc(ts)
-    ensure_rpg_schema(conn, now=ts)
-
-    with _write_tx(conn):
-        hist_rows = _fetch_all(
-            conn,
-            "SELECT * FROM rpg_xp_ledger WHERE note LIKE 'historical_sync%'",
-        )
-        if not hist_rows:
-            prof = _fetch_one(conn, 'SELECT prefs_json FROM rpg_player_profile WHERE id=1')
-            prefs = _safe_json_loads(prof['prefs_json'], _default_player_prefs(ts)) if prof else _default_player_prefs(ts)
-            prefs['historical_synced'] = False
-            prefs.pop('historical_synced_at', None)
-            conn.execute(
-                'UPDATE rpg_player_profile SET prefs_json=?, updated_at=? WHERE id=1',
-                (json.dumps(prefs, ensure_ascii=False), iso),
-            )
-            return {
-                'ok': True,
-                'reverted_count': 0,
-                'reverted_tasks': 0,
-                'xp_reverted': 0,
-                'gold_reverted': 0,
-                'crystals_reverted': 0,
-            }
-
-        touched_projects = set()
-        touched_player = False
-        species_dec: dict[str, list[int]] = {}
-        xp_reverted = 0
-        gold_reverted = 0
-        crystals_reverted = 0
-        reverted_tasks = 0
-
-        for row in hist_rows:
-            xp_reverted += int(row['xp_delta'])
-            gold_reverted += int(row['gold_delta'])
-            crystals_reverted += int(row['crystal_delta'])
-            if row['target_type'] == 'adventurer':
-                touched_projects.add(row['target_id'])
-                reverted_tasks += 1
-                sp = row['monster_species']
-                if sp:
-                    entry = species_dec.setdefault(sp, [0, 0])
-                    entry[0] += 1
-                    if ':assist+' in (row['note'] or ''):
-                        entry[1] += 1
-            elif row['target_type'] == 'player':
-                touched_player = True
-
-        conn.execute("DELETE FROM rpg_xp_ledger WHERE note LIKE 'historical_sync%'")
-
-        for pid in sorted(touched_projects):
-            _recompute_adventurer_from_ledger(conn, pid, iso)
-        if touched_player:
-            _recompute_player_from_ledger(conn, iso)
-
-        for sp_id, (k_dec, a_dec) in species_dec.items():
-            row = _fetch_one(conn, 'SELECT * FROM rpg_bestiary_kills WHERE species_id=?', (sp_id,))
-            if not row:
-                continue
-            new_kills = max(0, int(row['kill_count']) - k_dec)
-            new_assists = max(0, int(row['assisted_count']) - a_dec)
-            if new_kills == 0 and new_assists == 0:
-                conn.execute('DELETE FROM rpg_bestiary_kills WHERE species_id=?', (sp_id,))
-            else:
-                conn.execute(
-                    'UPDATE rpg_bestiary_kills SET kill_count=?, assisted_count=? WHERE species_id=?',
-                    (new_kills, new_assists, sp_id),
-                )
-
+    _player_row(conn, ts)
+    hist_rows = _fetch_all(
+        conn,
+        "SELECT * FROM rpg_xp_ledger WHERE note LIKE 'historical_sync%'",
+    )
+    if not hist_rows:
         prof = _fetch_one(conn, 'SELECT prefs_json FROM rpg_player_profile WHERE id=1')
         prefs = _safe_json_loads(prof['prefs_json'], _default_player_prefs(ts)) if prof else _default_player_prefs(ts)
         prefs['historical_synced'] = False
@@ -2239,6 +1490,68 @@ def reset_history_sync(conn: sqlite3.Connection, *, now: int | None = None) -> d
             'UPDATE rpg_player_profile SET prefs_json=?, updated_at=? WHERE id=1',
             (json.dumps(prefs, ensure_ascii=False), iso),
         )
+        return {
+            'ok': True,
+            'reverted_count': 0,
+            'reverted_tasks': 0,
+            'xp_reverted': 0,
+            'gold_reverted': 0,
+            'crystals_reverted': 0,
+        }
+
+    touched_projects = set()
+    touched_player = False
+    species_dec: dict[str, list[int]] = {}
+    xp_reverted = 0
+    gold_reverted = 0
+    crystals_reverted = 0
+    reverted_tasks = 0
+
+    for row in hist_rows:
+        xp_reverted += int(row['xp_delta'])
+        gold_reverted += int(row['gold_delta'])
+        crystals_reverted += int(row['crystal_delta'])
+        if row['target_type'] == 'adventurer':
+            touched_projects.add(row['target_id'])
+            reverted_tasks += 1
+            sp = row['monster_species']
+            if sp:
+                entry = species_dec.setdefault(sp, [0, 0])
+                entry[0] += 1
+                if ':assist+' in (row['note'] or ''):
+                    entry[1] += 1
+        elif row['target_type'] == 'player':
+            touched_player = True
+
+    conn.execute("DELETE FROM rpg_xp_ledger WHERE note LIKE 'historical_sync%'")
+
+    for pid in sorted(touched_projects):
+        _recompute_adventurer_from_ledger(conn, pid, iso)
+    if touched_player:
+        _recompute_player_from_ledger(conn, iso)
+
+    for sp_id, (k_dec, a_dec) in species_dec.items():
+        row = _fetch_one(conn, 'SELECT * FROM rpg_bestiary_kills WHERE species_id=?', (sp_id,))
+        if not row:
+            continue
+        new_kills = max(0, int(row['kill_count']) - k_dec)
+        new_assists = max(0, int(row['assisted_count']) - a_dec)
+        if new_kills == 0 and new_assists == 0:
+            conn.execute('DELETE FROM rpg_bestiary_kills WHERE species_id=?', (sp_id,))
+        else:
+            conn.execute(
+                'UPDATE rpg_bestiary_kills SET kill_count=?, assisted_count=? WHERE species_id=?',
+                (new_kills, new_assists, sp_id),
+            )
+
+    prof = _fetch_one(conn, 'SELECT prefs_json FROM rpg_player_profile WHERE id=1')
+    prefs = _safe_json_loads(prof['prefs_json'], _default_player_prefs(ts)) if prof else _default_player_prefs(ts)
+    prefs['historical_synced'] = False
+    prefs.pop('historical_synced_at', None)
+    conn.execute(
+        'UPDATE rpg_player_profile SET prefs_json=?, updated_at=? WHERE id=1',
+        (json.dumps(prefs, ensure_ascii=False), iso),
+    )
 
     return {
         'ok': True,
@@ -2256,91 +1569,38 @@ def record_wild_kill(
     tier: int | None = None,
     combo: int = 1,
     *,
+    request_id: str | None = None,
     now: int | None = None,
 ) -> dict:
     """Award player XP/crystals/gold and update bestiary for a wild/mimic kill.
 
-    Strictly separate from real PR state (never touches ``task`` or ``event``).
+    Strictly separate from real PR state (never touches ``task`` or ``event``). The reward tier is the species'
+    own tier: a ``tier`` the client sends is only checked against it. With a ``request_id`` the kill is posted
+    under ``wild:<request_id>``, so the same request sent again answers ``replayed`` and awards nothing more.
     """
     _require(isinstance(species_id, str) and species_id in MONSTER_SPECIES,
              400, 'invalid_species', f'unknown species_id: {species_id}')
     sp = MONSTER_SPECIES[species_id]
-    use_tier = sp['tier'] if tier is None else tier
-    _require(_is_int(use_tier) and 1 <= use_tier <= 8, 400, 'invalid_tier', 'tier must be an integer 1..8')
+    _require(species_id in WILD_KILL_SPECIES, 400, 'not_wild_species',
+             f'{species_id} is a boss species and never roams the wild track')
+    _require(tier is None or (_is_int(tier) and tier == sp['tier']), 400, 'invalid_tier',
+             f'tier does not match {species_id} (tier {sp["tier"]})')
     _require(_is_int(combo) and 1 <= combo <= 99, 400, 'invalid_combo', 'combo must be an integer 1..99')
-
+    _require(request_id is None or (isinstance(request_id, str) and REQUEST_ID_RE.fullmatch(request_id)),
+             400, 'invalid_request_id', 'request_id must match ^[A-Za-z0-9._:-]{1,64}$')
     ts = _now_ts(now)
-    iso = _iso_utc(ts)
-    ensure_rpg_schema(conn, now=ts)
+    return _run_write(conn, ts, lambda: _record_wild_kill_tx(conn, sp, combo, request_id, ts))
 
-    combo_mult = 1.0 + min(combo - 1, 20) * 0.02
-    is_mimic = species_id == 'wild_mimic'
-    xp_delta = max(5, int(round(TIER_XP_REWARDS[use_tier] * 0.5 * combo_mult)))
-    gold_delta = max(4, int(round(TIER_GOLD_REWARDS[use_tier] * (1.5 if is_mimic else 0.6) * combo_mult)))
-    crystal_delta = max(1, int(round(TIER_CRYSTAL_REWARDS[use_tier] * (2.0 if is_mimic else 0.75) * combo_mult)))
-    source_key = f'wild:{ts}:{uuid.uuid4().hex[:12]}'
 
-    with _write_tx(conn):
-        conn.execute(
-            """INSERT INTO rpg_xp_ledger(
-                source_key, target_type, target_id, xp_delta, gold_delta, crystal_delta,
-                monster_species, monster_tier, note, created_at
-            ) VALUES (?, 'player', 'player', ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                source_key, xp_delta, gold_delta, crystal_delta,
-                species_id, use_tier, f'wild_kill:combo={combo}', iso,
-            ),
-        )
-
-        prof = _fetch_one(conn, 'SELECT * FROM rpg_player_profile WHERE id=1')
-        new_xp = int(prof['xp']) + xp_delta
-        new_gold = int(prof['gold']) + gold_delta
-        new_crystals = int(prof['crystals']) + crystal_delta
-        prog = compute_progression(new_xp)
-        cur_cos = _safe_json_loads(prof['unlocked_cosmetics_json'], list(DEFAULT_STARTER_COSMETICS))
-        new_cos = _unlock_cosmetics_for_state(
-            cur_cos,
-            prog['level'],
-            wild_mimic_killed=is_mimic,
-            t8_killed=(use_tier >= 8),
-        )
-        conn.execute(
-            """UPDATE rpg_player_profile
-               SET level=?, xp=?, paragon_level=?, gold=?, crystals=?,
-                   unlocked_cosmetics_json=?, updated_at=?
-               WHERE id=1""",
-            (
-                prog['level'], prog['xp'], prog['paragon_level'],
-                new_gold, new_crystals, json.dumps(new_cos, ensure_ascii=False), iso,
-            ),
-        )
-
-        conn.execute(
-            """INSERT INTO rpg_bestiary_kills(
-                species_id, tier, kill_count, assisted_count, first_killed_at, last_killed_at
-            ) VALUES (?, ?, 1, 0, ?, ?)
-            ON CONFLICT(species_id) DO UPDATE SET
-                kill_count = kill_count + 1,
-                first_killed_at = COALESCE(rpg_bestiary_kills.first_killed_at, excluded.first_killed_at),
-                last_killed_at = excluded.last_killed_at""",
-            (species_id, use_tier, iso, iso),
-        )
-
-        updated_prof = _fetch_one(conn, 'SELECT * FROM rpg_player_profile WHERE id=1')
-        bestiary_row = _fetch_one(conn, 'SELECT * FROM rpg_bestiary_kills WHERE species_id=?', (species_id,))
-
+def _wild_kill_view(conn: sqlite3.Connection, source_key: str, reward: dict, prof: dict, replayed: bool) -> dict:
+    species_id = reward['species_id']
+    bestiary_row = _fetch_one(conn, 'SELECT * FROM rpg_bestiary_kills WHERE species_id=?', (species_id,))
     return {
         'ok': True,
+        'replayed': replayed,
         'source_key': source_key,
-        'reward': {
-            'species_id': species_id,
-            'tier': use_tier,
-            'combo': combo,
-            'xp_delta': xp_delta,
-            'gold_delta': gold_delta,
-            'crystal_delta': crystal_delta,
-        },
-        'player': _format_player(updated_prof),
+        'reward': reward,
+        'player': _format_player(prof),
         'bestiary_entry': {
             'species_id': species_id,
             'tier': int(bestiary_row['tier']),
@@ -2350,6 +1610,89 @@ def record_wild_kill(
             'last_killed_at': bestiary_row['last_killed_at'],
         },
     }
+
+
+def _record_wild_kill_tx(conn: sqlite3.Connection, sp: dict, combo: int, request_id: str | None, ts: int) -> dict:
+    iso = _iso_utc(ts)
+    species_id, use_tier = sp['id'], sp['tier']
+    note = f'wild_kill:combo={combo}'
+    prof = _player_row(conn, ts)
+
+    if request_id is not None:
+        source_key = f'wild:{request_id}'
+        seen = _fetch_one(conn, 'SELECT * FROM rpg_xp_ledger WHERE source_key=?', (source_key,))
+        if seen is not None:
+            # Same request again (its first answer was lost, or the client retried a 503): nothing is added.
+            _require(seen['monster_species'] == species_id and seen['note'] == note,
+                     409, 'request_conflict', 'request_id was already used for a different kill')
+            reward = {
+                'species_id': species_id,
+                'tier': int(seen['monster_tier']),
+                'combo': combo,
+                'xp_delta': int(seen['xp_delta']),
+                'gold_delta': int(seen['gold_delta']),
+                'crystal_delta': int(seen['crystal_delta']),
+            }
+            return _wild_kill_view(conn, source_key, reward, prof, True)
+    else:
+        source_key = f'wild:{ts}:{uuid.uuid4().hex[:12]}'
+
+    combo_mult = 1.0 + min(combo - 1, 20) * 0.02
+    is_mimic = species_id == 'wild_mimic'
+    xp_delta = max(5, int(round(TIER_XP_REWARDS[use_tier] * 0.5 * combo_mult)))
+    gold_delta = max(4, int(round(TIER_GOLD_REWARDS[use_tier] * (1.5 if is_mimic else 0.6) * combo_mult)))
+    crystal_delta = max(1, int(round(TIER_CRYSTAL_REWARDS[use_tier] * (2.0 if is_mimic else 0.75) * combo_mult)))
+
+    conn.execute(
+        """INSERT INTO rpg_xp_ledger(
+            source_key, target_type, target_id, xp_delta, gold_delta, crystal_delta,
+            monster_species, monster_tier, note, created_at
+        ) VALUES (?, 'player', 'player', ?, ?, ?, ?, ?, ?, ?)""",
+        (source_key, xp_delta, gold_delta, crystal_delta, species_id, use_tier, note, iso),
+    )
+
+    new_xp = int(prof['xp']) + xp_delta
+    new_gold = int(prof['gold']) + gold_delta
+    new_crystals = int(prof['crystals']) + crystal_delta
+    prog = compute_progression(new_xp)
+    cur_cos = _safe_json_loads(prof['unlocked_cosmetics_json'], list(DEFAULT_STARTER_COSMETICS))
+    new_cos = _unlock_cosmetics_for_state(
+        cur_cos,
+        prog['level'],
+        wild_mimic_killed=is_mimic,
+        t8_killed=(use_tier >= 8),
+    )
+    conn.execute(
+        """UPDATE rpg_player_profile
+           SET level=?, xp=?, paragon_level=?, gold=?, crystals=?,
+               unlocked_cosmetics_json=?, updated_at=?
+           WHERE id=1""",
+        (
+            prog['level'], prog['xp'], prog['paragon_level'],
+            new_gold, new_crystals, json.dumps(new_cos, ensure_ascii=False), iso,
+        ),
+    )
+
+    conn.execute(
+        """INSERT INTO rpg_bestiary_kills(
+            species_id, tier, kill_count, assisted_count, first_killed_at, last_killed_at
+        ) VALUES (?, ?, 1, 0, ?, ?)
+        ON CONFLICT(species_id) DO UPDATE SET
+            kill_count = kill_count + 1,
+            first_killed_at = COALESCE(rpg_bestiary_kills.first_killed_at, excluded.first_killed_at),
+            last_killed_at = excluded.last_killed_at""",
+        (species_id, use_tier, iso, iso),
+    )
+
+    reward = {
+        'species_id': species_id,
+        'tier': use_tier,
+        'combo': combo,
+        'xp_delta': xp_delta,
+        'gold_delta': gold_delta,
+        'crystal_delta': crystal_delta,
+    }
+    return _wild_kill_view(conn, source_key, reward, _player_row(conn, ts), False)
 
 
 def record_pr_assist(
@@ -2362,7 +1705,8 @@ def record_pr_assist(
 ) -> dict:
     """Record a player shield-break / combo assist mark on a real PR monster.
 
-    Never modifies real ``tt`` task status or any non-RPG table.
+    The task must exist and still be open (404 ``unknown_task`` / 409 ``task_closed``). Never modifies real
+    ``tt`` task status or any non-RPG table.
     """
     _require(
         isinstance(task_id, str)
@@ -2383,21 +1727,23 @@ def record_pr_assist(
         raise RPGError(400, 'invalid_shield_broken', 'shield_broken must be boolean or 0/1')
 
     ts = _now_ts(now)
-    iso = _iso_utc(ts)
-    ensure_rpg_schema(conn, now=ts)
+    return _run_write(conn, ts, lambda: _record_pr_assist_tx(conn, task_id, combo_peak, sb, ts))
 
-    with _write_tx(conn):
-        conn.execute(
-            """INSERT INTO rpg_assist_marks(task_id, combo_peak, shield_broken, bonus_pct, marked_at)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(task_id) DO UPDATE SET
-                   combo_peak = MAX(rpg_assist_marks.combo_peak, excluded.combo_peak),
-                   shield_broken = MAX(rpg_assist_marks.shield_broken, excluded.shield_broken),
-                   marked_at = excluded.marked_at""",
-            (task_id, combo_peak, sb, DEFAULT_ASSIST_BONUS_PCT, iso),
-        )
-        row = _fetch_one(conn, 'SELECT * FROM rpg_assist_marks WHERE task_id=?', (task_id,))
 
+def _record_pr_assist_tx(conn: sqlite3.Connection, task_id: str, combo_peak: int, sb: int, ts: int) -> dict:
+    # Checked in the same transaction as the mark: a mark on a task that does not exist, or is already closed,
+    # would later be paid out as a +15% bonus nobody earned.
+    _require_open_task(conn, task_id)
+    conn.execute(
+        """INSERT INTO rpg_assist_marks(task_id, combo_peak, shield_broken, bonus_pct, marked_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(task_id) DO UPDATE SET
+               combo_peak = MAX(rpg_assist_marks.combo_peak, excluded.combo_peak),
+               shield_broken = MAX(rpg_assist_marks.shield_broken, excluded.shield_broken),
+               marked_at = excluded.marked_at""",
+        (task_id, combo_peak, sb, DEFAULT_ASSIST_BONUS_PCT, _iso_utc(ts)),
+    )
+    row = _fetch_one(conn, 'SELECT * FROM rpg_assist_marks WHERE task_id=?', (task_id,))
     return {
         'ok': True,
         'assist': {
@@ -2408,6 +1754,105 @@ def record_pr_assist(
             'marked_at': row['marked_at'],
         },
     }
+
+
+def save_player_profile(conn: sqlite3.Connection, payload: dict, *, config_dir=None, now: int | None = None) -> dict:
+    """Patch the guild master's name / class / paper-doll / loadout / prefs."""
+    allowed = frozenset({'name', 'class_id', 'paperdoll', 'loadout', 'prefs'})
+    extra = sorted(set(payload) - allowed)
+    _require(not extra, 400, 'invalid', f'unsupported fields: {", ".join(extra)}')
+    ts = _now_ts(now)
+    return _run_write(conn, ts, lambda: _save_player_profile_tx(conn, payload, config_dir, ts))
+
+
+def _save_player_profile_tx(conn: sqlite3.Connection, payload: dict, config_dir, ts: int) -> dict:
+    row = _player_row(conn, ts)
+    name = row['name']
+    cls_id = row['class_id']
+    doll = _safe_json_loads(row['paperdoll_json'], default_paperdoll_for_class(cls_id))
+    loadout = _safe_json_loads(row['loadout_json'], default_loadout_for_class(cls_id))
+    prefs = _safe_json_loads(row['prefs_json'], _default_player_prefs(ts))
+
+    if 'name' in payload:
+        name = _validate_clean_text(payload['name'], min_len=1, max_len=32, field='name')
+    if 'class_id' in payload:
+        new_cls = payload['class_id']
+        _require(isinstance(new_cls, str) and new_cls in VALID_CLASSES,
+                 400, 'invalid_class', 'unsupported class_id')
+        cls_id = new_cls
+    if 'paperdoll' in payload:
+        doll = _validate_paperdoll_patch(payload['paperdoll'], base=doll)
+    if 'loadout' in payload:
+        valid_ids = {s['id'] for s in load_skill_catalog(config_dir)['skills']}
+        loadout = _validate_loadout_patch(payload['loadout'], valid_ids, base=loadout)
+    if 'prefs' in payload:
+        prefs = _validate_prefs_patch(payload['prefs'], prefs)
+
+    conn.execute(
+        """UPDATE rpg_player_profile
+           SET name=?, class_id=?, paperdoll_json=?, loadout_json=?, prefs_json=?, updated_at=?
+           WHERE id=1""",
+        (
+            name, cls_id,
+            json.dumps(doll, ensure_ascii=False),
+            json.dumps(loadout, ensure_ascii=False),
+            json.dumps(prefs, ensure_ascii=False),
+            _iso_utc(ts),
+        ),
+    )
+    return {'ok': True, 'player': _format_player(_player_row(conn, ts))}
+
+
+def save_adventurer(conn: sqlite3.Connection, payload: dict, *, config_dir=None, now: int | None = None) -> dict:
+    """Patch one project adventurer's display name / class / paper-doll / loadout.
+
+    The project must be one the tracker knows (404 ``unknown_project``): no adventurer for a made-up id.
+    """
+    allowed = frozenset({'project_id', 'display_name', 'class_id', 'paperdoll', 'loadout'})
+    extra = sorted(set(payload) - allowed)
+    _require(not extra, 400, 'invalid', f'unsupported fields: {", ".join(extra)}')
+    project_id = payload.get('project_id')
+    _require(isinstance(project_id, str) and PROJECT_ID_RE.fullmatch(project_id),
+             400, 'invalid_project_id', 'project_id must match ^[A-Za-z0-9_-]{1,64}$')
+    ts = _now_ts(now)
+    return _run_write(conn, ts, lambda: _save_adventurer_tx(conn, payload, project_id, config_dir, ts))
+
+
+def _save_adventurer_tx(conn: sqlite3.Connection, payload: dict, project_id: str, config_dir, ts: int) -> dict:
+    iso = _iso_utc(ts)
+    _require_known_project(conn, project_id)
+    row = _ensure_adventurer_row(conn, project_id, iso)
+    display_name = row['display_name'] or project_id
+    cls_id = row['class_id']
+    doll = _safe_json_loads(row['paperdoll_json'], default_paperdoll_for_class(cls_id, seed=project_id))
+    loadout = _safe_json_loads(row['loadout_json'], default_loadout_for_class(cls_id))
+
+    if 'display_name' in payload:
+        display_name = _validate_clean_text(payload['display_name'], min_len=1, max_len=48, field='display_name')
+    if 'class_id' in payload:
+        new_cls = payload['class_id']
+        _require(isinstance(new_cls, str) and new_cls in VALID_CLASSES,
+                 400, 'invalid_class', 'unsupported class_id')
+        cls_id = new_cls
+    if 'paperdoll' in payload:
+        doll = _validate_paperdoll_patch(payload['paperdoll'], base=doll)
+    if 'loadout' in payload:
+        valid_ids = {s['id'] for s in load_skill_catalog(config_dir)['skills']}
+        loadout = _validate_loadout_patch(payload['loadout'], valid_ids, base=loadout)
+
+    conn.execute(
+        """UPDATE rpg_adventurers
+           SET display_name=?, class_id=?, paperdoll_json=?, loadout_json=?, updated_at=?
+           WHERE project_id=?""",
+        (
+            display_name, cls_id,
+            json.dumps(doll, ensure_ascii=False),
+            json.dumps(loadout, ensure_ascii=False),
+            iso, project_id,
+        ),
+    )
+    updated = _fetch_one(conn, 'SELECT * FROM rpg_adventurers WHERE project_id=?', (project_id,))
+    return {'ok': True, 'adventurer': _format_adventurer(updated)}
 
 
 # ------------------------------------------------------------------ query & state builders
@@ -2449,9 +1894,8 @@ def _parse_bounded_int(raw: str | None, default: int, lo: int, hi: int, name: st
 
 def _ensure_readable_schema(conn: sqlite3.Connection, now_ts: int) -> bool:
     """Return True if RPG tables exist (creating them if writable), False if read-only and absent."""
-    if _all_rpg_tables_exist(conn):
-        if _fetch_one(conn, 'SELECT 1 FROM rpg_player_profile WHERE id=1') is not None:
-            return True
+    if _schema_present(conn):
+        return True
     try:
         ensure_rpg_schema(conn, now=now_ts)
         return True
@@ -2677,6 +2121,7 @@ def _build_state(conn: sqlite3.Connection, *, tasks: list[dict] | None = None, n
         'active_assist_marks': len(assist_marks),
         'active_monster_count': len(active_monsters),
         'active_monsters': active_monsters,
+        'stage_order': list(STAGE_ORDER),
         'historical_synced': bool(player['prefs'].get('historical_synced', False)),
         'pending_historical_ships': pending_historical,
     }
@@ -2772,94 +2217,12 @@ def handle_rpg_post(
 
         clean_path = (path or '').rstrip('/')
         ts = _now_ts(now)
-        iso = _iso_utc(ts)
 
         if clean_path == '/api/rpg/player':
-            allowed = frozenset({'name', 'class_id', 'paperdoll', 'loadout', 'prefs'})
-            extra = sorted(set(payload) - allowed)
-            _require(not extra, 400, 'invalid', f'unsupported fields: {", ".join(extra)}')
-            ensure_rpg_schema(conn, now=ts)
-
-            with _write_tx(conn):
-                row = _fetch_one(conn, 'SELECT * FROM rpg_player_profile WHERE id=1')
-                name = row['name']
-                cls_id = row['class_id']
-                doll = _safe_json_loads(row['paperdoll_json'], default_paperdoll_for_class(cls_id))
-                loadout = _safe_json_loads(row['loadout_json'], default_loadout_for_class(cls_id))
-                prefs = _safe_json_loads(row['prefs_json'], _default_player_prefs(ts))
-
-                if 'name' in payload:
-                    name = _validate_clean_text(payload['name'], min_len=1, max_len=32, field='name')
-                if 'class_id' in payload:
-                    new_cls = payload['class_id']
-                    _require(isinstance(new_cls, str) and new_cls in VALID_CLASSES,
-                             400, 'invalid_class', 'unsupported class_id')
-                    cls_id = new_cls
-                if 'paperdoll' in payload:
-                    doll = _validate_paperdoll_patch(payload['paperdoll'], base=doll)
-                if 'loadout' in payload:
-                    valid_ids = {s['id'] for s in load_skill_catalog(config_dir)['skills']}
-                    loadout = _validate_loadout_patch(payload['loadout'], valid_ids, base=loadout)
-                if 'prefs' in payload:
-                    prefs = _validate_prefs_patch(payload['prefs'], prefs)
-
-                conn.execute(
-                    """UPDATE rpg_player_profile
-                       SET name=?, class_id=?, paperdoll_json=?, loadout_json=?, prefs_json=?, updated_at=?
-                       WHERE id=1""",
-                    (
-                        name, cls_id,
-                        json.dumps(doll, ensure_ascii=False),
-                        json.dumps(loadout, ensure_ascii=False),
-                        json.dumps(prefs, ensure_ascii=False),
-                        iso,
-                    ),
-                )
-                updated = _fetch_one(conn, 'SELECT * FROM rpg_player_profile WHERE id=1')
-            return 200, {'ok': True, 'player': _format_player(updated)}
+            return 200, save_player_profile(conn, payload, config_dir=config_dir, now=ts)
 
         if clean_path == '/api/rpg/adventurer':
-            allowed = frozenset({'project_id', 'display_name', 'class_id', 'paperdoll', 'loadout'})
-            extra = sorted(set(payload) - allowed)
-            _require(not extra, 400, 'invalid', f'unsupported fields: {", ".join(extra)}')
-            project_id = payload.get('project_id')
-            _require(isinstance(project_id, str) and PROJECT_ID_RE.fullmatch(project_id),
-                     400, 'invalid_project_id', 'project_id must match ^[A-Za-z0-9_-]{1,64}$')
-            ensure_rpg_schema(conn, now=ts)
-
-            with _write_tx(conn):
-                row = _ensure_adventurer_row(conn, project_id, iso)
-                display_name = row['display_name'] or project_id
-                cls_id = row['class_id']
-                doll = _safe_json_loads(row['paperdoll_json'], default_paperdoll_for_class(cls_id, seed=project_id))
-                loadout = _safe_json_loads(row['loadout_json'], default_loadout_for_class(cls_id))
-
-                if 'display_name' in payload:
-                    display_name = _validate_clean_text(payload['display_name'], min_len=1, max_len=48, field='display_name')
-                if 'class_id' in payload:
-                    new_cls = payload['class_id']
-                    _require(isinstance(new_cls, str) and new_cls in VALID_CLASSES,
-                             400, 'invalid_class', 'unsupported class_id')
-                    cls_id = new_cls
-                if 'paperdoll' in payload:
-                    doll = _validate_paperdoll_patch(payload['paperdoll'], base=doll)
-                if 'loadout' in payload:
-                    valid_ids = {s['id'] for s in load_skill_catalog(config_dir)['skills']}
-                    loadout = _validate_loadout_patch(payload['loadout'], valid_ids, base=loadout)
-
-                conn.execute(
-                    """UPDATE rpg_adventurers
-                       SET display_name=?, class_id=?, paperdoll_json=?, loadout_json=?, updated_at=?
-                       WHERE project_id=?""",
-                    (
-                        display_name, cls_id,
-                        json.dumps(doll, ensure_ascii=False),
-                        json.dumps(loadout, ensure_ascii=False),
-                        iso, project_id,
-                    ),
-                )
-                updated = _fetch_one(conn, 'SELECT * FROM rpg_adventurers WHERE project_id=?', (project_id,))
-            return 200, {'ok': True, 'adventurer': _format_adventurer(updated)}
+            return 200, save_adventurer(conn, payload, config_dir=config_dir, now=ts)
 
         if clean_path == '/api/rpg/assist':
             allowed = frozenset({'task_id', 'combo_peak', 'shield_broken'})
@@ -2876,15 +2239,18 @@ def handle_rpg_post(
             return 200, res
 
         if clean_path == '/api/rpg/wild-kill':
-            allowed = frozenset({'species_id', 'tier', 'combo'})
+            allowed = frozenset({'species_id', 'tier', 'combo', 'request_id'})
             extra = sorted(set(payload) - allowed)
             _require(not extra, 400, 'invalid', f'unsupported fields: {", ".join(extra)}')
             _require('species_id' in payload, 400, 'missing_species_id', 'species_id is required')
+            _require('request_id' not in payload or isinstance(payload['request_id'], str),
+                     400, 'invalid_request_id', 'request_id must be a string')
             res = record_wild_kill(
                 conn,
                 payload['species_id'],
                 tier=payload.get('tier'),
                 combo=payload.get('combo', 1),
+                request_id=payload.get('request_id'),
                 now=ts,
             )
             return 200, res

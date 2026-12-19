@@ -25,14 +25,15 @@ export function createOfficeInput(ctx) {
   const {
     state, container, doc, win, selectManager, sim, renderer, camera, audio, closeScenePopover, stageCanvas,
     ytMiniChangeBtn, switchOfficeFloor, signBtn, tvBtn, sceneBtn, roomCard, minimapCanvas, bossHudEl, signPopEl,
-    tvPopEl, scenePopEl, toggleMinimap, setHotkeysOpen, syncOverlayVisibility, zoomByFactor, flyCameraToRoom,
-    roomDisplayLabel, findRoomHoldingTaskId, startLoop, stopLoop,
+    tvPopEl, scenePopEl, divergencePopEl, toggleMinimap, setHotkeysOpen, syncOverlayVisibility, zoomByFactor,
+    flyCameraToRoom, roomDisplayLabel, findRoomHoldingTaskId, startLoop, stopLoop,
   } = ctx;
 
   // Owned by sibling modules. The modules call each other in cycles, so these are bound by link() once all exist.
   let closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openSignPopover, openTvPopover,
     updateZoomReadout, performEAction, currentTalkTarget, selectAgent, clearAgentSelection, updateRoomCard,
-    closeBotDialogue, cancelPendingTalk, requestBotTalk, openRoomDrawer, closeRoomDrawer, closeBossHud, toggleBossHud;
+    closeBotDialogue, cancelPendingTalk, requestBotTalk, openRoomDrawer, closeRoomDrawer, closeBossHud, toggleBossHud,
+    openDivergenceMeter, closeDivergenceMeter;
 
   // Interactive UI state
   let hoverRoomId = null;
@@ -40,6 +41,7 @@ export function createOfficeInput(ctx) {
   let hoverLoungeTv = false;
   let hoverCompanySign = false;
   let hoverElevator = false;
+  let hoverDivergenceMeter = false;
   let mouseStageX = 0;
   let mouseStageY = 0;
   let mouseInsideStage = false;
@@ -58,6 +60,7 @@ export function createOfficeInput(ctx) {
     hoverLoungeTv: { get: () => hoverLoungeTv },
     hoverCompanySign: { get: () => hoverCompanySign },
     hoverElevator: { get: () => hoverElevator },
+    hoverDivergenceMeter: { get: () => hoverDivergenceMeter },
     mouseInsideStage: { get: () => mouseInsideStage },
     isDraggingStage: { get: () => isDraggingStage },
     pointerOverCard: { get: () => pointerOverCard },
@@ -72,7 +75,7 @@ export function createOfficeInput(ctx) {
         closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openSignPopover,
         openTvPopover, updateZoomReadout, performEAction, currentTalkTarget, selectAgent, clearAgentSelection,
         updateRoomCard, closeBotDialogue, cancelPendingTalk, requestBotTalk, openRoomDrawer, closeRoomDrawer,
-        closeBossHud, toggleBossHud,
+        closeBossHud, toggleBossHud, openDivergenceMeter, closeDivergenceMeter,
       } = ctx);
     },
     api: {
@@ -149,12 +152,13 @@ export function createOfficeInput(ctx) {
 
     // Screen-space beacons sit above the world: over one, the cursor is a pointer and nothing underneath hovers
     if (renderer.hitTestBeacon(pt.x, pt.y)) {
-      if (hoverRoomId !== null || hoverAgentId !== null || hoverLoungeTv || hoverCompanySign || hoverElevator) {
+      if (hoverRoomId !== null || hoverAgentId !== null || hoverLoungeTv || hoverCompanySign || hoverElevator || hoverDivergenceMeter) {
         hoverRoomId = null;
         hoverAgentId = null;
         hoverLoungeTv = false;
         hoverCompanySign = false;
         hoverElevator = false;
+        hoverDivergenceMeter = false;
         updateRoomCard(true);
       }
       stageCanvas.style.cursor = 'pointer';
@@ -165,6 +169,7 @@ export function createOfficeInput(ctx) {
     const nextHoverTv = hit.kind === 'lounge_tv';
     const nextHoverSign = hit.kind === 'company_sign';
     const nextHoverElev = hit.kind === 'elevator';
+    const nextHoverMeter = hit.kind === 'divergence_meter';
     let nextAgentId = hit.agent ? hit.agent.id : null;
     let nextHover = (nextHoverTv || nextHoverSign || nextHoverElev) ? null : (hit.room ? hit.room.id : null);
     if (!nextHover && !nextHoverTv && !nextHoverSign && !nextHoverElev && hit.agent) {
@@ -172,7 +177,7 @@ export function createOfficeInput(ctx) {
         ? 'lounge'
         : (hit.agent.homeRoomId || null);
     }
-    stageCanvas.style.cursor = (nextHoverTv || nextHoverSign || nextHoverElev || hit.stackKind || hit.room || hit.agent) ? 'pointer' : 'grab';
+    stageCanvas.style.cursor = (nextHoverTv || nextHoverSign || nextHoverElev || nextHoverMeter || hit.stackKind || hit.room || hit.agent) ? 'pointer' : 'grab';
     // The corner the status card docks in: a hover preview already showing stays as it is while the pointer travels
     // to its buttons, and no new preview starts from underneath where the card would appear.
     if (pointInDockZone(pt.x, pt.y)) {
@@ -185,13 +190,15 @@ export function createOfficeInput(ctx) {
       nextAgentId !== hoverAgentId ||
       nextHoverTv !== hoverLoungeTv ||
       nextHoverSign !== hoverCompanySign ||
-      nextHoverElev !== hoverElevator
+      nextHoverElev !== hoverElevator ||
+      nextHoverMeter !== hoverDivergenceMeter
     ) {
       hoverRoomId = nextHover;
       hoverAgentId = nextAgentId;
       hoverLoungeTv = nextHoverTv;
       hoverCompanySign = nextHoverSign;
       hoverElevator = nextHoverElev;
+      hoverDivergenceMeter = nextHoverMeter;
       updateRoomCard(true);
     }
   }
@@ -259,6 +266,10 @@ export function createOfficeInput(ctx) {
     if (hit.kind === 'company_sign') {
       audio.playSfx('chime');
       openSignPopover();
+      return;
+    }
+    if (hit.kind === 'divergence_meter') {
+      openDivergenceMeter(); // chimes itself, the same way E opens it
       return;
     }
     if (hit.kind === 'elevator') {
@@ -350,12 +361,13 @@ export function createOfficeInput(ctx) {
     if (!pointerState && state.cardMode === 'hover' && ev?.relatedTarget && roomCard.contains(ev.relatedTarget)) {
       latchCardTarget();
     }
-    if (!pointerState && (hoverRoomId !== null || hoverAgentId !== null || hoverLoungeTv || hoverCompanySign || hoverElevator)) {
+    if (!pointerState && (hoverRoomId !== null || hoverAgentId !== null || hoverLoungeTv || hoverCompanySign || hoverElevator || hoverDivergenceMeter)) {
       hoverRoomId = null;
       hoverAgentId = null;
       hoverLoungeTv = false;
       hoverCompanySign = false;
       hoverElevator = false;
+      hoverDivergenceMeter = false;
       updateRoomCard(true);
     }
   }
@@ -470,6 +482,17 @@ export function createOfficeInput(ctx) {
       ev.target?.closest?.('[data-office-select]') &&
       (['arrowup', 'arrowdown', 'enter', ' ', 'home', 'end'].includes(k) || moveKey === 'arrowup' || moveKey === 'arrowdown')
     ) {
+      return;
+    }
+
+    // The divergence meter is a modal: Escape closes it, and no stage hotkey or Boss movement reaches the world
+    // behind it (Tab / Enter / Space keep working on its own buttons)
+    if (state.divergenceOpen) {
+      if (k === 'escape' && !ev.isComposing) {
+        closeDivergenceMeter();
+        syncOverlayVisibility();
+        ev.preventDefault();
+      }
       return;
     }
 
@@ -645,6 +668,11 @@ export function createOfficeInput(ctx) {
     }
     if (state.tvPopoverOpen && !tvPopEl.contains(ev.target) && !tvBtn.contains(ev.target) && !ytMiniChangeBtn.contains(ev.target)) {
       closeTvPopover({ revert: true });
+      syncOverlayVisibility();
+    }
+    // Anything pressed outside the meter (the top boards, a page dialog) puts it away; its own backdrop closes on click
+    if (state.divergenceOpen && !divergencePopEl.contains(ev.target)) {
+      closeDivergenceMeter();
       syncOverlayVisibility();
     }
   }

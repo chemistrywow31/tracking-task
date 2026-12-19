@@ -88,6 +88,11 @@ binary	src/tt/ui/static/assets/rpg/paperdoll/weapon_plasma_scythe.png	e3b0c44298
 binary	src/tt/ui/static/assets/rpg/paperdoll/weapon_power_gauntlets.png	e3b0c44298fc1c14	Style C HD-2D RPG art asset (PNG)
 binary	src/tt/ui/static/assets/rpg/paperdoll/weapon_runic_rapier.png	e3b0c44298fc1c14	Style C HD-2D RPG art asset (PNG)
 binary	src/tt/ui/static/assets/rpg/world_map_night.png	e3b0c44298fc1c14	Style C HD-2D RPG art asset (PNG)
+binary	src/tt/ui/static/assets/rpg/props/beacon_alert.png	e3b0c44298fc1c14	Style C HD-2D RPG art asset (PNG)
+binary	src/tt/ui/static/assets/rpg/props/beacon_idle.png	e3b0c44298fc1c14	Style C HD-2D RPG art asset (PNG)
+binary	src/tt/ui/static/assets/rpg/props/beacon_mask.png	e3b0c44298fc1c14	Style C HD-2D RPG art asset (PNG)
+binary	src/tt/ui/static/assets/rpg/props/project_banner_gray.png	e3b0c44298fc1c14	Style C HD-2D RPG art asset (PNG)
+binary	src/tt/ui/static/assets/rpg/props/seal_stamp_sheet.png	e3b0c44298fc1c14	Style C HD-2D RPG art asset (PNG)
 private-term-1	README.md	b6dc933311bc2357	public GitHub repository URL
 private-term-9	README.md	de0152f952776f09	public GitHub repository URL
 private-term-1	docs/PAIRING-WITH-F-TEAM.md	b6dc933311bc2357	public GitHub repository URL
@@ -120,6 +125,8 @@ binary	src/tt/ui/static/assets/office/props/boss_inbox_docs_day.png	e3b0c44298fc
 binary	src/tt/ui/static/assets/office/props/boss_inbox_docs_night.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
 binary	src/tt/ui/static/assets/office/props/boss_inbox_empty_day.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
 binary	src/tt/ui/static/assets/office/props/boss_inbox_empty_night.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
+binary	src/tt/ui/static/assets/office/props/divergence_table_day.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
+binary	src/tt/ui/static/assets/office/props/divergence_table_night.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
 binary	src/tt/ui/static/assets/office/props/holo_conference_table.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
 binary	src/tt/ui/static/assets/office/props/plaque_compact_day.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
 binary	src/tt/ui/static/assets/office/props/plaque_compact_night.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)

@@ -39,6 +39,7 @@ const SFX_ALIASES = Object.freeze({
   bounty_scroll: 'card_throw',
   airship_depart: 'rally_chime',
   cursed_alert: 'ground_slam',
+  seal_stamp: 'rally_chime',
   melee_arc: 'blade_slash',
   line_pierce: 'rail_shot',
   projectile_homing: 'card_throw',
@@ -61,12 +62,41 @@ export function createRpgAudio(options = {}) {
   let ctx = null;
   let masterGain = null;
   let noiseBuffer = null;
+  let resumePending = false;
   const lastPlayedMs = new Map();
+
+  // resume() returns a Promise: outside a user gesture the browser rejects it (autoplay policy), and a context
+  // that was closed rejects it with InvalidStateError. A try/catch sees neither, so the rejection is taken here.
+  // One call at a time, never on a closed context, and only from unlock(): play() does not ask again on every
+  // cue, which is what filled the console while the context sat suspended.
+  function requestResume(ac) {
+    if (!ac || ac.state !== 'suspended' || resumePending || typeof ac.resume !== 'function') return;
+    let pending = null;
+    try {
+      pending = ac.resume();
+    } catch {
+      return;
+    }
+    if (pending && typeof pending.then === 'function') {
+      resumePending = true;
+      pending.then(
+        () => { resumePending = false; },
+        () => { resumePending = false; },
+      );
+    }
+  }
 
   function ensureContext() {
     if (!enabled) return null;
     const Ctor = getAudioCtor();
     if (!Ctor) return null;
+    if (ctx && ctx.state === 'closed') {
+      // Closed behind our back: it can never play or resume again, so start over with a fresh one
+      ctx = null;
+      masterGain = null;
+      noiseBuffer = null;
+      resumePending = false;
+    }
     if (!ctx) {
       try {
         ctx = new Ctor();
@@ -77,13 +107,6 @@ export function createRpgAudio(options = {}) {
         ctx = null;
         masterGain = null;
         return null;
-      }
-    }
-    if (ctx && ctx.state === 'suspended' && unlocked) {
-      try {
-        ctx.resume();
-      } catch {
-        // Ignore browser autoplay policy error until user gesture
       }
     }
     return ctx;
@@ -292,6 +315,9 @@ export function createRpgAudio(options = {}) {
 
     const ac = ensureContext();
     if (!ac) return false;
+    // Still suspended (no gesture yet, or the resume is on its way): skip the cue. Notes queued on a suspended
+    // context would all sound at once the moment it wakes up.
+    if (ac.state === 'suspended') return false;
     try {
       synthesize(ac, cue, rawName);
       return true;
@@ -303,13 +329,7 @@ export function createRpgAudio(options = {}) {
   function unlock() {
     unlocked = true;
     const ac = ensureContext();
-    if (ac && ac.state === 'suspended') {
-      try {
-        ac.resume();
-      } catch {
-        // Ignore
-      }
-    }
+    requestResume(ac);
     return Boolean(ac);
   }
 
@@ -335,13 +355,15 @@ export function createRpgAudio(options = {}) {
 
   function dispose() {
     lastPlayedMs.clear();
-    if (ctx && typeof ctx.close === 'function') {
+    if (ctx && ctx.state !== 'closed' && typeof ctx.close === 'function') {
       try {
-        ctx.close();
+        const closing = ctx.close();
+        if (closing && typeof closing.then === 'function') closing.then(() => {}, () => {});
       } catch {
         // Ignore
       }
     }
+    resumePending = false;
     ctx = null;
     masterGain = null;
     noiseBuffer = null;

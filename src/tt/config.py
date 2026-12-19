@@ -267,6 +267,10 @@ class SenseConfig:
     burst_limit: int = 3
     burst_window_sec: int = 300
     gh_check_interval_sec: int = 120
+    # Stall-nudge cap per (task, reason) episode: after `max_nudges` nudges the task is left to the
+    # escalation recipient instead of being re-nudged every cooldown. 0 disables the count cap.
+    max_nudges: int = 2
+    stop_after_escalation: bool = True
 
 
 @dataclass(frozen=True)
@@ -297,6 +301,10 @@ class FactoryConfig:
     escalation_bot: str = "bot:Coordinator"
     runner_cli: str = ""
     remote_host: str = ""
+    # Wake-up sender for callers outside a runner session (schedulers, cron): see deliver_runner_handoff
+    runner_sender: str = "sys:tt"
+    runner_identity_env: tuple[str, ...] = ()
+    runner_sender_retry_markers: tuple[str, ...] = ()
     projects: dict[str, ProjectConfig] = field(default_factory=dict)
     confidential: ConfidentialConfig = field(default_factory=ConfidentialConfig)
     sense: SenseConfig = field(default_factory=SenseConfig)
@@ -450,6 +458,14 @@ def _as_int(val: Any, default: int) -> int:
         return default
 
 
+def _as_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.strip().lower() in ("true", "false"):
+        return val.strip().lower() == "true"
+    return default
+
+
 def resolve_config_path(config_path: Path | str | None = None) -> Path:
     if config_path is not None and str(config_path).strip():
         return Path(str(config_path)).expanduser()
@@ -530,6 +546,8 @@ def load_config(config_path: Path | str | None = None, *, strict: bool = False) 
         burst_limit=max(1, _as_int(sense_sec.get("burst_limit"), 3)),
         burst_window_sec=max(1, _as_int(sense_sec.get("burst_window_sec"), 300)),
         gh_check_interval_sec=max(10, _as_int(sense_sec.get("gh_check_interval_sec"), 120)),
+        max_nudges=max(0, _as_int(sense_sec.get("max_nudges"), 2)),
+        stop_after_escalation=_as_bool(sense_sec.get("stop_after_escalation"), True),
     )
 
     sync_url = os.environ.get("TT_HUB_URL", "").strip() or str(sync_sec.get("url") or "").strip()
@@ -562,6 +580,13 @@ def load_config(config_path: Path | str | None = None, *, strict: bool = False) 
         escalation_bot=str(defaults_sec.get("escalation_bot") or "bot:Coordinator").strip(),
         runner_cli=str(defaults_sec.get("runner_cli") or "").strip(),
         remote_host=str(defaults_sec.get("remote_host") or "").strip(),
+        runner_sender=(
+            os.environ.get("TT_RUNNER_SENDER", "").strip()
+            or str(defaults_sec.get("runner_sender") or "").strip()
+            or "sys:tt"
+        ),
+        runner_identity_env=_as_str_tuple(defaults_sec.get("runner_identity_env")),
+        runner_sender_retry_markers=_as_str_tuple(defaults_sec.get("runner_sender_retry_markers")),
         projects=projects,
         confidential=confidential,
         sense=sense,

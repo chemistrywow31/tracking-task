@@ -20,6 +20,27 @@ export const PROBE_TIMEOUT_MS = 4000;
 // Runs `request(signal)` and rejects once `ms` has passed, aborting the request through the signal when the
 // platform has AbortController. The clock covers everything `request` awaits (headers and body), and the timer is
 // always cleared, so a request that answers in time leaves nothing behind.
+// The server marks a sense snapshot stale when its sensor has been silent for this long (sense.py STALE_SENSOR_SEC).
+export const SENSE_STALE_SEC = 180;
+
+// A snapshot the page could not refresh (server away, request failing) keeps the stale_sensor flag it was fetched
+// with. Age it so the workers and bots it lists stop being shown as working once nobody has vouched for them for
+// SENSE_STALE_SEC. The age is the one the server measured (sensor_age_s) plus the time the snapshot has spent on
+// the page (elapsedSec, from one monotonic clock): the server's timestamps are never compared with this device's
+// clock, so a page opened from a machine whose clock is off does not turn a fresh reading stale. A server too old
+// to send sensor_age_s had its flag right when it answered, so only the time on the page counts.
+// Returns the same object when nothing changes, a flagged copy otherwise.
+export function withClientSenseAge(sense, elapsedSec, limitSec = SENSE_STALE_SEC) {
+  if (!sense || typeof sense !== 'object' || sense.stale_sensor === true) return sense;
+  if (sense.last_sense_at == null) return sense;
+  const elapsed = typeof elapsedSec === 'number' && Number.isFinite(elapsedSec) && elapsedSec > 0 ? elapsedSec : 0;
+  const atFetch = typeof sense.sensor_age_s === 'number' && Number.isFinite(sense.sensor_age_s) && sense.sensor_age_s > 0
+    ? sense.sensor_age_s
+    : 0;
+  if (atFetch + elapsed <= limitSec) return sense;
+  return { ...sense, stale_sensor: true };
+}
+
 export async function withTimeout(request, {
   ms = PROBE_TIMEOUT_MS,
   setTimeoutImpl = (fn, wait) => setTimeout(fn, wait),
@@ -40,6 +61,48 @@ export async function withTimeout(request, {
   } finally {
     if (timer != null) clearTimeoutImpl(timer);
   }
+}
+
+// The Office courier feed: one cursor over /api/office/handoffs for the whole page. `load(query)` fetches the feed
+// with that query string and resolves to its JSON.
+// - rebase() moves the cursor to the newest row and hands out nothing: whatever happened before the Office was
+//   opened (page load, reload, coming back from another view) is history and is never replayed.
+// - poll() hands out each row after the cursor once. A full page stops at its last row instead of jumping to the
+//   newest id, so a burst larger than one page is continued by the next poll rather than dropped.
+// - serverNowMs() is the local clock corrected by the feed's `now`, for judging how old a row's `happened_at` is.
+export function createHandoffFeed({ load, limit = 30, nowMs = () => Date.now() } = {}) {
+  let cursor = 0;
+  let ready = false;
+  let clockOffsetMs = 0;
+  const noteClock = res => {
+    const serverSec = Number(res?.now);
+    if (serverSec > 0) clockOffsetMs = serverSec * 1000 - nowMs();
+  };
+  async function rebase() {
+    ready = false;
+    try {
+      const res = await load('limit=1');
+      noteClock(res);
+      cursor = Number(res?.latest_id) || 0;
+      ready = true;
+    } catch { /* stays unready: the next poll starts over */ }
+    return [];
+  }
+  async function poll() {
+    if (!ready) return rebase();
+    try {
+      const res = await load(`since=${cursor}&limit=${limit}`);
+      noteClock(res);
+      const rows = Array.isArray(res?.handoffs) ? res.handoffs : [];
+      const latest = Number(res?.latest_id) || 0;
+      const next = rows.length >= limit ? Number(rows[rows.length - 1]?.id) || latest : latest;
+      if (next > cursor) cursor = next;
+      return rows;
+    } catch {
+      return [];
+    }
+  }
+  return { rebase, poll, serverNowMs: () => nowMs() + clockOffsetMs, cursor: () => cursor };
 }
 const MAX_BACKOFF_MS = 30000;
 const SVG_NS = 'http://www.w3.org/2000/svg';

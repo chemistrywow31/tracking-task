@@ -16,6 +16,7 @@ Open `/?view=office` and use the top toolbar **辦公室類型** dropdown to swi
 
 - Each Scenic Elevator floor (`F1`, `F2`, …) can independently select its own Office Type.
 - Selections persist outside Git in `~/.config/tt/office.json` (overridable via `TT_OFFICE_PREFS_PATH`) under `office_type` and `floor_packs: { "0": "software-hq", "1": "creative-studio" }`.
+- The divergence meter by the Boss doorway has an optional "open the site" link. No address ships with `tt`: set `"divergence_meter": { "site_url": "https://…" }` in the same file (or `POST /api/office/prefs`). Only a plain `https://` address without userinfo or a port is accepted; while the value is empty the link is not shown. The Office view reads its preferences when it opens, so reopen it after a change.
 
 ---
 

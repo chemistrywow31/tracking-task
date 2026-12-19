@@ -46,7 +46,8 @@ const RENDER_SRC = readFileSync(resolve(STATIC_DIR, 'office/office-render.js'), 
 const VIEW_SRC = readOfficeViewFamily();
 const BP = BUILTIN_BLUEPRINTS['software-factory'];
 
-// The 23 delivered art files, pinned byte-for-byte: [path under assets/office, width, height, sha256]
+// The 23 delivered art files plus the divergence meter side table (day / night), pinned byte-for-byte:
+// [path under assets/office, width, height, sha256]
 const ART_FILES = [
   ['props/pod_desk_south_day.png', 184, 100, '24c96881b21c887a8136f29d9d3233e233e319971bb75fc1eaf8c455fa557eea'],
   ['props/pod_desk_south_night.png', 184, 100, '4de489c915ef7e9d6c5bc3abd37d65ed90e504776f36b9d7d510d6d23992aef9'],
@@ -61,18 +62,20 @@ const ART_FILES = [
   ['props/prop_lamp_day.png', 28, 36, '6b0cbd75770df245ca5cb7034ae4e1b052c44692fc9dbff0e6a4f33264f7cc5f'],
   ['props/prop_lamp_night.png', 46, 52, 'ba584a99efc20b2078390d63ae2bc66749c2bbfc51716f1acd6b2c7973c3d3cb'],
   ['props/prop_notebook.png', 32, 22, 'e9c240807e2a08fcd7a7c4b508a3d3d9c46d2457cd94e31589d7bedf0e467ce2'],
-  ['diorama/hq_openplan_day.png', 2240, 1472, '7acd533b5fd45a715e7f4e4c8b443b12000725b30888d758d99658ae89952f1b'],
-  ['diorama/hq_openplan_night.png', 2240, 1472, '099a985eedc8dc6132aa3be2d84c39455b68e1a3edee0dd83b0a76b3cc7db634'],
+  ['diorama/hq_openplan_day.png', 2240, 1472, '1b31459048a880fe18870a725fffb4ab031fde457ea6f9de8c9b822341f35e63'],
+  ['diorama/hq_openplan_night.png', 2240, 1472, '3bc610d0b5b6aed8df28dbfaf8a576caec35991f302158a6140da1b7fc92b364'],
   // The two table masks are the delivered 2240x1472 frames cropped to the 8px-aligned source box around their
   // DIORAMA_MASKS rectangle (getDioramaMaskSourceBox): same pixels inside the box, pinned here as the cropped files.
-  ['diorama/masks/v2_war_table_day.png', 216, 176, '01f781455aed6bdc81afcc4cc2ad08a1fc0aaf0051f6d793260ac61de7547b25'],
-  ['diorama/masks/v2_war_table_night.png', 216, 176, 'c78778e7fe765f3e7c9e58486e3eb7e1ed24cdb248cd69d96203b9b81ab7dd67'],
+  ['diorama/masks/v2_war_table_day.png', 216, 176, 'd64704ee9c1ee8fd80d5f5e684b9ab70cab20c4f3d495b7e30976cc935ae2183'],
+  ['diorama/masks/v2_war_table_night.png', 216, 176, 'cbf5d9bb742bd17c77dc1b1325f73a8b0584ee603f4b5f087dab7785d33626e7'],
   ['diorama/masks/v2_review_table_day.png', 256, 136, '9fbb03f5a0678b7d778f59123550641ba2fbbdec18637c992f1463f4d28af657'],
   ['diorama/masks/v2_review_table_night.png', 256, 136, '85dccbaf183febf726b515e9be846457dee153e3f07d7e5a44100ebe8b5c4603'],
   ['props/plaque_compact_day.png', 132, 28, 'b6fe6fa96eb7cbe313a58572788557550082e327dcd23f687e1e49bcca6d049a'],
   ['props/plaque_compact_night.png', 132, 28, '697fa9a01364af76bdeb314105e7cb71ff137c163b118e0cae4058e960bb7843'],
   ['props/plaque_wide_day.png', 176, 28, '8e2bffdb4f226f66e1e54392c6129dfc80506a81e23d79230d70935a44b58343'],
   ['props/plaque_wide_night.png', 176, 28, 'c21845f263416a2101788ad3e1f24256036d67fa3a867a5b46e31b7b36888fb4'],
+  ['props/divergence_table_day.png', 96, 84, '5aa7751f84af4cd7075ecab788f14f07e98befe3b0875140d1381a4c521994cc'],
+  ['props/divergence_table_night.png', 96, 84, 'd40c2186227d721176b0b81b70835436584b71b3effec419d071f799e061a6af'],
 ];
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -220,8 +223,8 @@ const identityCam = () => createCameraState({ worldW: 2240, worldH: 1472, viewW:
 // What the F key gives on a 1440x900 window: the whole floor at roughly half scale
 const panoramaCam = () => createCameraState({ worldW: 2240, worldH: 1472, viewW: 1404, viewH: 772, x: 1120, y: 736, zoom: 0.5 });
 
-test('PR-3B art: all 23 delivered PNGs sit at their target paths, byte-identical to the delivery, at native size', () => {
-  assert.equal(ART_FILES.length, 23);
+test('PR-3B art: all 25 delivered PNGs sit at their target paths, byte-identical to the delivery, at native size', () => {
+  assert.equal(ART_FILES.length, 25);
   for (const [rel, w, h, sha] of ART_FILES) {
     const buf = readFileSync(resolve(ASSETS_OFFICE_DIR, rel));
     assert.equal(buf.subarray(0, 8).equals(PNG_SIG), true, `${rel} must have a valid PNG header`);
@@ -395,13 +398,18 @@ test('PR-3B tables: war / review table masks stay opaque (alpha 1.0) and still s
     assert.deepEqual([draw.x, draw.y, draw.w, draw.h], [mask.x, mask.y, mask.w, mask.h], `${id} dirty-rect blit is pixel exact`);
   }
   const fplan = sim.floorplan;
-  const cases = [['dept:spec', 'v2_war_table', [448, 396]], ['dept:review', 'v2_review_table', [1352, 418]]];
-  for (const [roomId, maskId, seat] of cases) {
-    const inner = fplan.roomsById[roomId].seats[0];
+  const cases = [
+    ['dept:spec', 'v2_war_table', [[428, 400], [504, 400]]],
+    ['dept:review', 'v2_review_table', [[1352, 418]]],
+  ];
+  for (const [roomId, maskId, expectedSeats] of cases) {
     const mask = DIORAMA_MASKS.find((m) => m.id === maskId);
-    assert.deepEqual([inner.seatPoint.wx, inner.seatPoint.wy], seat, `${roomId} inner seat anchor`);
-    assert.equal(inner.facing, 'down', `${roomId} inner seat faces out`);
-    assert.ok(inner.seatPoint.wy < mask.sortY, `${roomId} table draws over the seated legs`);
+    for (let si = 0; si < expectedSeats.length; si += 1) {
+      const inner = fplan.roomsById[roomId].seats[si];
+      assert.deepEqual([inner.seatPoint.wx, inner.seatPoint.wy], expectedSeats[si], `${roomId} inner seat[${si}] anchor`);
+      assert.equal(inner.facing, 'down', `${roomId} inner seat[${si}] faces out`);
+      assert.ok(inner.seatPoint.wy < mask.sortY, `${roomId} table draws over seated legs[${si}]`);
+    }
   }
   assert.equal(RENDER_SRC.includes('globalAlpha = 0.8'), false);
   renderer.dispose();

@@ -2,7 +2,8 @@
 
 Supports both subcommand invocation (`tt <command> ...`) and hyphenated symlink/script
 invocation (`tt-sync`, `tt-sense`, `tt-hook-ping`, `tt-sre`, `tt-verify-merge`, `tt-gc`,
-`tt-mem`, `tt-mail`, `tt-mcp`, `tt-hub-mcp`, `tt-hubd`, `tt-hub-sync`, `tt-serve`, `tt-track`).
+`tt-mem`, `tt-mail`, `tt-mcp`, `tt-hub-mcp`, `tt-hubd`, `tt-hub-sync`, `tt-serve`, `tt-track`,
+`tt-onboard`, `tt-doctor`).
 
 Usage:
   tt mem ...           Shared Decision Brain (put, match, search, list, supersede, stale, export-summary)
@@ -10,12 +11,14 @@ Usage:
   tt mcp ...           Stdio JSON-RPC 2.0 MCP server (9 Hub tools; pass --tasks for task-register MCP)
   tt hubd ...          Self-hosted LAN/Tailscale HTTP Hub daemon
   tt hub-sync ...      Bidirectional incremental sync client (status, push, pull, sync)
-  tt sync ...          Anti-drop 7-stage task backlog & auto-relay CLI (add, update, board, reconcile, archive-stale, sense, pipelines)
+  tt sync ...          Anti-drop 7-stage task backlog & auto-relay CLI (add, update, split, board, reconcile, archive-stale, sense, pipelines)
   tt sense ...         0-token live worker / PR CI / dependency sensing engine
   tt hook-ping ...     0-token <30ms direct runtime heartbeat hook (claude, gemini, codex, grok, git)
   tt sre ...           Cross-machine SRE dispatch & progress writeback (dispatch, start, update, block, done)
   tt verify-merge ...  Deterministic git first-parent merge verifier
   tt gc ...            Squash-aware safe post-merge worktree & branch garbage collector
+  tt onboard ...       Wire harness heartbeat hooks, Hub MCP and rules without overwriting user config (install, doctor, rules)
+  tt doctor ...        Verify the install: links, configs, databases, harness wiring, sandboxed self-tests
   tt serve ...         Loopback Web UI & 8-bit Live Studio server
   tt <track-cmd> ...   Core task register commands (migrate, show, add, dispatch, group, metrics, ...)
 """
@@ -41,6 +44,8 @@ _HUB_OPS_DISPATCH: dict[str, tuple[str, str]] = {
     "sre": ("tt.ops.sre_cli", "main"),
     "verify-merge": ("tt.ops.verify_merge", "main"),
     "gc": ("tt.ops.gc_cli", "main"),
+    "onboard": ("tt.ops.onboard_cli", "main"),
+    "doctor": ("tt.ops.onboard_cli", "main_doctor"),
 }
 
 _PROG_ALIASES: dict[str, str] = {
@@ -56,6 +61,8 @@ _PROG_ALIASES: dict[str, str] = {
     "tt-sre": "sre",
     "tt-verify-merge": "verify-merge",
     "tt-gc": "gc",
+    "tt-onboard": "onboard",
+    "tt-doctor": "doctor",
     "tt-serve": "serve",
     "tt-track": "track",
 }
@@ -72,12 +79,16 @@ Shared Decision Brain & Cross-Agent Hub:
   hub-sync       Bidirectional incremental Hub sync (status, push, pull, sync)
 
 Factory Operations & 0-Token Sensing:
-  sync           Zero-friction 7-stage backlog & auto-relay (add, update, board, reconcile, archive-stale, sense, pipelines)
+  sync           Zero-friction 7-stage backlog & auto-relay (add, update, split, board, reconcile, archive-stale, sense, pipelines)
   sense          0-token live worker, PR CI & dependency sensing engine
   hook-ping      0-token <30ms non-blocking runtime heartbeat hook
   sre            Cross-machine SRE dispatch & progress writeback (dispatch, start, update, block, done)
   verify-merge   Deterministic git first-parent merge verifier
   gc             Squash-aware safe post-merge worktree & branch cleanup
+
+Onboarding & Self-Verification:
+  onboard        Wire harness heartbeat hooks, Hub MCP and rules (install, doctor, rules); merges, never overwrites
+  doctor         Verify links, configs, databases and harness wiring; runs sandboxed self-tests
 
 Web UI & Core Task Register:
   serve          Start the loopback Web UI & 8-bit Live Studio
@@ -180,6 +191,8 @@ main_hook_ping = _subcmd_main("hook-ping")
 main_sre = _subcmd_main("sre")
 main_verify_merge = _subcmd_main("verify-merge")
 main_gc = _subcmd_main("gc")
+main_onboard = _subcmd_main("onboard")
+main_doctor = _subcmd_main("doctor")
 main_mem = _subcmd_main("mem")
 main_mail = _subcmd_main("mail")
 main_mcp = _subcmd_main("mcp")

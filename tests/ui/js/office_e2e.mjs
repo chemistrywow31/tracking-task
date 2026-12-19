@@ -62,6 +62,16 @@
 //     mounted; `/` and N work in the office; a task panel writes ?task= as one history entry (Back closes it, the
 //     office is not rebuilt), deep links open it, and it wears the dark shell over a night office and the guild
 //     -> 4 more screenshots (01-header-3groups-list .. 04-rpg-dark-task-drawer)
+//   - Meter slice: 48 cloud / tifa sheets and the 2 side-table props served as PNG; the picker's six cards; both
+//     characters walking the four directions and the four diagonals on their own sheets as the Boss, and cast onto the
+//     two Command Room seats from the drawer; the divergence meter table by the Boss doorway (live 0.HHMMSS tubes, the
+//     door left clear, pointer + warm frame on hover) opens a zero-radius modal by click or by E from the floor in front
+//     of it: 01 時間 / 02 世界線 with reading, 1.048596 target, error, fate index and verdict, 重新觀測世界線, 收束至
+//     1.048596, Esc / close button / backdrop, no roll under prefers-reduced-motion; the "open the site" link is absent
+//     until the Office preference divergence_meter.site_url names a site (a synthetic one here) and the office is
+//     reopened, then a new-tab link that is never requested, and gone again once the preference is cleared; Command
+//     Room wall display, both console seats (a running spec task seats the commander), 交辦 and T still work
+//     -> 8 more screenshots (meter-01-character-picker .. meter-07-commander-room-cast)
 //   - 0 console errors, 0 page errors, 0 AudioContext autoplay warnings, 0 external network requests
 //     on default boot, 0 native <select>
 //   - Saves its 1440x900 screenshots to the directory given as argv[2] (or TT_OFFICE_E2E_SHOTS_DIR)
@@ -336,6 +346,8 @@ async function main() {
     const prefsWriteBodies = [];
     const httpFailures = [];
     const botTalkBodies = [];
+    const handoffFeedAsks = [];
+    const botTalkAnsweredAt = [];
     const askGets = [];
     const askPosts = [];
     const askResponses = [];
@@ -361,6 +373,7 @@ async function main() {
         const req = m.params.request;
         if (req.url.includes('/api/office/prefs') && req.method !== 'GET') prefsWriteBodies.push(req.postData || '');
         if (req.url.includes('/api/office/bot-talk')) botTalkBodies.push(req.postData || '');
+        if (req.url.includes('/api/office/handoffs')) handoffFeedAsks.push({ at: Date.now(), query: req.url.split('?')[1] || '' });
         if (req.url.includes('/api/office/blocked-asks')) {
           if (req.method === 'POST') askPosts.push({ url: req.url, headers: req.headers || {}, body: req.postData || '' });
           else askGets.push(req.url.replace(/^https?:\/\/[^/]+/, ''));
@@ -370,6 +383,7 @@ async function main() {
         const res = m.params.response;
         if (res.status >= 400) httpFailures.push(`${res.status} ${res.url.replace(/^https?:\/\/[^/]+/, '')}`);
         if (res.url.includes('/api/office/bot-talk')) botTalkResponses.push(res.status);
+        if (res.url.includes('/api/office/bot-talk')) botTalkAnsweredAt.push(Date.now());
         if (res.url.includes('/api/office/packs')) packsResponses.push(res.status);
         if (res.url.includes('/api/office/decisions')) decisionsResponses.push(res.status);
         if (res.url.includes('/api/office/blocked-asks')) askResponses.push(`${res.status} ${res.url.replace(/^https?:\/\/[^/]+/, '')}`);
@@ -1348,6 +1362,37 @@ async function main() {
     const shot4 = await captureShot('04-wb-walkup-bot-dialogue.png');
     check('screenshot 4: saved 04-wb-walkup-bot-dialogue.png', existsSync(shot4), shot4);
 
+    // Courier run counter: samples the read-only snapshot and notes every time a courier sets off (a run starts at
+    // pickup, or straight at deliver when the courier already stands at the pickup point)
+    const COURIERS_NOW = "(document.querySelector('#officeView .of-root')?.getOfficeViewSnapshot?.()?.couriers || [])";
+    const COURIERS_IDLE = `(() => { const cs = ${COURIERS_NOW}; return cs.length > 0 && cs.every((c) => c.phase === 'idle'); })()`;
+    const watchCouriers = () => evaluate(`(() => {
+      const w = window.__courierWatch || (window.__courierWatch = { runs: [], last: {}, timer: 0 });
+      clearInterval(w.timer);
+      w.runs = [];
+      w.last = Object.fromEntries(${COURIERS_NOW}.map((c) => [c.id, c.phase]));
+      w.timer = setInterval(() => {
+        for (const c of ${COURIERS_NOW}) {
+          const was = w.last[c.id] || 'idle';
+          if (c.phase !== was && (c.phase === 'pickup' || (c.phase === 'deliver' && was !== 'pickup'))) {
+            w.runs.push({ courier: c.id, room: c.targetRoomId, task: c.taskId, at: Date.now() });
+          }
+          w.last[c.id] = c.phase;
+        }
+      }, 30);
+      return true;
+    })()`);
+    const courierRuns = () => evaluate('(window.__courierWatch?.runs || []).slice()');
+    const waitUntil = async (probe, timeoutMs = 10000) => {
+      const until = Date.now() + timeoutMs;
+      while (Date.now() < until) {
+        if (probe()) return true;
+        await sleep(60);
+      }
+      return Boolean(probe());
+    };
+    await watchCouriers();
+
     // Submit the RPG Dialogue -> verify HTTP 201, dialogue auto-closes, Bot displays "收到，馬上處理！", courier launches!
     await clickSel('#officeView [data-panel="bot-dialogue"] button[type="submit"]');
     const replyVerified = await waitFor(`(() => {
@@ -1398,6 +1443,21 @@ async function main() {
       'W2 U2-4 handoff log: dispatching once shows exactly 1 row in the project handoff log (no duplicate)',
       handoffLogged && handoffRows === 1 && handoffDrawerRoom === targetBotInfo.roomId,
       JSON.stringify({ handoffLogged, handoffRows, handoffDrawerRoom }),
+    );
+    // One dispatch = one courier run. The instant local run and the same hand-over coming back through the event feed
+    // (and through the task list) are one event: after the feed has been asked again and every courier is home,
+    // exactly one courier has set off for that room.
+    const talkAnsweredAt = botTalkAnsweredAt[botTalkAnsweredAt.length - 1] || 0;
+    const feedAskedAfterTalk = await waitUntil(() => talkAnsweredAt > 0 && handoffFeedAsks.some((a) => a.at > talkAnsweredAt), 12000);
+    const talkRowOnServer = await evaluate(`fetch('/api/office/handoffs?limit=100').then((r) => r.json())
+      .then((d) => d.handoffs.filter((h) => String(h.title || '').includes(${JSON.stringify(talkTitle)})).length)`);
+    await sleep(1200); // the answer to that ask is applied, and a second courier would have set off by now
+    const talkCouriersHome = await waitFor(COURIERS_IDLE, 40000);
+    const talkRuns = (await courierRuns()).filter((r) => r.room === targetBotInfo.roomId);
+    check(
+      'dispatch once: one bot-talk dispatch sends exactly 1 courier to that room, although the event feed reports the same hand-over again',
+      feedAskedAfterTalk && talkRowOnServer === 1 && talkCouriersHome && talkRuns.length === 1,
+      JSON.stringify({ feedAskedAfterTalk, talkRowOnServer, talkCouriersHome, runs: talkRuns.map((r) => [r.courier, r.task]) }),
     );
     await sendKey('Escape', 'Escape');
     await waitFor("document.querySelector('#officeView .of-drawer')?.hidden === true", 3000);
@@ -1787,13 +1847,13 @@ async function main() {
     // and the character row are four separate pixel boards that never touch -> Screenshot 04-rpg-immersive-1440x900
     const RPG_BOARDS = {
       lens: 'body > header', tools: '#rpgView .rpg-hud-tools', palette: '#command',
-      profile: '#rpgView .rpg-hud-profile', control: '#rpgView .rpg-hud-center',
+      profile: '#rpgView .rpg-hud-profile',
       stage: '#rpgView .rpg-stage', root: '#rpgView .rpg-root', minimap: '#rpgView .rpg-minimap-box',
     };
     const rpgVerdict = async (vw, vh) => {
       const b = await boxesOf(RPG_BOARDS);
       const frame = await pageFrame();
-      const boards = ['lens', 'tools', 'palette', 'profile', 'control'];
+      const boards = ['lens', 'tools', 'palette', 'profile'];
       const overlaps = [];
       for (let i = 0; i < boards.length; i += 1) {
         for (let j = i + 1; j < boards.length; j += 1) {
@@ -1801,7 +1861,7 @@ async function main() {
         }
       }
       const v = {
-        stage: b.stage, lens: b.lens, tools: b.tools, palette: b.palette, profile: b.profile, control: b.control, frame, overlaps,
+        stage: b.stage, lens: b.lens, tools: b.tools, palette: b.palette, profile: b.profile, frame, overlaps,
         fullBleed: b.stage.x === 0 && b.stage.y === 0 && b.stage.w === vw && b.stage.h >= vh - 4 && b.stage.h <= vh
           && b.root.h === b.stage.h && frame.mainPad === '0px',
         noScroll: frame.scroll[0] <= vw && frame.scroll[1] <= vh && frame.scrolled.join(',') === '0,0',
@@ -1812,7 +1872,8 @@ async function main() {
           && b.tools.y < 20 && b.tools.x > b.lens.x + b.lens.w && b.profile.y >= b.lens.y + b.lens.h
           && vw - (b.minimap.x + b.minimap.w) < 20 && vh - (b.minimap.y + b.minimap.h) < 20,
       };
-      v.ok = v.fullBleed && v.noScroll && v.inView && v.square && v.clickable && v.corners && overlaps.length === 0;
+      const clean = await evaluate("!document.querySelector('#rpgView .rpg-control-select') && document.querySelector('#rpgView .rpg-possession')?.hidden === true");
+      v.ok = clean && v.fullBleed && v.noScroll && v.inView && v.square && v.clickable && v.corners && overlaps.length === 0;
       return v;
     };
     const rpg1440 = await rpgVerdict(1440, 900);
@@ -4568,12 +4629,25 @@ async function main() {
       const t0 = Date.now();
       let stride = null;
       let last = null;
+      let previous = '';
       while (Date.now() - t0 < holdMs) {
         const pre = await evaluate(BOSS_AT);
+        // Start a clip at the onset of a stride. Continuous PNG captures can span every short
+        // walk frame even when the independent sampler sees both strides in every direction.
+        const fresh = pre.stem !== previous && /_walk_[ab]$/.test(pre.stem);
+        previous = pre.stem;
+        if (!fresh) {
+          await sleep(10);
+          continue;
+        }
         const png = await captureClip(bossClip(pre));
         const post = await evaluate(BOSS_AT);
         last = { png, stem: post.stem, flipX: post.flipX };
-        if (!stride && pre.stem === post.stem && /_walk_[ab]$/.test(pre.stem)) stride = { png, stem: pre.stem, flipX: pre.flipX };
+        if (pre.stem === post.stem && /_walk_[ab]$/.test(pre.stem)) {
+          stride = { png, stem: pre.stem, flipX: pre.flipX };
+          await sleep(Math.max(0, holdMs - (Date.now() - t0)));
+          break;
+        }
       }
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code });
       await evaluate("window.__pr3ePhase = ''");
@@ -5148,6 +5222,662 @@ async function main() {
     await sendKey('Escape', 'Escape');
     await blurActive();
     await waitFor(`${SNAP}.drawer.roomId === ''`, 3000);
+
+    // =========================================================================
+    // PR-D2. Dual-seat Command Room: clicking Chief Dispatcher selects the
+    //        dispatcher seat, opens the Fixed Target Info Card, and opens the
+    //        War Room Inspector Drawer showing both dispatcher & commander roles.
+    // =========================================================================
+    const warDual = await evaluate(`(() => {
+      const s = ${SNAP};
+      const disp = s.agents.find((a) => a.id === 'agent:dept:dispatch') || null;
+      const cmd = s.agents.find((a) => a.id === 'agent:dept:spec') || null;
+      return { disp, cmd };
+    })()`);
+    let dispSelected = false;
+    let dispCardProbe = null;
+    let warDrawerOpen = false;
+    let warDrawerProbe = null;
+    if (warDual.disp && warDual.cmd) {
+      await focusCameraWorldAt(466, 400, 1.0);
+      await sleep(300);
+      const dispPt = await worldToClient(warDual.disp.x, warDual.disp.y - 40);
+      await clickCanvasPoint(dispPt.x, dispPt.y);
+      dispSelected = await waitFor(`${SNAP}.selectedAgentId === 'agent:dept:dispatch'`, 3000);
+      await sleep(250);
+      dispCardProbe = await evaluate(`(() => {
+        const root = document.querySelector('#officeView .of-root');
+        const s = root.getOfficeViewSnapshot();
+        const card = root.querySelector('.of-status-card');
+        return {
+          visible: !card.hidden && s.statusPopover.visible,
+          anchor: s.statusPopover.anchor,
+          agentId: s.statusPopover.agentId,
+          title: card.querySelector('.of-rc-title')?.textContent || '',
+          text: card.textContent || '',
+          buttons: [...card.querySelectorAll('.of-rc-actions > button')].map((b) => b.textContent).join('|'),
+        };
+      })()`);
+      await mouseClickSel('#officeView .of-status-card [data-slot="detail"]');
+      warDrawerOpen = await waitFor(`${SNAP}.drawer.roomId === 'dept:spec'`, 3000);
+      await sleep(250);
+      warDrawerProbe = await evaluate(`(() => {
+        const d = document.querySelector(${JSON.stringify(DRAWER)});
+        const s = ${SNAP};
+        return {
+          open: !!d && !d.hidden && d.getBoundingClientRect().width > 0,
+          roomId: s.drawer.roomId,
+          text: d?.textContent || '',
+        };
+      })()`);
+      await auditShell('prd2-dispatcher-drawer');
+      await auditWords();
+      await sendKey('Escape', 'Escape');
+      await waitFor(`${SNAP}.drawer.roomId === ''`, 3000);
+      await sendKey('Escape', 'Escape');
+    }
+    check(
+      'PR-D2 Command Room Chief Dispatcher: clicking Chief Dispatcher opens Fixed Target Info Card (總指揮 + 受理／分流／派工) and 詳情 (E) opens the War Room Inspector Drawer showing both roles',
+      Boolean(warDual.disp && warDual.cmd)
+        && warDual.disp.homeRoomId === 'dept:spec' && warDual.cmd.homeRoomId === 'dept:spec'
+        && warDual.disp.inChair === true && Math.round(warDual.disp.x) === 428 && Math.round(warDual.disp.y) === 400
+        && dispSelected && dispCardProbe?.visible && dispCardProbe?.anchor === 'select'
+        && dispCardProbe?.agentId === 'agent:dept:dispatch'
+        && dispCardProbe?.title.includes('總指揮') && dispCardProbe?.text.includes('受理／分流／派工')
+        && dispCardProbe?.buttons === '交辦 (T)|詳情 (E)|對焦'
+        && warDrawerOpen && warDrawerProbe?.open && warDrawerProbe?.roomId === 'dept:spec'
+        && warDrawerProbe?.text.includes('總指揮') && warDrawerProbe?.text.includes('指揮官'),
+      JSON.stringify({ warDual, dispSelected, dispCardProbe, warDrawerOpen, warDrawerTextLen: warDrawerProbe?.text?.length || 0 }),
+    );
+
+    // -- Dispatch once, on time: work handed over while the Office is closed is history by the time it reopens (no
+    //    courier replays it), and a hand-over that happens while the Office is open sends one courier per real event
+    //    row, right away.
+    const FEED_ROWS = (title) => `fetch('/api/office/handoffs?limit=100').then((r) => r.json())
+      .then((d) => d.handoffs.filter((h) => String(h.title || '').includes(${JSON.stringify(title)})).map((h) => h.to_stage))`;
+    const quickDispatch = (title) => evaluate(`fetch('/api/studio/dispatch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name=csrf]')?.content || '' },
+      body: JSON.stringify({ request_id: crypto.randomUUID(), project: 'orbit', title: ${JSON.stringify(title)}, priority: 2, wake: false }),
+    }).then((r) => r.status)`);
+    const OFFICE_UP = "!!document.querySelector('#officeView .of-root')?.getOfficeViewSnapshot";
+    await waitFor(COURIERS_IDLE, 40000);
+    await watchCouriers(); // keeps counting across the view switch: the reopened Office starts with every courier at home
+    await clickSel('#list');
+    const officeClosed = await waitFor("!document.querySelector('#officeView .of-root') && document.getElementById('officeView').hidden", 6000);
+    const awayStatus = await quickDispatch('辦公室關閉期間的派工');
+    const awayRows = await evaluate(FEED_ROWS('辦公室關閉期間的派工'));
+    await sleep(900);
+    const asksBeforeReturn = handoffFeedAsks.length;
+    await clickSel('#navOffice');
+    const officeBack = await waitFor(OFFICE_UP, 12000);
+    await waitUntil(() => handoffFeedAsks.length > asksBeforeReturn, 6000);
+    await sleep(4500); // several frames past the first refresh: a replay would be on the floor by now
+    const replayRuns = await courierRuns();
+    const returnAsks = handoffFeedAsks.slice(asksBeforeReturn).map((a) => a.query);
+    check(
+      'dispatch once: reopening the Office replays no courier for work handed over while it was closed (the feed restarts at the newest row)',
+      officeClosed && awayStatus === 201 && awayRows.length >= 1 && officeBack && returnAsks[0] === 'limit=1' && replayRuns.length === 0,
+      JSON.stringify({ officeClosed, awayStatus, awayRows, officeBack, returnAsks: returnAsks.slice(0, 3), replayRuns }),
+    );
+
+    await watchCouriers();
+    const liveSentAt = Date.now();
+    const liveStatus = await quickDispatch('辦公室開著時的即時派工');
+    const liveAnsweredAt = Date.now();
+    const liveStarted = await waitFor('(window.__courierWatch?.runs || []).length >= 1', 8000);
+    const liveRows = await evaluate(FEED_ROWS('辦公室開著時的即時派工'));
+    await sleep(3500); // a second, duplicate courier would have set off by now
+    await waitFor(COURIERS_IDLE, 40000);
+    const liveRuns = await courierRuns();
+    const liveDelayMs = liveRuns.length ? liveRuns[0].at - liveAnsweredAt : -1;
+    check(
+      'dispatch on time: a hand-over made while the Office is open sends one courier per real event row, within 5s of the event',
+      liveStatus === 201 && liveStarted && liveRows.length >= 1 && liveRuns.length === liveRows.length
+        && liveRuns[0].at >= liveSentAt && liveDelayMs <= 5000,
+      JSON.stringify({ liveStatus, liveRows, runs: liveRuns.map((r) => [r.courier, r.room, r.task]), liveDelayMs }),
+    );
+
+    // =========================================================================
+    // Meter slice. Two special characters (cloud / tifa) on the floor, the side table with the divergence meter by the
+    //              Boss doorway (click or walk-up E -> modal: 01 時間 / 02 世界線, the 1.048596 convergence, the site
+    //              link only when the preferences name a site, nothing fetched), and the Command Room with the
+    //              tactical console (wall display, both seats, 交辦, drawer staff casting).
+    // =========================================================================
+    const MS_IDS = ['cloud', 'tifa'];
+    const MS_STAND = ['down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b', 'right_idle', 'right_walk_a', 'right_walk_b',
+      'work_right', 'work_up', 'work_down', 'coffee_left'];
+    const MS_CHAIR = ['frustrated_down', 'frustrated_up', 'happy_down', 'happy_up', 'rock_down', 'rock_up', 'rush_down', 'rush_up',
+      'think_down', 'think_up', 'work_left'];
+    const MS_FILES = [
+      ...MS_IDS.flatMap((id) => MS_STAND.map((p) => `sprites/special/${id}_${p}.png`)),
+      ...MS_IDS.flatMap((id) => MS_CHAIR.map((p) => `sprites/chair_actions/${id}_${p}.png`)),
+      'props/divergence_table_day.png', 'props/divergence_table_night.png',
+    ];
+    const msArtProbe = await evaluate(`Promise.all(${JSON.stringify(MS_FILES)}.map(async (rel) => {
+      try {
+        const res = await fetch('/assets/office/' + rel);
+        const blob = await res.blob();
+        const bmp = await createImageBitmap(blob);
+        const table = rel.startsWith('props/divergence_table_');
+        const ok = res.status === 200 && blob.type === 'image/png' && bmp.width > 0 && bmp.height > 0
+          && (!table || (bmp.width === 96 && bmp.height === 84))
+          && (!/_(down|up|right)_(idle|walk_[ab])\\.png$/.test(rel) || (bmp.width === 128 && bmp.height === 136));
+        return ok ? null : [rel, res.status, blob.type, bmp.width, bmp.height];
+      } catch (err) {
+        return [rel, String(err)];
+      }
+    }))`);
+    const msArtBad = msArtProbe.filter(Boolean);
+    check(
+      'Meter slice art: 48 cloud / tifa sheets (26 standing + walking, 22 chair actions) and the 2 side-table props are served 200 image/png at native size',
+      MS_FILES.length === 50 && msArtProbe.length === 50 && msArtBad.length === 0,
+      JSON.stringify({ files: msArtProbe.length, bad: msArtBad }),
+    );
+
+    // -- Picker: both cards are offered with their loaded portraits; saving one puts that character on the floor
+    await blurActive();
+    for (let i = 0; i < 3; i += 1) { await sendKey('Escape', 'Escape'); await sleep(120); }
+    await ensureDeck(false);
+    const msPickerOpened = (await sceneClick('#officeView [data-control="avatar"]')) && (await waitFor(AVATAR_OPEN, 3000));
+    await waitFor(`[...document.querySelectorAll('${AVATAR_POP} .of-char-grid [data-boss-char-card] img')].every((img) => img.complete && img.naturalWidth > 0)`, 5000);
+    const msCards = await evaluate(`[...document.querySelectorAll('${AVATAR_POP} .of-char-grid [data-boss-char-card]')].map((card) => {
+      const img = card.querySelector('img');
+      const r = card.getBoundingClientRect();
+      return {
+        id: card.dataset.bossCharCard, text: card.textContent, img: img ? new URL(img.src).pathname : '', loaded: !!img && img.complete && img.naturalWidth > 0,
+        w: Math.round(r.width), h: Math.round(r.height), clipped: card.scrollWidth > card.clientWidth + 1,
+      };
+    })`);
+    await auditShell('meter-picker');
+    await captureShot('meter-01-character-picker.png');
+    await sendKey('Escape', 'Escape');
+    await waitFor(`!(${AVATAR_OPEN})`, 3000);
+    const msCard = (id) => msCards.find((c) => c.id === id) || null;
+    check(
+      'Meter slice picker: six cards (custom + five characters); 克勞德 and Tifa (FF7) are the 2nd and 3rd, each with its own loaded portrait and unclipped label, every card the same size',
+      msPickerOpened && msCards.length === 6 && msCards[1].id === 'cloud' && msCards[2].id === 'tifa'
+        && msCards.slice(1).map((c) => c.id).join(',') === 'cloud,tifa,mj,heisenberg,saul'
+        && msCard('cloud').text === '克勞德FF7' && msCard('tifa').text === 'TifaFF7'
+        && MS_IDS.every((id) => msCard(id).loaded && msCard(id).img === `/assets/office/sprites/special/${id}_down_idle.png` && !msCard(id).clipped)
+        && msCards.every((c) => c.w === msCards[0].w && c.h === msCards[0].h),
+      JSON.stringify(msCards),
+    );
+
+    // -- Walking: on the open concourse each character walks the four directions and the four diagonals on their own
+    //    sheets (left = the right sheet mirrored), and stands on the idle sheet of the way they face
+    const MS_SPOT = { x: 1180, y: 700 };
+    const msWalkOut = async () => {
+      await focusCameraWorldAt(MS_SPOT.x, MS_SPOT.y - 60, 1.0);
+      const pt = await worldToClient(MS_SPOT.x, MS_SPOT.y);
+      await clickCanvasPoint(pt.x, pt.y);
+      await moveMouse(20, 10);
+      return waitFor(`(() => { const b = ${SNAP}.boss; return !b.inChair && b.pathLen === 0 && b.pose === 'idle' && Math.hypot(b.x - ${MS_SPOT.x}, b.y - ${MS_SPOT.y}) < 28; })()`, 25000);
+    };
+    const msLeg = async (keys, holdMs = 400) => {
+      const from = await evaluate(`(() => { const b = ${SNAP}.boss; return { x: b.x, y: b.y }; })()`);
+      await evaluate(`(() => {
+        const root = document.querySelector('#officeView .of-root');
+        clearInterval(window.__msTimer);
+        window.__msStems = [];
+        window.__msTimer = setInterval(() => {
+          const s = root.getOfficeViewSnapshot();
+          const sp = s.frame.bossSprite || {};
+          if (s.boss.pose === 'walk') window.__msStems.push((sp.layer || '') + ':' + (sp.stem || '') + ':' + (sp.flipX ? 1 : 0));
+        }, 25);
+      })()`);
+      for (const [key, code] of keys) await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, text: key });
+      await sleep(holdMs);
+      for (const [key, code] of keys) await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code });
+      await waitFor(`${SNAP}.boss.pose === 'idle'`, 3000);
+      await sleep(260);
+      const out = await evaluate(`(() => {
+        clearInterval(window.__msTimer);
+        const s = ${SNAP};
+        const sp = s.frame.bossSprite || {};
+        return {
+          x: s.boss.x, y: s.boss.y, facing: s.boss.facing, walked: [...new Set(window.__msStems)].sort(),
+          still: (sp.layer || '') + ':' + (sp.stem || '') + ':' + (sp.flipX ? 1 : 0),
+        };
+      })()`);
+      return { dx: Math.round(out.x - from.x), dy: Math.round(out.y - from.y), facing: out.facing, walked: out.walked, still: out.still };
+    };
+    const MS_LEGS = [
+      ['right', [['d', 'KeyD']], 1, 0], ['left', [['a', 'KeyA']], -1, 0], ['down', [['s', 'KeyS']], 0, 1], ['up', [['w', 'KeyW']], 0, -1],
+      ['down-right', [['s', 'KeyS'], ['d', 'KeyD']], 1, 1], ['up-left', [['w', 'KeyW'], ['a', 'KeyA']], -1, -1],
+      ['down-left', [['s', 'KeyS'], ['a', 'KeyA']], -1, 1], ['up-right', [['w', 'KeyW'], ['d', 'KeyD']], 1, -1],
+    ];
+    // A straight leg is painted from one direction's sheets. A diagonal has no sheet of its own: it is painted from
+    // the sheets of the two directions held (the vertical one, or the horizontal one mirrored for left), never others.
+    const msLegOk = (cid, [name, , sx, sy], leg) => {
+      const own = new RegExp(`^sprite:${cid}_(down|up|right)_(idle|walk_a|walk_b):[01]$`);
+      const sheets = [];
+      if (sx) sheets.push([`sprite:${cid}_right_`, `:${sx < 0 ? 1 : 0}`]);
+      if (sy) sheets.push([`sprite:${cid}_${sy > 0 ? 'down' : 'up'}_`, ':0']);
+      const allowed = (s) => sheets.some(([head, tail]) => s.startsWith(head) && s.endsWith(tail));
+      const stem = leg.facing === 'left' ? 'right' : leg.facing;
+      const still = `sprite:${cid}_${stem}_idle:${leg.facing === 'left' ? 1 : 0}`;
+      return leg.walked.length > 0 && leg.walked.every((s) => own.test(s) && allowed(s)) && leg.walked.some((s) => /_walk_[ab]:/.test(s))
+        && leg.still === still && allowed(still)
+        && (sx ? leg.dx * sx >= 20 : Math.abs(leg.dx) <= 12) && (sy ? leg.dy * sy >= 20 : Math.abs(leg.dy) <= 12)
+        && (name.includes('-') || leg.facing === name);
+    };
+    const msWalks = {};
+    for (const cid of MS_IDS) {
+      const set = await setBossCharacter(cid);
+      const out = await msWalkOut();
+      const legs = {};
+      for (const leg of MS_LEGS) legs[leg[0]] = await msLeg(leg[1]);
+      msWalks[cid] = { set, out, legs, ok: set && out && MS_LEGS.every((leg) => msLegOk(cid, leg, legs[leg[0]])) };
+      if (cid === 'tifa') await captureShot('meter-02-tifa-walking-concourse.png');
+    }
+    check(
+      'Meter slice walking: as the Boss, cloud and tifa each walk right / left / up / down and all four diagonals on their own walk sheets (left mirrored), then stand on the idle sheet of the way they face',
+      MS_IDS.every((cid) => msWalks[cid].ok),
+      JSON.stringify(Object.fromEntries(MS_IDS.map((cid) => [cid, {
+        set: msWalks[cid].set, out: msWalks[cid].out,
+        bad: MS_LEGS.filter((leg) => !msLegOk(cid, leg, msWalks[cid].legs[leg[0]])).map((leg) => [leg[0], msWalks[cid].legs[leg[0]]]),
+      }]))),
+    );
+
+    // -- The side table: painted with the live clock on its tubes, never in the way of the Boss door
+    const DM_POP = '#officeView [data-panel="divergence-pop"]';
+    const DM_OPEN = `document.querySelector('${DM_POP}')?.hidden === false`;
+    const dmFrame = () => evaluate(`${SNAP}.frame.divergenceMeter`);
+    const dmState = () => evaluate(`(() => {
+      const pop = document.querySelector('${DM_POP}');
+      const card = pop.querySelector('.of-dm-card');
+      if (pop.hidden || !card) return { open: false, snapOpen: ${SNAP}.divergenceOpen };
+      const cell = (name) => { const n = card.querySelector('[data-dm-cell="' + name + '"]'); return n && !n.hidden && n.getClientRects().length ? n.querySelector('.of-dm-value').textContent : null; };
+      const r = card.getBoundingClientRect();
+      const canvas = card.querySelector('canvas.of-dm-canvas');
+      const cr = canvas.getBoundingClientRect();
+      const link = card.querySelector('a.of-dm-link');
+      const px = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+      let lit = 0;
+      for (let i = 0; i < px.length; i += 16) if (px[i] > 200 && px[i + 1] > 90 && px[i + 3] > 200) lit += 1;
+      return {
+        open: true, snapOpen: ${SNAP}.divergenceOpen, ...card.dataset,
+        brand: card.querySelector('.of-dm-brand').textContent, kicker: card.querySelector('.of-dm-kicker').textContent,
+        tabs: [...card.querySelectorAll('.of-dm-tab')].map((t) => [t.dataset.dmMode, t.textContent, t.getAttribute('aria-selected')]),
+        date: cell('date'), clock: cell('clock'), observed: cell('reading'), target: cell('target'), error: cell('error'), score: cell('score'),
+        grade: card.querySelector('.of-dm-grade')?.getClientRects().length ? card.querySelector('.of-dm-grade').textContent : null,
+        verdict: card.querySelector('.of-dm-verdict-title')?.getClientRects().length ? card.querySelector('.of-dm-verdict-title').textContent : null,
+        buttons: [...card.querySelectorAll('.of-dm-actions button')].filter((b) => b.getClientRects().length).map((b) => b.textContent),
+        link: link ? { text: link.textContent, href: link.getAttribute('href'), target: link.target, rel: link.rel, tag: link.tagName } : null,
+        box: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+        inView: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+        overflow: [...card.querySelectorAll('*')].filter((n) => n.scrollWidth > n.clientWidth + 1 && getComputedStyle(n).overflowX !== 'visible').map((n) => n.className).slice(0, 4),
+        canvas: { w: canvas.width, h: canvas.height, cssW: Math.round(cr.width), cssH: Math.round(cr.height), lit },
+        bg: getComputedStyle(card).backgroundColor, border: getComputedStyle(card).borderTopColor, radius: getComputedStyle(card).borderTopLeftRadius,
+        focusInside: card.contains(document.activeElement),
+      };
+    })()`);
+    const dmWaitSettled = () => waitFor(`document.querySelector('${DM_POP} .of-dm-card')?.dataset.rolling === 'false'`, 4000);
+    const localClock = () => evaluate("(() => { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds(); })()");
+    const clockOf = (reading) => Number(reading.slice(2, 4)) * 3600 + Number(reading.slice(4, 6)) * 60 + Number(reading.slice(6, 8));
+    const clockNear = (reading, now) => { const d = Math.abs(clockOf(reading) - now); return Math.min(d, 86400 - d) <= 3; };
+    const msExtBefore = requests.filter((u) => !u.startsWith(bootOrigin) && !u.startsWith('data:') && u !== 'about:blank').length;
+
+    await setLighting('night');
+    await focusCameraWorldAt(1040, 610, 1.75);
+    await moveMouse(20, 10);
+    await sleep(400);
+    const dmNight = await dmFrame();
+    const dmNightNow = await localClock();
+    await setLighting('day');
+    await sleep(400);
+    const dmDay = await dmFrame();
+    // Out of the suite through the door, round the table and back: the Boss arrives each time
+    const msWalkTo = async (wx, wy, tol = 14) => {
+      const pt = await worldToClient(wx, wy);
+      await clickCanvasPoint(pt.x, pt.y);
+      const ok = await waitFor(`(() => { const b = ${SNAP}.boss; return b.pathLen === 0 && Math.hypot(b.x - ${wx}, b.y - ${wy}) < ${tol}; })()`, 20000);
+      return ok;
+    };
+    const dmDoorIn = await msWalkTo(908, 520);
+    const dmDoorOut = await msWalkTo(1010, 660);
+    const dmBossAt = await evaluate(`(() => { const b = ${SNAP}.boss; return { x: Math.round(b.x), y: Math.round(b.y), roomId: b.roomId || '' }; })()`);
+    check(
+      'Meter slice side table: painted by the Boss doorway in the theme of the scene with the local time 0.HHMMSS on its eight tubes; the Boss still walks in and out of the suite past it',
+      !!dmNight && dmNight.key === 'divergence_table_night' && dmNight.drawn === true && /^0\.\d{6}$/.test(dmNight.reading) && clockNear(dmNight.reading, dmNightNow)
+        && dmNight.mode === 'time' && dmNight.x === 982 && dmNight.y === 540 && dmNight.w === 96 && dmNight.h === 84
+        && !!dmDay && dmDay.key === 'divergence_table_day' && dmDay.drawn === true
+        && dmDoorIn && dmDoorOut && dmBossAt.roomId === '',
+      JSON.stringify({ dmNight, dmDay, dmDoorIn, dmDoorOut, dmBossAt }),
+    );
+
+    // -- Hover and click: a pointer and a warm frame, then the modal on 01 時間
+    await setLighting('night');
+    await focusCameraWorldAt(1040, 610, 1.75);
+    const dmPt = await worldToClient(1030, 566);
+    await moveMouse(dmPt.x, dmPt.y);
+    await sleep(260);
+    const dmHover = {
+      frame: await dmFrame(),
+      cursor: await evaluate("document.querySelector('#officeView .of-stage canvas').style.cursor"),
+      card: await evaluate("(() => { const c = document.querySelector('#officeView .of-status-card'); return !!c && !c.hidden; })()"),
+    };
+    await captureShot('meter-03-boss-doorway-divergence-night.png');
+    const dmBossBeforeClick = await evaluate(`(() => { const b = ${SNAP}.boss; return [Math.round(b.x), Math.round(b.y)]; })()`);
+    await clickCanvasPoint(dmPt.x, dmPt.y);
+    const dmOpenedByClick = await waitFor(DM_OPEN, 3000);
+    await sleep(300);
+    const dmTime = await dmState();
+    const dmTimeNow = await localClock();
+    const dmTimeWorld = await dmFrame();
+    await auditShell('divergence-time');
+    await auditWords();
+    await captureShot('meter-04-divergence-modal-time.png');
+    // While it is open the stage keys belong to the modal: the Boss does not walk off
+    await sendKey('d', 'KeyD', 260);
+    await sleep(200);
+    const dmBossAfterKey = await evaluate(`(() => { const b = ${SNAP}.boss; return [Math.round(b.x), Math.round(b.y)]; })()`);
+    check(
+      'Meter slice hover + click: the table shows a pointer and a warm frame, a click opens the zero-radius obsidian modal on 01 時間 (clock on 8 tubes, local date and HH:MM:SS LOCAL) and the Boss stays put',
+      dmHover.frame?.hovered === true && dmHover.cursor === 'pointer' && dmHover.card === false && dmOpenedByClick
+        && dmTime.open && dmTime.snapOpen === true && dmTime.mode === 'time' && dmTime.gate === 'false'
+        && dmTime.brand === '世界線探測儀' && dmTime.kicker === '時序觀測 // LOCAL TIME'
+        && JSON.stringify(dmTime.tabs) === JSON.stringify([['time', '01 時間', 'true'], ['worldline', '02 世界線', 'false']])
+        && /^0\.\d{6}$/.test(dmTime.reading) && clockNear(dmTime.reading, dmTimeNow)
+        && /^\d{2}:\d{2}:\d{2} LOCAL$/.test(dmTime.clock || '') && dmTime.clock.replace(/[: ]|LOCAL/g, '') === dmTime.reading.slice(2)
+        && /\d{4}/.test(dmTime.date || '') && dmTime.observed === null && dmTime.score === null && dmTime.buttons.length === 0
+        && dmTime.bg === 'rgb(7, 8, 7)' && dmTime.border === 'rgb(255, 116, 24)' && dmTime.radius === '0px'
+        && dmTime.inView && dmTime.overflow.length === 0 && dmTime.canvas.lit > 200 && dmTime.canvas.cssW > 500 && dmTime.focusInside
+        && dmTimeWorld.mode === 'time'
+        && JSON.stringify(dmBossBeforeClick) === JSON.stringify(dmBossAfterKey),
+      JSON.stringify({ dmHover, dmOpenedByClick, dmTime, dmTimeNow, dmBossBeforeClick, dmBossAfterKey }),
+    );
+    // -- The site link: no site is built in, so on a fresh install the modal has no link element at all
+    const dmPrefsBoot = await evaluate("fetch('/api/office/prefs').then((r) => r.json()).then((p) => p.divergence_meter)");
+    check(
+      'Meter slice site link, unset: divergence_meter.site_url is empty by default and the modal has no link element',
+      JSON.stringify(dmPrefsBoot) === JSON.stringify({ site_url: '' }) && dmTime.link === null,
+      JSON.stringify({ dmPrefsBoot, link: dmTime.link }),
+    );
+
+    // -- 02 世界線: one observation rolls onto the tubes, is rated against 1.048596, and can be taken again
+    const FATE = (reading) => {
+      const d = Math.abs(Number(reading) - 1.048596);
+      const score = reading === '1.048596' ? 100 : Math.min(99, Math.max(0, Math.round((1 - Math.min(d, 1.048596) / 1.048596) * 100)));
+      const grade = score === 100 ? '完全收束' : score >= 85 ? '極吉' : score >= 65 ? '上吉' : score >= 45 ? '安定' : score >= 25 ? '偏移' : '大凶';
+      return { error: d.toFixed(6), score: `${score} / 100`, grade };
+    };
+    const worldlineOk = (st) => {
+      if (!st.open || st.mode !== 'worldline' || st.rolling !== 'false' || !/^[01]\.\d{6}$/.test(st.reading || '')) return false;
+      const want = FATE(st.reading);
+      return st.observed === st.reading && st.target === '1.048596' && st.error === want.error && st.score === want.score
+        && st.grade === want.grade && (st.verdict || '').length > 4 && st.date === null && st.clock === null
+        && JSON.stringify(st.buttons) === JSON.stringify(['重新觀測世界線', '收束至 1.048596'])
+        && st.kicker === '分歧率觀測 // WORLDLINE' && st.inView && st.overflow.length === 0 && st.canvas.lit > 200;
+    };
+    const dmTabClicked = await mouseClickSel(`${DM_POP} [data-dm-mode="worldline"]`);
+    await sleep(120);
+    const dmRolling = await dmState();
+    const dmSettled = await dmWaitSettled();
+    await sleep(200);
+    const dmWorld = await dmState();
+    const dmWorldTable = await dmFrame();
+    const dmRescanClicked = await mouseClickSel(`${DM_POP} [data-action="divergence-rescan"]`);
+    await sleep(120);
+    const dmRescanRolling = await dmState();
+    await dmWaitSettled();
+    await sleep(200);
+    const dmRescan = await dmState();
+    check(
+      'Meter slice world line: 02 世界線 rolls for under a second onto one observation, shows reading / target 1.048596 / error / fate index with its 繁中 verdict, the table in the scene shows the same reading, and 重新觀測世界線 takes a new one',
+      dmTabClicked && dmRolling.mode === 'worldline' && dmRolling.rolling === 'true' && dmRolling.observed === '觀測中…' && dmRolling.grade === '觀測中'
+        && dmSettled && worldlineOk(dmWorld) && dmWorld.gate === (dmWorld.reading === '1.048596' ? 'true' : 'false')
+        && dmWorldTable.mode === 'worldline' && dmWorldTable.reading === dmWorld.reading
+        && dmRescanClicked && dmRescanRolling.rolling === 'true' && worldlineOk(dmRescan),
+      JSON.stringify({ dmTabClicked, rolling: [dmRolling.rolling, dmRolling.observed, dmRolling.grade], dmSettled, dmWorld, table: dmWorldTable, dmRescanClicked, dmRescan }),
+    );
+
+    // -- 收束至 1.048596: the exact hit
+    const dmGateClicked = await mouseClickSel(`${DM_POP} [data-action="divergence-gate"]`);
+    await dmWaitSettled();
+    await waitFor(`document.querySelector('${DM_POP} .of-dm-card')?.dataset.reading === '1.048596'`, 3000);
+    await sleep(250);
+    const dmGate = await dmState();
+    const dmGateTable = await dmFrame();
+    await auditShell('divergence-gate');
+    await auditWords();
+    await captureShot('meter-05-divergence-modal-worldline.png');
+    check(
+      'Meter slice convergence: 收束至 1.048596 lands the tubes on 1.048596 with error 0.000000, 100 / 100, 完全收束 and 觀測值抵達收束目標。 on a platinum frame',
+      dmGateClicked && worldlineOk(dmGate) && dmGate.reading === '1.048596' && dmGate.gate === 'true' && dmGate.error === '0.000000'
+        && dmGate.score === '100 / 100' && dmGate.grade === '完全收束' && dmGate.verdict === '觀測值抵達收束目標。'
+        && dmGate.border === 'rgb(255, 224, 181)' && dmGateTable.reading === '1.048596',
+      JSON.stringify({ dmGateClicked, dmGate, dmGateTable }),
+    );
+
+    // -- Back to the clock, then every way out: Esc, the close button, the backdrop; and the way in on foot (E)
+    await mouseClickSel(`${DM_POP} [data-dm-mode="time"]`);
+    await sleep(250);
+    const dmBackToTime = await dmState();
+    await sendKey('Escape', 'Escape');
+    const dmClosedByEsc = await waitFor(`!(${DM_OPEN})`, 3000);
+    const dmAfterEsc = await evaluate(`(() => { const s = ${SNAP}; return { open: s.divergenceOpen, inChair: s.boss.inChair, drawer: s.drawer.roomId, hud: s.bossHud.open, e: s.eAction }; })()`);
+    await sleep(300);
+    const dmTableAfterClose = await dmFrame();
+    await moveMouse(20, 10);
+    await sleep(200);
+    await blurActive();
+    await sendKey('e', 'KeyE');
+    const dmOpenedByE = await waitFor(DM_OPEN, 3000);
+    await sleep(200);
+    const dmCloseBtn = (await mouseClickSel(`${DM_POP} [data-action="close-divergence"]`)) && (await waitFor(`!(${DM_OPEN})`, 3000));
+    await sleep(200);
+    await clickCanvasPoint(dmPt.x, dmPt.y);
+    const dmReopened = await waitFor(DM_OPEN, 3000);
+    await sleep(200);
+    const dmBackdropPt = await evaluate(`(() => { const r = document.querySelector('${DM_POP} .of-dm-card').getBoundingClientRect(); return { x: Math.max(8, r.left - 120), y: r.top + r.height / 2 }; })()`);
+    await clickCanvasPoint(dmBackdropPt.x, dmBackdropPt.y);
+    const dmClosedByBackdrop = await waitFor(`!(${DM_OPEN})`, 3000);
+    await sleep(250);
+    const dmBossAfterBackdrop = await evaluate(`(() => { const b = ${SNAP}.boss; return [Math.round(b.x), Math.round(b.y), b.pathLen]; })()`);
+    check(
+      'Meter slice open / close: 01 時間 comes back from the world line; Esc, the close button and a backdrop click each close it (nothing else opens, the Boss does not walk to the click); E on the floor in front of the table opens it',
+      dmBackToTime.mode === 'time' && /^0\.\d{6}$/.test(dmBackToTime.reading) && dmBackToTime.gate === 'false' && dmBackToTime.observed === null
+        && dmClosedByEsc && dmAfterEsc.open === false && dmAfterEsc.inChair === false && dmAfterEsc.drawer === '' && dmAfterEsc.hud === false
+        && dmAfterEsc.e === 'meter' && dmTableAfterClose.mode === 'time' && /^0\.\d{6}$/.test(dmTableAfterClose.reading)
+        && dmOpenedByE && dmCloseBtn && dmReopened && dmClosedByBackdrop
+        && dmBossAfterBackdrop[0] === dmBossBeforeClick[0] && dmBossAfterBackdrop[1] === dmBossBeforeClick[1] && dmBossAfterBackdrop[2] === 0,
+      JSON.stringify({ back: [dmBackToTime.mode, dmBackToTime.reading], dmClosedByEsc, dmAfterEsc, dmTableAfterClose, dmOpenedByE, dmCloseBtn, dmReopened, dmClosedByBackdrop, dmBossAfterBackdrop, dmBossBeforeClick }),
+    );
+
+    // -- One overlay at a time: the modal closes the Scene menu's popovers, and the Command Deck closes the modal
+    const dmSignOpened = (await sceneClick('#officeView [data-control="company-sign"]')) && (await waitFor(PANEL_OPEN('sign-pop'), 3000));
+    await blurActive();
+    await sendKey('e', 'KeyE');
+    const dmOverSign = (await waitFor(DM_OPEN, 3000)) && (await waitFor(`!(${PANEL_OPEN('sign-pop')})`, 3000));
+    await sendKey('Escape', 'Escape');
+    await waitFor(`!(${DM_OPEN})`, 3000);
+    await clickCanvasPoint(dmPt.x, dmPt.y);
+    await waitFor(DM_OPEN, 3000);
+    await clickSel('#officeView [data-control="boss-hud"]');
+    const dmClosedByDeck = (await waitHud(true)) && (await waitFor(`!(${DM_OPEN})`, 3000));
+    await ensureDeck(false);
+    check(
+      'Meter slice overlays: opening the meter closes an open Scene popover, and opening the Command Deck closes the meter',
+      dmSignOpened && dmOverSign && dmClosedByDeck,
+      JSON.stringify({ dmSignOpened, dmOverSign, dmClosedByDeck }),
+    );
+
+    // -- prefers-reduced-motion: no roll, the observation is simply there
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    await blurActive();
+    await sendKey('e', 'KeyE');
+    await waitFor(DM_OPEN, 3000);
+    await evaluate(`(() => {
+      const card = document.querySelector('${DM_POP} .of-dm-card');
+      window.__dmRollSeen = 0;
+      window.__dmRollObs = new MutationObserver(() => { if (card.dataset.rolling === 'true') window.__dmRollSeen += 1; });
+      window.__dmRollObs.observe(card, { attributes: true, attributeFilter: ['data-rolling'] });
+    })()`);
+    await mouseClickSel(`${DM_POP} [data-dm-mode="worldline"]`);
+    await sleep(500);
+    const dmStill = await dmState();
+    const dmStillRolls = await evaluate('(() => { window.__dmRollObs.disconnect(); return window.__dmRollSeen; })()');
+    const dmStillTable = await evaluate(`(() => {
+      const root = document.querySelector('#officeView .of-root');
+      const canvas = root.querySelector('.of-stage canvas');
+      return new Promise((done) => {
+        const grab = () => root.getOfficeViewSnapshot().frame.divergenceMeter.reading;
+        const first = grab();
+        setTimeout(() => done([first, grab()]), 400);
+      });
+    })()`);
+    await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+    await sendKey('Escape', 'Escape');
+    await waitFor(`!(${DM_OPEN})`, 3000);
+    check(
+      'Meter slice reduced motion: under prefers-reduced-motion the world line is shown at once, with no tumbling tubes',
+      worldlineOk(dmStill) && dmStillRolls === 0 && dmStillTable[0] === dmStill.reading && dmStillTable[1] === dmStill.reading,
+      JSON.stringify({ reading: dmStill.reading, rolling: dmStill.rolling, dmStillRolls, dmStillTable }),
+    );
+    // -- The site link, configured: the owner names a site in the Office preferences (a synthetic address here). The
+    //    office reads its preferences when it opens, so it is reopened; the modal then carries a plain new-tab link, and
+    //    loses it again once the preference is cleared
+    const DM_SITE = 'https://meter.example.test/worldline/';
+    const dmReopenWithSite = async (siteUrl) => {
+      const saved = await evaluate(`fetch('/api/office/prefs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name=csrf]')?.content || '' },
+        body: ${JSON.stringify(JSON.stringify({ divergence_meter: { site_url: siteUrl } }))},
+      }).then(async (r) => ({ status: r.status, site: (await r.json().catch(() => null))?.divergence_meter?.site_url }))`);
+      const reopened = (await uxLeave()) && (await uxEnter());
+      await focusCameraWorldAt(1040, 610, 1.75);
+      const pt = await worldToClient(1030, 566);
+      await clickCanvasPoint(pt.x, pt.y);
+      const opened = await waitFor(DM_OPEN, 3000);
+      await sleep(300);
+      return { saved, reopened, opened, modal: await dmState() };
+    };
+    const dmCloseModal = async () => {
+      await sendKey('Escape', 'Escape');
+      return waitFor(`!(${DM_OPEN})`, 3000);
+    };
+    const dmWithSite = await dmReopenWithSite(DM_SITE);
+    await auditShell('divergence-site-link');
+    await captureShot('meter-05b-divergence-modal-site-link.png');
+    const dmWithSiteClosed = await dmCloseModal();
+    const dmNoSite = await dmReopenWithSite('');
+    const dmNoSiteClosed = await dmCloseModal();
+    const dmBossBack = await msWalkOut();
+    check(
+      'Meter slice site link, configured: once divergence_meter.site_url is saved, 開啟世界線探測儀網站 is a plain link to that address that opens in a new tab with noopener noreferrer (never followed here), inside the card; clearing the preference removes the link again',
+      dmWithSite.saved.status === 200 && dmWithSite.saved.site === DM_SITE && dmWithSite.reopened && dmWithSite.opened
+        && !!dmWithSite.modal.link && dmWithSite.modal.link.tag === 'A' && dmWithSite.modal.link.text === '開啟世界線探測儀網站'
+        && dmWithSite.modal.link.href === DM_SITE && dmWithSite.modal.link.target === '_blank' && dmWithSite.modal.link.rel === 'noopener noreferrer'
+        && dmWithSite.modal.inView && dmWithSite.modal.overflow.length === 0 && dmWithSiteClosed
+        && dmNoSite.saved.status === 200 && dmNoSite.saved.site === '' && dmNoSite.reopened && dmNoSite.opened && dmNoSite.modal.link === null
+        && dmNoSiteClosed && dmBossBack,
+      JSON.stringify({
+        set: dmWithSite.saved, reopened: dmWithSite.reopened, opened: dmWithSite.opened, link: dmWithSite.modal.link,
+        cleared: dmNoSite.saved, reopenedAgain: dmNoSite.reopened, openedAgain: dmNoSite.opened, linkAfter: dmNoSite.modal.link, dmBossBack,
+      }),
+    );
+    const msExtAfter = requests.filter((u) => !u.startsWith(bootOrigin) && !u.startsWith('data:') && u !== 'about:blank');
+    check(
+      'Meter slice offline: showing the table, opening the modal, switching its modes and configuring a site made 0 external requests (the site is only ever a link)',
+      msExtBefore === 0 && msExtAfter.length === 0 && !requests.some((u) => u.includes('meter.example.test')),
+      msExtAfter.join(', '),
+    );
+
+    // -- Command Room: the wall display, the console with both named seats, 交辦 to the dispatcher across the room, and
+    //    the drawer casting both of them as special characters
+    await setLighting('day');
+    // A real spec task in progress calls the roaming commander back to the second seat of the console
+    const cmdSpec = await evaluate(`(async () => {
+      const post = (path, body) => fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name=csrf]')?.content || '' },
+        body: JSON.stringify({ request_id: crypto.randomUUID(), ...body }),
+      }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) }));
+      const made = await post('/api/studio/dispatch', { project: 'orbit', title: '世界線收束作戰規格', priority: 2, stage: 'spec', wake: false });
+      const run = made.body && made.body.id ? await post('/api/studio/task-state', { task_id: made.body.id, state: 'running' }) : { status: 0 };
+      return { dispatch: made.status, running: run.status };
+    })()`);
+    const cmdSeated = await waitFor(`(() => {
+      const a = ${SNAP}.agents.find((x) => x.id === 'agent:dept:spec');
+      return !!a && a.inChair === true && Math.round(a.x) === 504 && Math.round(a.y) === 400;
+    })()`, 120000);
+    await waitFor(COURIERS_IDLE, 40000);
+    await focusCameraWorldAt(452, 420, 1.75);
+    await moveMouse(20, 10);
+    await sleep(500);
+    const cmdRoom = await evaluate(`(() => {
+      const s = ${SNAP};
+      const pick = (id) => { const a = s.agents.find((x) => x.id === id); return a ? { x: Math.round(a.x), y: Math.round(a.y), inChair: a.inChair, home: a.homeRoomId, role: a.role || '', cid: a.characterId } : null; };
+      return { disp: pick('agent:dept:dispatch'), cmd: pick('agent:dept:spec'), board: s.frame.warBoard, tier: s.frame.tier };
+    })()`);
+    await captureShot('meter-06-commander-room-day.png');
+    const cmdDispPt = await worldToClient(428, 360);
+    await clickCanvasPoint(cmdDispPt.x, cmdDispPt.y);
+    const cmdSelected = await waitFor(`${SNAP}.selectedAgentId === 'agent:dept:dispatch'`, 3000);
+    await sleep(250);
+    const cmdTalkClicked = await mouseClickSel('#officeView .of-status-card [data-slot="talk"]');
+    const cmdDialogue = await waitFor(dialogueOpenFor('agent:dept:dispatch'), 30000);
+    const cmdBossAt = await evaluate(`(() => { const s = ${SNAP}; const a = s.agents.find((x) => x.id === 'agent:dept:dispatch'); return { x: Math.round(s.boss.x), y: Math.round(s.boss.y), roomId: s.boss.roomId || '', d: Math.round(Math.hypot(a.x - s.boss.x, a.y - s.boss.y)) }; })()`);
+    await sendKey('Escape', 'Escape');
+    await waitFor(`!${SNAP}.botDialogueOpen`, 3000);
+    // T, standing by the console: the dialogue of the selected character (or the Bot nearest the Boss) opens at once
+    await blurActive();
+    const cmdTalkWant = await evaluate(`(() => { const s = ${SNAP}; return s.selectedAgentId || (s.nearbyBot && s.nearbyBot.id) || ''; })()`);
+    await sendKey('t', 'KeyT');
+    const cmdTalkByKey = cmdTalkWant !== '' && (await waitFor(dialogueOpenFor(cmdTalkWant), 4000));
+    await sleep(200);
+    await sendKey('Escape', 'Escape');
+    await waitFor(`!${SNAP}.botDialogueOpen`, 3000);
+    // Drawer -> 角色 select on each of the two cards
+    await focusCameraWorldAt(452, 420, 1.75);
+    if ((await evaluate(`${SNAP}.selectedAgentId`)) !== 'agent:dept:dispatch') {
+      const again = await worldToClient(428, 350);
+      await clickCanvasPoint(again.x, again.y);
+      await waitFor(`${SNAP}.selectedAgentId === 'agent:dept:dispatch'`, 3000);
+    }
+    await sleep(200);
+    await mouseClickSel('#officeView .of-status-card [data-slot="detail"]');
+    const cmdDrawerOpen = await waitFor(`${SNAP}.drawer.roomId === 'dept:spec'`, 3000);
+    await sleep(300);
+    const castAgent = async (agentId, cid) => {
+      const sel = `${DRAWER} .of-cselect[data-agent-char-select="${agentId}"]`;
+      const opened = await scrollClick(`${sel} .of-cselect-trigger`);
+      await sleep(200);
+      const options = await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${sel} .of-cselect-option`)})].map((o) => o.dataset.value)`);
+      const picked = await evaluate(`(() => { const o = document.querySelector(${JSON.stringify(`${sel} .of-cselect-option[data-value="${cid}"]`)}); if (!o) return false; o.click(); return true; })()`);
+      const applied = await waitFor(`${SNAP}.agents.find((a) => a.id === ${JSON.stringify(agentId)})?.characterId === ${JSON.stringify(cid)}`, 4000);
+      await sleep(250);
+      return { opened, options, picked, applied };
+    };
+    const castDisp = await castAgent('agent:dept:dispatch', 'tifa');
+    const castCmd = await castAgent('agent:dept:spec', 'cloud');
+    await auditShell('meter-command-room-drawer');
+    await auditWords();
+    const cmdDrawerText = await textOf(DRAWER);
+    await sleep(600);
+    const cmdSaved = await evaluate("fetch('/api/office/prefs').then((r) => r.json()).then((p) => p.agent_characters || (p.prefs && p.prefs.agent_characters) || {})");
+    await sendKey('Escape', 'Escape');
+    await waitFor(`${SNAP}.drawer.roomId === ''`, 3000);
+    await sendKey('Escape', 'Escape');
+    await moveMouse(20, 10);
+    await sleep(700);
+    await captureShot('meter-07-commander-room-cast.png');
+    check(
+      'Meter slice Command Room: the wall display keeps its live counts; with a spec task running 總指揮 sits at (428,400) and the commander at (504,400); 交辦 walks the Boss round the console to within 115px and T reopens the dialogue from there; the drawer casts both seats as Tifa / 克勞德 (saved to prefs)',
+      cmdSpec.dispatch === 201 && cmdSpec.running === 200 && cmdSeated
+        && !!cmdRoom.disp && !!cmdRoom.cmd && cmdRoom.disp.inChair === true && cmdRoom.disp.x === 428 && cmdRoom.disp.y === 400
+        && cmdRoom.cmd.inChair === true && cmdRoom.cmd.x === 504 && cmdRoom.cmd.y === 400
+        && cmdRoom.disp.home === 'dept:spec' && cmdRoom.cmd.home === 'dept:spec' && !!cmdRoom.board && cmdRoom.tier === 'detail'
+        && cmdSelected && cmdTalkClicked && cmdDialogue && cmdBossAt.d <= 115
+        && ['agent:dept:dispatch', 'agent:dept:spec'].includes(cmdTalkWant) && cmdTalkByKey
+        && cmdDrawerOpen && (cmdDrawerText || '').includes('總指揮') && (cmdDrawerText || '').includes('指揮官')
+        && castDisp.opened && castDisp.picked && castDisp.applied && castCmd.opened && castCmd.picked && castCmd.applied
+        && castDisp.options.join(',') === ',cloud,tifa,mj,heisenberg,saul'
+        && cmdSaved['agent:dept:dispatch'] === 'tifa' && cmdSaved['agent:dept:spec'] === 'cloud',
+      JSON.stringify({ cmdSpec, cmdSeated, cmdRoom, cmdSelected, cmdTalkClicked, cmdDialogue, cmdBossAt, cmdTalkWant, cmdTalkByKey, cmdDrawerOpen, castDisp, castCmd, cmdSaved }),
+    );
 
     // -- Whole-run verdict of the computed-style scans taken at every stop above
     const shellReport = Object.fromEntries(Object.entries(shellBad).map(([k, v]) => [k, [...v].slice(0, 12)]));

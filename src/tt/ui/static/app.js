@@ -1,6 +1,6 @@
 import {render as markdown} from './md.js';
 import {createRouter,DEFAULTS as ROUTE_DEFAULTS,navViewFor,sameScreen} from './router.js';
-import {createLiveClient,renderLiveChrome,createAssetReloadGuard} from './live.js';
+import {createLiveClient,renderLiveChrome,createAssetReloadGuard,createHandoffFeed,withClientSenseAge} from './live.js';
 import {renderDashboard,renderDashboardSkeleton,renderDashboardError,formatQuotaNodes} from './dashboard.js';
 import {createProjectModal} from './projects.js';
 import {renderGroupsView,renderDrawerExtras,createGroupModal} from './groups.js';
@@ -44,13 +44,49 @@ function markDrawerTab(active){
   for(const id of ['details','draft','models','scopeTab']){const el=$(id);if(el)el.setAttribute('aria-pressed',String(id===active))}
 }
 const stateNames={draft:'草稿',waiting:'等待前置',ready:'可派工',claiming:'等候接單',running:'執行中',saved:'已存交接',review:'待審查',decision:'待決定',blocked:'受阻',closed:'已結案'};
+const STAGE_ALIASES={triage:'dispatch',assign:'dispatch',sre:'deploy',ship:'deploy'};
+const stageNames={dispatch:'派工',spec:'規劃',dev:'開發',test:'測試',review:'審查',deploy:'部署',done:'交付'};
+function normalizeStage(raw){
+  const s=String(raw||'').trim().toLowerCase();
+  return STAGE_ALIASES[s]||s;
+}
+function taskStageKey(t){
+  if(!t||typeof t!=='object')return '';
+  if(t.state==='closed')return 'done';
+  const explicit=normalizeStage(t.live_stage||t.stage);
+  if(explicit)return explicit;
+  if(t.state==='review'||t.segment==='ship')return 'review';
+  if(t.segment==='spec')return 'spec';
+  return 'dev';
+}
+// 複雜度分級（C0–C3）：列表、看板與任務詳情都標出來，與實況卡片上的分級一致；沒有分級的任務不顯示。
+const COMPLEXITY_TITLES={C0:'C0 微小改動',C1:'C1 小型改動',C2:'C2 中型任務',C3:'C3 高危核心'};
+function complexityKey(t){
+  const c=String(t?.complexity||'').trim().toUpperCase();
+  return COMPLEXITY_TITLES[c]?c:'';
+}
+function complexityBadge(t){
+  const c=complexityKey(t);
+  if(!c)return null;
+  const b=node('span',c,'cx-badge is-'+c.toLowerCase());
+  b.dataset.complexity=c;b.title=COMPLEXITY_TITLES[c];
+  return b;
+}
+function stageLabelZh(raw){
+  const k=normalizeStage(raw);
+  return stageNames[k]||k;
+}
 const STALL_REASON_ZH={no_active_worker:'無活躍 Worker',ci_failed:'CI 失敗',merge_conflict:'合併衝突',starved_project_idle:'專案閒置待開工',backlog_aging:'排隊已久'};
 const LIVE_STATE_ZH={live:'LIVE 活躍',stalled:'卡住',starved:'專案閒置',queued:'等前置排隊',waiting:'等待中',idle:'待機'};
 const PR_CI_ZH={pass:'CI 通過',fail:'CI 失敗',pending:'CI 執行中',conflict:'合併衝突',merged:'已合併',unknown:'未知'};
 let senseData=null,senseBusy=false;
+// 每次真的從伺服器拿到感測快照都經過這裡：記下抵達的時刻（單調時鐘），之後用「伺服器量到的年齡＋在頁面上放了多久」判斷過期，
+// 不拿伺服器的時間戳去比這台裝置的時鐘（從別台裝置開頁面、時鐘有偏差時才不會誤判）。
+let senseArrivedAt=0;
+function setSense(data){senseData=data;senseArrivedAt=performance.now()}
 const officePendingHandoffs=[];
 const nudgedIds=new Set();
-const key='gg.tracking.ui.v1',defaults={project:[],state:[],priority:[],search:'',view:'list'};
+const key='gg.tracking.ui.v1',defaults={project:[],state:[],stage:[],priority:[],search:'',view:'list'};
 let filters={...defaults},tasks=[],archivedProjects=[],projectMeta={},visible=[],selected=null,opened=null,draft=null,editing=false;
 let debounce,inflight=null,pendingSave=null,toastTimer,dragged=null;
 let view='list',drill=null,router=null,groupModal=null;  // current screen (router state) and an overview drill-down applied to the list
@@ -58,8 +94,9 @@ let groupsData=null,groupsLoaded=false,lastGroupsUrl='',tasksFull=false,showClos
 const groupUi={expandedGroups:new Set(),expandedQuotes:new Set(),expandedInferred:new Set(),ungroupedOpen:null,highlightTaskId:null};
 try{
   const f=JSON.parse(localStorage.getItem(key));
-  if(f && ['project','state','priority'].every(k=>Array.isArray(f[k]) && f[k].every(x=>typeof x===(k==='priority'?'number':'string'))) &&
-    typeof f.search==='string' && ['list','board'].includes(f.view)) filters=f;
+  const stageOk=f&&(f.stage===undefined||(Array.isArray(f.stage)&&f.stage.every(x=>typeof x==='string')));
+  if(f && stageOk && ['project','state','priority'].every(k=>Array.isArray(f[k]) && f[k].every(x=>typeof x===(k==='priority'?'number':'string'))) &&
+    typeof f.search==='string' && ['list','board'].includes(f.view)) filters={...defaults,...f,stage:Array.isArray(f.stage)?f.stage:[]};
 }catch{}
 const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n};
 function makeGripSvg(){
@@ -111,19 +148,24 @@ function renderSenseBar(){
   bar.hidden=!showBar;
   if(!showBar)return;
   const d=senseData||{ok:true,last_sense_at:null,sensor_age_s:null,stale_sensor:true,active_workers_count:0,active_workers:[],active_bots_count:0,active_bots:[],stalled_count:0,starved_count:0,mail_pending_count:0,mem_count:0,mac_mini_online:false};
-  const active=Number(d.active_workers_count)||0;
-  const activeBots=Number(d.active_bots_count)||(Array.isArray(d.active_bots)?d.active_bots.length:0);
+  const stale=d.last_sense_at==null||Boolean(d.stale_sensor)||(Math.floor(Date.now()/1000-Number(d.last_sense_at))>180);
+  // 過期的感測沒有人能替名單背書：活躍數歸零、不亮即時燈（與實況／辦公室同一條規則），上次讀數留在提示裡。
+  const lastActive=Number(d.active_workers_count)||0;
+  const active=stale?0:lastActive;
+  const activeBots=stale?0:(Number(d.active_bots_count)||(Array.isArray(d.active_bots)?d.active_bots.length:0));
   const stuck=(Number(d.stalled_count)||0)+(Number(d.starved_count)||0);
   const mail=Number(d.mail_pending_count)||0;
   const mem=Number(d.mem_count)||0;
-  const stale=d.last_sense_at==null||Boolean(d.stale_sensor)||(Math.floor(Date.now()/1000-Number(d.last_sense_at))>180);
 
   const inner=node('div',null,'sense-bar-inner');
   const metrics=node('div',null,'sense-metrics');
 
   const livePill=node('span',null,'sense-pill is-pulse'+(active>0?' is-active':''));
   livePill.append(node('span',null,'sense-dot'+(active>0?' is-live':'')),node('span','即時感知 · '+active+' 活躍'));
-  if(Array.isArray(d.active_workers)&&d.active_workers.length){
+  if(stale&&lastActive>0){
+    livePill.dataset.staleActive=String(lastActive);
+    livePill.title='感測已過期：上次讀數為 '+lastActive+' 活躍，目前無法確認';
+  }else if(Array.isArray(d.active_workers)&&d.active_workers.length){
     livePill.title='活躍執行器：'+d.active_workers.map(w=>typeof w==='string'?w:(w.worktree||w.worker||w.name||w.task_id||'')).filter(Boolean).join('、');
   }
   metrics.append(livePill);
@@ -168,17 +210,21 @@ function renderSenseBar(){
   bar.replaceChildren(inner);
 }
 async function loadSense(redrawStudio=false){
-  const prevSig=JSON.stringify(senseData?.active_workers||[]);
-  try{senseData=await api('/api/sense')}catch{senseData=senseData||null}
+  const senseSig=s=>dataFingerprint({active_workers:s?.active_workers||[],active_bots:s?.active_bots||[],stale_sensor:Boolean(s?.stale_sensor),dispatcher_status:s?.dispatcher_status||null,dispatcher_label:s?.dispatcher_label||''});
+  const prevSig=senseSig(senseData);
+  try{setSense(await api('/api/sense'))}catch{senseData=senseData||null}
+  // 抓不到新的感測（伺服器暫離、請求失敗）時手上那份仍標著「新鮮」：依它抵達後經過的時間讓它過期，
+  // 名單上的 worker／Bot 才不會一直被畫成工作中。過期旗標在指紋裡，翻面時下面會重畫一次。
+  senseData=withClientSenseAge(senseData,(performance.now()-senseArrivedAt)/1000);
   renderSenseBar();
   if(redrawStudio&&view==='studio'&&!typing()){
-    const nextSig=JSON.stringify(senseData?.active_workers||[]);
+    const nextSig=senseSig(senseData);
     if(nextSig!==prevSig)drawStudio();
   }else if(redrawStudio&&view==='office'){
-    const nextSig=JSON.stringify(senseData?.active_workers||[]);
+    const nextSig=senseSig(senseData);
     if(nextSig!==prevSig)drawOffice();
   }else if(redrawStudio&&view==='rpg'){
-    const nextSig=JSON.stringify(senseData?.active_workers||[]);
+    const nextSig=senseSig(senseData);
     if(nextSig!==prevSig)drawRpg();
   }
 }
@@ -187,7 +233,7 @@ async function runSenseNow(){
   senseBusy=true;renderSenseBar();
   try{
     const res=await api('/api/sense/run',{});
-    if(res&&res.sense)senseData=res.sense;
+    if(res&&res.sense)setSense(res.sense);
     await refresh();
     const s=senseData||{};
     const stuck=(Number(s.stalled_count)||0)+(Number(s.starved_count)||0);
@@ -334,7 +380,7 @@ function sameAsDrawn(key,fprint,live){
 //    與 refresh 的即時更新是同一條規則，所以心跳再密也不會每一拍都重建畫面。
 async function senseBeat(){
   const before=dataFingerprint(senseData);
-  try{senseData=await api('/api/sense')}catch{return}
+  try{setSense(await api('/api/sense'))}catch{return}
   renderSenseBar();
   for(const w of senseData?.active_workers||[]){
     const t=w&&w.task_id&&w.seen_at?task(w.task_id):null;
@@ -363,7 +409,7 @@ async function refresh(opts={}){
       draw();return;
     }
   }
-  const [data,,,,newOfficeHandoffs]=await Promise.all([apiTasks(),loadGlobalCatalog(),groupsLoaded?Promise.resolve():loadGroups(),loadSense(),view==='office'?loadOfficeHandoffs(false):Promise.resolve(),loadPipelines(),view==='studio'?loadStudioEvents():Promise.resolve(),view==='office'?loadOfficeDashboard(officeDashDays):Promise.resolve()]);
+  const [data,,,,newOfficeHandoffs]=await Promise.all([apiTasks(),loadGlobalCatalog(),groupsLoaded?Promise.resolve():loadGroups(),loadSense(),view==='office'?officeHandoffFeed.poll():Promise.resolve(),loadPipelines(),view==='studio'?loadStudioEvents():Promise.resolve(),view==='office'?loadOfficeDashboard(officeDashDays):Promise.resolve()]);
   if(data&&typeof data.asset_ver==='string'){latestAssetVer=data.asset_ver;assetReload.handleAssetVersion(data.asset_ver)}
   tasks=data.tasks;archivedProjects=Array.isArray(data.archived_projects)?data.archived_projects:[];
   projectMeta=(data.project_meta&&typeof data.project_meta==='object')?data.project_meta:{};
@@ -420,11 +466,14 @@ function drawWork(){
   const projSet=new Set(tasks.map(t=>t.project));
   if(grpMode)for(const g of groupsData?.groups||[])projSet.add(g.project);
   $('filters').replaceChildren();
-  for(const [field,label,values] of [['project','專案',[...projSet].sort()],['state','狀態',Object.keys(stateNames)],['priority','優先度',[0,1,2,3]]]){
+  const stageList=Object.keys(stageNames);
+  for(const [field,label,values] of [['project','專案',[...projSet].sort()],['state','狀態',Object.keys(stateNames)],['stage','階段',stageList],['priority','優先度',[0,1,2,3]]]){
     const row=node('div',null,'chips');row.append(node('span',label));
-    for(const v of values){const on=filters[field].includes(v);
-      const b=button(field==='state'?stateNames[v]:field==='priority'?'P'+v:v,()=>change({[field]:on?filters[field].filter(x=>x!==v):[...filters[field],v]}));
+    for(const v of values){const cur=Array.isArray(filters[field])?filters[field]:[];const on=cur.includes(v);
+      const text=field==='state'?stateNames[v]:field==='stage'?stageNames[v]:field==='priority'?'P'+v:v;
+      const b=button(text,()=>change({[field]:on?cur.filter(x=>x!==v):[...cur,v]}));
       b.setAttribute('aria-pressed',on);
+      if(field==='stage')b.dataset.stageFilter=v;
       // 「草稿」原本是頂欄第七個分頁，現在是狀態篩選的第一顆，帶著草稿數量
       if(field==='state'&&v==='draft'){
         const n=draftCount();
@@ -441,7 +490,9 @@ function drawWork(){
   else if(focusGrp)$('drillText').textContent='篩選：需求群組 · '+focusGrp.title+'　';
 
   if(grpMode){
-    const res=renderGroupsView($('work'),groupsData,{...groupUi,filters,drill,focusGroupId:s.group,selectedTaskId:selected,nudgedIds},{
+    const stageVals=Array.isArray(filters.stage)?filters.stage:[];
+    const effDrill=stageVals.length?{label:stageVals.map(stageLabelZh).join('、'),test:t=>(!drill||drill.test(t))&&['project','state','priority'].every(k=>!filters[k].length||filters[k].includes(t[k]))&&stageVals.includes(taskStageKey(t))}:drill;
+    const res=renderGroupsView($('work'),groupsData,{...groupUi,filters,drill:effDrill,focusGroupId:s.group,selectedTaskId:selected,nudgedIds},{
       onOpenTask:id=>run(()=>openTask(id))(),
       onSelectTask:id=>{selected=id;document.querySelector('.task.selected')?.classList.remove('selected');
         document.querySelector('.task[data-id="'+CSS.escape(id)+'"]')?.classList.add('selected')},
@@ -472,9 +523,10 @@ function drawWork(){
 
   const wait=t=>(t.unmet||[]).map(u=>u.parent+' '+u.needs).join('、')||t.wait_for||'';
   const hideClosed=!drill&&!wantsClosed();
+  const stageVals=Array.isArray(filters.stage)?filters.stage:[];
   visible=tasks.filter(t=>(!hideClosed||t.state!=='closed') &&
-    (drill?drill.test(t):['project','state','priority'].every(k=>!filters[k].length||filters[k].includes(t[k]))) &&
-    [t.id,t.project,t.title,t.driver,t.term,wait(t),t.next_action].some(v=>String(v??'').toLowerCase().includes(filters.search.toLowerCase())));
+    (drill?drill.test(t):(['project','state','priority'].every(k=>!filters[k].length||filters[k].includes(t[k]))&&(!stageVals.length||stageVals.includes(taskStageKey(t))))) &&
+    [t.id,t.project,t.title,t.driver,t.term,wait(t),t.next_action,taskStageKey(t),stageLabelZh(taskStageKey(t))].some(v=>String(v??'').toLowerCase().includes(filters.search.toLowerCase())));
   if(!visible.some(t=>t.id===selected))selected=visible[0]?.id;
   $('count').textContent=visible.length+' / '+tasks.length+' 筆';const work=$('work');work.replaceChildren();work.className=board?'board':'';
   if(!visible.length){work.append(button(tasks.length?'清除篩選':'新增草稿',tasks.length?clear:newDraft));return}
@@ -492,7 +544,17 @@ function drawWork(){
       handle.ondragend=clearDragState;
       const activeRun=!t.paused&&['running','claiming','saved'].includes(t.state)&&t.term;
       const metaText=activeRun?(t.project+'　'+t.driver+' / '+t.term):t.project;
-      const title=node('div');title.append(node('strong',t.title),node('div',metaText,'meta'));
+      const metaRow=node('div',null,'meta task-meta-row');
+      const stKey=taskStageKey(t);
+      if(stKey){
+        const stBadge=node('span',stageLabelZh(stKey),'stage-badge is-'+stKey);
+        stBadge.dataset.stage=stKey;
+        metaRow.append(stBadge);
+      }
+      const cxBadge=complexityBadge(t);
+      if(cxBadge)metaRow.append(cxBadge);
+      metaRow.append(node('span',metaText));
+      const title=node('div');title.append(node('strong',t.title),metaRow);
       const senseRow=renderTaskSenseRow(t);if(senseRow.childNodes.length)title.append(senseRow);
       const alertChips=chips(t);if(alertChips.childNodes.length)title.append(alertChips);
       const status=node('div',stateNames[t.state], 'state '+t.state);if(t.paused&&t.state!=='closed')status.append(node('div','已暫停','paused'));
@@ -559,7 +621,7 @@ async function open(id,tab='detail'){
   if(t.stall_reason&&t.stall_reason!=='none')senseFields['停滯原因']=(STALL_REASON_ZH[t.stall_reason]||t.stall_reason)+(t.idle_mins>0?'（'+t.idle_mins+'m）':'');
   if(t.pr_ci)senseFields['PR CI']=PR_CI_ZH[t.pr_ci]||t.pr_ci;
   if(Array.isArray(t.unmet_deps)&&t.unmet_deps.length)senseFields['未達成前置']=t.unmet_deps.join('、');
-  const dl=node('dl');for(const [label,value] of Object.entries({'狀態':stateNames[t.state]+(t.paused?'　已暫停':''),...senseFields,'優先度':'P'+t.priority,'負責人':t.driver,'終端':t.term,'等待條件':t.wait_for,'下一步':t.next_action,'最後動作':t.last_action,'台北時間':time(t.last_at),'草稿':t.draft_status?'有草稿':'無草稿'})){
+  const dl=node('dl');for(const [label,value] of Object.entries({'狀態':stateNames[t.state]+(t.paused?'　已暫停':''),'階段':stageLabelZh(taskStageKey(t)),...(complexityKey(t)?{'複雜度':COMPLEXITY_TITLES[complexityKey(t)]}:{}),...senseFields,'優先度':'P'+t.priority,'負責人':t.driver,'終端':t.term,'等待條件':t.wait_for,'下一步':t.next_action,'最後動作':t.last_action,'台北時間':time(t.last_at),'草稿':t.draft_status?'有草稿':'無草稿'})){
     dl.append(node('dt',label),node('dd',value||'—'))}
   parts.push(dl,node('h3','前置與後繼'));
   $('detail').replaceChildren(...parts);
@@ -1496,10 +1558,12 @@ $('scopeTab').onclick=run(()=>showScope());
 // modules render into #dashboardView. Live updates (SSE, 15-second polling when the server is full) only report a
 // change; each screen refreshes itself and never closes an open dialog or clears what you are typing.
 let quotaData=null,dash=null,studioTimer=null,studioEvents=[];
-let officePrefs=null,officePacks=null,officeHandoffCursor=0,officeHandoffsInit=false,officeDash=null,officeDashDays=7;
+let officePrefs=null,officePacks=null,officeDash=null,officeDashDays=7;
 let rpgViewInstance=null,latestAssetVer='';
+// Scene memory belongs to view switches within this document, even if a different view was open at reload.
+try{sessionStorage.removeItem('tt.rpg.scene.v1')}catch{}
 const officeUi={pipelineId:'software-factory'};
-let pipelinesData={version:1,default_pipeline:'software-factory',pipelines:[],project_bindings:{},builtin_ids:['software-factory','content-studio','ops-desk']};
+let pipelinesData={version:1,default_pipeline:'software-factory',pipelines:[],project_bindings:{},builtin_ids:['software-factory','content-studio','ops-desk'],dispatcher_name:'',dispatcher_label:'總指揮'};
 const studioUi={pipelineId:'software-factory',pipeEditorOpen:false,stage:null,project:null,devFloor:0,demo:false,theater:false,dispatchOpen:false,dispatchStage:'dev',dispatchProject:null,openShelf:null,openEmpProject:null,rosterOpen:false,rosterQuery:'',sfx:null};
 const PRESET_NAMES={owner:'等你決定',blocked:'受阻',overdue:'逾期',idle:'閒置終端',ready_unblocked:'可派工',closed_window:'近期完成'};
 const STUDIO_TRANSITION_ZH={waiting:'已將任務移至待命',ready:'已將任務放上貨架',running:'已切回進行中',review:'已送交首席架構師審查',closed:'已標記交付！'};
@@ -1513,6 +1577,8 @@ async function loadPipelines(){
         pipelines:res.pipelines,
         project_bindings:(res.project_bindings&&typeof res.project_bindings==='object')?res.project_bindings:{},
         builtin_ids:Array.isArray(res.builtin_ids)?res.builtin_ids:['software-factory','content-studio','ops-desk'],
+        dispatcher_name:typeof res.dispatcher_name==='string'?res.dispatcher_name:'',
+        dispatcher_label:typeof res.dispatcher_label==='string'&&res.dispatcher_label?res.dispatcher_label:'總指揮',
       };
       if(studioUi.pipelineId&&!pipelinesData.pipelines.some(p=>p.id===studioUi.pipelineId)){
         studioUi.pipelineId=pipelinesData.default_pipeline||'software-factory';
@@ -1522,7 +1588,7 @@ async function loadPipelines(){
         officeUi.pipelineId=pipelinesData.default_pipeline||'software-factory';
       }
     }
-  }catch{pipelinesData=pipelinesData||{version:1,default_pipeline:'software-factory',pipelines:[],project_bindings:{},builtin_ids:[]}}
+  }catch{pipelinesData=pipelinesData||{version:1,default_pipeline:'software-factory',pipelines:[],project_bindings:{},builtin_ids:[],dispatcher_name:'',dispatcher_label:'總指揮'}}
   return pipelinesData;
 }
 async function mutatePipelines(payload,successMsg){
@@ -1535,6 +1601,8 @@ async function mutatePipelines(payload,successMsg){
       pipelines:res.pipelines,
       project_bindings:(res.project_bindings&&typeof res.project_bindings==='object')?res.project_bindings:{},
       builtin_ids:Array.isArray(res.builtin_ids)?res.builtin_ids:['software-factory','content-studio','ops-desk'],
+      dispatcher_name:typeof res.dispatcher_name==='string'?res.dispatcher_name:(pipelinesData?.dispatcher_name||''),
+      dispatcher_label:typeof res.dispatcher_label==='string'&&res.dispatcher_label?res.dispatcher_label:(pipelinesData?.dispatcher_label||'總指揮'),
     };
   }
   if(payload.action==='upsert_pipeline'&&payload.pipeline?.id){
@@ -1557,11 +1625,12 @@ async function loadStudioEvents(){
   try{const res=await api('/api/studio/events');studioEvents=Array.isArray(res?.events)?res.events:[]}catch{studioEvents=studioEvents||[]}
 }
 async function quickDispatchStudio({project,title,priority,stage}){
-  const isNative=stage==='spec'||stage==='dev';
-  const dispatchStage=isNative?stage:(['plan','intake','research','brief'].includes(stage)?'spec':'dev');
+  const normStage=normalizeStage(stage);
+  const isNative=normStage==='dispatch'||normStage==='spec'||normStage==='dev';
+  const dispatchStage=isNative?normStage:(['plan','intake','research','brief'].includes(normStage)?'spec':'dev');
   const res=await api('/api/studio/dispatch',{request_id:crypto.randomUUID(),project,title,priority,stage:dispatchStage,wake:true});
-  if(res?.id&&stage&&!isNative){
-    await api('/api/studio/task-state',{request_id:crypto.randomUUID(),task_id:res.id,state:'ready',stage});
+  if(res?.id&&normStage&&!isNative){
+    await api('/api/studio/task-state',{request_id:crypto.randomUUID(),task_id:res.id,state:'ready',stage:normStage});
   }
   await Promise.all([refresh(),loadStudioEvents()]);
   const relay=res?.relay||{};
@@ -1656,6 +1725,8 @@ function drawStudio(){
     pipelines:pipelinesData.pipelines,
     projectBindings:pipelinesData.project_bindings,
     defaultPipeline:pipelinesData.default_pipeline,
+    dispatcherName:pipelinesData.dispatcher_name||senseData?.dispatcher_name||'',
+    dispatcherLabel:pipelinesData.dispatcher_label||senseData?.dispatcher_label||'總指揮',
     nudgedIds,events:studioEvents,senseData,archivedProjects,projectMeta,
   },{
     onOpenTask:id=>run(()=>openTask(id,'detail'))(),
@@ -1733,22 +1804,9 @@ async function saveOfficePrefs(patch){
   if(res&&res.ok)officePrefs=res;
   return res;
 }
-async function loadOfficeHandoffs(initial=false){
-  try{
-    if(initial||!officeHandoffsInit){
-      const res=await api('/api/office/handoffs?limit=30');
-      officeHandoffCursor=Number(res?.latest_id)||0;
-      officeHandoffsInit=true;
-      return [];
-    }
-    const res=await api('/api/office/handoffs?since='+officeHandoffCursor+'&limit=30');
-    const latest=Number(res?.latest_id)||0;
-    if(latest>officeHandoffCursor)officeHandoffCursor=latest;
-    return Array.isArray(res?.handoffs)?res.handoffs:[];
-  }catch{
-    return [];
-  }
-}
+// 快遞員的事件來源：游標與「不重播舊事件」的規則都在 live.js 的 createHandoffFeed。
+const officeHandoffFeed=createHandoffFeed({load:query=>api('/api/office/handoffs?'+query)});
+let officeFeedLive=false;  // 辦公室掛著的期間為 true；離開後再進來要重新對齊游標
 async function loadOfficeDashboard(days=officeDashDays){
   const d=[7,14,30].includes(Number(days))?Number(days):7;
   officeDashDays=d;
@@ -1766,6 +1824,8 @@ function drawOffice(newHandoffs=[]){
     pipelines:pipelinesData.pipelines,
     projectBindings:pipelinesData.project_bindings,
     defaultPipeline:pipelinesData.default_pipeline,
+    dispatcherName:pipelinesData.dispatcher_name||senseData?.dispatcher_name||'',
+    dispatcherLabel:pipelinesData.dispatcher_label||senseData?.dispatcher_label||'總指揮',
     pipelineId:officeUi.pipelineId,
     nudgedIds,
     senseData,
@@ -1774,6 +1834,7 @@ function drawOffice(newHandoffs=[]){
     prefs:officePrefs,
     officePacks,
     handoffs:Array.isArray(newHandoffs)?newHandoffs:[],
+    serverNow:officeHandoffFeed.serverNowMs,
     dashboard:officeDash,
     dashboardDays:officeDashDays,
     groupsData,
@@ -1824,10 +1885,14 @@ function drawRpg(){
   if(!rpgViewInstance){
     rpgViewInstance=viewModules.rpg.createRpgView({
       container:$('rpgView'),
+      focusProject:routeState().project||null,
+      onBotTalk:postOfficeBotTalk,
+      onBriefSent:run(refresh),
       api,
       getTasks:()=>tasks,
       getSense:()=>senseData,
       onOpenTask:id=>run(()=>openTask(id,'detail'))(),
+      onRegisterCommands:provider=>registerPaletteCommands('rpg',provider),
       assetBase:'/static/assets/rpg',
     });
     rpgViewInstance.mount();
@@ -1878,6 +1943,7 @@ async function show(s){
   document.body.classList.toggle('is-rpg-view',v==='rpg');
   if(v!=='studio'){studioUi.theater=false;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.rosterOpen=false;studioUi.rosterQuery='';studioUi.pipeEditorOpen=false;stopStudioTicker();viewModules.studio?.destroyStudio($('studioView'))}
   if(v!=='office'){viewModules.office?.destroyOffice($('officeView'));registerPaletteCommands('office',null)}
+  if(v!=='office')officeFeedLive=false;
   if(v!=='rpg'){unmountRpg()}
   leaveParallel();
   renderSenseBar();
@@ -1908,11 +1974,16 @@ async function show(s){
       const knownProjs=[...new Set([...(data.projects||[]),...Object.keys(projectMeta).filter(k=>!projectMeta[k]?.archived)])].sort();
       $('projects').replaceChildren(...knownProjs.map(p=>node('option',p)));
     }):Promise.resolve();
+    // 進辦公室（首次載入、重新整理、從別的視圖回來）先把事件游標移到最新：進來之前發生的派送是歷史，不補播。
+    // 已經在辦公室裡的重繪則照常往下接。
+    const entering=!officeFeedLive;
+    officeFeedLive=true;
+    if(entering)officePendingHandoffs.length=0;
     const [,,,handoffs]=await Promise.all([
       initTasks,
       loadOfficePrefs(),
       loadPipelines(),
-      loadOfficeHandoffs(!officeHandoffsInit),
+      entering?officeHandoffFeed.rebase():officeHandoffFeed.poll(),
       loadOfficePacks(),
       loadOfficeDashboard(officeDashDays),
       groupsLoaded?Promise.resolve():loadGroups(),

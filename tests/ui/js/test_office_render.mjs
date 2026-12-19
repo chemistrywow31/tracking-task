@@ -338,8 +338,8 @@ test('office-render v2 Wave A: 2240x1472 openplan masters + 20 v2_* masks + 8 mo
     if (expectedH) assert.equal(h, expectedH, `${rel} height mismatch`);
   };
 
-  // 8 honey-walnut desk layers + 5 tabletop props + 4 room nameplates + 6 Boss inbox trays + 2 legacy wall props,
-  // all at native size
+  // 8 honey-walnut desk layers + 5 tabletop props + 4 room nameplates + 6 Boss inbox trays + the divergence meter
+  // side table (day / night) + 2 legacy wall props, all at native size
   const propDims = {
     boss_inbox_empty_day: [40, 28], boss_inbox_empty_night: [40, 28], boss_inbox_docs_day: [40, 28],
     boss_inbox_docs_night: [40, 28], boss_inbox_alert_day: [40, 28], boss_inbox_alert_night: [40, 28],
@@ -349,6 +349,7 @@ test('office-render v2 Wave A: 2240x1472 openplan masters + 20 v2_* masks + 8 mo
     pod_desk_north_fg_day: [184, 130], pod_desk_north_fg_night: [184, 130],
     prop_mug: [19, 17], prop_succulent: [19, 23], prop_lamp_day: [28, 36], prop_lamp_night: [46, 52], prop_notebook: [32, 22],
     plaque_compact_day: [132, 28], plaque_compact_night: [132, 28], plaque_wide_day: [176, 28], plaque_wide_night: [176, 28],
+    divergence_table_day: [96, 84], divergence_table_night: [96, 84],
   };
   assert.deepEqual(
     Object.keys(OFFICE_ASSET_MANIFEST.props).sort(),
@@ -946,6 +947,166 @@ test('office-render: hitTestWorld accurately distinguishes rooms, signboard, 256
   assert.equal(emptyHit.room, null);
   assert.equal(emptyHit.kind, null);
   assert.equal(emptyHit.stackKind, null);
+
+  renderer.dispose();
+});
+
+test('office-render: SRE Server Room renders live deploy pulse & blocked alert LEDs cleanly in dark/light themes', () => {
+  const renderer = createOfficeRenderer({ disableHdAssets: true });
+  const bp = BUILTIN_BLUEPRINTS['software-factory'];
+
+  for (const theme of ['dark', 'light']) {
+    // 1. Live active deploy (activeCount > 0, deployFlash = 0)
+    const activeState = buildRichSimState(bp, 3, true, { deployFlash: 0 });
+    const sreRoom = activeState.floorplan.roomsById['dept:done'];
+    assert.ok(sreRoom);
+    activeState.sreDeployFlash = 0;
+    activeState.roomMetrics[sreRoom.id] = {
+      activeCount: 1,
+      queuedCount: 0,
+      blockedCount: 0,
+      alertCount: 0,
+      deployFlash: 0,
+      isLit: true,
+    };
+    const cam = createCameraState({
+      worldW: activeState.floorplan.worldW,
+      worldH: activeState.floorplan.worldH,
+      viewW: 2240,
+      viewH: 1472,
+      x: 1120,
+      y: 736,
+      zoom: 1.0,
+    });
+
+    const activeCtx = createSpyCanvasCtx();
+    renderer.renderWorld(activeCtx, 2240, 1472, activeState, cam, { theme });
+    assert.equal(activeCtx.calls.saveCount, activeCtx.calls.restoreCount, `active deploy (${theme}): balanced save/restore`);
+    assert.ok(
+      activeCtx.calls.gradients.some((g) => g.stops.some((s) => s.color.includes('34, 211, 238'))),
+      `active deploy (${theme}): expected pulsing cyan console glow`,
+    );
+    assert.ok(
+      activeCtx.calls.gradients.some((g) => g.stops.some((s) => s.color.includes('52, 211, 153'))),
+      `active deploy (${theme}): expected emerald server rack activity glow`,
+    );
+
+    // 2. Blocked deploy (blockedCount > 0, activeCount = 0, deployFlash = 0) across both alert blink phases
+    for (const tick of [0, 8]) {
+      const blockedState = buildRichSimState(bp, 3, true, { deployFlash: 0 });
+      blockedState.tick = tick;
+      blockedState.sreDeployFlash = 0;
+      blockedState.roomMetrics[sreRoom.id] = {
+        activeCount: 0,
+        queuedCount: 0,
+        blockedCount: 1,
+        alertCount: 1,
+        deployFlash: 0,
+        isLit: true,
+      };
+      const blockedCtx = createSpyCanvasCtx();
+      renderer.renderWorld(blockedCtx, 2240, 1472, blockedState, cam, { theme });
+      assert.equal(blockedCtx.calls.saveCount, blockedCtx.calls.restoreCount, `blocked deploy (${theme}, t=${tick}): balanced save/restore`);
+      const hasAlertGlow = blockedCtx.calls.gradients.some(
+        (g) => g.stops.some((s) => s.color.includes('239, 68, 68') || s.color.includes('245, 158, 11')),
+      );
+      assert.equal(hasAlertGlow, true, `blocked deploy (${theme}, t=${tick}): expected red/amber server rack alert glow`);
+      const hasAlertLeds = blockedCtx.calls.fillRect.some(
+        (r) => r.x >= 2000 && r.y >= 1130 && (r.fillStyle === '#ef4444' || r.fillStyle === '#f59e0b' || r.fillStyle === '#f87171'),
+      );
+      assert.equal(hasAlertLeds, true, `blocked deploy (${theme}, t=${tick}): expected red/amber alert LEDs on east-wall racks`);
+    }
+  }
+
+  renderer.dispose();
+});
+
+test('office-render PR-D2: War Room dual desk nameplates, active amber glow vs calm idle & dual-seat hitTestWorld', () => {
+  const renderer = createOfficeRenderer({ disableHdAssets: true });
+  const bp = BUILTIN_BLUEPRINTS['software-factory'];
+  const baseState = buildRichSimState(bp, 3, true, { deployFlash: 0 });
+  const warRoom = baseState.floorplan.roomsById['dept:spec'];
+  assert.ok(warRoom && warRoom.hasDualSeats);
+
+  const dispSeat = warRoom.seats[0].seatPoint;
+  const cmdSeat = warRoom.seats[1].seatPoint;
+  const dispAgent = {
+    id: 'agent:dept:dispatch',
+    label: 'Pilot 總指揮',
+    role: 'dispatcher',
+    homeRoomId: warRoom.id,
+    x: dispSeat.wx,
+    y: dispSeat.wy,
+    facing: 'down',
+    pose: 'idle',
+    activity: 'idle',
+    inChair: true,
+    avatar: composeAvatar('dept:dispatcher:dispatch', { role: 'dispatcher', accentColor: '#f59e0b' }),
+  };
+  const cmdAgent = {
+    id: 'agent:dept:spec',
+    label: '指揮官',
+    role: 'commander',
+    homeRoomId: warRoom.id,
+    x: cmdSeat.wx,
+    y: cmdSeat.wy,
+    facing: 'down',
+    pose: 'idle',
+    activity: 'idle',
+    inChair: true,
+    avatar: composeAvatar('dept:commander:spec', { role: 'commander', accentColor: '#38bdf8' }),
+  };
+  baseState.agents = [dispAgent, cmdAgent];
+  baseState.dispatcherLabel = 'Pilot 總指揮';
+  baseState.dispatcherActive = false;
+
+  const cam = createCameraState({
+    worldW: baseState.floorplan.worldW,
+    worldH: baseState.floorplan.worldH,
+    viewW: 1200,
+    viewH: 800,
+    x: 450,
+    y: 420,
+    zoom: 1.0,
+  });
+
+  // 1. Idle state: both nameplates render cleanly, zero active amber tabletop glow
+  const idleCtx = createSpyCanvasCtx();
+  renderer.renderWorld(idleCtx, 1200, 800, baseState, cam, { theme: 'dark' });
+  const idleTexts = idleCtx.calls.fillText.map((t) => t.text);
+  assert.ok(idleTexts.some((t) => t.includes('Pilot 總指揮')), 'dispatcher desk nameplate must show dynamic dispatcherLabel');
+  assert.ok(idleTexts.some((t) => t.includes('受理・分流・派工')), 'dispatcher desk nameplate must show subtitle');
+  assert.ok(idleTexts.some((t) => t.includes('指揮官')), 'commander desk nameplate must show title');
+  assert.ok(idleTexts.some((t) => t.includes('規劃・切 PR')), 'commander desk nameplate must show subtitle');
+  const hasIdleAmberGlow = idleCtx.calls.gradients.some(
+    (g) => Math.abs(g.x0 - 414) <= 4 && Math.abs(g.y0 - 414) <= 4,
+  );
+  assert.equal(hasIdleAmberGlow, false, 'idle Chief Dispatcher must emit ZERO active amber console glow');
+
+  // 2. Active real signal: warm amber glow lights up Chief Dispatcher side of War Table
+  dispAgent.pose = 'sit_type';
+  dispAgent.activity = 'working';
+  baseState.dispatcherActive = true;
+  const activeCtx = createSpyCanvasCtx();
+  renderer.renderWorld(activeCtx, 1200, 800, baseState, cam, { theme: 'dark', selectedAgentId: dispAgent.id });
+  const hasActiveAmberGlow = activeCtx.calls.gradients.some(
+    (g) => Math.abs(g.x0 - 414) <= 4 && Math.abs(g.y0 - 414) <= 4 && g.stops.some((s) => s.color.includes('245, 158, 11')),
+  );
+  assert.equal(hasActiveAmberGlow, true, 'active Chief Dispatcher must light up warm amber console glow');
+
+  // 3. hitTestWorld cleanly separates both seats and both desk nameplates
+  const toSc = (wx, wy) => ({
+    x: (wx - cam.x) * cam.zoom + 1200 * 0.5,
+    y: (wy - cam.y) * cam.zoom + 800 * 0.5,
+  });
+  const dSprite = toSc(dispSeat.wx, dispSeat.wy - 36);
+  const cSprite = toSc(cmdSeat.wx, cmdSeat.wy - 36);
+  const dPlate = toSc(394, 442);
+  const cPlate = toSc(474, 442);
+  assert.equal(renderer.hitTestWorld(baseState, cam, dSprite.x, dSprite.y, 1200, 800).agent?.id, 'agent:dept:dispatch');
+  assert.equal(renderer.hitTestWorld(baseState, cam, cSprite.x, cSprite.y, 1200, 800).agent?.id, 'agent:dept:spec');
+  assert.equal(renderer.hitTestWorld(baseState, cam, dPlate.x, dPlate.y, 1200, 800).agent?.id, 'agent:dept:dispatch');
+  assert.equal(renderer.hitTestWorld(baseState, cam, cPlate.x, cPlate.y, 1200, 800).agent?.id, 'agent:dept:spec');
 
   renderer.dispose();
 });

@@ -304,6 +304,100 @@ class SenseApiTests(unittest.TestCase):
             for k in ('live_state', 'live_worker', 'live_seen_at', 'stall_reason', 'pr_ci', 'unmet_deps'):
                 self.assertEqual(single[k], by_id[tid][k], f'{tid}.{k}')
 
+    def test_a_waiting_task_held_back_by_a_dependency_is_queued_whatever_the_sensor_filed(self):
+        """The sensor writes live_state=waiting on every waiting task, also on one that --after still holds back.
+        Its unmet parents are known here, so it reports 'queued' (what the views mark as waiting for a parent),
+        exactly as it does before the sensor's first pass."""
+        enrich = sense['enrich_task']
+        now = self.now
+
+        def row(state='waiting', handoff_ref=None, paused=0):
+            return {'id': 'child', 'state': state, 'paused': paused, 'runner': 'idle', 'last_at': now - 600,
+                    'term': None, 'handoff_ref': handoff_ref}
+
+        sensed = 'complexity=C1|stage=dev|live_state=waiting|stall_reason=none'
+        before = enrich(row(), now, dep_unmet=('parent',))
+        after = enrich(row(handoff_ref=sensed), now, dep_unmet=('parent',))
+        self.assertEqual((before['live_state'], before['unmet_deps']), ('queued', ['parent']))
+        self.assertEqual((after['live_state'], after['unmet_deps']), ('queued', ['parent']),
+                         'the sensor passing over the task does not take the mark away')
+        # after= in handoff_ref with an open parent counts the same as the dependency table
+        via_ref = enrich(row(handoff_ref=sensed + '|after=parent'), now, task_states={'parent': 'running'})
+        self.assertEqual((via_ref['live_state'], via_ref['unmet_deps']), ('queued', ['parent']))
+        for state in ('ready', 'draft'):
+            self.assertEqual(enrich(row(state, sensed), now, dep_unmet=('parent',))['live_state'], 'queued', state)
+
+        # Nothing holds it back any more: it is plainly waiting
+        self.assertEqual(enrich(row(handoff_ref=sensed), now)['live_state'], 'waiting')
+        done = enrich(row(handoff_ref=sensed + '|after=parent'), now, task_states={'parent': 'closed'})
+        self.assertEqual((done['live_state'], done['unmet_deps']), ('waiting', []))
+        # Waiting on a person, not on a parent: a pause and a decision stay 'waiting'
+        self.assertEqual(enrich(row(handoff_ref=sensed, paused=1), now, dep_unmet=('parent',))['live_state'], 'waiting')
+        self.assertEqual(enrich(row('decision', sensed), now, dep_unmet=('parent',))['live_state'], 'waiting')
+        # Every other verdict of the sensor stands
+        for verdict in ('stalled', 'starved', 'idle', 'live'):
+            got = enrich(row('ready', f'live_state={verdict}|live_seen={now - 5}'), now, dep_unmet=('parent',))
+            self.assertEqual(got['live_state'], verdict, verdict)
+
+    def test_live_claims_expire_without_a_recent_sighting(self):
+        """A live claim is only as good as its last sighting: once the sensor (or the agent's own heartbeat)
+        has been silent for LIVE_CLAIM_TTL_SEC the task stops reporting live, its worker and its live stage."""
+        enrich = sense['enrich_task']
+        ttl = sense['LIVE_CLAIM_TTL_SEC']
+        self.assertEqual(ttl, sense['STALE_SENSOR_SEC'], 'same limit as the stale-sensor flag of /api/sense')
+        now = self.now
+
+        def row(handoff_ref=None, runner='unknown'):
+            return {'id': 't-1', 'state': 'running', 'paused': 0, 'runner': runner, 'last_at': now - 4000,
+                    'term': None, 'handoff_ref': handoff_ref}
+
+        def claim(seen):
+            return f'live_state=live|live_worker=wt-1|live_stage=review|live_seen={seen}|stall_reason=none'
+
+        fresh = enrich(row(claim(now - 15)), now)
+        self.assertEqual((fresh['live_state'], fresh['live_worker'], fresh['live_stage']), ('live', 'wt-1', 'review'))
+        edge = enrich(row(claim(now - ttl)), now)
+        self.assertEqual(edge['live_state'], 'live', 'exactly at the limit still counts')
+
+        expired = enrich(row(claim(now - ttl - 1)), now)
+        self.assertEqual(expired['live_state'], 'idle')
+        self.assertIsNone(expired['live_worker'])
+        self.assertEqual(expired['live_stage'], '')
+        self.assertEqual(expired['live_seen_at'], now - ttl - 1, 'the last sighting itself is still reported')
+
+        # No sighting time at all: nothing to judge the claim by, so it stands
+        undated = enrich(row('live_state=live|live_worker=wt-1'), now)
+        self.assertEqual((undated['live_state'], undated['live_worker']), ('live', 'wt-1'))
+
+        # Derived from an agent session: a session left 'active' by an agent that went away expires the same way
+        session = {'state': 'active', 'handle': 'wt-hs', 'worktree_path': None, 'harness': 'claude',
+                   'last_seen_at': now - 25}
+        self.assertEqual(enrich(row(), now, session=session)['live_state'], 'live')
+        gone = enrich(row(), now, session=dict(session, last_seen_at=now - ttl - 60))
+        self.assertEqual(gone['live_state'], 'idle')
+        self.assertIsNone(gone['live_worker'])
+
+        # The sensor went quiet but the agent's own session still reports: the newer of the two sightings counts,
+        # so a task somebody is on is not turned idle just because the sensor's note about it is old
+        old_claim = claim(now - ttl - 600)
+        kept = enrich(row(old_claim), now, session=dict(session, last_seen_at=now - 5))
+        self.assertEqual((kept['live_state'], kept['live_worker']), ('live', 'wt-1'))
+        self.assertEqual(kept['live_seen_at'], now - 5, 'the sighting reported is the newer one')
+        # ...a session that is no longer active vouches for nothing, however recent its last word
+        ended = enrich(row(old_claim), now, session=dict(session, state='idle', last_seen_at=now - 5))
+        self.assertEqual(ended['live_state'], 'idle')
+        self.assertEqual(ended['live_seen_at'], now - ttl - 600)
+        # ...nor does an active session that has itself been silent past the limit
+        both_old = enrich(row(old_claim), now, session=dict(session, last_seen_at=now - ttl - 1))
+        self.assertEqual(both_old['live_state'], 'idle')
+        # ...and a newer sensor note is not replaced by an older session heartbeat
+        newer_note = enrich(row(claim(now - 3)), now, session=dict(session, last_seen_at=now - 90))
+        self.assertEqual(newer_note['live_seen_at'], now - 3)
+
+        # Only the live claim expires; a stall verdict is not a liveness claim
+        stalled = enrich(row(f'live_state=stalled|stall_reason=no_active_worker|live_seen={now - 9000}'), now)
+        self.assertEqual((stalled['live_state'], stalled['stall_reason']), ('stalled', 'no_active_worker'))
+
     def test_sense_endpoint_missing_and_populated_hub_db_and_sse(self):
         # 1. Missing hub DB -> graceful zeros, stale_sensor=True, file NOT created
         self.assertFalse(self.hub_path.exists())
@@ -324,6 +418,16 @@ class SenseApiTests(unittest.TestCase):
             mail_pending_count=0,
             mem_count=0,
             mac_mini_online=False,
+            mac_mini_reported=False,
+            dispatcher_status=dict(
+                active=False,
+                bot_working=False,
+                bot_name='',
+                active_dispatch_tasks=[],
+                recent_dispatches=[],
+            ),
+            dispatcher_name='',
+            dispatcher_label='總指揮',
         ))
         self.assertFalse(self.hub_path.exists())
         self.assertEqual(self._call(srv, 'GET', '/api/sense', host_override='evil.test')[0], 403)
@@ -342,7 +446,23 @@ class SenseApiTests(unittest.TestCase):
         self.assertEqual(fresh['mail_pending_count'], 3)
         self.assertEqual(fresh['mem_count'], 7)
         self.assertTrue(fresh['mac_mini_online'])
+        self.assertTrue(fresh['mac_mini_reported'])
         self.assertIsInstance(fresh['sensor_age_s'], int)
+
+        # A sensor that never looks at the remote host: "not online" is then "not reported", not an outage
+        with sqlite3.connect(self.hub_path) as hub:
+            hub.execute("DELETE FROM sense_state WHERE key IN ('mac_mini_online', 'remote_hub_online')")
+        unreported = sense['read_hub_sense'](self.hub_path, now=self.now)
+        self.assertFalse(unreported['stale_sensor'])
+        self.assertFalse(unreported['mac_mini_online'])
+        self.assertFalse(unreported['mac_mini_reported'])
+        _seed_hub_db(self.hub_path, self.now, stale=False, stalled=2, starved=1,
+                     pending_mail=3, active_decisions=7, mac_mini_online=False)
+        reported_off = sense['read_hub_sense'](self.hub_path, now=self.now)
+        self.assertFalse(reported_off['mac_mini_online'])
+        self.assertTrue(reported_off['mac_mini_reported'], 'the sensor looked and the host was away')
+        _seed_hub_db(self.hub_path, self.now, stale=False, stalled=2, starved=1,
+                     pending_mail=3, active_decisions=7, mac_mini_online=True)
 
         # Watcher picks up hub_db changes within a few ticks
         changed = False
@@ -861,6 +981,224 @@ print(json.dumps({{'ok': True, 'woke': True}}))
             'role': 'lead',
             'age_text': '1m',
         })
+
+    def test_sense_recent_dispatch_names_its_task_only_when_the_sensor_does(self):
+        """`task_id` lets the Office match a mail signal to the same hand-over in the task event feed."""
+        _seed_hub_db(self.hub_path, self.now, stale=False)
+        secret_tok = 'sk-' + 'x' * 16
+        base = {'from_agent': 'bot:dispatcher-main', 'to_agent': 'bot:project-alpha', 'project': 'alpha', 'status': 'pending'}
+        payload = {
+            'active': True,
+            'recent_dispatches': [
+                dict(base, id='mail-201', created_at=self.now - 9, task_id='  alpha-7  '),
+                dict(base, id='mail-202', created_at=self.now - 8),
+                dict(base, id='mail-203', created_at=self.now - 7, task_id=''),
+                dict(base, id='mail-204', created_at=self.now - 6, task_id=None),
+                dict(base, id='mail-205', created_at=self.now - 5, task_id=f'alpha-{secret_tok}'),
+                dict(base, id='mail-206', created_at=self.now - 4, task_id='t' * 400),
+            ],
+        }
+        db = sqlite3.connect(self.hub_path)
+        db.execute(
+            'INSERT OR REPLACE INTO sense_state(key, value, updated_at) VALUES (?,?,?)',
+            ('dispatcher_status_json', json.dumps(payload), self.now),
+        )
+        db.commit()
+        db.close()
+
+        srv = self._start_server(self.hub_path)
+        st, _, snap = self._call(srv, 'GET', '/api/sense')
+        self.assertEqual(st, 200)
+        rows = {r['id']: r for r in snap['dispatcher_status']['recent_dispatches']}
+        self.assertEqual(sorted(rows), ['mail-201', 'mail-202', 'mail-203', 'mail-204', 'mail-205', 'mail-206'])
+        self.assertEqual(rows['mail-201']['task_id'], 'alpha-7')
+        self._assert_unnamed_dispatches_keep_their_shape(rows, secret_tok)
+
+        # The sensor does not have to name the task: a relayed mail's own mailbox row does. What the sensor
+        # said wins, a mail sent for no task stays unnamed, and the looked-up value is scrubbed like the rest.
+        db = sqlite3.connect(self.hub_path)
+        db.execute('ALTER TABLE mailbox ADD COLUMN task_id TEXT')
+        for mail_id, task_id in (
+            ('mail-201', 'other-1'), ('mail-202', 'alpha-9'), ('mail-203', ''), ('mail-204', f'alpha-{secret_tok}'),
+        ):
+            db.execute(
+                'INSERT INTO mailbox(id, from_agent, to_agent, subject, body, status, created_at, task_id) '
+                "VALUES (?,'sys:tt-sync','bot:project-alpha','subj','body','pending',?,?)",
+                (mail_id, self.now - 9, task_id),
+            )
+        db.commit()
+        db.close()
+        st2, _, snap2 = self._call(srv, 'GET', '/api/sense')
+        self.assertEqual(st2, 200)
+        named = {r['id']: r for r in snap2['dispatcher_status']['recent_dispatches']}
+        self.assertEqual(named['mail-201']['task_id'], 'alpha-7')
+        self.assertEqual(named['mail-202']['task_id'], 'alpha-9')
+        self.assertNotIn('task_id', named['mail-203'])
+        self.assertNotIn(secret_tok, named['mail-204']['task_id'])
+        self.assertIn('[redacted]', named['mail-204']['task_id'])
+
+    def _assert_unnamed_dispatches_keep_their_shape(self, rows, secret_tok):
+        # No task named -> the entry keeps exactly the fields it always had
+        legacy_keys = {'id', 'from_agent', 'to_agent', 'project', 'status', 'created_at'}
+        for rid in ('mail-202', 'mail-203', 'mail-204'):
+            self.assertEqual(set(rows[rid]), legacy_keys, rid)
+        # Same scrubbing and length cap as every other sensor-supplied string
+        self.assertNotIn(secret_tok, rows['mail-205']['task_id'])
+        self.assertLessEqual(len(rows['mail-206']['task_id']), 128)
+
+    def test_sense_dispatcher_status_scrubbing_fallback_and_dispatch_aliases(self):
+        # 1) Stage alias normalization + segment backward compatibility (zero DB schema change)
+        self.assertEqual(sense['normalize_stage_slug']('dispatch'), 'dispatch')
+        self.assertEqual(sense['normalize_stage_slug']('triage'), 'dispatch')
+        self.assertEqual(sense['normalize_stage_slug']('assign'), 'dispatch')
+        self.assertEqual(sense['stage_to_segment']('dispatch'), 'spec')
+        self.assertEqual(sense['stage_to_segment']('triage'), 'spec')
+        self.assertEqual(sense['stage_to_segment']('assign'), 'spec')
+
+        srv = self._start_server(self.hub_path)
+
+        # 2) Missing hub DB -> clean fallback dispatcher_status + dynamic dispatcher_label from TT_PROFILE
+        prof_path = Path(self.folder.name) / 'sense-profile.json'
+        prof_path.write_text(json.dumps({'driver': 'Nova'}), encoding='utf-8')
+        prof_path.chmod(0o600)
+        with patch.dict(os.environ, {'TT_PROFILE': str(prof_path)}):
+            st0, _, snap0 = self._call(srv, 'GET', '/api/sense')
+        self.assertEqual(st0, 200)
+        self.assertEqual(snap0['dispatcher_name'], 'Nova')
+        self.assertEqual(snap0['dispatcher_label'], 'Nova 總指揮')
+        self.assertEqual(snap0['dispatcher_status'], dict(
+            active=False,
+            bot_working=False,
+            bot_name='',
+            active_dispatch_tasks=[],
+            recent_dispatches=[],
+        ))
+
+        # 3) Populated sense_state.dispatcher_status_json -> parsed, whitelisted (drops body/subject), secrets scrubbed
+        _seed_hub_db(self.hub_path, self.now, stale=False)
+        secret_tok = 'sk-' + 'x' * 16
+        disp_payload = {
+            'active': True,
+            'bot_working': True,
+            'bot_name': 'bot:dispatcher-main',
+            'active_dispatch_tasks': [
+                {
+                    'id': 'alpha-disp-1',
+                    'project': 'alpha',
+                    'title': f'分派任務 {secret_tok}',
+                    'state': 'running',
+                    'body': 'RAW SECRET BODY MUST BE DROPPED',
+                },
+            ],
+            'recent_dispatches': [
+                {
+                    'id': 'mail-101',
+                    'from_agent': 'bot:dispatcher-main',
+                    'to_agent': 'bot:project-alpha',
+                    'project': 'alpha',
+                    'status': 'pending',
+                    'created_at': self.now - 15,
+                    'subject': 'SHOULD NOT LEAK',
+                    'body': 'SHOULD NOT LEAK',
+                },
+            ],
+        }
+        db = sqlite3.connect(self.hub_path)
+        db.execute(
+            'INSERT OR REPLACE INTO sense_state(key, value, updated_at) VALUES (?,?,?)',
+            ('dispatcher_status_json', json.dumps(disp_payload), self.now),
+        )
+        db.commit()
+        db.close()
+
+        st1, _, snap1 = self._call(srv, 'GET', '/api/sense')
+        self.assertEqual(st1, 200)
+        ds = snap1['dispatcher_status']
+        self.assertTrue(ds['active'])
+        self.assertTrue(ds['bot_working'])
+        self.assertEqual(ds['bot_name'], 'bot:dispatcher-main')
+        self.assertEqual(len(ds['active_dispatch_tasks']), 1)
+        self.assertEqual(set(ds['active_dispatch_tasks'][0].keys()), {'id', 'project', 'title', 'state'})
+        self.assertNotIn(secret_tok, ds['active_dispatch_tasks'][0]['title'])
+        self.assertIn('[redacted]', ds['active_dispatch_tasks'][0]['title'])
+        self.assertEqual(len(ds['recent_dispatches']), 1)
+        self.assertEqual(
+            ds['recent_dispatches'][0],
+            dict(
+                id='mail-101',
+                from_agent='bot:dispatcher-main',
+                to_agent='bot:project-alpha',
+                project='alpha',
+                status='pending',
+                created_at=self.now - 15,
+            ),
+        )
+
+        # 4) Malformed JSON in dispatcher_status_json -> graceful empty fallback
+        db = sqlite3.connect(self.hub_path)
+        db.execute(
+            'INSERT OR REPLACE INTO sense_state(key, value, updated_at) VALUES (?,?,?)',
+            ('dispatcher_status_json', '{not-valid-json', self.now),
+        )
+        db.commit()
+        db.close()
+        st2, _, snap2 = self._call(srv, 'GET', '/api/sense')
+        self.assertEqual(st2, 200)
+        self.assertEqual(snap2['dispatcher_status'], dict(
+            active=False,
+            bot_working=False,
+            bot_name='',
+            active_dispatch_tasks=[],
+            recent_dispatches=[],
+        ))
+
+        # 5) Quick dispatch & task-state support for dispatch + aliases (triage / assign)
+        req_disp = str(uuid.uuid4())
+        st_d, _, created = self._call(
+            srv, 'POST', '/api/studio/dispatch',
+            dict(request_id=req_disp, project='alpha', title='受理跨專案新需求', stage='triage', wake=False),
+            csrf=True,
+        )
+        self.assertEqual(st_d, 201)
+        self.assertEqual(created['stage'], 'dispatch')
+        self.assertEqual(created['next_action'], '待總指揮受理分派')
+
+        # Replay preserves normalized stage='dispatch'
+        st_rep, _, rep = self._call(
+            srv, 'POST', '/api/studio/dispatch',
+            dict(request_id=req_disp, project='alpha', title='受理跨專案新需求', stage='triage', wake=False),
+            csrf=True,
+        )
+        self.assertEqual(st_rep, 200)
+        self.assertTrue(rep['replayed'])
+        self.assertEqual(rep['stage'], 'dispatch')
+
+        # DB row uses legacy segment='spec' (zero schema change) and handoff_ref stage=dispatch
+        tdb = sqlite3.connect(self.db_path)
+        tdb.row_factory = sqlite3.Row
+        row = tdb.execute('SELECT segment, handoff_ref FROM task WHERE id=?', (created['id'],)).fetchone()
+        tdb.close()
+        self.assertEqual(row['segment'], 'spec')
+        self.assertIn('stage=dispatch', row['handoff_ref'] or '')
+
+        # Transition dispatch -> spec records dir=advance; spec -> assign normalizes to dispatch with dir=rework
+        req_adv = str(uuid.uuid4())
+        st_adv, _, res_adv = self._call(
+            srv, 'POST', '/api/studio/task-state',
+            dict(task_id=created['id'], state='running', stage='spec', request_id=req_adv),
+            csrf=True,
+        )
+        self.assertEqual(st_adv, 200)
+        self.assertEqual(res_adv['stage'], 'spec')
+        req_rw = str(uuid.uuid4())
+        st_rw, _, res_rw = self._call(
+            srv, 'POST', '/api/studio/task-state',
+            dict(task_id=created['id'], state='ready', stage='assign', request_id=req_rw),
+            csrf=True,
+        )
+        self.assertEqual(st_rw, 200)
+        self.assertEqual(res_rw['stage'], 'dispatch')
+        self.assertEqual(res_rw['segment'], 'spec')
 
 
 if __name__ == '__main__':

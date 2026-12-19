@@ -1,6 +1,7 @@
 // ---------------- Boss Paper-Doll Customizer Popover, Company Signboard Popover, Lounge TV & Audio Popover
 // Office World (?view=office): the settings popovers and the lounge TV wall (world-synced YouTube overlay, its
-// control popover, the theater lightbox and the iframe lifecycle), with the rules that open and close them.
+// control popover, the theater lightbox and the iframe lifecycle), with the rules that open and close them, and the
+// divergence meter (worldline detector) modal behind the side-table clock by the Boss doorway.
 // Feature module of office-view.js: createOfficePopovers(ctx) is built once per controller and closes over ctx.
 
 import {
@@ -46,12 +47,30 @@ import {
   normalizeLoungeTvPrefs,
   drawPortraitCanvas,
   createOfficeSelect,
+  DIVERGENCE_TARGET,
+  DIVERGENCE_ROLL_MS,
+  normalizeDivergenceSiteUrl,
+  formatDivergenceTime,
+  sampleDivergenceReading,
+  rateDivergence,
+  resolveDivergenceRoll,
 } from './office-chrome-defs.js';
+
+// The modal's tube canvas is drawn in a fixed 620 x 210 box and scaled by CSS (HiDPI backing store up to 2x)
+const DM_W = 620;
+const DM_H = 210;
+const DM_TUBE_W = 54;
+const DM_TUBE_GAP = 16;
+const DM_TUBE_TOP = 16;
+const DM_TUBE_BOTTOM = 146;
+const DM_ROLL_STEP_MS = 58;
+const DM_MODE_LABELS = Object.freeze({ time: '01 時間', worldline: '02 世界線' });
+const DM_KICKERS = Object.freeze({ time: '時序觀測 // LOCAL TIME', worldline: '分歧率觀測 // WORLDLINE' });
 
 export function createOfficePopovers(ctx) {
   const {
     state, doc, win, selectManager, sim, camera, audio, getActiveLoungeTv, persistPrefs, ytScreenEl, ytFrameSlot,
-    ytTitleEl, customizerPopEl, signPopEl, tvPopEl, audioPopEl, tvLightboxEl, updateTopHudStates,
+    ytTitleEl, customizerPopEl, signPopEl, tvPopEl, audioPopEl, tvLightboxEl, divergencePopEl, updateTopHudStates,
     syncOverlayVisibility,
   } = ctx;
 
@@ -66,6 +85,20 @@ export function createOfficePopovers(ctx) {
   let lastYtBox = null;
   let theaterIframeEl = null;
   let mountedTheaterEmbedSrc = '';
+  // Divergence meter: what the eight tubes show right now (also drawn on the side table in the world), the mode,
+  // the last worldline observation and the tumble that settles onto it
+  let divergenceOpen = false;
+  let divergenceMeter = Object.freeze({ mode: 'time', reading: formatDivergenceTime(new Date()), still: false });
+  let divergenceMode = 'time';
+  let divergenceObserved = '';
+  let divergenceRollStartMs = -1;
+  let divergenceRollText = '';
+  let divergenceRollStepMs = 0;
+  let divergenceDom = null;
+  let divergencePaintKey = '';
+  let divergenceTextKey = '';
+  let divergenceSiteRaw = null; // the preference value the site link was last synced to
+  let divergenceMotionQuery = null;
 
   // State this module owns and its siblings also use, published on the shared state object
   Object.defineProperties(state, {
@@ -76,6 +109,14 @@ export function createOfficePopovers(ctx) {
     ytIframeEl: { get: () => ytIframeEl },
     theaterIframeEl: { get: () => theaterIframeEl, set: (v) => { theaterIframeEl = v; } },
     mountedTheaterEmbedSrc: { get: () => mountedTheaterEmbedSrc, set: (v) => { mountedTheaterEmbedSrc = v; } },
+    divergenceOpen: { get: () => divergenceOpen },
+    divergenceMeter: { get: () => divergenceMeter },
+  });
+  // A click on the dimmed backdrop (not on the card) puts the meter away
+  divergencePopEl.addEventListener('click', (ev) => {
+    if (ev.target !== divergencePopEl) return;
+    closeDivergenceMeter();
+    syncOverlayVisibility();
   });
 
   // Public surface first: every function below is a hoisted declaration
@@ -84,7 +125,8 @@ export function createOfficePopovers(ctx) {
     api: {
       closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openSignPopover, openTvPopover,
       openTheaterLightbox, renderCustomizerPopover, unmountWallYouTubeIframe, computeLoungeTvScreenBox,
-      syncLoungeTvOverlay, disableLoungeTvPlayback, renderAudioPopover,
+      syncLoungeTvOverlay, disableLoungeTvPlayback, renderAudioPopover, openDivergenceMeter, closeDivergenceMeter,
+      tickDivergenceMeter,
     },
   };
 
@@ -130,6 +172,7 @@ export function createOfficePopovers(ctx) {
     closeCustomizerPopover({ revert: true });
     closeTvPopover({ revert: true });
     closeTheaterLightbox();
+    closeDivergenceMeter();
     state.audioPopoverOpen = false;
     state.scenePopoverOpen = false;
     state.bossHudOpen = false;
@@ -143,6 +186,7 @@ export function createOfficePopovers(ctx) {
     closeCustomizerPopover({ revert: true });
     closeSignPopover({ revert: true });
     closeTheaterLightbox();
+    closeDivergenceMeter();
     state.audioPopoverOpen = false;
     state.scenePopoverOpen = false;
     state.bossHudOpen = false;
@@ -164,6 +208,7 @@ export function createOfficePopovers(ctx) {
     closeCustomizerPopover({ revert: true });
     closeSignPopover({ revert: true });
     closeTvPopover({ revert: true });
+    closeDivergenceMeter();
     state.audioPopoverOpen = false;
     state.scenePopoverOpen = false;
     state.bossHudOpen = false;
@@ -216,7 +261,7 @@ export function createOfficePopovers(ctx) {
 
     const fields = el(doc, 'div', 'of-avatar-fields');
 
-    // Special Character / Custom Paper-Doll Selector Grid (6 cards)
+    // Special Character / Custom Paper-Doll Selector Grid (the custom card, then one card per special character)
     const charSection = el(doc, 'div', 'of-char-section');
     charSection.append(el(doc, 'span', 'of-field-label', '角色選擇（特別角色 / 客製紙娃娃）'));
     const charGrid = el(doc, 'div', 'of-char-grid');
@@ -252,7 +297,7 @@ export function createOfficePopovers(ctx) {
     customCard.addEventListener('click', () => pickBossChar(''));
     charGrid.append(customCard);
 
-    // Cards 1-5: Special Characters
+    // One card per special character
     for (const sp of SPECIAL_CHARACTERS) {
       const picked = state.bossAvatarDraft.character_id === sp.id;
       const cBtn = el(doc, 'button', 'of-char-card' + (picked ? ' is-picked' : ''));
@@ -1129,5 +1174,406 @@ export function createOfficePopovers(ctx) {
 
     body.append(sfxRow, sfxSlider, bgmRow, bgmSlider);
     audioPopEl.append(head, body);
+  }
+
+  // ---------------- Divergence meter (worldline detector) modal
+
+  function closeDivergenceMeter() {
+    divergenceOpen = false;
+  }
+
+  // Opened by a click on the side-table clock or by E from the floor in front of it
+  function openDivergenceMeter() {
+    if (divergenceOpen) return;
+    closeCustomizerPopover({ revert: true });
+    closeSignPopover({ revert: true });
+    closeTvPopover({ revert: true });
+    closeTheaterLightbox();
+    state.audioPopoverOpen = false;
+    state.scenePopoverOpen = false;
+    state.bossHudOpen = false;
+    audio.playSfx('chime');
+    divergenceOpen = true;
+    if (!divergenceDom) divergenceDom = buildDivergenceDom();
+    divergencePaintKey = '';
+    divergenceTextKey = '';
+    tickDivergenceMeter();
+    syncOverlayVisibility();
+    if (typeof divergenceDom.card.focus === 'function') divergenceDom.card.focus({ preventScroll: true });
+  }
+
+  function divergenceStill() {
+    try {
+      if (!divergenceMotionQuery && win.matchMedia) divergenceMotionQuery = win.matchMedia('(prefers-reduced-motion: reduce)');
+      return Boolean(divergenceMotionQuery && divergenceMotionQuery.matches);
+    } catch {
+      return false;
+    }
+  }
+
+  // A new observation: the tubes tumble for ~0.85s and lock onto it (at once under reduced motion)
+  function observeDivergence(reading) {
+    divergenceObserved = reading;
+    divergenceRollStartMs = divergenceStill() ? -1 : performance.now();
+    divergenceRollText = '';
+  }
+
+  function setDivergenceMode(mode) {
+    if (mode === divergenceMode) return;
+    divergenceMode = mode;
+    if (mode === 'worldline') observeDivergence(sampleDivergenceReading());
+    tickDivergenceMeter();
+  }
+
+  // Once per frame from the view's loop: keeps the reading current (the world clock on the side table shows it too)
+  // and, while the modal is open, repaints only what changed.
+  function tickDivergenceMeter() {
+    const still = divergenceStill();
+    const now = new Date();
+    let reading = formatDivergenceTime(now);
+    let rolling = false;
+    if (divergenceMode === 'worldline' && divergenceObserved) {
+      const nowMs = performance.now();
+      const elapsed = divergenceRollStartMs < 0 ? DIVERGENCE_ROLL_MS : nowMs - divergenceRollStartMs;
+      if (elapsed >= DIVERGENCE_ROLL_MS) {
+        divergenceRollStartMs = -1;
+        reading = divergenceObserved;
+      } else {
+        // The tumble steps every 58ms, not every frame
+        if (!divergenceRollText || nowMs - divergenceRollStepMs >= DM_ROLL_STEP_MS) {
+          divergenceRollText = resolveDivergenceRoll(divergenceObserved, elapsed);
+          divergenceRollStepMs = nowMs;
+        }
+        reading = divergenceRollText;
+        rolling = true;
+      }
+    }
+    if (reading !== divergenceMeter.reading || divergenceMode !== divergenceMeter.mode || still !== divergenceMeter.still) {
+      divergenceMeter = Object.freeze({ mode: divergenceMode, reading, still });
+    }
+    if (!divergenceOpen || !divergenceDom) return;
+    syncDivergenceSiteLink();
+
+    const verdict = divergenceMode === 'worldline' && !rolling ? rateDivergence(reading) : null;
+    const gate = Boolean(verdict && verdict.isGate);
+    // The filament glow breathes in twelve steps a second; a still meter repaints only when a digit changes
+    const breathStep = still ? 0 : Math.floor(performance.now() / 83) % 48;
+    const paintKey = `${reading}|${gate}|${breathStep}`;
+    if (paintKey !== divergencePaintKey) {
+      divergencePaintKey = paintKey;
+      const breath = still ? 1 : 0.9 + 0.1 * Math.sin((breathStep / 48) * Math.PI * 2);
+      paintDivergenceTubes(divergenceDom.canvas, reading, { gate, breath });
+    }
+    const textKey = `${divergenceMode}|${reading}|${rolling}`;
+    if (textKey !== divergenceTextKey) {
+      divergenceTextKey = textKey;
+      syncDivergenceText(now, reading, rolling, verdict);
+    }
+  }
+
+  function buildDivergenceDom() {
+    const card = el(doc, 'div', 'of-dm-card');
+    card.tabIndex = -1; // takes focus on open, so Tab starts inside the modal
+    const head = el(doc, 'div', 'of-dm-head');
+    const kicker = el(doc, 'span', 'of-dm-kicker', DM_KICKERS.time);
+    const closeBtn = el(doc, 'button', 'of-dm-close');
+    closeBtn.type = 'button';
+    closeBtn.dataset.action = 'close-divergence';
+    closeBtn.setAttribute('aria-label', '關閉世界線探測儀');
+    closeBtn.append(makeIcon(doc, 'close', 13));
+    closeBtn.addEventListener('click', () => {
+      closeDivergenceMeter();
+      syncOverlayVisibility();
+    });
+    head.append(el(doc, 'strong', 'of-dm-brand', '世界線探測儀'), kicker, closeBtn);
+
+    const tabRow = el(doc, 'div', 'of-dm-tabs');
+    tabRow.setAttribute('role', 'tablist');
+    tabRow.setAttribute('aria-label', '顯示模式');
+    const tabs = {};
+    for (const mode of ['time', 'worldline']) {
+      const tab = el(doc, 'button', 'of-dm-tab', DM_MODE_LABELS[mode]);
+      tab.type = 'button';
+      tab.dataset.dmMode = mode;
+      tab.setAttribute('role', 'tab');
+      tab.addEventListener('click', () => setDivergenceMode(mode));
+      tabs[mode] = tab;
+      tabRow.append(tab);
+    }
+
+    const stage = el(doc, 'div', 'of-dm-stage');
+    const canvas = el(doc, 'canvas', 'of-dm-canvas');
+    canvas.setAttribute('role', 'img');
+    stage.append(canvas);
+
+    const cell = (key, label) => {
+      const box = el(doc, 'div', 'of-dm-cell');
+      box.dataset.dmCell = key;
+      const value = el(doc, 'span', 'of-dm-value');
+      box.append(el(doc, 'span', 'of-dm-label', label), value);
+      return { box, value };
+    };
+    const cells = {
+      date: cell('date', '當地日期'),
+      clock: cell('clock', '當地時間'),
+      reading: cell('reading', '觀測讀數'),
+      target: cell('target', '收束目標'),
+      error: cell('error', '觀測誤差'),
+      score: cell('score', '命運指數'),
+    };
+    const readout = el(doc, 'div', 'of-dm-readout');
+    readout.append(...Object.values(cells).map((c) => c.box));
+    cells.target.value.textContent = DIVERGENCE_TARGET;
+
+    const verdictBox = el(doc, 'div', 'of-dm-verdict');
+    const verdictLabel = el(doc, 'span', 'of-dm-grade');
+    const verdictTitle = el(doc, 'strong', 'of-dm-verdict-title');
+    const verdictCopy = el(doc, 'p', 'of-dm-verdict-copy');
+    const verdictText = el(doc, 'div', 'of-dm-verdict-text');
+    verdictText.append(verdictTitle, verdictCopy);
+    verdictBox.append(verdictLabel, verdictText);
+
+    const actions = el(doc, 'div', 'of-dm-actions');
+    const rescanBtn = el(doc, 'button', 'of-dm-btn', '重新觀測世界線');
+    rescanBtn.type = 'button';
+    rescanBtn.dataset.action = 'divergence-rescan';
+    rescanBtn.addEventListener('click', () => {
+      observeDivergence(sampleDivergenceReading());
+      tickDivergenceMeter();
+    });
+    const gateBtn = el(doc, 'button', 'of-dm-btn of-dm-btn-gate', `收束至 ${DIVERGENCE_TARGET}`);
+    gateBtn.type = 'button';
+    gateBtn.dataset.action = 'divergence-gate';
+    gateBtn.title = '直達收束目標世界線';
+    gateBtn.addEventListener('click', () => {
+      observeDivergence(DIVERGENCE_TARGET);
+      tickDivergenceMeter();
+    });
+    // Plain link, opened by the user only: the office itself never requests the site. It joins the action row only
+    // while the preferences name a site (syncDivergenceSiteLink)
+    const siteLink = el(doc, 'a', 'of-dm-link');
+    siteLink.target = '_blank';
+    siteLink.rel = 'noopener noreferrer';
+    siteLink.dataset.action = 'divergence-site';
+    siteLink.append(el(doc, 'span', null, '開啟世界線探測儀網站'), makeIcon(doc, 'external', 13));
+    actions.append(rescanBtn, gateBtn);
+
+    card.append(head, tabRow, stage, readout, verdictBox, actions);
+    divergencePopEl.replaceChildren(card);
+    return {
+      card, kicker, tabs, canvas, cells, verdictBox, verdictLabel, verdictTitle, verdictCopy, rescanBtn, gateBtn,
+      actions, siteLink,
+    };
+  }
+
+  // The site link exists in the modal only while `divergence_meter.site_url` holds a valid https URL
+  function syncDivergenceSiteLink() {
+    const dom = divergenceDom;
+    if (!dom) return;
+    const raw = state.prefs && state.prefs.divergence_meter ? state.prefs.divergence_meter.site_url : '';
+    if (raw === divergenceSiteRaw) return;
+    divergenceSiteRaw = raw;
+    const url = normalizeDivergenceSiteUrl(raw);
+    if (!url) {
+      dom.siteLink.remove();
+      dom.siteLink.removeAttribute('href');
+      return;
+    }
+    dom.siteLink.href = url;
+    if (dom.siteLink.parentNode !== dom.actions) dom.actions.append(dom.siteLink);
+  }
+
+  function syncDivergenceText(now, reading, rolling, verdict) {
+    const dom = divergenceDom;
+    const isTime = divergenceMode === 'time';
+    dom.card.dataset.mode = divergenceMode;
+    dom.card.dataset.reading = reading;
+    dom.card.dataset.rolling = String(rolling);
+    dom.card.dataset.gate = String(Boolean(verdict && verdict.isGate));
+    dom.kicker.textContent = DM_KICKERS[divergenceMode];
+    dom.canvas.setAttribute('aria-label', isTime ? `目前時間 ${reading}` : `世界線變動率 ${reading}`);
+    for (const mode of ['time', 'worldline']) {
+      dom.tabs[mode].setAttribute('aria-selected', String(mode === divergenceMode));
+    }
+    for (const key of ['date', 'clock']) dom.cells[key].box.hidden = !isTime;
+    for (const key of ['reading', 'target', 'error', 'score']) dom.cells[key].box.hidden = isTime;
+    dom.verdictBox.hidden = isTime;
+    dom.rescanBtn.hidden = isTime;
+    dom.gateBtn.hidden = isTime;
+    if (isTime) {
+      let dateText = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')}`;
+      try {
+        dateText = new Intl.DateTimeFormat('zh-TW', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' }).format(now);
+      } catch { /* keep the numeric date */ }
+      dom.cells.date.value.textContent = dateText;
+      dom.cells.clock.value.textContent = `${reading.slice(2, 4)}:${reading.slice(4, 6)}:${reading.slice(6, 8)} LOCAL`;
+      return;
+    }
+    dom.cells.reading.value.textContent = rolling ? '觀測中…' : reading;
+    dom.cells.error.value.textContent = verdict ? verdict.distance.toFixed(6) : '—';
+    dom.cells.score.value.textContent = verdict ? `${verdict.score} / 100` : '—';
+    dom.verdictLabel.textContent = verdict ? verdict.label : '觀測中';
+    dom.verdictTitle.textContent = verdict ? verdict.title : '此刻的可能性，正在被觀測。';
+    dom.verdictCopy.textContent = verdict
+      ? verdict.copy
+      : `每次觀測都會產生新讀數；越接近 ${DIVERGENCE_TARGET}，命運指數越高。`;
+  }
+
+  // Eight IN-14 style Nixie tubes on a dark metal base with an amber perfboard, drawn in canvas so the glow can be
+  // soft while the DOM shell around it stays hard-edged. `chars` is the 8-character reading (digit / point per tube).
+  function paintDivergenceTubes(canvas, chars, { gate = false, breath = 1 } = {}) {
+    const dpr = Math.min(2, Number(win.devicePixelRatio) || 1);
+    if (canvas.width !== Math.round(DM_W * dpr) || canvas.height !== Math.round(DM_H * dpr)) {
+      canvas.width = Math.round(DM_W * dpr);
+      canvas.height = Math.round(DM_H * dpr);
+    }
+    const g = canvas.getContext && canvas.getContext('2d');
+    if (!g || typeof g.createLinearGradient !== 'function') return;
+    const core = gate ? '#fffdf5' : '#ffe0b5';
+    const inner = gate ? '#ffe9c4' : '#ff7418';
+    const outer = gate ? '#ffc072' : '#ec4307';
+    const glowRgb = gate ? '255, 214, 150' : '255, 116, 24';
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.globalAlpha = 1;
+    g.shadowBlur = 0;
+    g.fillStyle = '#070807';
+    g.fillRect(0, 0, DM_W, DM_H);
+
+    // Warm air around the lit tubes
+    const air = g.createRadialGradient(DM_W / 2, 96, 20, DM_W / 2, 96, 330);
+    air.addColorStop(0, `rgba(${glowRgb}, ${(0.17 * breath).toFixed(3)})`);
+    air.addColorStop(1, `rgba(${glowRgb}, 0)`);
+    g.fillStyle = air;
+    g.fillRect(0, 0, DM_W, DM_H);
+
+    // Deep metal base, bevelled top edge, amber perfboard deck with its hole grid
+    const baseGrad = g.createLinearGradient(0, 152, 0, 200);
+    baseGrad.addColorStop(0, '#343632');
+    baseGrad.addColorStop(0.5, '#20211e');
+    baseGrad.addColorStop(1, '#0b0c0b');
+    g.fillStyle = baseGrad;
+    g.fillRect(20, 152, DM_W - 40, 48);
+    g.fillStyle = '#555751';
+    g.fillRect(20, 152, DM_W - 40, 1);
+    g.fillStyle = '#060706';
+    g.fillRect(20, 198, DM_W - 40, 2);
+    const deck = g.createLinearGradient(0, 138, 0, 154);
+    deck.addColorStop(0, '#8a5a24');
+    deck.addColorStop(1, '#4f2f12');
+    g.fillStyle = deck;
+    g.fillRect(28, 138, DM_W - 56, 15);
+    g.fillStyle = 'rgba(20, 10, 4, 0.62)';
+    for (let hx = 34; hx < DM_W - 32; hx += 8) {
+      g.fillRect(hx, 142, 2, 2);
+      g.fillRect(hx + 4, 148, 2, 2);
+    }
+    g.fillStyle = `rgba(${glowRgb}, ${(0.16 * breath).toFixed(3)})`;
+    g.fillRect(28, 138, DM_W - 56, 15);
+    g.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+    g.textAlign = 'left';
+    g.textBaseline = 'middle';
+    g.fillStyle = '#77766f';
+    g.fillText('DIVERGENCE METER', 34, 178);
+    g.textAlign = 'right';
+    g.fillText('IN-14 x 8', DM_W - 34, 178);
+
+    const x0 = (DM_W - (DM_TUBE_W * 8 + DM_TUBE_GAP * 7)) / 2;
+    const r = DM_TUBE_W / 2;
+    for (let i = 0; i < 8; i += 1) {
+      const x = x0 + i * (DM_TUBE_W + DM_TUBE_GAP);
+      const cx = x + r;
+      const ch = chars[i] || ' ';
+      const tubePath = () => {
+        g.beginPath();
+        g.moveTo(x, DM_TUBE_BOTTOM);
+        g.lineTo(x, DM_TUBE_TOP + r);
+        g.arc(cx, DM_TUBE_TOP + r, r, Math.PI, 0);
+        g.lineTo(x + DM_TUBE_W, DM_TUBE_BOTTOM);
+        g.closePath();
+      };
+      // Socket collar and the bounce of the tube's light on the deck
+      g.fillStyle = '#282a26';
+      g.fillRect(x - 3, DM_TUBE_BOTTOM - 2, DM_TUBE_W + 6, 10);
+      g.fillStyle = '#666861';
+      g.fillRect(x - 3, DM_TUBE_BOTTOM - 2, DM_TUBE_W + 6, 1);
+      const bounce = g.createRadialGradient(cx, DM_TUBE_BOTTOM + 8, 2, cx, DM_TUBE_BOTTOM + 8, 34);
+      bounce.addColorStop(0, `rgba(${glowRgb}, ${(0.3 * breath).toFixed(3)})`);
+      bounce.addColorStop(1, `rgba(${glowRgb}, 0)`);
+      g.fillStyle = bounce;
+      g.fillRect(cx - 34, DM_TUBE_BOTTOM - 4, 68, 30);
+
+      g.save();
+      tubePath();
+      g.clip();
+      // Smoked glass, lit from inside
+      const glass = g.createLinearGradient(x, 0, x + DM_TUBE_W, 0);
+      glass.addColorStop(0, 'rgba(120, 104, 86, 0.5)');
+      glass.addColorStop(0.2, 'rgba(34, 22, 14, 0.72)');
+      glass.addColorStop(0.8, 'rgba(34, 22, 14, 0.72)');
+      glass.addColorStop(1, 'rgba(96, 82, 68, 0.5)');
+      g.fillStyle = glass;
+      g.fillRect(x, DM_TUBE_TOP, DM_TUBE_W, DM_TUBE_BOTTOM - DM_TUBE_TOP);
+      const lit = g.createRadialGradient(cx, 88, 4, cx, 88, 62);
+      lit.addColorStop(0, `rgba(${glowRgb}, ${(0.34 * breath).toFixed(3)})`);
+      lit.addColorStop(1, `rgba(${glowRgb}, 0)`);
+      g.fillStyle = lit;
+      g.fillRect(x, DM_TUBE_TOP, DM_TUBE_W, DM_TUBE_BOTTOM - DM_TUBE_TOP);
+      // Anode mesh in front of the cathode stack, and the unlit numerals behind the lit one
+      g.strokeStyle = 'rgba(255, 196, 140, 0.11)';
+      g.lineWidth = 0.6;
+      g.beginPath();
+      for (let mx = x + 9; mx <= x + DM_TUBE_W - 9; mx += 4) {
+        g.moveTo(mx, 44);
+        g.lineTo(mx, 132);
+      }
+      for (let my = 44; my <= 132; my += 4) {
+        g.moveTo(x + 9, my);
+        g.lineTo(x + DM_TUBE_W - 9, my);
+      }
+      g.stroke();
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.font = '300 72px "Helvetica Neue", "PingFang TC", Arial, sans-serif';
+      g.fillStyle = 'rgba(255, 170, 110, 0.055)';
+      g.fillText('8', cx, 90);
+      // The lit cathode: wide halo, inner glow, filament core
+      if (ch === '.') {
+        for (const [blur, color, rad] of [[26, outer, 5], [10, inner, 4.4], [2, core, 3.4]]) {
+          g.shadowColor = color;
+          g.shadowBlur = blur * breath;
+          g.fillStyle = color;
+          g.beginPath();
+          g.arc(cx + 12, 122, rad, 0, Math.PI * 2);
+          g.fill();
+        }
+      } else if (ch >= '0' && ch <= '9') {
+        for (const [blur, color] of [[30, outer], [12, inner], [3, core]]) {
+          g.shadowColor = color;
+          g.shadowBlur = blur * breath;
+          g.fillStyle = color;
+          g.fillText(ch, cx, 90);
+        }
+      }
+      g.shadowBlur = 0;
+      g.shadowColor = 'transparent';
+      // Specular streaks down the glass
+      const streak = g.createLinearGradient(x + 5, 0, x + 13, 0);
+      streak.addColorStop(0, 'rgba(255, 255, 255, 0)');
+      streak.addColorStop(0.5, 'rgba(255, 255, 255, 0.2)');
+      streak.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      g.fillStyle = streak;
+      g.fillRect(x + 5, DM_TUBE_TOP + 16, 8, 104);
+      g.fillStyle = 'rgba(255, 255, 255, 0.07)';
+      g.fillRect(x + DM_TUBE_W - 9, DM_TUBE_TOP + 26, 2, 84);
+      g.restore();
+
+      // Glass edge and the sealed tip
+      tubePath();
+      g.strokeStyle = 'rgba(222, 216, 200, 0.36)';
+      g.lineWidth = 1;
+      g.stroke();
+      g.fillStyle = 'rgba(222, 216, 200, 0.42)';
+      g.fillRect(cx - 1.5, DM_TUBE_TOP - 6, 3, 7);
+    }
   }
 }

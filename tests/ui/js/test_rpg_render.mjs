@@ -19,7 +19,10 @@ import {
   loadWalkmaskData,
 } from '../../../src/tt/ui/static/rpg/rpg-world.js';
 import {
+  CLASS_IDS,
   MONSTER_SPECIES_IDS,
+  getClassMeta,
+  getRankForClass,
 } from '../../../src/tt/ui/static/rpg/rpg-progression.js';
 import {
   AWAKENING_OVERLAYS,
@@ -38,6 +41,7 @@ import {
   fitWorldCamera,
   minimapPointToWorld,
   panCameraBy,
+  resolveAmbientLandmarks,
   resolveManifestAssets,
   screenToWorld,
   stepCamera,
@@ -45,7 +49,20 @@ import {
   zoomCameraAt,
 } from '../../../src/tt/ui/static/rpg/rpg-render.js';
 import { SFX_NAMES, createRpgAudio } from '../../../src/tt/ui/static/rpg/rpg-audio.js';
-import { createRpgView } from '../../../src/tt/ui/static/rpg/rpg-view.js';
+import {
+  WILD_KILL_MAX_RETRIES,
+  clampAssistComboPeak,
+  clampWildKillCombo,
+  createRpgView,
+  formatHudRankLine,
+  isBusyApiResult,
+  newRequestId,
+  pickUrgentBounty,
+  resolveStationInteraction,
+  summarizeGuildWorld,
+  taskClassificationSignature,
+  wildKillRetryDelayMs,
+} from '../../../src/tt/ui/static/rpg/rpg-view.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const RPG_DIR = resolve(__dirname, '../../../src/tt/ui/static/rpg');
@@ -131,7 +148,7 @@ test('all RPG JS and CSS files satisfy zero innerHTML, zero <select, zero URLs, 
 // 2. Wave 0 walkmask.json Bridge & Full 9-Station + 5-Habitat A* Connectivity
 // ============================================================================
 
-test('walkmask.json decodes rle_pairs cleanly and connects all 9 stations & 5 habitats via A*', () => {
+test('walkmask.json decodes rle_pairs cleanly and connects all 10 stations & 5 habitats via A*', () => {
   const wmJson = JSON.parse(readFileSync(resolve(ASSETS_DIR, 'walkmask.json'), 'utf8'));
   assert.equal(wmJson.encoding, 'rle_pairs');
 
@@ -139,7 +156,7 @@ test('walkmask.json decodes rle_pairs cleanly and connects all 9 stations & 5 ha
   assert.equal(world.source, 'walkmask_json');
   assert.equal(world.width, WORLD_W);
   assert.equal(world.height, WORLD_H);
-  assert.equal(world.stationIds.length, 9);
+  assert.equal(world.stationIds.length, 10); // nine painted in walkmask.json + the PR-R3 Emergency Bounty Beacon
 
   // Verify bidirectional station aliases
   assert.equal(getStation(world, 'citadel_portal').x, getStation(world, 'citadel_gate').x);
@@ -272,6 +289,64 @@ test('rpg-render.js renders full Demo Scenario with skills, VFX, occlusion masks
   const snap = sim.getSnapshot();
   const hitPlayer = renderer.hitTestWorld(snap, snap.player.x, snap.player.y - 24);
   assert.equal(hitPlayer?.kind, 'player');
+
+  renderer.dispose();
+});
+
+test('rpg-render.js cleanly renders Airship staging & stagingBlocked pre-launch badges and warm-up glow', () => {
+  const manifest = JSON.parse(readFileSync(resolve(ASSETS_DIR, 'manifest.json'), 'utf8'));
+  const wmJson = JSON.parse(readFileSync(resolve(ASSETS_DIR, 'walkmask.json'), 'utf8'));
+  const world = loadWalkmaskData(wmJson);
+
+  const sim = createRpgSim({ world, seed: 4972, enableWildSpawner: false });
+  const renderer = createRpgRenderer({ manifest });
+  const camera = createCameraState({ x: sim.airship.x, y: sim.airship.y, zoom: 1.05 });
+
+  const makeSpyTextCtx = () => {
+    const base = createMockCanvasContext();
+    const texts = [];
+    let saves = 0;
+    let restores = 0;
+    const origSave = base.save;
+    const origRestore = base.restore;
+    base.save = () => { saves += 1; origSave(); };
+    base.restore = () => { restores += 1; origRestore(); };
+    base.fillText = (text, x, y) => {
+      texts.push(String(text));
+      base.calls.push(['fillText', 3]);
+    };
+    base.texts = texts;
+    base.getBalance = () => ({ saves, restores });
+    return base;
+  };
+
+  // 1. Active deploy staging (2 tasks, unblocked) -> renders "SRE 整備 ×2" badge
+  sim.syncTasks([
+    { id: 'r_dep_1', project: 'alpha', title: 'Rollout A', state: 'running', stage: 'deploy' },
+    { id: 'r_dep_2', project: 'beta', title: 'Rollout B', state: 'running', stage: 'sre' },
+  ]);
+  const snapStaging = sim.getSnapshot();
+  assert.equal(snapStaging.airship.state, 'staging');
+  assert.equal(snapStaging.airship.stagingCount, 2);
+  assert.equal(snapStaging.airship.stagingBlocked, false);
+
+  const ctxStaging = makeSpyTextCtx();
+  renderer.render(ctxStaging, snapStaging, camera, 1280, 720);
+  assert.equal(ctxStaging.getBalance().saves, ctxStaging.getBalance().restores);
+  assert.ok(ctxStaging.texts.includes('SRE 整備 ×2'), `Expected "SRE 整備 ×2" badge, got ${JSON.stringify(ctxStaging.texts)}`);
+
+  // 2. Blocked deploy staging -> renders "SRE 受阻" badge
+  sim.syncTasks([
+    { id: 'r_dep_1', project: 'sre', title: 'Blocked rollout', state: 'blocked', stage: 'deploy' },
+  ]);
+  const snapBlocked = sim.getSnapshot();
+  assert.equal(snapBlocked.airship.state, 'staging');
+  assert.equal(snapBlocked.airship.stagingBlocked, true);
+
+  const ctxBlocked = makeSpyTextCtx();
+  renderer.render(ctxBlocked, snapBlocked, camera, 1280, 720);
+  assert.equal(ctxBlocked.getBalance().saves, ctxBlocked.getBalance().restores);
+  assert.ok(ctxBlocked.texts.includes('SRE 受阻'), `Expected "SRE 受阻" badge, got ${JSON.stringify(ctxBlocked.texts)}`);
 
   renderer.dispose();
 });
@@ -727,5 +802,854 @@ test('rpg-view PR-4a F5: an unchanged HUD costs 0 DOM writes; the stage is measu
     globalThis.ResizeObserver = saved.ro;
     if (saved.dpr) Object.defineProperty(globalThis, 'devicePixelRatio', saved.dpr);
     else delete globalThis.devicePixelRatio;
+  }
+});
+
+// ============================================================================
+// 8. PR-R1: one world for the sim and the renderer, deliberate keys, honest stations, quiet audio
+// ============================================================================
+
+const ROOF_BOX = Object.freeze({ x0: 96, x1: 640, y0: 560, y1: 800 });
+const inRoofBox = (x, y) => x >= ROOF_BOX.x0 && x <= ROOF_BOX.x1 && y >= ROOF_BOX.y0 && y <= ROOF_BOX.y1;
+const WALKMASK_RAW = JSON.parse(readFileSync(resolve(ASSETS_DIR, 'walkmask.json'), 'utf8'));
+
+// A fetch that serves the painted walkmask (at once, or when the test says so) and nothing else
+function walkmaskFetch({ deferred = false } = {}) {
+  let release = null;
+  const gate = deferred ? new Promise((r) => { release = r; }) : Promise.resolve();
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(String(url));
+    if (String(url).endsWith('/walkmask.json')) {
+      await gate;
+      return { ok: true, json: async () => JSON.parse(JSON.stringify(WALKMASK_RAW)) };
+    }
+    return { ok: false, json: async () => ({}) };
+  };
+  return { fetchImpl, calls, release: () => release && release() };
+}
+
+// Mount the real view on the mock document with a hand-driven frame clock and the window key listeners in reach.
+// `fetchImpl` null leaves the walkmask unreachable, so the view settles on the default world.
+function mountGuild({ tasks = [], fetchImpl = null, api = null } = {}) {
+  const { container, doc } = createMiniMockDocument();
+  const win = doc.defaultView;
+  const listeners = {};
+  const baseAdd = win.addEventListener;
+  const baseRemove = win.removeEventListener;
+  win.addEventListener = (ev, fn) => { (listeners[ev] ||= []).push(fn); baseAdd(ev, fn); };
+  win.removeEventListener = (ev, fn) => { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); baseRemove(ev, fn); };
+
+  const saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame, fetch: globalThis.fetch };
+  let frame = null;
+  globalThis.requestAnimationFrame = (fn) => { frame = fn; return 1; };
+  globalThis.cancelAnimationFrame = () => { frame = null; };
+  globalThis.fetch = fetchImpl || (async () => { throw new Error('offline'); });
+
+  const apiCalls = [];
+  const view = createRpgView({
+    container,
+    api: async (path, body) => {
+      apiCalls.push({ path, body });
+      if (api) return api(path, body);
+      if (path === '/api/rpg/state') {
+        return { ok: true, player: { name: 'Master', class_id: 'street_blade', xp: 400, gold: 120, crystals: 15 }, adventurers: [], bestiary: { species: [] }, leaderboard: [], recent_ledger: [] };
+      }
+      return { ok: true, skills: [], species: [], adventurers: [], recent_ledger: [] };
+    },
+    getTasks: () => tasks,
+  });
+  const root = view.mount();
+  const sim = root._rpgDebug.sim;
+  let ts = 1000;
+  let closed = false;
+  return {
+    view,
+    root,
+    doc,
+    sim,
+    apiCalls,
+    listeners,
+    settle: () => new Promise((r) => setTimeout(r, 25)),
+    frames(n) {
+      for (let i = 0; i < n; i += 1) {
+        ts += 16.667;
+        const fn = frame;
+        assert.equal(typeof fn, 'function', 'the frame loop is scheduled');
+        fn(ts);
+      }
+    },
+    // Send one key event to the window listeners, the way the browser would
+    key(type, code, extra = {}) {
+      const ev = { type, code, repeat: false, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, prevented: 0, preventDefault() { this.prevented += 1; }, ...extra };
+      for (const fn of [...(listeners[type] || [])]) fn(ev);
+      return ev;
+    },
+    dashCooldown: () => sim.skillEngine.getCooldownRemaining(sim.player.id, sim.player.loadout.Space),
+    toast: () => findAllNodes(root, (n) => n.className === 'rpg-toast')[0]?.textContent || '',
+    close() {
+      if (closed) return;
+      closed = true;
+      view.unmount();
+      globalThis.requestAnimationFrame = saved.raf;
+      globalThis.cancelAnimationFrame = saved.caf;
+      globalThis.fetch = saved.fetch;
+    },
+  };
+}
+
+const openTask = (id, project, extra = {}) => ({
+  id, project, title: `[C1] ${id}`, state: 'running', priority: 2, complexity: 'C1', stage: 'dev',
+  unmet: [], unmet_deps: [], pr_ci: null, live_state: 'live', wait_for: '', ...extra,
+});
+
+test('PR-R1 P0-3: the ambient landmarks come from the world stations and land exactly where the painted map has them', () => {
+  const world = loadWalkmaskData(JSON.parse(JSON.stringify(WALKMASK_RAW)));
+  // The six focal points the renderer used to hard-code for the painted map, now derived from station + offset
+  assert.deepEqual(JSON.parse(JSON.stringify(resolveAmbientLandmarks(world))), {
+    portal: { x: 546, y: 356, r: 92 },
+    campfire: { x: 204, y: 1152, r: 78 },
+    bountyBoard: { x: 712, y: 882, w: 126, h: 98 },
+    anvilForge: { x: 822, y: 1126, r: 58 },
+    elderSpire: { x: 1148, y: 1002, r: 64 },
+    abyssalAltar: { x: 1784, y: 1098, r: 108 },
+  });
+  assert.equal(resolveAmbientLandmarks(world), resolveAmbientLandmarks(world), 'computed once per world');
+  // Not one of them sits on the guild-hall roof
+  for (const [key, lm] of Object.entries(resolveAmbientLandmarks(world))) assert.equal(inRoofBox(lm.x, lm.y), false, key);
+
+  // Move a station in the walkmask and the glow follows: there is no second table to forget
+  const movedRaw = JSON.parse(JSON.stringify(WALKMASK_RAW));
+  const rawBoard = (Array.isArray(movedRaw.stations) ? movedRaw.stations : Object.values(movedRaw.stations)).find((st) => st.id === 'bounty_board')
+    || movedRaw.stations.bounty_board;
+  rawBoard.x += 40;
+  rawBoard.y += 16;
+  const moved = loadWalkmaskData(movedRaw);
+  assert.deepEqual([getStation(moved, 'bounty_board').x, getStation(moved, 'bounty_board').y], [732, 992]);
+  assert.deepEqual([resolveAmbientLandmarks(moved).bountyBoard.x, resolveAmbientLandmarks(moved).bountyBoard.y], [752, 898]);
+
+  // Without a walkmask the default stations answer (they are props, not floor anchors: no offset)
+  const plain = resolveAmbientLandmarks(null);
+  const defaultBoard = getStation(null, 'bounty_board');
+  assert.deepEqual([plain.bountyBoard.x, plain.bountyBoard.y], [defaultBoard.x, defaultBoard.y]);
+  assert.equal(plain.portal.r, 92);
+
+  // The renderer draws with the world it is handed
+  const src = readFileSync(resolve(RPG_DIR, 'rpg-render.js'), 'utf8');
+  assert.ok(src.includes('drawAmbientLife(ctx, t, renderOpts.world || null);'));
+  assert.ok(readFileSync(resolve(RPG_DIR, 'rpg-view.js'), 'utf8').includes('world: sim.world,'));
+});
+
+test('PR-R1 P0-3 / P2-5: nothing is simulated, synced or drawn until the world is known; then scrolls are born on the painted map', async () => {
+  const tasks = [openTask('w-1', 'alpha'), openTask('w-2', 'beta'), openTask('w-3', 'gamma', { complexity: 'C3' }), openTask('w-4', 'delta')];
+  const wm = walkmaskFetch({ deferred: true });
+  const g = mountGuild({ tasks, fetchImpl: wm.fetchImpl });
+  try {
+    let steps = 0;
+    let syncs = 0;
+    let draws = 0;
+    const baseStep = g.sim.step.bind(g.sim);
+    const baseSync = g.sim.syncTasks.bind(g.sim);
+    const baseSnap = g.sim.getSnapshot.bind(g.sim);
+    g.sim.step = (dt) => { steps += 1; return baseStep(dt); };
+    g.sim.syncTasks = (...a) => { syncs += 1; return baseSync(...a); };
+
+    // The page calls updateData right after mount, long before the walkmask has arrived
+    g.view.updateData(tasks, { ok: true, stalled_count: 0 });
+    await g.settle();
+    assert.ok(wm.calls.some((u) => u.endsWith('/walkmask.json')), 'the walkmask was requested');
+    g.sim.getSnapshot = () => { draws += 1; return baseSnap(); };
+    g.frames(8);
+    assert.equal(g.sim.world.source, 'procedural', 'still waiting for the painted world');
+    assert.deepEqual([steps, syncs, draws], [0, 0, 0], 'no step, no task sync, no frame drawn on the placeholder world');
+    assert.equal(g.sim.bountyScrolls.length, 0, 'no scroll was born with placeholder coordinates');
+    assert.equal([...g.sim.monsters.values()].filter((m) => m.track === 'real').length, 0);
+
+    // The walkmask lands: the sim adopts it, then the tasks kept from updateData are synced on it
+    wm.release();
+    await g.settle();
+    assert.equal(g.sim.world.source, 'walkmask_json');
+    assert.ok(syncs >= 1, 'the kept tasks were synced once the world was in place');
+    assert.equal(g.sim.bountyScrolls.length, tasks.length);
+    for (const sc of g.sim.bountyScrolls) {
+      assert.deepEqual([sc.startX, sc.startY, sc.endX, sc.endY], [544, 432, 692, 976], 'born on the painted gate -> board line');
+    }
+    const world = g.sim.world;
+    assert.equal(isPointWalkable(world, g.sim.player.x, g.sim.player.y, g.sim.player.footRadius), true);
+    assert.deepEqual([g.sim.airship.x, g.sim.airship.y], [getStation(world, 'airship_dock').x, getStation(world, 'airship_dock').y]);
+    for (const m of g.sim.monsters.values()) {
+      assert.equal(isPointWalkable(world, m.x, m.y, m.footRadius), true, `${m.id} was born on painted ground`);
+    }
+
+    // From the very first drawn frame: no scroll, ring or actor over the guild-hall roof (the cyan dots on the
+    // chimney), and every monster moves at walking pace only
+    let roofHits = 0;
+    const prev = new Map([...g.sim.monsters.values()].map((m) => [m.id, { x: m.x, y: m.y }]));
+    let maxMonsterStep = 0;
+    for (let f = 0; f < 420; f += 1) {
+      // somebody is at the keyboard (a key the guild has no use for): the stage stays at its full frame rate
+      // instead of dropping to the idle 30 fps three seconds in
+      if (f % 60 === 0) g.key('keydown', 'F13');
+      g.frames(1);
+      for (const sc of g.sim.bountyScrolls) if (inRoofBox(sc.x, sc.y)) roofHits += 1;
+      for (const h of g.sim.heroes.values()) if (inRoofBox(h.x, h.y)) roofHits += 1;
+      for (const m of g.sim.monsters.values()) {
+        if (inRoofBox(m.x, m.y)) roofHits += 1;
+        const p = prev.get(m.id);
+        if (p && f >= 2) maxMonsterStep = Math.max(maxMonsterStep, Math.hypot(m.x - p.x, m.y - p.y));
+        prev.set(m.id, { x: m.x, y: m.y });
+      }
+    }
+    assert.ok(steps >= 400 && draws >= 400, 'the loop runs normally once the world is settled');
+    assert.equal(roofHits, 0, 'nothing over the roof box');
+    assert.equal(g.sim.bountyScrolls.length, 0, 'all scrolls pinned');
+    assert.ok(maxMonsterStep < 20, `no monster teleports (largest frame step ${maxMonsterStep.toFixed(1)}px)`);
+  } finally {
+    g.close();
+  }
+
+  // The walkmask cannot be loaded: the view settles on the default world and runs, rather than waiting forever
+  const off = mountGuild({ tasks });
+  try {
+    await off.settle();
+    assert.equal(off.sim.world.source, 'procedural');
+    assert.equal([...off.sim.monsters.values()].filter((m) => m.track === 'real').length, tasks.length);
+    const before = off.sim.time;
+    off.frames(5);
+    assert.ok(off.sim.time > before, 'the simulation is running');
+  } finally {
+    off.close();
+  }
+});
+
+test('PR-R1 P1-2: mounted keys - Shift+/ and Shift+Tab do nothing, moving + Shift dashes at once, a clean tap dashes on release', async () => {
+  const g = mountGuild();
+  try {
+    await g.settle();
+    g.frames(3);
+    const casts = [];
+    const baseCast = g.sim.castSlot.bind(g.sim);
+    g.sim.castSlot = (slot) => { casts.push(slot); return baseCast(slot); };
+    const pos = () => [g.sim.player.x, g.sim.player.y];
+    const resetDash = () => { g.sim.skillEngine.cooldowns.clear(); casts.length = 0; };
+
+    // Standing still, Shift + `/` (search) and Shift + Tab (focus back): exact same spot, cooldown untouched
+    for (const chordCode of ['Slash', 'Tab']) {
+      const at = pos();
+      g.key('keydown', 'ShiftLeft', { shiftKey: true });
+      g.key('keydown', chordCode, { shiftKey: true });
+      g.key('keyup', chordCode, { shiftKey: true });
+      g.key('keyup', 'ShiftLeft');
+      g.frames(20);
+      assert.deepEqual(casts, [], `Shift+${chordCode} casts nothing`);
+      assert.deepEqual(pos(), at, `Shift+${chordCode} moves the hero 0px`);
+      assert.equal(g.dashCooldown(), 0, `Shift+${chordCode} leaves the dash ready`);
+    }
+
+    // Standing still, a clean Shift tap: nothing on the way down, the dash on the way up
+    let at = pos();
+    g.key('keydown', 'ShiftLeft', { shiftKey: true });
+    assert.deepEqual(casts, []);
+    g.key('keyup', 'ShiftLeft');
+    assert.deepEqual(casts, ['Space']);
+    assert.ok(g.dashCooldown() > 0);
+    g.frames(20);
+    assert.ok(Math.hypot(g.sim.player.x - at[0], g.sim.player.y - at[1]) > 4, 'the hero dashed');
+
+    // Holding a direction, then Shift: the dash fires on keydown, with no second one on release
+    resetDash();
+    g.key('keydown', 'KeyD');
+    g.frames(4);
+    g.key('keydown', 'ShiftLeft', { shiftKey: true });
+    assert.deepEqual(casts, ['Space'], 'zero delay while moving');
+    for (let i = 0; i < 6; i += 1) g.key('keydown', 'ShiftLeft', { shiftKey: true, repeat: true });
+    g.key('keyup', 'ShiftLeft');
+    assert.deepEqual(casts, ['Space'], 'holding and releasing Shift does not dash again');
+    g.key('keyup', 'KeyD');
+
+    // Shift first, then the direction: the same dash, the moment the direction goes down
+    resetDash();
+    g.key('keydown', 'ShiftRight', { shiftKey: true });
+    assert.deepEqual(casts, []);
+    g.key('keydown', 'KeyA', { shiftKey: true });
+    assert.deepEqual(casts, ['Space']);
+    g.key('keyup', 'ShiftRight');
+    g.key('keyup', 'KeyA');
+    assert.deepEqual(casts, ['Space']);
+
+    // A standing Shift held down (the OS repeats it), released clean: exactly one dash
+    resetDash();
+    g.key('keydown', 'ShiftLeft', { shiftKey: true });
+    for (let i = 0; i < 8; i += 1) g.key('keydown', 'ShiftLeft', { shiftKey: true, repeat: true });
+    assert.deepEqual(casts, []);
+    g.key('keyup', 'ShiftLeft');
+    assert.deepEqual(casts, ['Space']);
+
+    // The window lost focus with Shift down: the late keyup is not a dash
+    resetDash();
+    g.key('keydown', 'ShiftLeft', { shiftKey: true });
+    for (const fn of g.listeners.blur) fn({ type: 'blur' });
+    g.key('keyup', 'ShiftLeft');
+    assert.deepEqual(casts, []);
+
+    // A dialog opened, or a text field took the focus, between Shift down and Shift up: no dash under it
+    g.key('keydown', 'ShiftLeft', { shiftKey: true });
+    g.doc.querySelector = (sel) => (sel === 'dialog[open]' ? { open: true } : null);
+    g.key('keyup', 'ShiftLeft');
+    g.doc.querySelector = () => null;
+    g.key('keydown', 'ShiftLeft', { shiftKey: true });
+    g.doc.activeElement = { tagName: 'INPUT' };
+    g.key('keyup', 'ShiftLeft');
+    // ...and typing Shift + a letter into that field is no dash either
+    g.key('keydown', 'ShiftLeft', { shiftKey: true });
+    g.key('keydown', 'KeyD', { shiftKey: true });
+    g.key('keyup', 'KeyD', { shiftKey: true });
+    g.key('keyup', 'ShiftLeft');
+    g.doc.activeElement = null;
+    assert.deepEqual(casts, []);
+    assert.equal(g.dashCooldown(), 0);
+  } finally {
+    g.close();
+  }
+});
+
+test('PR-R1 P1-2: mounted keys - a held key repeats nothing, and the page still does not scroll under arrows and Space', async () => {
+  const g = mountGuild();
+  try {
+    await g.settle();
+    g.frames(3);
+    const calls = { cast: [], interact: 0, attack: 0, input: 0 };
+    const base = {
+      cast: g.sim.castSlot.bind(g.sim),
+      interact: g.sim.interactNearest.bind(g.sim),
+      attack: g.sim.triggerPrimaryAttack.bind(g.sim),
+      input: g.sim.setPlayerInput.bind(g.sim),
+    };
+    g.sim.castSlot = (slot) => { calls.cast.push(slot); return base.cast(slot); };
+    g.sim.interactNearest = (r) => { calls.interact += 1; return base.interact(r); };
+    g.sim.triggerPrimaryAttack = () => { calls.attack += 1; return base.attack(); };
+    g.sim.setPlayerInput = (m) => { calls.input += 1; return base.input(m); };
+    const hold = (code, n = 12) => {
+      const first = g.key('keydown', code);
+      const repeats = [];
+      for (let i = 0; i < n; i += 1) repeats.push(g.key('keydown', code, { repeat: true }));
+      g.key('keyup', code);
+      return { first, repeats };
+    };
+
+    hold('KeyQ');
+    hold('Digit2');
+    assert.deepEqual(calls.cast, ['Q', 'W'], 'one cast per press, however long the key is held');
+    hold('KeyE');
+    assert.equal(calls.interact, 1, 'E interacts once');
+    hold('KeyJ');
+    assert.equal(calls.attack, 1, 'J attacks once');
+
+    // Movement: the first press sets the direction, repeats change nothing, the release stops
+    calls.input = 0;
+    const arrow = hold('ArrowDown');
+    assert.equal(calls.input, 2, 'one input on press, one on release');
+    assert.equal(arrow.first.prevented, 1);
+    for (const ev of arrow.repeats) assert.equal(ev.prevented, 1, 'a repeated arrow still does not scroll the page');
+    const space = hold('Space');
+    assert.equal(space.first.prevented, 1);
+    for (const ev of space.repeats) assert.equal(ev.prevented, 1, 'a repeated Space still does not scroll the page');
+    // Keys the guild does not own are left alone, repeated or not
+    const slash = hold('Slash');
+    assert.equal(slash.first.prevented + slash.repeats.reduce((n, ev) => n + ev.prevented, 0), 0);
+    const wasd = hold('KeyS');
+    assert.equal(wasd.first.prevented, 0);
+    for (const ev of wasd.repeats) assert.equal(ev.prevented, 0);
+  } finally {
+    g.close();
+  }
+});
+
+test('PR-R1 P1-3a: the wild-kill report clamps the combo to 1..99 (and the assist mark its peak to 999)', async () => {
+  for (const [raw, want] of [[250, 99], [99, 99], [100, 99], [7, 7], [1, 1], [0, 1], [-3, 1], [NaN, 1], [undefined, 1], ['12', 12], [41.9, 41], [Infinity, 1]]) {
+    assert.equal(clampWildKillCombo(raw), want, `combo ${raw}`);
+  }
+
+  const g = mountGuild({ tasks: [openTask('boss-1', 'alpha')] });
+  try {
+    await g.settle();
+    const kill = (combo) => {
+      const mob = g.sim.spawnWildMonster('crystal_slime', 'crystal_grove');
+      g.sim.combo.count = combo;
+      g.sim._handleWildMonsterDeath(mob);
+      return g.apiCalls.filter((c) => c.path === '/api/rpg/wild-kill').at(-1).body;
+    };
+    // A combo kept alive on a boss (it has no upper limit in the sim) used to be sent raw and rejected with a 400
+    const big = kill(250);
+    assert.equal(big.combo, 99);
+    assert.equal(big.species_id, 'crystal_slime');
+    const small = kill(0);
+    assert.ok(Number.isInteger(small.combo) && small.combo >= 1 && small.combo <= 99);
+    assert.equal(g.apiCalls.filter((c) => c.path === '/api/rpg/wild-kill').length, 2);
+
+    // The assist mark reports the peak of the same combo; its endpoint takes 0..999
+    for (const [raw, want] of [[19985, 999], [999, 999], [1000, 999], [42, 42], [0, 1], [NaN, 1], [undefined, 1]]) {
+      assert.equal(clampAssistComboPeak(raw), want, `combo peak ${raw}`);
+    }
+    g.sim.combo.maxCombo = 19985;
+    g.sim.callbacks.onBossMark({ taskId: 'boss-1', bonusPct: 15 });
+    const assist = g.apiCalls.filter((c) => c.path === '/api/rpg/assist').at(-1).body;
+    assert.equal(assist.task_id, 'boss-1');
+    assert.equal(assist.combo_peak, 999);
+  } finally {
+    g.close();
+  }
+});
+
+test('PR-R1 P2-6 / P2-7: the HUD names a rank once, and every station answers E with what it really holds', async () => {
+  // P2-6: a first rank named after its class is printed once
+  assert.equal(formatHudRankLine('符文紳士', '符文紳士'), '符文紳士');
+  assert.equal(formatHudRankLine('霓虹刃客', '街頭刀客'), '霓虹刃客 · 街頭刀客');
+  assert.equal(formatHudRankLine('符文紳士', ''), '符文紳士');
+  assert.equal(formatHudRankLine('', '街頭刀客'), '街頭刀客');
+  for (const classId of CLASS_IDS) {
+    for (const level of [1, 10, 30, 60, 99]) {
+      const line = formatHudRankLine(getClassMeta(classId).nameZh, getRankForClass(classId, level).titleZh);
+      const parts = line.split(' · ');
+      assert.equal(new Set(parts).size, parts.length, `${classId} Lv.${level}: "${line}"`);
+    }
+  }
+
+  // P2-7, the answers themselves
+  const live = {
+    monsters: [
+      { track: 'real', alive: true, stage: 'dev', affixes: [], tier: 1, id: 'm1' },
+      { track: 'real', alive: true, stage: 'test', affixes: ['cursed'], tier: 2, id: 'm2' },
+      { track: 'real', alive: true, stage: 'review', affixes: ['sealed'], tier: 1, id: 'm3' },
+      { track: 'real', alive: true, stage: 'c3', affixes: [], tier: 3, awaitingDecision: true, id: 'm4' },
+      { track: 'real', alive: true, stage: 'deploy', affixes: ['enraged'], tier: 2, id: 'm5' },
+      { track: 'wild', alive: true, stage: 'dev', affixes: [], tier: 3, id: 'w1' },
+      { track: 'real', alive: false, stage: 'dev', affixes: ['cursed'], tier: 3, id: 'dead' },
+    ],
+    heroes: [{ state: 'lounge_idle' }, { state: 'fighting' }, { state: 'lounge_idle' }],
+    airship: { stagingCount: 1, stagingBlocked: true },
+  };
+  const sm = summarizeGuildWorld(live);
+  assert.deepEqual(sm, {
+    open: 5,
+    stages: { plan: 0, dev: 1, test: 1, review: 1, c3: 1, deploy: 1 },
+    sealed: 1, cursed: 1, enraged: 1, awaitingDecision: 1, idleHeroes: 2, heroes: 3, stagingCount: 1, stagingBlocked: true,
+  });
+  assert.equal(pickUrgentBounty(live.monsters).id, 'm4', 'the one waiting on the owner comes first');
+  assert.equal(pickUrgentBounty(live.monsters.filter((m) => m.id !== 'm4')).id, 'm2', 'then failed CI');
+  assert.equal(pickUrgentBounty([]), null);
+  const answer = (role, nameZh = '站') => resolveStationInteraction({ role, nameZh }, sm);
+  assert.deepEqual(answer('bounty', '看版'), { drawer: null, openBounty: true, toast: '看版：開啟懸賞 5 張（等你決定 1 · CI 失敗 1 · 停滯 1 · 依賴封印 1）' });
+  assert.deepEqual(answer('ship', '櫃檯'), { drawer: 'guild', openBounty: false, toast: '櫃檯：戰功結算帳本' });
+  assert.deepEqual(answer('lounge', '營火'), { drawer: null, openBounty: false, toast: '營火：2 名冒險者待命中（共 3 名）' });
+  assert.equal(answer('test').toast, '站：1 項任務試煉中 · CI 失敗 1 項');
+  assert.equal(answer('review').toast, '站：1 項任務審核中');
+  assert.equal(answer('c3').toast, '站：1 項任務終審中 · 等你決定 1 項');
+  assert.equal(answer('deploy').toast, '站：SRE 出航整備 1 項（受阻）');
+  assert.equal(answer('spawn').toast, '站：已派發 5 張開啟懸賞');
+  assert.equal(answer('bridge', '橋').toast, '已檢視據點：橋');
+  // Only the counter opens a drawer, and never the wardrobe or the skill book
+  for (const role of ['spawn', 'bridge', 'bounty', 'lounge', 'ship', 'test', 'review', 'c3', 'deploy', 'station', '']) {
+    const res = resolveStationInteraction({ role, nameZh: 'x' }, sm);
+    assert.equal(res.drawer, role === 'ship' ? 'guild' : null, role);
+    assert.equal(/\p{So}/u.test(res.toast), false);
+  }
+  // An empty guild says so instead of pretending
+  const empty = summarizeGuildWorld();
+  assert.equal(resolveStationInteraction({ role: 'bounty', nameZh: '看版' }, empty).toast, '看版：目前沒有開啟的懸賞');
+  assert.equal(resolveStationInteraction({ role: 'bounty', nameZh: '看版' }, empty).openBounty, false);
+  assert.equal(resolveStationInteraction({ role: 'lounge', nameZh: '營火' }, empty).toast, '營火：尚無冒險者登記');
+  assert.equal(resolveStationInteraction({ role: 'deploy', nameZh: '港' }, empty).toast, '港：目前沒有出航整備');
+
+  // P2-7, through the mounted view on the painted world: walk up, press E
+  const tasks = [openTask('st-1', 'alpha'), openTask('st-2', 'beta', { wait_for: 'owner', complexity: 'C3' })];
+  const g = mountGuild({ tasks, fetchImpl: walkmaskFetch().fetchImpl });
+  try {
+    await g.settle();
+    assert.equal(g.sim.world.source, 'walkmask_json');
+    const pressEAt = (stationId) => {
+      const st = getStation(g.sim.world, stationId);
+      g.key('keydown', 'Escape');
+      g.key('keydown', 'Escape');
+      g.sim.player.x = st.standX;
+      g.sim.player.y = st.standY;
+      g.key('keydown', 'KeyE');
+      g.key('keyup', 'KeyE');
+      return { st, drawer: g.view.getDebugState().activeDrawer, toast: g.toast() };
+    };
+    const quest = () => findAllNodes(g.root, (n) => n.className === 'rpg-quest-popover')[0];
+
+    const fire = pressEAt('campfire_lounge');
+    assert.equal(fire.drawer, null, 'the campfire does not open the wardrobe');
+    assert.equal(fire.toast, `${fire.st.nameZh}：2 名冒險者全員出勤中`);
+
+    const board = pressEAt('bounty_board');
+    assert.equal(board.drawer, null, 'the board does not open the skill book');
+    assert.equal(board.toast, `${board.st.nameZh}：開啟懸賞 2 張（等你決定 1）`);
+    assert.equal(quest().hidden, false, 'the most urgent bounty scroll is unrolled');
+    const chips = findAllNodes(quest(), (n) => n.textContent === '等你決定');
+    assert.equal(chips.length, 1, 'and it is the one waiting on the owner');
+
+    const counter = pressEAt('reward_counter');
+    assert.equal(counter.drawer, 'guild', 'the counter opens the ledger');
+    assert.equal(quest().hidden, true);
+
+    const seen = new Set();
+    for (const id of g.sim.world.stationIds) {
+      const res = pressEAt(id);
+      assert.ok(res.toast.includes(res.st.nameZh), `E at ${id}: "${res.toast}"`);
+      const expectedDrawer = id === 'reward_counter' ? 'guild' : id === 'emergency_beacon' ? 'bounty' : null;
+      assert.equal(res.drawer, expectedDrawer, `E at ${id} opens ${res.drawer}`);
+      seen.add(res.toast);
+    }
+    assert.equal(seen.size, 10, 'ten stations, ten different answers');
+    assert.equal(pressEAt('airship_dock').toast, `${getStation(g.sim.world, 'airship_dock').nameZh}：目前沒有出航整備`);
+  } finally {
+    g.close();
+  }
+});
+
+test('PR-R1 P2-1: audio never leaves a rejected resume() unhandled, never resumes a closed context, and asks once', async () => {
+  const saved = { ac: globalThis.AudioContext, webkit: globalThis.webkitAudioContext };
+  const unhandled = [];
+  const onUnhandled = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+
+  const param = () => ({ value: 0, setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} });
+  const node = () => ({ type: '', buffer: null, frequency: param(), gain: param(), Q: param(), connect() {}, start() {}, stop() {} });
+  const made = [];
+  let nextState = 'suspended';
+  let resumeMode = 'reject';
+  class FakeAudioContext {
+    constructor() {
+      this.state = nextState;
+      this.currentTime = 0;
+      this.sampleRate = 8000;
+      this.destination = {};
+      this.resumeCalls = 0;
+      this.closeCalls = 0;
+      this.nodes = 0;
+      made.push(this);
+    }
+    createGain() { this.nodes += 1; return node(); }
+    createOscillator() { this.nodes += 1; return node(); }
+    createBufferSource() { this.nodes += 1; return node(); }
+    createBiquadFilter() { this.nodes += 1; return node(); }
+    createBuffer(_ch, len, rate) { return { sampleRate: rate, getChannelData: () => new Float32Array(len) }; }
+    resume() {
+      this.resumeCalls += 1;
+      if (resumeMode === 'reject') return Promise.reject(new Error('NotAllowedError: no user gesture yet'));
+      if (resumeMode === 'throw') throw new Error('InvalidStateError');
+      if (resumeMode === 'hang') return new Promise(() => {});
+      this.state = 'running';
+      return Promise.resolve();
+    }
+    close() {
+      this.closeCalls += 1;
+      this.state = 'closed';
+      return Promise.reject(new Error('InvalidStateError: already closing'));
+    }
+  }
+  globalThis.AudioContext = FakeAudioContext;
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+
+  try {
+    // (1) resume() rejects (autoplay policy): swallowed, the cue is skipped, and the next gesture may ask again
+    const a = createRpgAudio({ enabled: true, volume: 0.5 });
+    assert.equal(a.unlock(), true);
+    const ctx1 = made[0];
+    assert.equal(ctx1.resumeCalls, 1);
+    await tick();
+    assert.deepEqual(unhandled, [], 'the rejected resume() promise is handled');
+    const played = ctx1.nodes;
+    assert.equal(a.play('blade_slash'), false, 'a suspended context plays nothing');
+    assert.equal(ctx1.nodes, played, 'and no note is queued on it');
+    assert.equal(ctx1.resumeCalls, 1, 'play() does not call resume()');
+    a.unlock();
+    assert.equal(ctx1.resumeCalls, 2, 'a later gesture asks again once the first answer is in');
+    await tick();
+
+    // (2) resume() still pending: a burst of cues and gestures asks only once
+    resumeMode = 'hang';
+    a.unlock();
+    for (let i = 0; i < 20; i += 1) { a.unlock(); a.play(SFX_NAMES[i % SFX_NAMES.length]); }
+    assert.equal(ctx1.resumeCalls, 3, 'one resume() in flight at a time');
+
+    // (3) resume() throws synchronously: also swallowed
+    resumeMode = 'throw';
+    const b = createRpgAudio({ enabled: true, volume: 0.5 });
+    assert.doesNotThrow(() => b.unlock());
+    assert.equal(b.play('loot_chime'), false);
+
+    // (4) a context that resumes plays, and its cues are synthesized
+    resumeMode = 'ok';
+    const c = createRpgAudio({ enabled: true, volume: 0.5 });
+    c.unlock();
+    await tick();
+    const ctx3 = made.at(-1);
+    assert.equal(ctx3.state, 'running');
+    assert.equal(c.play('blade_slash'), true);
+    assert.ok(ctx3.nodes > 1);
+    assert.equal(ctx3.resumeCalls, 1, 'a running context is not resumed again');
+
+    // (5) closed behind its back: no resume() on the dead context; a fresh one takes over
+    ctx3.state = 'closed';
+    const madeBefore = made.length;
+    c.unlock();
+    assert.equal(ctx3.resumeCalls, 1, 'resume() is never called on a closed context');
+    assert.equal(made.length, madeBefore + 1, 'a new context replaces it');
+    await tick();
+    assert.equal(c.play('loot_chime'), true);
+
+    // (6) dispose: close() rejecting is swallowed, and an already closed context is not closed again
+    const ctx4 = made.at(-1);
+    c.dispose();
+    assert.equal(ctx4.closeCalls, 1);
+    ctx1.state = 'closed';
+    a.dispose();
+    assert.equal(ctx1.closeCalls, 0);
+    b.dispose();
+    await tick();
+    assert.deepEqual(unhandled, [], 'no unhandled rejection from resume() or close()');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    if (saved.ac === undefined) delete globalThis.AudioContext;
+    else globalThis.AudioContext = saved.ac;
+    if (saved.webkit !== undefined) globalThis.webkitAudioContext = saved.webkit;
+  }
+});
+
+// ============================================================================
+// PR-R2: wild-kill request ids and busy retries (S3), assist marks on real tasks only (S4),
+// and the server classification reaching the quest scroll (P1-4)
+// ============================================================================
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+test('PR-R2 S3: every wild kill carries its own request_id, and a busy answer is re-sent with the very same body', async () => {
+  // The id: a UUID with or without crypto.randomUUID, always inside what the server accepts
+  const ids = new Set();
+  for (let i = 0; i < 200; i += 1) ids.add(newRequestId());
+  assert.equal(ids.size, 200);
+  for (const id of ids) assert.match(id, UUID_RE);
+  const realCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+  try {
+    for (let i = 0; i < 50; i += 1) assert.match(newRequestId(), UUID_RE, 'fallback keeps the UUID shape');
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', realCrypto);
+  }
+
+  // What counts as "busy", and how long to wait
+  assert.equal(isBusyApiResult({ ok: false, status: 503 }), true);
+  assert.equal(isBusyApiResult({ ok: false, offline: true, code: 'busy' }), true, 'the host api() throws the JSON body: code survives');
+  for (const other of [null, { ok: true }, { ok: false, status: 400, code: 'invalid_tier' }, { ok: false, offline: true }]) {
+    assert.equal(isBusyApiResult(other), false, JSON.stringify(other));
+  }
+  assert.equal(WILD_KILL_MAX_RETRIES, 2);
+  assert.deepEqual([wildKillRetryDelayMs({}, 0), wildKillRetryDelayMs({}, 1)], [600, 1200]);
+  assert.deepEqual([wildKillRetryDelayMs({ retryAfterSec: 1 }, 0), wildKillRetryDelayMs({ retryAfterSec: 1 }, 1)], [1000, 2000]);
+  assert.equal(wildKillRetryDelayMs({ retryAfterSec: 60 }, 1), 3000, 'never a long wait');
+
+  // 503 once, then accepted: two posts, one id, one body
+  const answers = [];
+  const g = mountGuild({
+    api: async (path) => {
+      if (path === '/api/rpg/state') return { ok: true, player: { xp: 0 }, adventurers: [], bestiary: { species: [] }, leaderboard: [] };
+      if (path === '/api/rpg/wild-kill') {
+        const next = answers.shift();
+        if (next === 'throw') throw Object.assign(new Error('busy'), { code: 'busy', message: 'busy' });
+        return next || { ok: true };
+      }
+      return { ok: true, skills: [] };
+    },
+  });
+  const posts = () => g.apiCalls.filter((c) => c.path === '/api/rpg/wild-kill').map((c) => c.body);
+  const slay = (combo = 3) => {
+    const mob = g.sim.spawnWildMonster('crystal_slime', 'crystal_grove');
+    g.sim.combo.count = combo;
+    g.sim._handleWildMonsterDeath(mob);
+  };
+  try {
+    await g.settle();
+    answers.push({ ok: false, status: 503, code: 'busy', retryAfterSec: 0.01 }, { ok: true, replayed: false });
+    slay(7);
+    g.sim.combo.count = 55; // the combo moves on while the retry waits: the re-sent body must not
+    await tick(60);
+    assert.equal(posts().length, 2, 'one retry');
+    assert.match(posts()[0].request_id, UUID_RE);
+    assert.deepEqual(posts()[1], posts()[0], 'same request_id, same combo, same everything');
+    assert.deepEqual(posts()[0], { species_id: 'crystal_slime', tier: 1, combo: 7, request_id: posts()[0].request_id });
+
+    // Busy for good: the first post and two retries, then it stops
+    g.apiCalls.length = 0;
+    for (let i = 0; i < 5; i += 1) answers.push({ ok: false, status: 503, code: 'busy', retryAfterSec: 0.01 });
+    slay();
+    await tick(120);
+    assert.equal(posts().length, 1 + WILD_KILL_MAX_RETRIES);
+    assert.equal(new Set(posts().map((b) => b.request_id)).size, 1);
+    answers.length = 0;
+
+    // A refusal that is not "busy" is never re-sent, and two kills never share an id
+    g.apiCalls.length = 0;
+    answers.push({ ok: false, status: 400, code: 'invalid_tier' });
+    slay();
+    slay();
+    await tick(40);
+    assert.equal(posts().length, 2);
+    assert.notEqual(posts()[0].request_id, posts()[1].request_id);
+
+    // The host api() way: the 503 arrives as a thrown error carrying { code: 'busy' }
+    g.apiCalls.length = 0;
+    answers.push('throw', { ok: true });
+    slay();
+    await tick(40);
+    assert.equal(posts().length, 1, 'waiting out the fixed 600 ms step');
+    await tick(640);
+    assert.equal(posts().length, 2, 're-sent once the step is over');
+    assert.deepEqual(posts()[1], posts()[0]);
+
+    // Leaving the guild releases the sleeper and sends nothing more
+    g.apiCalls.length = 0;
+    answers.push('throw', { ok: true });
+    slay();
+    await tick(20);
+    assert.equal(posts().length, 1);
+    g.close();
+    await tick(30);
+    assert.equal(posts().length, 1, 'no post after unmount');
+  } finally {
+    g.close();
+  }
+});
+
+test('PR-R2 S4: an assist mark is only posted for a task the tracker really has', async () => {
+  const g = mountGuild({ tasks: [openTask('real-1', 'alpha')] });
+  const assists = () => g.apiCalls.filter((c) => c.path === '/api/rpg/assist').map((c) => c.body.task_id);
+  try {
+    await g.settle();
+    g.sim.callbacks.onBossMark({ taskId: 'real-1', bonusPct: 15 });
+    assert.deepEqual(assists(), ['real-1']);
+    // A task that is not in the feed (it left, or never was one)
+    g.sim.callbacks.onBossMark({ taskId: 'ghost-9', bonusPct: 15 });
+    assert.deepEqual(assists(), ['real-1']);
+    // The demo's bosses are not tasks: breaking one's shield stamps the mark on screen and posts nothing
+    g.view.triggerDemo();
+    const demoBoss = [...g.sim.monsters.values()].find((m) => m.track === 'real' && String(m.taskId).startsWith('demo_'));
+    assert.ok(demoBoss, 'the demo has a boss');
+    assert.ok(demoBoss.shieldHp > 30, 'with a shield');
+    g.sim._handleSkillHit(demoBoss, { isPlayer: true, hpDamage: 30, shieldDamage: 30 });
+    assert.equal(g.sim.bossMarkedTaskIds.has(demoBoss.taskId), false, 'D5-A: a hit that leaves the shield standing marks nothing');
+    g.sim._handleSkillHit(demoBoss, { isPlayer: true, hpDamage: 30, shieldDamage: demoBoss.shieldHp });
+    assert.equal(demoBoss.shieldHp, 0);
+    assert.equal(g.sim.bossMarkedTaskIds.has(demoBoss.taskId), true, 'still marked in the world');
+    assert.deepEqual(assists(), ['real-1'], 'but nothing was posted for it');
+  } finally {
+    g.close();
+  }
+});
+
+test('PR-R2 S4: the wardrobe saves an adventurer only for a project the tracker has', async () => {
+  const g = mountGuild({ tasks: [openTask('real-1', 'alpha')] });
+  const saves = () => g.apiCalls.filter((c) => c.path === '/api/rpg/adventurer').map((c) => c.body.project_id);
+  const buttons = () => findAllNodes(g.root, (n) => n.tagName === 'BUTTON');
+  const byText = (txt) => buttons().find((b) => b.textContent.includes(txt) || (b.children || []).some((c) => c.textContent === txt));
+  const saveAs = async (projectId) => {
+    const option = buttons().find((b) => b.textContent.startsWith('專案冒險者') && b.textContent.includes(projectId));
+    assert.ok(option, `the wardrobe offers ${projectId}`);
+    option.dispatch('click');
+    byText('儲存紙娃娃造型').dispatch('click');
+    await tick(10);
+    return findAllNodes(g.root, (n) => String(n.className || '').includes('rpg-form-status')).map((n) => n.textContent).join('|');
+  };
+  try {
+    await g.settle();
+    g.view.triggerDemo(); // the demo adds heroes for beta and gamma: projects this tracker does not have
+    byText('更衣室').dispatch('click');
+    assert.equal(g.view.getDebugState().activeDrawer, 'wardrobe');
+    assert.ok(g.sim.heroes.has('gamma') && g.sim.heroes.has('alpha'));
+
+    assert.match(await saveAs('gamma'), /本機/, 'a demo hero keeps the local preview');
+    assert.deepEqual(saves(), [], 'and nothing is posted for it');
+    assert.match(await saveAs('alpha'), /已同步儲存/);
+    assert.deepEqual(saves(), ['alpha'], 'a real project is saved as before');
+  } finally {
+    g.close();
+  }
+});
+
+test('PR-R2 P1-4: the quest scroll shows the reward /api/rpg/state settles, and a changed feed fetches it again once', async () => {
+  const boss = openTask('gamma-c3-boss', 'gamma', { title: '[C3] core architecture final review', priority: 0, complexity: 'C3', stage: 'review' });
+  const record = (extra = {}) => ({
+    task_id: 'gamma-c3-boss', project_id: 'gamma', species_id: 'astral_overlord', tier: 8, habitat: 'abyssal_altar',
+    complexity: 'C3', xp_reward: 900, reward_xp: 900, gold_reward: 850, crystal_reward: 65, affixes: [],
+    awaiting_decision: false, stage: 'review', stage_index: 3, stage_hp_ratio: 0.5, ...extra,
+  });
+  let monsters = [record()];
+  let tasks = [boss];
+  const g = mountGuild({
+    tasks,
+    api: async (path) => {
+      if (path === '/api/rpg/state') {
+        return { ok: true, player: { xp: 0 }, adventurers: [], bestiary: { species: [] }, leaderboard: [], world_summary: { active_monsters: monsters } };
+      }
+      return { ok: true, skills: [] };
+    },
+  });
+  const stateCalls = () => g.apiCalls.filter((c) => c.path === '/api/rpg/state').length;
+  const bossMob = () => g.sim.monsters.get(g.sim.realTaskToMonsterId.get('gamma-c3-boss'));
+  const scrollText = () => {
+    const pop = findAllNodes(g.root, (n) => n.className === 'rpg-quest-popover')[0];
+    return findAllNodes(pop, (n) => typeof n.className === 'string' && n.className.includes('rpg-qp-line')).map((n) => n.textContent);
+  };
+  try {
+    await g.settle();
+    assert.equal(stateCalls(), 1, 'the bootstrap fetch already describes the first feed: no second one');
+    const mob = bossMob();
+    assert.deepEqual([mob.speciesId, mob.tier, mob.xpReward, mob.classifiedBy], ['astral_overlord', 8, 900, 'server']);
+
+    // The scroll (E on the monster) prints the server's numbers: +900, never the local +550
+    g.sim.player.x = mob.x - 40;
+    g.sim.player.y = mob.y;
+    g.key('keydown', 'KeyE');
+    g.key('keyup', 'KeyE');
+    const lines = scrollText();
+    assert.ok(lines.some((l) => l.includes('+900 XP') && l.includes('+850') && l.includes('+65')), lines.join(' | '));
+    assert.equal(lines.some((l) => l.includes('+550 XP')), false);
+    assert.ok(lines.some((l) => l.includes('astral_overlord')));
+
+    // Same feed again: nothing to ask the server
+    g.view.updateData(tasks, null);
+    g.view.updateData([{ ...boss }], null);
+    await tick(450);
+    assert.equal(stateCalls(), 1);
+
+    // The feed changes (CI fails): one debounced fetch, however many updates arrive, and the server's affix lands
+    monsters = [record({ affixes: ['cursed'], stage: 'test', stage_index: 2, stage_hp_ratio: 0.6667 })];
+    tasks = [{ ...boss, pr_ci: 'fail', stage: 'test' }];
+    g.view.updateData(tasks, null);
+    g.view.updateData(tasks, null);
+    g.view.updateData(tasks, null);
+    assert.equal(stateCalls(), 1, 'debounced');
+    await tick(450);
+    assert.equal(stateCalls(), 2);
+    assert.deepEqual([bossMob().affixes, bossMob().stageIndex, bossMob().stageHpRatio], [['cursed'], 2, 0.6667]);
+    await tick(400);
+    assert.equal(stateCalls(), 2, 'and it settles');
+
+    // The signature only moves on what the server classifies from
+    assert.equal(taskClassificationSignature(tasks), taskClassificationSignature(tasks.map((t) => ({ ...t, ui_rev: 9, idle_mins: 3 }))));
+    assert.notEqual(taskClassificationSignature(tasks), taskClassificationSignature([{ ...tasks[0], live_state: 'stalled' }]));
+    assert.notEqual(taskClassificationSignature(tasks), taskClassificationSignature([{ ...tasks[0], unmet_deps: ['x'] }]));
+    assert.equal(taskClassificationSignature(null), '');
+
+    // Unmounting with a fetch still scheduled cancels it
+    g.view.updateData([{ ...tasks[0], state: 'blocked' }], null);
+    g.close();
+    await tick(450);
+    assert.equal(stateCalls(), 2);
+  } finally {
+    g.close();
   }
 });

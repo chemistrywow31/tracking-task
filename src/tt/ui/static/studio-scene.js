@@ -1,6 +1,6 @@
 // 8-Bit Bauhaus Dynamic Pipeline Studio Floor — procedural 480x176 pixel-art diorama engine.
 // Pure Canvas 2D integer-pixel rendering (no blur/glow gradients, no external URLs, no Unicode So).
-// Supports 3..6 dynamic pipeline stages via blueprint geometry, parameterized room renderers,
+// Supports 3..8 dynamic pipeline stages via blueprint geometry, parameterized room renderers,
 // multi-bay per-project staffing, dynamic staging shelves, and real event-driven conveyor physics.
 
 export const STAGE_W = 480;
@@ -90,7 +90,28 @@ export const DEFAULT_SOFTWARE_BLUEPRINT = Object.freeze({
 });
 
 export const BUILTIN_BLUEPRINTS = Object.freeze({
-  'software-factory': DEFAULT_SOFTWARE_BLUEPRINT,
+  'software-factory': Object.freeze({
+    id: 'software-factory',
+    name: '軟體工程產線',
+    theme: 'factory',
+    builtin: true,
+    sensing: Object.freeze({ worktree_roles: true, pr_ci: true }),
+    fast_tracks: Object.freeze(['C0', 'C1']),
+    stages: Object.freeze([
+      Object.freeze({
+        key: 'dispatch',
+        label: '總指揮派工',
+        short_label: '派工',
+        room: 'exec_suite',
+        staffing: 'singleton',
+        state_hint: 'running',
+        shelf_label: '待派工貨架',
+        short_shelf_label: '待派工',
+        keywords: Object.freeze(['派工', '受理', '分流', '分派', 'dispatch', 'triage', 'assign']),
+      }),
+      ...DEFAULT_SOFTWARE_BLUEPRINT.stages,
+    ]),
+  }),
   'content-studio': Object.freeze({
     id: 'content-studio',
     name: '內容影音工作坊',
@@ -201,6 +222,9 @@ export const BUILTIN_BLUEPRINTS = Object.freeze({
   }),
 });
 
+// Unified canonical 7-stage software blueprint alias (no duplicate definition).
+export const STUDIO_DEFAULT_SOFTWARE_BLUEPRINT = BUILTIN_BLUEPRINTS['software-factory'];
+
 export const BAY_RECTS = Object.freeze([
   Object.freeze({ index: 0, x: 0, w: 68, cx: 34 }),
   Object.freeze({ index: 1, x: 68, w: 128, cx: 132 }),
@@ -229,6 +253,8 @@ export const SHELVES = Object.freeze([
 
 const GOLDEN_STAGE_KEYS = Object.freeze(['spec', 'dev', 'test', 'review', 'deploy', 'done']);
 const GOLDEN_WIDTHS = Object.freeze([68, 128, 70, 72, 74, 68]);
+const GOLDEN_7_STAGE_KEYS = Object.freeze(['dispatch', 'spec', 'dev', 'test', 'review', 'deploy', 'done']);
+const GOLDEN_7_WIDTHS = Object.freeze([58, 56, 120, 62, 62, 62, 60]);
 const MIN_STAGE_W = 64;
 const MIN_PER_PROJECT_W = 112;
 const DEFAULT_STAGE_WEIGHTS = Object.freeze({
@@ -249,10 +275,14 @@ const SHELF_REVIEW_RE = /審查|審核|架構審|獨立審|code\s*review|\brevie
 const SHELF_DEPLOY_RE = /部署|上線|發布|維運|重啟|巡檢|事故|憑證|\bsre\b|\bdeploy\b|\brelease\b|\brollout\b|\bops\b/i;
 const SHELF_TEST_RE = /測試|實測|驗證(?!策略|計畫|條件|標準|邊界)|驗收(?!條件|標準|邊界)|煙霧|冒煙|包版|截圖|回歸|\bci\b|pytest|vitest|unittest|smoke|\be2e\b/i;
 const SHELF_SPEC_RE = /規劃|規格|調研|設計|拆刀|盤點|藍圖|\bspec\b|\bplan\b/i;
+const SHELF_DISPATCH_RE = /總指揮|受理|分流|分派|\bdispatch\b|\btriage\b|\bassign\b/i;
 
 const WORKER_STAGE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,24}$/;
-const WORKER_EXPLICIT_ROLE_RE = /^[a-z0-9]+(?:_[a-z0-9]+)*?[-_](rev|review|test|qa|e2e|spec|plan|grill|dev|sre|deploy)(?:[-_]|$)/i;
+const WORKER_EXPLICIT_ROLE_RE = /^[a-z0-9]+(?:_[a-z0-9]+)*?[-_](dispatch|triage|assign|rev|review|test|qa|e2e|spec|plan|grill|dev|sre|deploy)(?:[-_]|$)/i;
 const WORKER_EXPLICIT_ROLE_STAGE = Object.freeze({
+  dispatch: 'dispatch',
+  triage: 'dispatch',
+  assign: 'dispatch',
   rev: 'review',
   review: 'review',
   test: 'test',
@@ -265,6 +295,7 @@ const WORKER_EXPLICIT_ROLE_STAGE = Object.freeze({
   sre: 'deploy',
   deploy: 'deploy',
 });
+const WORKER_DISPATCH_RE = /(?:^|[-_/])(?:dispatch|triage|assign)(?:$|[-_/])/i;
 const WORKER_REVIEW_RE = /(?:^|[-_/])(?:rev|review|verifier)(?:$|[-_/])|reviewer|verify[-_]pr/i;
 const WORKER_TEST_RE = /(?:^|[-_/])(?:test|qa|e2e|smoke|verify)(?:$|[-_/])/i;
 const WORKER_SPEC_RE = /(?:^|[-_/])(?:spec|plan|grill|design)(?:$|[-_/])/i;
@@ -286,6 +317,7 @@ export function inferWorkerStage(worktreeName) {
   }
   if (WORKER_REVIEW_RE.test(raw)) return 'review';
   if (WORKER_TEST_RE.test(raw)) return 'test';
+  if (WORKER_DISPATCH_RE.test(raw)) return 'dispatch';
   if (WORKER_SPEC_RE.test(raw)) return 'spec';
   if (WORKER_DEPLOY_RE.test(raw)) return 'deploy';
   return 'dev';
@@ -293,6 +325,7 @@ export function inferWorkerStage(worktreeName) {
 
 const STAGE_SHORT_ZH = Object.freeze({
   queue: '待命',
+  dispatch: '派工',
   spec: '規劃',
   dev: '開發',
   test: '測試',
@@ -339,6 +372,7 @@ const HELMET_SWATCHES_DARK = Object.freeze([
 ]);
 
 const ROLE_HELMETS_LIGHT = Object.freeze({
+  dispatcher: { id: 'dispatcher', fill: '#a82835', hi: '#e35d6a', shade: '#6e1620', visor: '#1e1620' },
   commander: { id: 'commander', fill: '#3c4099', hi: '#7c80e0', shade: '#232663', visor: '#161a2e' },
   specialist: { id: 'specialist', fill: '#1a6b4e', hi: '#35b584', shade: '#0e4230', visor: '#13241c' },
   architect: { id: 'architect', fill: '#b87a0a', hi: '#f2c44d', shade: '#784c04', visor: '#1e1912' },
@@ -347,6 +381,7 @@ const ROLE_HELMETS_LIGHT = Object.freeze({
 });
 
 const ROLE_HELMETS_DARK = Object.freeze({
+  dispatcher: { id: 'dispatcher', fill: '#e85d6c', hi: '#ff9ea8', shade: '#9e2835', visor: '#120c14' },
   commander: { id: 'commander', fill: '#6e73e6', hi: '#b0b4ff', shade: '#3c4099', visor: '#0c0f1f' },
   specialist: { id: 'specialist', fill: '#35b584', hi: '#8af2c6', shade: '#1a6b4e', visor: '#0b1812' },
   architect: { id: 'architect', fill: '#e3ac2e', hi: '#ffe285', shade: '#966b0d', visor: '#14110b' },
@@ -414,9 +449,9 @@ const PALETTES = Object.freeze({
     sirenGlow: 'rgba(218, 48, 38, 0.30)',
     scanGlow: 'rgba(30, 168, 122, 0.24)',
     shadow: 'rgba(30, 27, 24, 0.22)',
-    bayAccents: ['#484ba6', '#1851a8', '#1a6b4e', '#b07208', '#1f5a2e', '#7a3b7d', '#0d7480'],
-    baySofts: ['#e2e3f6', '#dce7f7', '#d5efe5', '#f5e6c8', '#d7ede0', '#eedff0', '#d4eff2'],
-    bayHis: ['#7c80e0', '#4d88e8', '#35b584', '#e8b538', '#42a868', '#b06cb5', '#2cb6c4'],
+    bayAccents: ['#484ba6', '#1851a8', '#1a6b4e', '#b07208', '#1f5a2e', '#7a3b7d', '#0d7480', '#a82835'],
+    baySofts: ['#e2e3f6', '#dce7f7', '#d5efe5', '#f5e6c8', '#d7ede0', '#eedff0', '#d4eff2', '#f7dfe2'],
+    bayHis: ['#7c80e0', '#4d88e8', '#35b584', '#e8b538', '#42a868', '#b06cb5', '#2cb6c4', '#e35d6a'],
     alert: '#c83226',
     alertHi: '#ff7066',
     rework: '#d97706',
@@ -598,9 +633,9 @@ const PALETTES = Object.freeze({
     sirenGlow: 'rgba(255, 86, 102, 0.34)',
     scanGlow: 'rgba(79, 214, 156, 0.26)',
     shadow: 'rgba(4, 6, 12, 0.42)',
-    bayAccents: ['#8187f0', '#5a9bff', '#42cf96', '#f2c45a', '#4fd69c', '#c682cc', '#43d4e0'],
-    baySofts: ['#23264a', '#1b2b47', '#143328', '#332814', '#163326', '#2e1d33', '#133138'],
-    bayHis: ['#b2b6ff', '#9ec4ff', '#8af2c6', '#ffe38f', '#8af2c6', '#e6b2eb', '#8cf2fa'],
+    bayAccents: ['#8187f0', '#5a9bff', '#42cf96', '#f2c45a', '#4fd69c', '#c682cc', '#43d4e0', '#e85d6c'],
+    baySofts: ['#23264a', '#1b2b47', '#143328', '#332814', '#163326', '#2e1d33', '#133138', '#381920'],
+    bayHis: ['#b2b6ff', '#9ec4ff', '#8af2c6', '#ffe38f', '#8af2c6', '#e6b2eb', '#8cf2fa', '#ff9ea8'],
     alert: '#ff5e6e',
     alertHi: '#ff9ea8',
     rework: '#f59e0b',
@@ -762,15 +797,40 @@ const GLYPHS = Object.freeze({
 
 const CONFETTI_COLORS = Object.freeze(['#e0463c', '#f2c45a', '#4d88e8', '#4fd69c', '#fffdf7']);
 
-// ---------------------------------------------------------------- Dynamic Pipeline Geometry Engine (3..6 Stages)
+// ---------------------------------------------------------------- Dynamic Pipeline Geometry Engine (3..8 Stages)
 
-function isGoldenSoftwareBlueprint(bp) {
-  if (!bp || !Array.isArray(bp.stages) || bp.stages.length !== GOLDEN_STAGE_KEYS.length) return false;
-  for (let i = 0; i < GOLDEN_STAGE_KEYS.length; i += 1) {
-    if (bp.stages[i]?.key !== GOLDEN_STAGE_KEYS[i]) return false;
+function matchesStageKeyList(bp, keyList) {
+  if (!bp || !Array.isArray(bp.stages) || bp.stages.length !== keyList.length) return false;
+  for (let i = 0; i < keyList.length; i += 1) {
+    if (bp.stages[i]?.key !== keyList[i]) return false;
   }
   const hasCustomWeight = bp.stages.some(s => s && s.weight != null && Number.isFinite(Number(s.weight)));
   return !hasCustomWeight;
+}
+
+function isGoldenSoftwareBlueprint(bp) {
+  return matchesStageKeyList(bp, GOLDEN_STAGE_KEYS);
+}
+
+function isGoldenSoftware7Blueprint(bp) {
+  return matchesStageKeyList(bp, GOLDEN_7_STAGE_KEYS);
+}
+
+export function isDispatcherSignalActive(senseData = null, activeDispatchTasks = []) {
+  if (Array.isArray(activeDispatchTasks) && activeDispatchTasks.length > 0) return true;
+  if (!senseData || typeof senseData !== 'object') return false;
+  if (senseData.stale_sensor === true) return false;
+  const ds = senseData.dispatcher_status;
+  if (ds && typeof ds === 'object') {
+    if (ds.active === true || ds.bot_working === true) return true;
+    if (Array.isArray(ds.active_dispatch_tasks) && ds.active_dispatch_tasks.length > 0) return true;
+  }
+  if (Array.isArray(senseData.active_bots)) {
+    if (senseData.active_bots.some(b => b && String(b.role || '').trim().toLowerCase() === 'dispatcher')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function allocateStageWidths(stages) {
@@ -785,13 +845,14 @@ function allocateStageWidths(stages) {
   for (let i = 0; i < n; i += 1) {
     if (stages[i].staffing === 'per_project') perProjIndices.push(i);
   }
+  const effMinStageW = n >= 8 ? 50 : (n === 7 ? 54 : MIN_STAGE_W);
   const nonPerProjCount = n - perProjIndices.length;
-  const remainingForPerProj = STAGE_W - nonPerProjCount * MIN_STAGE_W;
+  const remainingForPerProj = STAGE_W - nonPerProjCount * effMinStageW;
   const perProjMin = perProjIndices.length > 0
-    ? Math.max(MIN_STAGE_W, Math.min(MIN_PER_PROJECT_W, Math.floor(remainingForPerProj / perProjIndices.length)))
-    : MIN_STAGE_W;
+    ? Math.max(effMinStageW, Math.min(MIN_PER_PROJECT_W, Math.floor(remainingForPerProj / perProjIndices.length)))
+    : effMinStageW;
 
-  const minW = stages.map(s => (s.staffing === 'per_project' ? perProjMin : MIN_STAGE_W));
+  const minW = stages.map(s => (s.staffing === 'per_project' ? perProjMin : effMinStageW));
 
   // Water-filling proportional allocation respecting every stage's minimum floor.
   const fixed = new Array(n).fill(false);
@@ -852,7 +913,7 @@ function allocateStageWidths(stages) {
 }
 
 function normalizeBlueprintForScene(blueprint) {
-  if (!blueprint || !Array.isArray(blueprint.stages) || blueprint.stages.length < 3 || blueprint.stages.length > 6) {
+  if (!blueprint || !Array.isArray(blueprint.stages) || blueprint.stages.length < 3 || blueprint.stages.length > 8) {
     return DEFAULT_SOFTWARE_BLUEPRINT;
   }
   return blueprint;
@@ -860,9 +921,11 @@ function normalizeBlueprintForScene(blueprint) {
 
 export function computePipelineGeometry(blueprint = null) {
   const bp = normalizeBlueprintForScene(blueprint);
-  const golden = isGoldenSoftwareBlueprint(bp);
+  const golden6 = isGoldenSoftwareBlueprint(bp);
+  const golden7 = isGoldenSoftware7Blueprint(bp);
+  const golden = golden6 || golden7;
   const rawStages = bp.stages;
-  const widths = golden ? [...GOLDEN_WIDTHS] : allocateStageWidths(rawStages);
+  const widths = golden7 ? [...GOLDEN_7_WIDTHS] : (golden6 ? [...GOLDEN_WIDTHS] : allocateStageWidths(rawStages));
 
   const bayRects = [];
   const stages = [];
@@ -878,11 +941,15 @@ export function computePipelineGeometry(blueprint = null) {
     const room = VALID_ROOM_SET.has(st.room) ? st.room : 'multi_desk';
     const staffing = st.staffing || (i === rawStages.length - 1 ? 'terminal' : 'singleton');
     const key = String(st.key || `stage_${i}`);
-    const accentIndex = key === 'deploy'
-      ? 6
-      : (golden
-        ? (staffing === 'terminal' ? 4 : i)
-        : (ROOM_ACCENT_INDEX[room] ?? (i % 6)));
+    const accentIndex = key === 'dispatch'
+      ? 7
+      : key === 'deploy'
+        ? 6
+        : (golden7
+          ? (staffing === 'terminal' ? 4 : Math.max(0, i - 1))
+          : golden6
+            ? (staffing === 'terminal' ? 4 : i)
+            : (ROOM_ACCENT_INDEX[room] ?? (i % 6)));
     const code = String(i + 1).padStart(2, '0');
     const label = String(st.label || key);
     const shortLabel = String(st.short_label || label.slice(0, 4));
@@ -973,6 +1040,8 @@ export function computePipelineGeometry(blueprint = null) {
     stageIndexByKey,
     perProjectBayIndices: Object.freeze(perProjectBayIndices),
     isGoldenSoftware: golden,
+    isGoldenSoftware6: golden6,
+    isGoldenSoftware7: golden7,
   });
 }
 
@@ -1016,6 +1085,7 @@ function findPrimaryWorkBayIndex(geom) {
 
 function normalizeStageAlias(raw) {
   const s = String(raw || '').trim().toLowerCase();
+  if (s === 'triage' || s === 'assign') return 'dispatch';
   if (s === 'sre' || s === 'ship') return 'deploy';
   return s;
 }
@@ -1024,25 +1094,29 @@ export function bayIndexForStage(task, stage, blueprintOrGeometry = null) {
   const geom = resolveGeometry(blueprintOrGeometry);
   const normStage = normalizeStageAlias(stage);
   if (geom.isGoldenSoftware) {
-    if (normStage === 'spec') return 0;
-    if (normStage === 'dev') return 1;
-    if (normStage === 'test') return 2;
-    if (normStage === 'review') return 3;
-    if (normStage === 'deploy') return 4;
-    if (normStage === 'done') return 5;
+    const off = geom.isGoldenSoftware7 ? 1 : 0;
+    if (normStage === 'dispatch') return 0;
+    if (normStage === 'spec') return off;
+    if (normStage === 'dev') return off + 1;
+    if (normStage === 'test') return off + 2;
+    if (normStage === 'review') return off + 3;
+    if (normStage === 'deploy') return off + 4;
+    if (normStage === 'done') return off + 5;
     const taskStage = normalizeStageAlias(task?.live_stage || task?.stage || '');
     if (normStage === 'decision') {
-      if (taskStage === 'deploy') return 4;
-      return String(task?.segment || '') === 'spec' ? 0 : 3;
+      if (taskStage === 'dispatch') return 0;
+      if (taskStage === 'deploy') return off + 4;
+      return String(task?.segment || '') === 'spec' ? off : (off + 3);
     }
     if (normStage === 'blocked' || normStage === 'alert') {
       const seg = String(task?.segment || '');
-      if (taskStage === 'deploy') return 4;
-      if (seg === 'spec') return 0;
-      if (seg === 'ship' || String(task?.state || '') === 'review' || task?.pr_ci === 'fail' || task?.pr_ci === 'conflict') return 3;
-      return 1;
+      if (taskStage === 'dispatch') return 0;
+      if (taskStage === 'deploy') return off + 4;
+      if (seg === 'spec') return off;
+      if (seg === 'ship' || String(task?.state || '') === 'review' || task?.pr_ci === 'fail' || task?.pr_ci === 'conflict') return off + 3;
+      return off + 1;
     }
-    return 1;
+    return off + 1;
   }
 
   const stKey = normStage;
@@ -1112,38 +1186,46 @@ export function classifyShelfForTask(task, stage = null, blueprintOrGeometry = n
   if (state === 'closed' || stage === 'done' || stage === terminalKey) return null;
 
   if (geom.isGoldenSoftware) {
+    const off = geom.isGoldenSoftware7 ? 1 : 0;
+    const maxShelf = off + 4;
     const normArg = normalizeStageAlias(stage);
-    if (normArg === 'deploy') return 4;
-    if (normArg === 'test') return 2;
-    if (normArg === 'review' || state === 'review') return 3;
-    if (normArg === 'spec' || state === 'draft') return 0;
+    const explicitStage = normalizeStageAlias(task.stage || '');
+    if (normArg === 'dispatch') return 0;
+    if (normArg === 'deploy') return off + 4;
+    if (normArg === 'test') return off + 2;
+    if (normArg === 'review' || state === 'review') return off + 3;
+    if (normArg === 'spec') return off;
+    if (state === 'draft') return explicitStage === 'dispatch' ? 0 : off;
     if (normArg === 'decision' || normArg === 'blocked' || normArg === 'alert') {
       const bi = bayIndexForStage(task, normArg, geom);
-      return bi >= 0 && bi <= 4 ? bi : 1;
+      return bi >= 0 && bi <= maxShelf ? bi : (off + 1);
     }
-    if (normArg === 'dev') return 1;
+    if (normArg === 'dev') return off + 1;
 
-    const explicitStage = normalizeStageAlias(task.stage || '');
     const seg = String(task.segment || '');
     const step = shelfCurrentStep(task);
     const waitingUpstream = /^(?:等待|等|待)(?:前置|上游)/.test(step);
     const downstreamReady = state === 'ready' && hasDownstreamDeps(task);
     const routeDownstreamSpec = () => {
       const targetText = `${task.title || ''} ${waitingUpstream ? '' : step}`;
-      return SHELF_TEST_RE.test(targetText) ? 2 : 1;
+      return SHELF_TEST_RE.test(targetText) ? (off + 2) : (off + 1);
     };
-    if (explicitStage === 'deploy') return 4;
-    if (explicitStage === 'review') return 3;
-    if (explicitStage === 'test') return 2;
-    if (explicitStage === 'spec') return downstreamReady ? routeDownstreamSpec() : 0;
-    if (explicitStage === 'dev') return 1;
-    if (!waitingUpstream && SHELF_DEPLOY_RE.test(step) && !SHELF_REVIEW_RE.test(step)) return 4;
-    if (seg === 'ship' || (!waitingUpstream && SHELF_REVIEW_RE.test(step))) return 3;
-    if (!waitingUpstream && SHELF_TEST_RE.test(step)) return 2;
-    if (seg === 'spec' || (!waitingUpstream && SHELF_SPEC_RE.test(step) && seg !== 'dev')) {
-      return downstreamReady ? routeDownstreamSpec() : 0;
+    if (explicitStage === 'dispatch') return 0;
+    if (explicitStage === 'deploy') return off + 4;
+    if (explicitStage === 'review') return off + 3;
+    if (explicitStage === 'test') return off + 2;
+    if (explicitStage === 'spec') return downstreamReady ? routeDownstreamSpec() : off;
+    if (explicitStage === 'dev') return off + 1;
+    if (!waitingUpstream && SHELF_DEPLOY_RE.test(step) && !SHELF_REVIEW_RE.test(step)) return off + 4;
+    if (seg === 'ship' || (!waitingUpstream && SHELF_REVIEW_RE.test(step))) return off + 3;
+    if (!waitingUpstream && SHELF_TEST_RE.test(step)) return off + 2;
+    if (geom.isGoldenSoftware7 && seg === 'spec' && !waitingUpstream && SHELF_DISPATCH_RE.test(step) && !SHELF_SPEC_RE.test(step)) {
+      return 0;
     }
-    return 1;
+    if (seg === 'spec' || (!waitingUpstream && SHELF_SPEC_RE.test(step) && seg !== 'dev')) {
+      return downstreamReady ? routeDownstreamSpec() : off;
+    }
+    return off + 1;
   }
 
   const shelfForBay = bi => {
@@ -1495,6 +1577,33 @@ export function groupActiveWorkersByProject(activeWorkers = [], allTasks = []) {
   return map;
 }
 
+// Workers lent to another project: a task on the floor names a worker (by task_id, or by live_worker when its own
+// project has no worker of that name) that the sensor files under a different project. That worker already
+// stands for the task, so it is not also "live with no task" in the project it is filed under. Returned as a
+// predicate over (project, worker record of groupActiveWorkersByProject).
+export function findLentWorkers(activeItems = [], workersByProject = new Map()) {
+  const taskProject = new Map();
+  const lentLabels = new Set();
+  const workers = workersByProject instanceof Map ? workersByProject : new Map();
+  for (const item of Array.isArray(activeItems) ? activeItems : []) {
+    const task = item && item.task;
+    if (!task || task._untrackedLive) continue;
+    const proj = String(task.project || '').trim();
+    if (task.id) taskProject.set(String(task.id), proj);
+    const name = String(task.live_worker || '').trim();
+    if (!name || (workers.get(proj) || []).some(w => w.label === name)) continue;
+    for (const [p, list] of workers) {
+      if (p !== proj && list.some(w => w.label === name)) lentLabels.add(`${p}\u0000${name}`);
+    }
+  }
+  return (project, w) => {
+    if (!w) return false;
+    const proj = String(project || '').trim();
+    if (w.task_id && taskProject.has(String(w.task_id)) && taskProject.get(String(w.task_id)) !== proj) return true;
+    return Boolean(w.label && lentLabels.has(`${proj}\u0000${w.label}`));
+  };
+}
+
 function resolveVisibleProjects(activeItems, rawProjects, options = {}) {
   const geom = resolveGeometry(options.geometry || options.blueprint);
   const excludeSet = options.excludeProjects instanceof Set
@@ -1504,7 +1613,9 @@ function resolveVisibleProjects(activeItems, rawProjects, options = {}) {
   const hasExplicitProjects = Array.isArray(rawProjects);
   const strictProjects = Boolean(options.strictProjects);
   const perProjSet = new Set(geom.perProjectBayIndices);
-  if (geom.isGoldenSoftware) perProjSet.add(2);
+  if (geom.isGoldenSoftware && geom.stageIndexByKey.has('test')) {
+    perProjSet.add(geom.stageIndexByKey.get('test'));
+  }
 
   const activeSet = new Set();
   const seen = [];
@@ -1546,7 +1657,7 @@ function resolveVisibleProjects(activeItems, rawProjects, options = {}) {
 }
 
 // Pure layout function: computes exact logical 480x176 coordinates & non-overlapping hitboxes
-// for any 3..6 stage pipeline blueprint (preserving exact golden baseline for software-factory).
+// for any 3..8 stage pipeline blueprint (preserving exact golden baseline for software-factory).
 export function computeStageLayout(activeItems = [], options = {}) {
   const isDark = Boolean(options.isDark);
   const geom = resolveGeometry(options.geometry || options.blueprint);
@@ -1557,6 +1668,14 @@ export function computeStageLayout(activeItems = [], options = {}) {
   const terminalBay = geom.terminalBayIndex;
   const reviewBay = findReviewBayIndex(geom);
   const firstPerProjBay = geom.perProjectBayIndices[0] ?? -1;
+  const dispatchBayIdx = geom.stageIndexByKey.has('dispatch') ? geom.stageIndexByKey.get('dispatch') : -1;
+  const specBayIdx = geom.stageIndexByKey.has('spec') ? geom.stageIndexByKey.get('spec') : 0;
+  const devBayIdx = geom.stageIndexByKey.has('dev') ? geom.stageIndexByKey.get('dev') : firstPerProjBay;
+  const testBayIdx = geom.isGoldenSoftware && geom.stageIndexByKey.has('test') ? geom.stageIndexByKey.get('test') : -1;
+  const deployBayIdx = geom.stageIndexByKey.has('deploy') ? geom.stageIndexByKey.get('deploy') : -1;
+  const dispatcherLabel = String(options.dispatcherLabel || options.senseData?.dispatcher_label || '總指揮').trim() || '總指揮';
+  const dispatcherStatus = options.dispatcherStatus || options.senseData?.dispatcher_status || null;
+  const dispatcherSignalActive = Boolean(options.dispatcherActive) || isDispatcherSignalActive(options.senseData);
 
   const pausedByBay = new Map();
   const pausedByProj = new Map();
@@ -1566,9 +1685,10 @@ export function computeStageLayout(activeItems = [], options = {}) {
     if (geom.isGoldenSoftware) {
       const seg = String(t.segment || '');
       const expStage = normalizeStageAlias(t.stage || '');
-      if (expStage === 'deploy' && !pausedByBay.has(4)) pausedByBay.set(4, t);
-      else if (seg === 'spec' && !pausedByBay.has(0)) pausedByBay.set(0, t);
-      else if ((seg === 'ship' || t.state === 'review') && !pausedByBay.has(3)) pausedByBay.set(3, t);
+      if (expStage === 'dispatch' && dispatchBayIdx >= 0 && !pausedByBay.has(dispatchBayIdx)) pausedByBay.set(dispatchBayIdx, t);
+      else if (expStage === 'deploy' && deployBayIdx >= 0 && !pausedByBay.has(deployBayIdx)) pausedByBay.set(deployBayIdx, t);
+      else if (seg === 'spec' && !pausedByBay.has(specBayIdx)) pausedByBay.set(specBayIdx, t);
+      else if ((seg === 'ship' || t.state === 'review') && !pausedByBay.has(reviewBay)) pausedByBay.set(reviewBay, t);
       else if (p && !pausedByProj.has(p)) pausedByProj.set(p, t);
     } else {
       const si = classifyShelfForTask(t, 'paused', geom);
@@ -1639,6 +1759,8 @@ export function computeStageLayout(activeItems = [], options = {}) {
     }
   }
 
+  const isLentWorker = findLentWorkers(list, workersByProject);
+
   const desksByBay = {};
   const twoRowByBay = {};
   let assignedCommander = false;
@@ -1652,7 +1774,7 @@ export function computeStageLayout(activeItems = [], options = {}) {
     // ---- Terminal Bay (ALWAYS 1 Shipper beside Vault!) ----
     if (st.staffing === 'terminal') {
       baySummary[bi].visible = 1;
-      const cx = geom.isGoldenSoftware
+      const cx = geom.isGoldenSoftware6
         ? 425
         : Math.max(rect.x + 12, Math.min(rect.x + 13, rect.x + Math.floor(rect.w * 0.22)));
       const w = 16;
@@ -1691,12 +1813,14 @@ export function computeStageLayout(activeItems = [], options = {}) {
       continue;
     }
 
-    // ---- Golden Bay 2 Test Lab (0 fake bots when idle; up to 2 active project bots) ----
-    if (geom.isGoldenSoftware && bi === 2) {
+    // ---- Golden Test Lab (0 fake bots when idle; up to 2 active project bots) ----
+    if (geom.isGoldenSoftware && bi === testBayIdx) {
       const shownTests = bayItems.slice(0, 2);
-      baySummary[2].visible = shownTests.length;
-      baySummary[2].overflow = Math.max(0, bayItems.length - shownTests.length);
-      const testXs = BAY2_TEST_XS[shownTests.length] || [];
+      baySummary[bi].visible = shownTests.length;
+      baySummary[bi].overflow = Math.max(0, bayItems.length - shownTests.length);
+      const testXs = geom.isGoldenSoftware6
+        ? (BAY2_TEST_XS[shownTests.length] || [])
+        : (shownTests.length === 1 ? [rect.cx] : shownTests.length === 2 ? [rect.cx - 13, rect.cx + 13] : []);
       shownTests.forEach((entry, idx) => {
         const cx = testXs[idx];
         const w = 16;
@@ -1724,7 +1848,7 @@ export function computeStageLayout(activeItems = [], options = {}) {
           workerCount: Math.max(effWorkers.length, isUntrackedTest ? 1 : 0),
           queuedCount: 0,
           queuedTasks: [],
-          bayIndex: 2,
+          bayIndex: bi,
           slotIndex: idx,
           row: 1,
           cx,
@@ -1748,17 +1872,17 @@ export function computeStageLayout(activeItems = [], options = {}) {
 
     // ---- Dynamic Per-Project Bay (supports 1 OR MULTIPLE per_project bays!) ----
     if (st.staffing === 'per_project') {
-      const isGoldenBay1 = geom.isGoldenSoftware && bi === 1;
+      const isGoldenBay1 = geom.isGoldenSoftware6 && bi === 1;
       const isTwoRow = visibleProjects.length >= 4;
       twoRowByBay[bi] = isTwoRow;
       const seatPattern = computePerProjectSeats(rect, visibleProjects.length, isGoldenBay1);
       const desks = [];
       const bayProjMap = byBayProj[bi];
-      const testProjMap = geom.isGoldenSoftware ? byBayProj[2] : null;
+      const testProjMap = geom.isGoldenSoftware && testBayIdx >= 0 ? byBayProj[testBayIdx] : null;
       const revProjMap = reviewBay >= 0 && reviewBay !== bi ? byBayProj[reviewBay] : null;
-      const deployBay = geom.stageIndexByKey.has('deploy') ? geom.stageIndexByKey.get('deploy') : -1;
-      const deployProjMap = deployBay >= 0 && deployBay !== bi ? byBayProj[deployBay] : null;
-      const specProjMap = bi !== 0 ? byBayProj[0] : null;
+      const deployProjMap = deployBayIdx >= 0 && deployBayIdx !== bi ? byBayProj[deployBayIdx] : null;
+      const specProjMap = specBayIdx >= 0 && specBayIdx !== bi ? byBayProj[specBayIdx] : null;
+      const dispatchProjMap = dispatchBayIdx >= 0 && dispatchBayIdx !== bi ? byBayProj[dispatchBayIdx] : null;
 
       visibleProjects.forEach((proj, idx) => {
         const seat = seatPattern[idx];
@@ -1767,6 +1891,7 @@ export function computeStageLayout(activeItems = [], options = {}) {
         const pRev = revProjMap ? (revProjMap.get(proj) || []) : [];
         const pDeploy = deployProjMap ? (deployProjMap.get(proj) || []) : [];
         const pSpec = specProjMap ? (specProjMap.get(proj) || []) : [];
+        const pDispatch = dispatchProjMap ? (dispatchProjMap.get(proj) || []) : [];
         const pWorkers = workersByProject.get(proj) || [];
         const ownStageWorkers = pWorkers.filter(w => w.stage !== 'deploy');
         const workerCount = ownStageWorkers.length;
@@ -1776,9 +1901,11 @@ export function computeStageLayout(activeItems = [], options = {}) {
           ? ownStageWorkers.filter(w => {
             if (w.task_id && nonPrimaryTaskIds.has(w.task_id)) return false;
             if (w.label && nonPrimaryWorkerLabels.has(w.label)) return false;
+            if (isLentWorker(proj, w)) return false;
             if (w.stage === 'review' && pRev.length > 0) return false;
             if (w.stage === 'test' && pTest.length > 0) return false;
             if (w.stage === 'spec' && pSpec.length > 0) return false;
+            if (w.stage === 'dispatch' && pDispatch.length > 0) return false;
             if (w.stage === 'deploy') return false;
             return true;
           })
@@ -1793,7 +1920,7 @@ export function computeStageLayout(activeItems = [], options = {}) {
         const pinY = isBackRow ? 53 : (isTwoRow ? 90 : 70);
         const deskY = isBackRow ? CRATE_BACK_DESK_Y : CRATE_DESK_Y;
 
-        const awayTesting = isGoldenBay1 && pHere.length === 0 && pTest.length > 0;
+        const awayTesting = geom.isGoldenSoftware && bi === devBayIdx && pHere.length === 0 && pTest.length > 0;
         const hasLiveOnly = pHere.length === 0 && !awayTesting && bayLiveWorkers.length > 0;
 
         desks.push({
@@ -1808,7 +1935,7 @@ export function computeStageLayout(activeItems = [], options = {}) {
           awayTesting,
           inReview: pHere.length === 0 && !hasLiveOnly && pRev.length > 0,
           inDeploy: pHere.length === 0 && !hasLiveOnly && pDeploy.length > 0,
-          inSpec: pHere.length === 0 && !hasLiveOnly && pSpec.length > 0,
+          inSpec: pHere.length === 0 && !hasLiveOnly && (pSpec.length > 0 || pDispatch.length > 0),
           workerCount,
           liveWorkers: ownStageWorkers,
         });
@@ -1819,7 +1946,7 @@ export function computeStageLayout(activeItems = [], options = {}) {
         const pausedKey = geom.isGoldenSoftware ? proj : `${bi}:${proj}`;
         const pausedProjTask = !primaryTaskEntry && !hasLiveOnly ? (pausedByProj.get(pausedKey) || null) : null;
         const isAlert = Boolean(primaryTaskEntry && isAlertStage(primaryTaskEntry.stage));
-        const isPaused = Boolean(pausedProjTask && pRev.length === 0 && pDeploy.length === 0 && pSpec.length === 0);
+        const isPaused = Boolean(pausedProjTask && pRev.length === 0 && pDeploy.length === 0 && pSpec.length === 0 && pDispatch.length === 0);
 
         let status = 'standby';
         let linkedTask = null;
@@ -1839,10 +1966,11 @@ export function computeStageLayout(activeItems = [], options = {}) {
           status = 'waiting_review';
           linkedTask = pRev[0].task;
           linkedStage = pRev[0].stage;
-        } else if (bi === firstPerProjBay && pSpec.length > 0) {
+        } else if (bi === firstPerProjBay && (pSpec.length > 0 || pDispatch.length > 0)) {
           status = 'waiting_spec';
-          linkedTask = pSpec[0].task;
-          linkedStage = pSpec[0].stage;
+          const up = pSpec[0] || pDispatch[0];
+          linkedTask = up.task;
+          linkedStage = up.stage;
         }
 
         const isUntrackedPrimary = Boolean(primaryTaskEntry && primaryTaskEntry.task && primaryTaskEntry.task._untrackedLive);
@@ -1899,7 +2027,7 @@ export function computeStageLayout(activeItems = [], options = {}) {
       continue;
     }
 
-    // ---- Singleton Bay (Commander / Architect / SRE / Specialist — ALWAYS 1 bot!) ----
+    // ---- Singleton Bay (Dispatcher / Commander / Architect / SRE / Specialist — ALWAYS 1 bot!) ----
     const primary = bayItems[0] || null;
     const queued = Math.max(0, bayItems.length - 1);
     baySummary[bi].visible = primary ? 1 : 0;
@@ -1908,7 +2036,10 @@ export function computeStageLayout(activeItems = [], options = {}) {
 
     let role = 'specialist';
     let standbyId = `role:${st.key}`;
-    if (!assignedCommander && (st.room === 'exec_suite' || bi === 0)) {
+    if (st.key === 'dispatch') {
+      role = 'dispatcher';
+      standbyId = 'role:dispatcher';
+    } else if (!assignedCommander && (st.room === 'exec_suite' || bi === 0)) {
       role = 'commander';
       standbyId = 'role:commander';
       assignedCommander = true;
@@ -1930,6 +2061,11 @@ export function computeStageLayout(activeItems = [], options = {}) {
     const isAlert = Boolean(primary && isAlertStage(primary.stage))
       || ((role === 'architect' || role === 'sre') && baySummary[bi].hasAlert);
     const isPaused = !primary && Boolean(pausedTask);
+    const isDispLiveOnly = role === 'dispatcher' && !primary && !isPaused && dispatcherSignalActive;
+    if (isDispLiveOnly) {
+      baySummary[bi].liveOnlyCount += 1;
+      baySummary[bi].visible = 1;
+    }
     const proj = primary ? String(primary.task.project || '') : (isPaused ? String(pausedTask.project || '') : null);
     const isUntrackedPrimary = Boolean(primary && primary.task && primary.task._untrackedLive);
     const rawProjWorkers = primary && proj ? (workersByProject.get(proj) || []) : [];
@@ -1958,15 +2094,18 @@ export function computeStageLayout(activeItems = [], options = {}) {
       role,
       room: st.room,
       accentIndex: st.accentIndex,
-      status: primary ? (isAlert ? 'alert' : 'working') : (isPaused ? 'paused' : 'standby'),
-      stage: primary ? primary.stage : (isPaused ? 'paused' : 'standby'),
+      status: primary ? (isAlert ? 'alert' : 'working') : (isDispLiveOnly ? 'working' : (isPaused ? 'paused' : 'standby')),
+      stage: primary ? primary.stage : (isDispLiveOnly ? 'dispatch' : (isPaused ? 'paused' : 'standby')),
       task: primary ? primary.task : (isPaused ? pausedTask : null),
       project: proj,
       projectHelmet: primary
         ? projectHelmetColor(primary.task.project, isDark)
         : (isPaused ? projectHelmetColor(pausedTask.project, isDark) : null),
       liveWorkers: effWorkers,
-      workerCount: Math.max(effWorkers.length, primaryIsLive ? 1 : 0),
+      workerCount: Math.max(effWorkers.length, primaryIsLive ? 1 : 0, isDispLiveOnly ? 1 : 0),
+      isLiveOnly: isDispLiveOnly,
+      dispatcherLabel: role === 'dispatcher' ? dispatcherLabel : undefined,
+      dispatcherStatus: role === 'dispatcher' ? dispatcherStatus : undefined,
       queuedCount: queued,
       queuedTasks: bayItems.slice(1).map(e => e.task),
       bayIndex: bi,
@@ -2069,7 +2208,8 @@ function findReceiverForTask(layout, task, bayIndex, geometry = null) {
   }
 
   const stageMeta = geom.stages[bayIndex];
-  if (stageMeta?.staffing === 'per_project' || (geom.isGoldenSoftware && bayIndex === 2)) {
+  const testBay = geom.isGoldenSoftware && geom.stageIndexByKey.has('test') ? geom.stageIndexByKey.get('test') : -1;
+  if (stageMeta?.staffing === 'per_project' || (geom.isGoldenSoftware && bayIndex === testBay)) {
     const pb = agents.find(a => a.bayIndex === bayIndex && a.project === proj);
     if (pb) return { cx: pb.cx, deskY: pb.deskY || CRATE_DESK_Y, agentId: pb.id };
     const desks = layout?.desksByBay?.[bayIndex] || (bayIndex === 1 ? layout?.bay1Desks : null) || [];
@@ -2119,7 +2259,7 @@ export function diffTaskTransitions(prevMap, nextActiveItems = [], nextAllTasks 
   const shelvesMeta = geom.shelves;
   const firstStageKey = geom.stages[0].key;
   const terminalKey = geom.stages[terminalBay].key;
-  const intakeX = geom.isGoldenSoftware ? INTAKE_X : geom.intakeX;
+  const intakeX = geom.isGoldenSoftware6 ? INTAKE_X : geom.intakeX;
   const shipVaultX = geom.shipVaultX;
   const confettiX = confettiOriginX(geom);
 
@@ -3527,7 +3667,7 @@ export const ROOM_RENDERERS = Object.freeze({
         px(ctx, sx + 4, 18, 1, 2, pal.brass);
         px(ctx, sx + 9, 18, 1, 2, pal.brass);
         px(ctx, sx + 6, 18, 1, 2, pal.goldHi);
-        if (frame % 18 < 4) px(ctx, sx + 5 + (frame % 3), 17, 1, 1, pal.paper);
+        if ((bay.key !== 'dispatch' || isActive) && frame % 18 < 4) px(ctx, sx + 5 + (frame % 3), 17, 1, 1, pal.paper);
         // Volumes
         px(ctx, sx + 14, 18, 2, 5, pal.alert);
         px(ctx, sx + 16, 17, 2, 6, pal.bayAccents[1]);
@@ -4903,7 +5043,18 @@ function drawAgentBot(ctx, agent, pal, frame, state, isHovered) {
   px(ctx, agent.x + 2, agent.y + agent.h - 1, agent.w - 4, 2, pal.shadow);
 
   // Signature headgear by role
-  if (role === 'commander') {
+  if (role === 'dispatcher') {
+    px(ctx, x + 5, y - 2, 1, 4, pal.ink);
+    px(ctx, x + 10, y - 2, 1, 4, pal.ink);
+    px(ctx, x + 5, y - 3, 2, 2, isWorking ? pal.goldHi : pal.brass);
+    px(ctx, x + 9, y - 3, 2, 2, isWorking ? pal.goldHi : pal.brass);
+    framedRect(ctx, x + 1, y + 1, 14, 4, helmet.fill, pal.ink);
+    px(ctx, x + 2, y + 2, 12, 1, pal.goldHi);
+    px(ctx, x + 6, y + 1, 4, 2, isWorking ? pal.ledGreen : pal.brass);
+    if (isWorking && Math.floor(frame / 4) % 2 === 0) {
+      px(ctx, x + 7, y - 6, 2, 2, pal.ledGreen);
+    }
+  } else if (role === 'commander') {
     px(ctx, x + 4, y - 2, 1, 4, pal.ink);
     px(ctx, x + 11, y - 2, 1, 4, pal.ink);
     px(ctx, x + 4, y - 3, 2, 2, pal.goldHi);
@@ -4966,9 +5117,11 @@ function drawAgentBot(ctx, agent, pal, frame, state, isHovered) {
       ? pal.goldHi
       : role === 'sre'
         ? (isWorking ? pal.ledGreen : pal.cyan)
-        : role === 'commander'
-          ? pal.cyan
-          : (isWorking ? bayHi : pal.cyan);
+        : role === 'dispatcher'
+          ? (isWorking ? pal.goldHi : pal.cyan)
+          : role === 'commander'
+            ? pal.cyan
+            : (isWorking ? bayHi : pal.cyan);
 
   if (compact) {
     const e1 = Math.max(visorX, Math.min(visorX + 2, visorX + 1 + eyeShift));
@@ -5004,8 +5157,10 @@ function drawAgentBot(ctx, agent, pal, frame, state, isHovered) {
 
   const chestColor = isAlert
     ? pal.alert
-    : role === 'commander'
+    : role === 'dispatcher'
       ? (agent.projectHelmet ? agent.projectHelmet.fill : bayAccent)
+      : role === 'commander'
+        ? (agent.projectHelmet ? agent.projectHelmet.fill : bayAccent)
       : role === 'architect'
         ? (agent.projectHelmet ? agent.projectHelmet.fill : pal.gold)
         : role === 'sre'
@@ -5017,7 +5172,7 @@ function drawAgentBot(ctx, agent, pal, frame, state, isHovered) {
   if (role === 'sre') {
     px(ctx, torsoX + 1, torsoY + 1, 2, 1, pal.ledAmber);
     px(ctx, torsoX + torsoW - 3, torsoY + 1, 2, 1, pal.ledGreen);
-  } else if (role === 'commander' || role === 'architect' || role === 'specialist') {
+  } else if (role === 'dispatcher' || role === 'commander' || role === 'architect' || role === 'specialist') {
     px(ctx, torsoX + 1, torsoY + 1, 2, 1, pal.goldHi);
     px(ctx, torsoX + torsoW - 3, torsoY + 1, 2, 1, pal.goldHi);
   } else if (!compact) {
@@ -5079,7 +5234,7 @@ function drawAgentBot(ctx, agent, pal, frame, state, isHovered) {
     framedRect(ctx, rightArmX, torsoY - 1 + step2, armW, 5, pal.botBody, pal.ink);
     px(ctx, rightArmX + 2, torsoY - 4 + step2, 4, 4, pal.gold);
     px(ctx, rightArmX + 3, torsoY - 3 + step2, 2, 2, pal.goldHi);
-  } else if (isWorking && (stage === 'spec' || role === 'commander' || agent.room === 'exec_suite')) {
+  } else if (isWorking && (stage === 'dispatch' || stage === 'spec' || role === 'dispatcher' || role === 'commander' || agent.room === 'exec_suite')) {
     framedRect(ctx, leftArmX, torsoY + 1, armW, 5, pal.botBody, pal.ink);
     framedRect(ctx, rightArmX, torsoY + step2, armW, 5, pal.botBody, pal.ink);
     px(ctx, rightArmX + 2, torsoY - 1 + step2, 3, 1, pal.gold);
@@ -5534,6 +5689,10 @@ export function createFactoryStage(canvas, options = {}) {
     queueCount: 0,
     shippedCount: 0,
     blueprint: activeBlueprint,
+    dispatcherActive: false,
+    dispatcherLabel: '總指揮',
+    dispatcherStatus: null,
+    senseData: null,
   };
   let hoveredId = null;
   let hoveredShelfIndex = null;
@@ -5707,6 +5866,10 @@ export function createFactoryStage(canvas, options = {}) {
         excludeProjects: data.excludeProjects,
         strictProjects: data.strictProjects,
         blueprint: activeBlueprint,
+        dispatcherActive: data.dispatcherActive,
+        dispatcherLabel: data.dispatcherLabel,
+        dispatcherStatus: data.dispatcherStatus,
+        senseData: data.senseData,
       });
       shelves = computeShelfLayout(data.allTasks, data.activeItems, {
         isDark: dark,
@@ -5761,6 +5924,10 @@ export function createFactoryStage(canvas, options = {}) {
       shippedCount: Number(nextData.shippedCount) || 0,
       blueprint: activeBlueprint,
       splitEpicMap: nextData.splitEpicMap || null,
+      dispatcherActive: Boolean(nextData.dispatcherActive),
+      dispatcherLabel: nextData.dispatcherLabel || '總指揮',
+      dispatcherStatus: nextData.dispatcherStatus || null,
+      senseData: nextData.senseData || null,
     };
     layout = computeStageLayout(data.activeItems, {
       isDark: dark,
@@ -5770,6 +5937,10 @@ export function createFactoryStage(canvas, options = {}) {
       excludeProjects: data.excludeProjects,
       strictProjects: data.strictProjects,
       blueprint: activeBlueprint,
+      dispatcherActive: data.dispatcherActive,
+      dispatcherLabel: data.dispatcherLabel,
+      dispatcherStatus: data.dispatcherStatus,
+      senseData: data.senseData,
     });
     shelves = computeShelfLayout(data.allTasks, data.activeItems, {
       isDark: dark,

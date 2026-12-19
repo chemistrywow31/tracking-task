@@ -420,7 +420,12 @@ test('runtime registerSkill() plugin can be equipped to Q slot and executed imme
   assert.ok(w1.hp < w1.maxHp || !w1.alive);
   assert.ok(w2.hp < w2.maxHp || !w2.alive);
   assert.ok(realMob.alive && realMob.hp >= 1, 'Custom plugin skill must still uphold Real-PR safety guarantee!');
-  assert.ok(realMob.bossMark && realMob.bossMark.bonusPct === 15);
+  // D5-A: a skill's boss_mark effect marks a wild target, never a real PR boss (its mark is earned by breaking
+  // the shield, and this one cast only dented it)
+  assert.ok(realMob.shieldHp > 0 && realMob.shieldHp < realMob.maxShieldHp, 'the plugin wore the shield down');
+  assert.equal(realMob.bossMark, null);
+  assert.equal(sim.bossMarkedTaskIds.size, 0);
+  for (const w of [w1, w2]) if (w.alive) assert.equal(w.bossMark.bonusPct, 15, 'wild targets carry the skill mark');
 
   // Cooldown prevents immediate double-cast
   const retry = sim.castSlot('Q');

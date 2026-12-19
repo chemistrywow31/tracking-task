@@ -58,6 +58,26 @@ WT_PR_RE = re.compile(r"(?:^|[-_])pr(\d+)\b", re.IGNORECASE)
 REVIEW_WT_RE = re.compile(r"(?:^|[-_])rev(?:[-_]|$)", re.IGNORECASE)
 
 
+RUNTIME_HOST_PREFIX = "runtime:"
+
+
+def is_remote_host(host: str | None, remote_host: str | None = "") -> bool:
+    """Whether a runner ``host=`` label names the remote hub rather than this machine.
+
+    A remote worktree is reported either under the configured remote host name
+    (``[defaults] remote_host`` / ``--remote-host``) or under an opaque ``runtime:<id>`` label,
+    depending on how the runner is paired. Both mean the same machine class, so every remote
+    check goes through here instead of comparing against one literal name.
+    """
+    label = (host or "").strip()
+    if not label:
+        return False
+    if label.startswith(RUNTIME_HOST_PREFIX):
+        return True
+    target = (remote_host or "").strip()
+    return bool(target) and label == target
+
+
 def parse_worktree_ps(
     text: str,
     *,
@@ -77,17 +97,13 @@ def parse_worktree_ps(
 
         if stripped.startswith("scope:"):
             stop_blocks = True
-            if target_remote and target_remote in stripped:
-                not_cov_idx = stripped.find("not covered:")
-                if not_cov_idx >= 0:
-                    before = stripped[:not_cov_idx]
-                    after = stripped[not_cov_idx:]
-                    if target_remote in after:
-                        remote_online = False
-                    elif target_remote in before:
-                        remote_online = True
-                else:
-                    remote_online = True
+            not_cov_idx = stripped.find("not covered:")
+            covered = stripped[:not_cov_idx] if not_cov_idx >= 0 else stripped
+            not_covered = stripped[not_cov_idx:] if not_cov_idx >= 0 else ""
+            if target_remote and target_remote in not_covered:
+                remote_online = False
+            elif (target_remote and target_remote in covered) or RUNTIME_HOST_PREFIX in covered:
+                remote_online = True
             continue
 
         if stripped.startswith("Other bots,"):
@@ -104,7 +120,7 @@ def parse_worktree_ps(
             host = hm.group(3).strip()
             age_text = hm.group(4).strip()
             extra = (hm.group(5) or "").strip()
-            if target_remote and host == target_remote:
+            if is_remote_host(host, target_remote):
                 remote_online = True
             cur = {
                 "worktree": worktree,
@@ -209,6 +225,7 @@ def parse_worktree_ps(
                     "repo": repo,
                     "project": project,
                     "host": blk["host"],
+                    "remote": is_remote_host(blk["host"], target_remote),
                     "owner_bot": owner_bot,
                     "agent": ag["agent"],
                     "status": ag["status"],
@@ -678,8 +695,11 @@ def _run_sense_locked(
     # Step 3: GitHub PR status check
     with hub_store.connect_tasks(tasks_db, config=cfg) as tconn:
         open_rows = [dict(r) for r in tconn.execute(sql_open, sql_open_params).fetchall()]
+        parents_closed_this_pass: set[str] = set()
         for t in open_rows:
             tid = t["id"]
+            if tid in parents_closed_this_pass:
+                continue
             meta = hub_store.parse_meta(t["handoff_ref"])
             pr_num = _extract_task_pr(t, meta)
             gh_repo = cfg.gh_repo_for(t["project"])
@@ -699,6 +719,7 @@ def _run_sense_locked(
                             meta["live_state"] = "idle"
                             meta["stall_reason"] = "none"
                             meta.pop("live_worker", None)
+                            meta.pop("live_stage", None)
                             tconn.execute(
                                 """
                                 UPDATE task
@@ -710,7 +731,22 @@ def _run_sense_locked(
                                 """,
                                 (f"tt sense: PR #{pr_num} merged ({msha})", now, hub_store.format_meta(meta), tid),
                             )
+                            # Same close bookkeeping as `tt sync update <id> done`, so a PR merged behind the
+                            # sensor's back leaves the ledger in the state a manual close would have.
+                            sync_cli.record_done_milestones(tconn, tid, f"tt sense PR #{pr_num} merged {msha}", now)
                             _insert_tt_event(tconn, tid, "closed", f"tt sense PR #{pr_num} merged {msha}", now)
+                            closed_parent = sync_cli.maybe_auto_close_parent(tconn, meta, now, merge_sha=msha)
+                            if closed_parent:
+                                parents_closed_this_pass.add(closed_parent)
+                                auto_closed.append(
+                                    {
+                                        "id": closed_parent,
+                                        "project": t["project"],
+                                        "pr": None,
+                                        "merge_sha": msha,
+                                        "auto_closed_parent_of": tid,
+                                    }
+                                )
                         continue
                     pr_ci_map[tid] = derive_pr_ci(info)
                 else:
@@ -830,7 +866,9 @@ def _run_sense_locked(
             live_worker = ""
             live_seen = old_meta.get("live_seen", "")
 
-            if state in ("waiting", "decision") or paused == 1:
+            # A waiting task that a dependency still holds back is "queued" (the views key the
+            # waiting-on-parent mark on it); "waiting" is a decision, a pause, or a wait on a person.
+            if state == "decision" or paused == 1 or (state == "waiting" and not unmet):
                 live_state = "waiting"
                 stall_reason = "none"
                 new_runner = "idle"
@@ -1015,9 +1053,21 @@ def _run_sense_locked(
                 burst_limit=burst_limit,
                 dry_run=False,
                 config=cfg,
+                max_nudges=cfg.sense.max_nudges,
+                stop_after_escalation=cfg.sense.stop_after_escalation,
             )
             if not budget["allowed"]:
-                if budget["skip_reason"] == "cooldown":
+                if budget["skip_reason"] == "escalated_capped":
+                    nudges.append(
+                        {
+                            "task_id": tid,
+                            "stall_reason": reason,
+                            "action": "escalated_capped",
+                            "nudge_count": budget.get("nudge_count"),
+                            "escalated": bool(budget.get("escalated")),
+                        }
+                    )
+                elif budget["skip_reason"] == "cooldown":
                     nudges.append(
                         {
                             "task_id": tid,
@@ -1081,7 +1131,10 @@ def _run_sense_locked(
             )
 
             escalated_now = False
-            if new_count >= 2 and escalated == 0:
+            # Escalate on the 2nd nudge, or on the last allowed one when the cap is lower than that,
+            # so a capped task is never left without anyone having been told.
+            escalate_at = min(2, cfg.sense.max_nudges) if cfg.sense.max_nudges > 0 else 2
+            if new_count >= escalate_at and escalated == 0:
                 _escalate_to_coordinator(
                     hub_db=hub_db,
                     alerts_dir=alerts_dir,
@@ -1135,6 +1188,12 @@ def _run_sense_locked(
         "total_open": len(classified_tasks),
     }
 
+    # Which task each worker was matched to. Keyed on (project, worktree): two projects can run
+    # workers under the same worktree name, so the bare name is never a worker's identity.
+    worker_task: dict[tuple[Any, Any], str] = {}
+    for tid, w in matched_map.items():
+        worker_task.setdefault((w.get("project"), w.get("worktree")), tid)
+
     summary = {
         "ok": True,
         "dry_run": bool(args.dry_run),
@@ -1152,6 +1211,7 @@ def _run_sense_locked(
                 "owner_bot": w["owner_bot"],
                 "pr_num": w["pr_num"],
                 "age_text": w["age_text"],
+                "task_id": worker_task.get((w.get("project"), w.get("worktree")), ""),
             }
             for w in working_workers
         ],

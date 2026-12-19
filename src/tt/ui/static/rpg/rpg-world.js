@@ -111,6 +111,18 @@ export const WORLD_STATIONS = Object.freeze({
     standY: 792,
     interactRadius: 84,
   }),
+  emergency_beacon: Object.freeze({
+    id: 'emergency_beacon',
+    name: 'Emergency Bounty Beacon',
+    nameZh: '緊急懸賞信標',
+    zone: 'hunters_guild',
+    role: 'emergency',
+    x: 600,
+    y: 760,
+    standX: 600,
+    standY: 806,
+    interactRadius: 84,
+  }),
   tavern_lounge: Object.freeze({
     id: 'tavern_lounge',
     name: 'Neon Tavern & Campfire',
@@ -679,10 +691,26 @@ const WALKMASK_STATION_ALIAS = Object.freeze({
   tavern_lounge: 'campfire_lounge',
 });
 
+// The Emergency Bounty Beacon on the hand-painted map: the tower's base sits on the guild plaza's north-east
+// gateway, and whoever waits on the owner stands on the open cobbles just in front of it. This is the one place
+// that position is written down; the simulation and the renderer both read the station.
+export const EMERGENCY_BEACON_ANCHOR = Object.freeze({ x: 956, y: 932 });
+const PAINTED_EXTRA_STATIONS = Object.freeze({
+  emergency_beacon: Object.freeze({
+    label: 'Emergency Bounty Beacon',
+    zone: 'guild',
+    x: EMERGENCY_BEACON_ANCHOR.x,
+    y: EMERGENCY_BEACON_ANCHOR.y,
+    standX: EMERGENCY_BEACON_ANCHOR.x,
+    standY: EMERGENCY_BEACON_ANCHOR.y + 34,
+  }),
+});
+
 const WALKMASK_STATION_META = Object.freeze({
   citadel_portal: Object.freeze({ nameZh: '魔王城召喚裂隙', role: 'spawn', interactRadius: 92 }),
   citadel_bridge_exit: Object.freeze({ nameZh: '符文橋出口', role: 'bridge', interactRadius: 80 }),
   bounty_board: Object.freeze({ nameZh: '全息懸賞看版', role: 'bounty', interactRadius: 88 }),
+  emergency_beacon: Object.freeze({ nameZh: '緊急懸賞信標', role: 'emergency', interactRadius: 84 }),
   campfire_lounge: Object.freeze({ nameZh: '工會營火休憩區', role: 'lounge', interactRadius: 112 }),
   reward_counter: Object.freeze({ nameZh: '工會結算櫃檯', role: 'ship', interactRadius: 86 }),
   trial_anvil: Object.freeze({ nameZh: '試煉鐵砧', role: 'test', interactRadius: 86 }),
@@ -764,6 +792,11 @@ function normalizeWalkmaskStations(rawStations, grid, cols, rows, cellSize) {
   const entries = Object.entries(rawStations);
   if (entries.length === 0) {
     return { stations: WORLD_STATIONS, canonicalStationIds: STATION_IDS };
+  }
+  // A painted map whose walkmask was authored before a station existed gets that station from the table above;
+  // a walkmask that names it keeps its own entry.
+  for (const [id, extra] of Object.entries(PAINTED_EXTRA_STATIONS)) {
+    if (!Object.prototype.hasOwnProperty.call(rawStations, id)) entries.push([id, extra]);
   }
 
   const out = {};

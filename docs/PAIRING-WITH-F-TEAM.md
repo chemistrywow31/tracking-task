@@ -108,11 +108,16 @@ cd "$HOME/workspaces/tracking-task"
 
 # Optional: also link pipeline-builder into runner-specific skill directories you use
 # ./scripts/install-cli --with-skills --with-claude --with-codex --with-grok
+
+# 3. Wire tt's heartbeat hooks + Hub MCP into the runners you have, create the databases, and verify.
+#    Merge only: existing hook / MCP entries are kept, each changed file is backed up first, re-running changes nothing.
+./scripts/install-cli --dry-run --with-hooks
+./scripts/install-cli --with-hooks --doctor
 ```
 
 > **Safe foreign-symlink behavior**: `./scripts/install-cli` only upgrades `pipeline-builder` symlinks whose existing target clearly belongs to `F-Team` (`*/F-Team/skills/pipeline-builder`). Any other pre-existing symlink (such as custom `~/.local/bin/tt-*` wrappers) is skipped with a warning showing its current target unless you explicitly pass `--force` (preview with `--dry-run --force` first).
 
-> **Alternative (Python venv)**: If you prefer a virtual environment over symlinks in `~/.local/bin`, run `python3 -m pip install --no-deps --no-build-isolation -e "$HOME/workspaces/tracking-task"`. Every hyphenated script (`tt`, `tt-sync`, `tt-sense`, `tt-hook-ping`, `tt-sre`, `tt-verify-merge`, `tt-gc`, `tt-mem`, `tt-mail`, `tt-mcp`, `tt-hub-mcp`, `tt-hubd`, `tt-hub-sync`, `tt-serve`, `tt-track`) is also registered in `pyproject.toml`.
+> **Alternative (Python venv)**: If you prefer a virtual environment over symlinks in `~/.local/bin`, run `python3 -m pip install --no-deps --no-build-isolation -e "$HOME/workspaces/tracking-task"`. Every hyphenated script (`tt`, `tt-sync`, `tt-sense`, `tt-hook-ping`, `tt-sre`, `tt-verify-merge`, `tt-gc`, `tt-mem`, `tt-mail`, `tt-mcp`, `tt-hub-mcp`, `tt-hubd`, `tt-hub-sync`, `tt-serve`, `tt-track`, `tt-onboard`, `tt-doctor`) is also registered in `pyproject.toml`.
 
 ### Step 3: Customize Externalized Configs (Zero Personal Paths in Git)
 
@@ -130,6 +135,8 @@ chmod 600 "$HOME/.config/tt/factory.toml" "$HOME/.config/tt/local.json" "$HOME/.
 # Required before starting tt-serve: initialize & migrate ~/.local/state/tt/tasks.sqlite3
 tt-sync board
 ```
+
+> If you ran `./scripts/install-cli --init-config --with-hooks` in Step 2, the config templates and both databases already exist; the commands above then report `[keep]` / change nothing.
 
 > **Important (`chmod 600` & DB init)**: `tt.paths` enforces strict owner-only permissions (`0600`) on `~/.config/tt/local.json` and refuses to load group- or world-readable profiles. Running `tt-sync board` once is required to create `~/.local/state/tt/tasks.sqlite3` before starting `tt-serve`.
 
@@ -149,7 +156,13 @@ Customize two machine-local settings (strictly outside Git):
 
 ### Step 4: Wire Multi-Runner Hooks (`f-guard-safety.py` + `tt-hook-ping.sh` + Optional `tt mcp`)
 
-Neither installer overwrites your existing hook configs. Merge the snippets matching **only the runner(s) you actually have installed**.
+Neither installer overwrites your existing hook configs.
+
+- **`tt` heartbeats and Hub MCP — automatic**: `./scripts/install-cli --with-hooks` (Step 2) or `tt onboard install` merges the `tt-hook-ping.sh` entries (`SessionStart` / `PostToolUse` / `Stop`) and the `tt-hub` MCP server into the runner configs it finds, keeping everything already there, and creates the heartbeat tables the hooks write to. Check with `tt doctor`.
+- **One heartbeat per event, in either install order**: when F-Team's lifecycle hook (`f-hook-lifecycle`) already forwards `SessionStart` / `PostToolUse` / `Stop` to `tt-hook-ping`, `tt onboard install` treats those events as wired and adds nothing; when `tt`'s own heartbeat entries are there first, F-Team's installer stops forwarding. A tool call is never recorded twice.
+- **`F-Team` safety guard (`f-guard-safety.py`, `PreToolUse`) — by hand**: merge that part of the snippets below for **only the runner(s) you actually have installed**. `tt onboard install` adds its own entries beside it and never edits or removes it.
+
+The complete snippets (guard + heartbeat) are kept here as the reference for what a fully wired runner looks like.
 
 #### Claude Code (`~/.claude/settings.json`)
 
@@ -322,7 +335,9 @@ codex mcp add tt-hub -- tt mcp
 
 Optional 9-tool Hub MCP: merge the `antigravity` or `gemini-cli` block from [`examples/hub-mcp-client-configs.json`](../examples/hub-mcp-client-configs.json).
 
-#### Grok CLI (`~/.grok/hooks.json` & `~/.grok/config.toml`)
+#### Grok CLI (`~/.grok/hooks/*.json` & `~/.grok/config.toml`)
+
+Grok loads hook files from the drop-in directory `~/.grok/hooks/`. Save the snippet as one file there, or keep the guard and the heartbeat in separate files; `tt onboard install` writes the heartbeat part to `~/.grok/hooks/tt-heartbeat.json`. If you already wired the heartbeat through a single `~/.grok/hooks.json`, it is detected and not duplicated.
 
 ```json
 {
@@ -449,6 +464,16 @@ tt-sync update pairing-demo-1 done --sha demo00000001 --note "Pairing smoke veri
 
 > **Sandbox tip**: Add `--db "$(mktemp -d)/tasks.sqlite3"` to `tt-sync` if you want to test completely outside `~/.local/state/tt/tasks.sqlite3`.
 
+**Editing a task that has not started** — add requirements to the task that is already queued instead of registering a second one:
+
+```bash
+tt-sync add acme-shop "Checkout retry policy" --id pairing-demo-2 --complexity C1 --no-wake
+tt-sync update pairing-demo-2 --title "Checkout retry + idempotency keys" --append-note "also cover duplicate webhook delivery" --no-wake
+tt-sync board acme-shop      # same task, still `ready`, new title; the note history keeps both entries
+```
+
+> **Rule**: When appending requirements to an unstarted/queued task (`waiting`/`ready`/`todo`) on the same topic, prefer `tt-sync update` in-place rather than creating duplicate `tt-sync add` tasks. `state` is optional on `tt-sync update`; without it the task keeps its state and nobody is woken.
+
 ---
 
 ## 4. Complete Reference: `tt` CLIs, Entrypoints & Config Templates
@@ -458,7 +483,7 @@ All commands below are exposed in `~/.local/bin` by `./scripts/install-cli` and 
 | Hyphenated CLI | Unified Equivalent | Purpose |
 |---|---|---|
 | `tt` | `bin/tt` | Unified dispatcher (`tt --help`) |
-| `tt-sync` | `tt sync` | 7-stage task ledger (`add`, `update`, `board`, `reconcile`, `archive-stale`, `sense`, `pipelines`) |
+| `tt-sync` | `tt sync` | 7-stage task ledger (`add`, `update` with optional state / `--title` / `--append-note`, `split`, `board`, `reconcile`, `archive-stale`, `sense`, `pipelines`) |
 | `tt-sense` | `tt sense` | 0-token live worker, PR CI & dependency sensing engine |
 | `tt-hook-ping` / `tt-hook-ping.sh` | `tt hook-ping` | `<30ms` non-blocking multi-runner heartbeat hook |
 | `tt-sre` | `tt sre` | Cross-machine SRE dispatch & progress writeback (`dispatch`, `start`, `update`, `block`, `done`) |
@@ -471,6 +496,8 @@ All commands below are exposed in `~/.local/bin` by `./scripts/install-cli` and 
 | `tt-hub-sync` | `tt hub-sync` | Bidirectional incremental Hub sync (`status`, `push`, `pull`, `sync`) |
 | `tt-serve` | `tt serve` (`bin/tt` / `bin/serve`) | Loopback Web UI, 8-bit Live Studio & Office World (`127.0.0.1:8764`) |
 | `tt-track` | `bin/track` | Direct core task-register CLI (`migrate`, `show`, `group`, `metrics`, ...) |
+| `tt-onboard` | `tt onboard` | Merge heartbeat hooks, Hub MCP and the rules block into runner configs without overwriting them (`install`, `doctor`, `rules`) |
+| `tt-doctor` | `tt doctor` | Read-only install check with sandboxed heartbeat / MCP / sync self-tests (exit `1` on `FAIL`) |
 | `tt-hub-webhook-pusher` | `deploy/selfhost-hub/hub-webhook-pusher` | Zero-restart read-only outbound HTTPS SRE webhook pusher sidecar |
 
 ### Config Templates & Installers
@@ -482,7 +509,7 @@ All commands below are exposed in `~/.local/bin` by `./scripts/install-cli` and 
 | [`examples/pipelines.json.example`](../examples/pipelines.json.example) | `~/.config/tt/pipelines.json` | `chmod 600` |
 | [`examples/hub-mcp-client-configs.json`](../examples/hub-mcp-client-configs.json) | Runner MCP config (merge snippet) | — |
 | [`deploy/selfhost-hub/webhook-pusher-env.example`](../deploy/selfhost-hub/webhook-pusher-env.example) | `~/.config/tt-hub/webhook-pusher.env` | `chmod 600` (enforced by pusher) |
-| [`scripts/install-cli`](../scripts/install-cli) | Idempotent CLI, config & skill installer (`--dry-run`, `--init-config`, `--with-skills`) | `0755` |
+| [`scripts/install-cli`](../scripts/install-cli) | Idempotent CLI, config & skill installer (`--dry-run`, `--init-config`, `--with-skills`, `--with-hooks`, `--harness`, `--rules-file`, `--doctor`) | `0755` |
 | [`scripts/install-ui`](../scripts/install-ui) | macOS LaunchAgent installer for `127.0.0.1:8764` Web UI | `0755` |
 | [`deploy/selfhost-hub/install-hubd.sh`](../deploy/selfhost-hub/install-hubd.sh) | Tailscale-only macOS LaunchAgent installer for `tt hubd` | `0755` |
 | [`deploy/selfhost-hub/install-webhook-pusher.sh`](../deploy/selfhost-hub/install-webhook-pusher.sh) | Zero-restart macOS LaunchAgent installer for `hub-webhook-pusher` | `0755` |

@@ -55,6 +55,10 @@ export const SIGNBOARD_RECT = Object.freeze({ x: 768, y: 16, w: 448, h: 52 });
 export const LOUNGE_TV_RECT = Object.freeze({ x: 1590, y: 658, w: 256, h: 144 });
 export const WAR_SCREEN_RECT = Object.freeze({ x: 374, y: 158, w: 216, h: 114 });
 export const REVIEW_BOARD_RECT = Object.freeze({ x: 1244, y: 176, w: 200, h: 114 });
+// Side table with the 8-tube divergence meter clock, on the concourse just east of the Boss suite doorway. The rect is
+// the 96 x 84 prop drawn 1:1 (sortY = the table's feet); the Boss opens the meter from the floor spot in front of it.
+export const DIVERGENCE_METER_RECT = Object.freeze({ x: 982, y: 540, w: 96, h: 84, sortY: 618 });
+export const DIVERGENCE_METER_INTERACT_PT = Object.freeze({ wx: 1030, wy: 636 });
 
 // Top edge of the room nameplates along the glass-front transom of the four top suites
 const SUITE_PLAQUE_Y = 298;
@@ -126,10 +130,12 @@ const FALLBACK_BLUEPRINT = Object.freeze({
   id: 'software-factory',
   name: '軟體工程產線',
   stages: Object.freeze([
+    Object.freeze({ key: 'dispatch', label: '總指揮派工', short_label: '派工', room: 'exec_suite', staffing: 'singleton' }),
     Object.freeze({ key: 'spec', label: '戰略會議室', short_label: '規劃', room: 'exec_suite', staffing: 'singleton' }),
     Object.freeze({ key: 'dev', label: '專案開發線', short_label: '開發', room: 'multi_desk', staffing: 'per_project' }),
     Object.freeze({ key: 'test', label: '測試驗證', short_label: '測試', room: 'studio_lab', staffing: 'singleton' }),
     Object.freeze({ key: 'review', label: '審查設計室', short_label: '審查', room: 'review_gallery', staffing: 'singleton' }),
+    Object.freeze({ key: 'deploy', label: 'SRE 部署', short_label: '部署', room: 'studio_lab', staffing: 'singleton' }),
     Object.freeze({ key: 'done', label: 'SRE 玻璃機房', short_label: '交付', room: 'publish_gate', staffing: 'terminal' }),
   ]),
 });
@@ -205,6 +211,8 @@ function makeSeatSpec({
   entryWy,
   exitWx = entryWx,
   exitWy = entryWy,
+  interactWx = entryWx,
+  interactWy = entryWy,
   facing = 'down',
   pose = 'work',
   maskId = null,
@@ -216,6 +224,8 @@ function makeSeatSpec({
   chairFacing = null,
   chairStyle = 'swivel',
   decoupledChair = false,
+  stageKey = null,
+  seatRole = null,
 }) {
   return {
     id,
@@ -226,6 +236,7 @@ function makeSeatSpec({
     entryPoint: { wx: entryWx, wy: entryWy },
     seatPoint: { wx: seatWx, wy: seatWy },
     exitPoint: { wx: exitWx, wy: exitWy },
+    interactPt: { wx: interactWx, wy: interactWy },
     facing,
     pose,
     maskId,
@@ -237,6 +248,8 @@ function makeSeatSpec({
     chairFacing: chairFacing || (facing === 'up' ? 'up' : (facing === 'left' ? 'left' : 'down')),
     chairStyle: chairStyle || 'swivel',
     decoupledChair: Boolean(decoupledChair),
+    stageKey: stageKey || null,
+    seatRole: seatRole || null,
   };
 }
 
@@ -331,15 +344,38 @@ function normalizeProjects(projects) {
   return out;
 }
 
+const DEPLOY_STAGE_KEYS = new Set(['deploy', 'sre', 'ship']);
+const DEPLOY_STAGE_RE = /deploy|sre|部署|維運/i;
+const DISPATCH_STAGE_KEYS = new Set(['dispatch', 'triage', 'assign']);
+const DISPATCH_STAGE_RE = /dispatch|triage|派工|受理|分流/i;
+
+function isDeploySingletonStage(stage) {
+  if (!stage || typeof stage !== 'object') return false;
+  const key = String(stage.key || '').trim().toLowerCase();
+  if (DEPLOY_STAGE_KEYS.has(key)) return true;
+  const text = `${stage.key || ''} ${stage.label || ''} ${stage.short_label || ''}`;
+  return DEPLOY_STAGE_RE.test(text);
+}
+
+function isDispatchSingletonStage(stage) {
+  if (!stage || typeof stage !== 'object') return false;
+  const key = String(stage.key || '').trim().toLowerCase();
+  if (DISPATCH_STAGE_KEYS.has(key)) return true;
+  const text = `${stage.key || ''} ${stage.label || ''} ${stage.short_label || ''}`;
+  return DISPATCH_STAGE_RE.test(text);
+}
+
 // Single-level Cyber-Penthouse has 3 dedicated functional suites:
-//   - top_left:     War / Conference Suite (exec_suite / spec)
+//   - top_left:     War / Conference Suite (ALL exec_suite stages, e.g. Chief Dispatcher + Commander sharing War Table!)
 //   - top_right:    Review & Design Studio (review_gallery / review)
 //   - bottom_right: Frameless All-Glass SRE Server Room (publish_gate / terminal)
-// Any extra singleton stage (e.g. studio_lab / test) shares Review Studio (or War Room) cleanly
-// while project-tagged test tasks also route to the project's Open-Plan pod in getRoomForTask!
+// Extra deploy/SRE singleton stages share the SRE Server Room (bottom_right), while other
+// extra singleton stages (e.g. studio_lab / test) share Review Studio (or War Room) cleanly
+// and project-tagged test tasks still route to the project's Open-Plan pod in getRoomForTask!
 function assignOpenPlanSuites(deptStages) {
   const assigned = {
     top_left: null,
+    top_left_co_residents: [],
     top_right: null,
     bottom_right: null,
     sharedStages: [], // [{ stage, targetWing }]
@@ -357,10 +393,29 @@ function assignOpenPlanSuites(deptStages) {
     assigned.bottom_right = remaining.splice(termIdx, 1)[0];
   }
 
-  // 2. Exec / Spec Suite -> War / Conference Suite (top_left)
+  // 2. ALL Exec Suite stages (e.g. dispatch + spec) -> share War / Conference Suite (top_left).
+  // Prefer `spec` (or a non-dispatch exec stage) as the primary room owner so room ID stays `dept:spec`
+  // while co-residents (such as `dispatch`) share the same top_left Command Room — never spilling into top_right!
   if (remaining.length > 0) {
-    const execIdx = remaining.findIndex((s) => s.room === 'exec_suite');
-    assigned.top_left = remaining.splice(execIdx >= 0 ? execIdx : 0, 1)[0];
+    const execStages = [];
+    for (let i = remaining.length - 1; i >= 0; i -= 1) {
+      if (remaining[i].room === 'exec_suite') {
+        execStages.unshift(remaining.splice(i, 1)[0]);
+      }
+    }
+    if (execStages.length > 0) {
+      let primaryIdx = execStages.findIndex((s) => String(s.key || '').trim().toLowerCase() === 'spec');
+      if (primaryIdx < 0) primaryIdx = execStages.findIndex((s) => !isDispatchSingletonStage(s));
+      if (primaryIdx < 0) primaryIdx = 0;
+      assigned.top_left = execStages[primaryIdx];
+      for (let i = 0; i < execStages.length; i += 1) {
+        if (i === primaryIdx) continue;
+        assigned.top_left_co_residents.push(execStages[i]);
+        assigned.sharedStages.push({ stage: execStages[i], targetWing: 'top_left' });
+      }
+    } else {
+      assigned.top_left = remaining.splice(0, 1)[0];
+    }
   }
 
   // 3. Review Gallery -> Review & Design Studio (top_right)
@@ -369,10 +424,13 @@ function assignOpenPlanSuites(deptStages) {
     assigned.top_right = remaining.splice(revIdx >= 0 ? revIdx : remaining.length - 1, 1)[0];
   }
 
-  // 4. Any remaining singleton stages (e.g. studio_lab / test or extra 6th stage) share Review Studio (or War Room)
+  // 4. Any remaining singleton stages: deploy/SRE stages route to bottom_right SRE Server Room;
+  // other singleton stages (e.g. studio_lab / test) share Review Studio (or War Room).
   for (let i = 0; i < remaining.length; i += 1) {
     const extra = remaining[i];
-    const targetWing = assigned.top_right ? 'top_right' : (assigned.top_left ? 'top_left' : 'bottom_right');
+    const targetWing = isDeploySingletonStage(extra) && assigned.bottom_right
+      ? 'bottom_right'
+      : (assigned.top_right ? 'top_right' : (assigned.top_left ? 'top_left' : 'bottom_right'));
     assigned.sharedStages.push({ stage: extra, targetWing });
   }
 
@@ -637,10 +695,12 @@ function populateBossSuite(grid, tileSize) {
   return { bossRoom: room, bossSpawnTile, bossDeskStation };
 }
 
-function populateWarSuite(grid, stage, tileSize) {
+function populateWarSuite(grid, stage, tileSize, coResidents = []) {
   // Top-Left Frameless Glass War / Conference Suite: x=246..622, y=292..574 (tx=8..19, ty=9..17)
   fillRectGrid(grid, 8, 9, 12, 9, TILE_KIND.ROOM_FLOOR);
 
+  const coList = Array.isArray(coResidents) ? coResidents.filter(Boolean) : [];
+  const hasDualExecSeats = coList.length > 0;
   const kind = stage.staffing === 'terminal' ? 'terminal' : 'dept';
   const room = makeRoomBase({
     id: `dept:${stage.key}`,
@@ -667,57 +727,142 @@ function populateWarSuite(grid, stage, tileSize) {
   room.desks.push(makeDeskRect(grid, 11, 11, 6, 4, tileSize));
   room.doors.push(carveDoor(grid, 'south', 11, 17, 4, 1));
   room.wallDisplayRect = { ...WAR_SCREEN_RECT };
+  room.hasDualSeats = hasDualExecSeats;
+  room.coResidentStages = coList.map((s) => ({
+    key: s.key,
+    label: s.label || s.key,
+    shortLabel: s.short_label || s.label || s.key,
+    role: isDispatchSingletonStage(s) ? 'dispatcher' : 'commander',
+  }));
 
-  // seats[0] = inner (north) side of the glass war table, facing OUT toward the concourse/camera.
-  // seatWy=396 tucks the commander against the table's far edge: legs and torso show through the semi-transparent
-  // v2_war_table glass (sortY 490), the face stays above the glass edge (y=343) and below the door header rail
-  // (y=309..317). Dept agents always take seats[0]; seats[1] (outer side) draws no standalone empty chair because
-  // it sat right behind the door handles. Entry is legal floor west of the table.
-  room.seats.push(
-    makeSeatSpec({
-      id: `${room.id}:seat:0`,
-      tx: 14,
-      ty: 10,
-      seatWx: 448,
-      seatWy: 396,
-      entryWx: 320,
-      entryWy: 360,
-      facing: 'down',
-      pose: 'work',
-      maskId: 'v2_war_table',
-      roomId: room.id,
-      seatKey: 'v2:war_chair_1',
-      chairFacing: 'down',
-      chairStyle: 'swivel',
-      decoupledChair: false,
-    }),
-    makeSeatSpec({
-      id: `${room.id}:seat:1`,
-      tx: 14,
-      ty: 16,
-      seatWx: 448,
-      seatWy: 520,
-      entryWx: 448,
-      entryWy: 548,
-      facing: 'up',
-      pose: 'work',
-      maskId: null,
-      roomId: room.id,
-      seatKey: 'v2:war_chair_0',
-      chairFacing: 'up',
-      chairStyle: 'swivel',
-      decoupledChair: false,
-    }),
-  );
+  if (hasDualExecSeats) {
+    // Dual-seat Command Room along the inner (north) edge of the tactical console table (`v2_war_table`, sortY 476):
+    //   - seats[0] (left-inner):  Chief Dispatcher (`dept:dispatch`) at (428, 406), west-aisle interactPt (332, 406)
+    //   - seats[1] (right-inner): Commander (`dept:spec`)            at (504, 406), east-aisle interactPt (576, 406)
+    // Both faces sit cleanly BELOW the glass door header rail (y=309..317) and Chief Dispatcher sits centered inside
+    // the clear glass door pane (x=402..464) with zero vertical seam crossing the face; 76px center-to-center spacing
+    // keeps seatedHeadBox completely non-overlapping, both behind `v2_war_table` and clear of the back-wall plaque,
+    // with distinct reachable Boss walk-up anchors within 96px of each seat (>145px from sibling).
+    const leftStage = coList.find((s) => isDispatchSingletonStage(s)) || coList[0];
+    const leftRole = isDispatchSingletonStage(leftStage) ? 'dispatcher' : 'commander';
+    room.seats.push(
+      makeSeatSpec({
+        id: `${room.id}:seat:0`,
+        tx: 13,
+        ty: 10,
+        seatWx: 428,
+        seatWy: 400,
+        entryWx: 332,
+        entryWy: 400,
+        interactWx: 332,
+        interactWy: 400,
+        facing: 'down',
+        pose: 'work',
+        maskId: 'v2_war_table',
+        roomId: room.id,
+        label: leftStage.label || '總指揮派工',
+        seatKey: 'v2:war_chair_dispatch',
+        chairFacing: 'down',
+        chairStyle: 'swivel',
+        decoupledChair: false,
+        stageKey: leftStage.key,
+        seatRole: leftRole,
+      }),
+      makeSeatSpec({
+        id: `${room.id}:seat:1`,
+        tx: 16,
+        ty: 10,
+        seatWx: 504,
+        seatWy: 400,
+        entryWx: 576,
+        entryWy: 400,
+        interactWx: 576,
+        interactWy: 400,
+        facing: 'down',
+        pose: 'work',
+        maskId: 'v2_war_table',
+        roomId: room.id,
+        label: stage.label || '戰略會議室',
+        seatKey: 'v2:war_chair_1',
+        chairFacing: 'down',
+        chairStyle: 'swivel',
+        decoupledChair: false,
+        stageKey: stage.key,
+        seatRole: 'commander',
+      }),
+      makeSeatSpec({
+        id: `${room.id}:seat:2`,
+        tx: 14,
+        ty: 16,
+        seatWx: 448,
+        seatWy: 520,
+        entryWx: 448,
+        entryWy: 548,
+        interactWx: 448,
+        interactWy: 548,
+        facing: 'up',
+        pose: 'work',
+        maskId: null,
+        roomId: room.id,
+        seatKey: 'v2:war_chair_0',
+        chairFacing: 'up',
+        chairStyle: 'swivel',
+        decoupledChair: false,
+      }),
+    );
+  } else {
+    // Single-exec blueprint (e.g. content-studio, ops-desk, 6-stage legacy):
+    // seats[0] sits centered on the inner (north) side of v2_war_table facing out.
+    room.seats.push(
+      makeSeatSpec({
+        id: `${room.id}:seat:0`,
+        tx: 14,
+        ty: 10,
+        seatWx: 448,
+        seatWy: 396,
+        entryWx: 320,
+        entryWy: 360,
+        interactWx: 320,
+        interactWy: 360,
+        facing: 'down',
+        pose: 'work',
+        maskId: 'v2_war_table',
+        roomId: room.id,
+        seatKey: 'v2:war_chair_1',
+        chairFacing: 'down',
+        chairStyle: 'swivel',
+        decoupledChair: false,
+        stageKey: stage.key,
+        seatRole: 'commander',
+      }),
+      makeSeatSpec({
+        id: `${room.id}:seat:1`,
+        tx: 14,
+        ty: 16,
+        seatWx: 448,
+        seatWy: 520,
+        entryWx: 448,
+        entryWy: 548,
+        interactWx: 448,
+        interactWy: 548,
+        facing: 'up',
+        pose: 'work',
+        maskId: null,
+        roomId: room.id,
+        seatKey: 'v2:war_chair_0',
+        chairFacing: 'up',
+        chairStyle: 'swivel',
+        decoupledChair: false,
+      }),
+    );
+  }
 
   room.trayTile = makeAnchoredPoint(17, 16, 560, 524);
   room.docStacks = {
     queued: makeAnchoredPoint(17, 15, 574, 496),
     blocked: makeAnchoredPoint(10, 15, 312, 496),
   };
-  // Plaque (18px tall) sits on the table's front edge: below the seated commander, above the door handles (y=463..507).
-  // The transom bay beside the commander is narrower than the wide nameplate, so this one hangs on the back wall:
-  // centred right under the wall display, its body ending above the seated commander's head.
+  // Back-wall nameplate centered directly beneath the wall display; its body ends above both seated heads.
   room.plaqueAnchor = { x: WAR_SCREEN_RECT.x + WAR_SCREEN_RECT.w * 0.5, y: WAR_SCREEN_RECT.y + WAR_SCREEN_RECT.h + 1 };
 
   return room;
@@ -1349,10 +1494,14 @@ function buildPrecisionNavLayer(nav, { projectPods }) {
   // 3. Top Suites & Outdoor Balcony Furniture
   // War table top edge is flush with the wall foot (y=340): the glass top's far edge (art y~330) overlaps the
   // wall, so there is no floor behind it — a 12px strip there was walkable for paths yet unstandable for the Boss.
-  nav.stampBoundsCollider('war_table', 350, 340, 540, 490, 'furniture');
+  // The collider follows the tactical console art (x 354..549, feet at y 468) with the usual few px of skirt.
+  nav.stampBoundsCollider('war_table', 354, 340, 550, 476, 'furniture');
   nav.stampBoundsCollider('boss_credenza', 640, 326, 736, 508, 'furniture');
   nav.stampBoundsCollider('boss_desk', 786, 366, 1018, 474, 'furniture');
   nav.stampBoundsCollider('boss_plant', 1044, 306, 1102, 376, 'furniture');
+  // Divergence meter side table on the concourse: only the foot of the table blocks (88 x 40). It keeps 38px to the
+  // Boss doorway frame (x=948), 44px to the east divider (x=1118) and 76px of concourse to the south.
+  nav.stampBoundsCollider('divergence_table', 986, 580, 1074, 620, 'furniture');
   nav.stampBoundsCollider('review_table', 1236, 376, 1468, 488, 'furniture');
   nav.stampBoundsCollider('balcony_bar', 1644, 344, 1744, 544, 'furniture');
   nav.stampBoundsCollider('balcony_ashtray', 1854, 322, 1892, 374, 'furniture');
@@ -1494,7 +1643,7 @@ export function computeOfficeFloorplan(blueprint, projects = [], options = {}) {
   const unusedWings = [];
   const wingRooms = Object.create(null);
   if (suites.top_left) {
-    const r = populateWarSuite(grid, suites.top_left, tileSize);
+    const r = populateWarSuite(grid, suites.top_left, tileSize, suites.top_left_co_residents);
     registerRoom(r);
     wingRooms.top_left = r;
   } else {
@@ -1747,6 +1896,7 @@ export function computeOfficeFloorplan(blueprint, projects = [], options = {}) {
     loungeTvRect: { ...LOUNGE_TV_RECT },
     warScreenRect: { ...WAR_SCREEN_RECT },
     reviewBoardRect: { ...REVIEW_BOARD_RECT },
+    divergenceMeterRect: { ...DIVERGENCE_METER_RECT },
     blueprintId: bp.id,
     stageKeys: bp.stages.map((s) => s.key),
     dioramaMeta: {
@@ -1800,6 +1950,7 @@ export function getRoomAtWorldPos(floorplan, wx, wy) {
 export function getRoomForTask(floorplan, stageKey, projectId = null) {
   if (!floorplan || !floorplan.roomsById || !stageKey) return null;
   const key = String(stageKey).trim();
+  const lowerKey = key.toLowerCase();
   const pid = projectId != null ? String(projectId).trim() : '';
 
   if (pid) {
@@ -1810,16 +1961,56 @@ export function getRoomForTask(floorplan, stageKey, projectId = null) {
   const deptRoom = floorplan.roomsById[`dept:${key}`];
   if (deptRoom) return deptRoom;
 
+  // Dispatch / triage stages ALWAYS route into the top-left Command Room even when projectId is set!
+  const aliasRoomId = floorplan.stageRoomAliases && (floorplan.stageRoomAliases[key] || floorplan.stageRoomAliases[lowerKey]);
+  if (DISPATCH_STAGE_KEYS.has(lowerKey)) {
+    if (aliasRoomId && floorplan.roomsById[aliasRoomId]) {
+      return floorplan.roomsById[aliasRoomId];
+    }
+    if (Array.isArray(floorplan.rooms)) {
+      const warRoom = floorplan.rooms.find(
+        (r) => r.wing === 'top_left' || r.roomType === 'exec_suite',
+      );
+      if (warRoom) return warRoom;
+    }
+  }
+
+  // Deploy / SRE stages ALWAYS route into the bottom-right SRE Server Room even when projectId is set!
+  if (DEPLOY_STAGE_KEYS.has(lowerKey)) {
+    if (aliasRoomId && floorplan.roomsById[aliasRoomId]) {
+      return floorplan.roomsById[aliasRoomId];
+    }
+    if (Array.isArray(floorplan.rooms)) {
+      const sreRoom = floorplan.rooms.find(
+        (r) => r.wing === 'bottom_right' || r.kind === 'terminal' || r.roomType === 'publish_gate',
+      );
+      if (sreRoom) return sreRoom;
+    }
+  }
+
   // Shared/removed stage (e.g. studio_lab / test): project-tagged tasks route to project's Open-Plan pod,
-  // untagged tasks route cleanly to Review Studio (or aliased suite) so zero tasks are ever dropped!
-  const aliasRoomId = floorplan.stageRoomAliases && floorplan.stageRoomAliases[key];
+  // unless aliased directly to the top-left Command Room or bottom-right SRE Server Room;
+  // untagged tasks route cleanly to the aliased suite!
   if (aliasRoomId) {
+    const aliasedRoom = floorplan.roomsById[aliasRoomId];
+    if (
+      aliasedRoom
+      && (
+        aliasedRoom.wing === 'bottom_right'
+        || aliasedRoom.wing === 'top_left'
+        || aliasedRoom.kind === 'terminal'
+        || aliasedRoom.roomType === 'publish_gate'
+        || aliasedRoom.roomType === 'exec_suite'
+      )
+    ) {
+      return aliasedRoom;
+    }
     if (pid && Array.isArray(floorplan.rooms)) {
       const projPod = floorplan.rooms.find((r) => r.kind === 'project' && r.projectId === pid);
       if (projPod) return projPod;
     }
-    if (floorplan.roomsById[aliasRoomId]) {
-      return floorplan.roomsById[aliasRoomId];
+    if (aliasedRoom) {
+      return aliasedRoom;
     }
   }
 
@@ -1833,6 +2024,30 @@ export function getRoomForTask(floorplan, stageKey, projectId = null) {
   }
 
   return null;
+}
+
+// True when project-tagged work in this stage sits at the project's own pod: the per-project stage itself, and a
+// shared stage without a room of its own (test) whose alias is neither the Command Room nor the SRE room. It is the
+// same routing getRoomForTask applies, answered without needing the project's room to exist yet, so the sim can
+// size a pod for every worker that will sit in it before the floorplan is built.
+export function isProjectPodStage(floorplan, stageKey, perProjectStageKeys = null) {
+  const key = String(stageKey || '').trim();
+  if (!key) return false;
+  if (perProjectStageKeys && perProjectStageKeys.has(key)) return true;
+  if (!floorplan || !floorplan.roomsById) return false;
+  const lowerKey = key.toLowerCase();
+  if (floorplan.roomsById[`dept:${key}`]) return false;
+  if (DISPATCH_STAGE_KEYS.has(lowerKey) || DEPLOY_STAGE_KEYS.has(lowerKey)) return false;
+  const aliasRoomId = floorplan.stageRoomAliases && (floorplan.stageRoomAliases[key] || floorplan.stageRoomAliases[lowerKey]);
+  const aliasedRoom = aliasRoomId ? floorplan.roomsById[aliasRoomId] : null;
+  if (!aliasedRoom) return false;
+  return !(
+    aliasedRoom.wing === 'bottom_right'
+    || aliasedRoom.wing === 'top_left'
+    || aliasedRoom.kind === 'terminal'
+    || aliasedRoom.roomType === 'publish_gate'
+    || aliasedRoom.roomType === 'exec_suite'
+  );
 }
 
 export function getStationById(floorplan, stationId) {

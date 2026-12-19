@@ -315,10 +315,11 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
   let selectedPriority = 1;
 
   // Compact project + priority chip bar (zero native <select>!)
+  const dispatchStage = spec.stage === 'dispatch' ? 'dispatch' : (spec.stage === 'spec' ? 'spec' : 'dev');
   const metaRow = mk(doc, 'div', 'of-mdispatch-meta');
   if (typeof ctx.createSelect === 'function' && catalog.length > 1) {
     const sel = ctx.createSelect({
-      id: `of-mcard-proj-${String(room?.id || room?.roomId || 'room').replace(/[^A-Za-z0-9_-]/g, '_')}`,
+      id: `of-mcard-proj-${String(room?.id || room?.roomId || 'room').replace(/[^A-Za-z0-9_-]/g, '_')}-${dispatchStage}`,
       name: 'project',
       ariaLabel: '派單專案',
       options: catalog.map((p) => ({ value: p.id, label: p.label && p.label !== p.id ? `${p.label} (${p.id})` : p.id })),
@@ -377,7 +378,7 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
     if (!title) return;
     submitBtn.disabled = true;
     try {
-      const stage = spec.stage === 'spec' ? 'spec' : 'dev';
+      const stage = dispatchStage;
       if (typeof ctx.onDispatch === 'function') {
         await ctx.onDispatch({ project: selectedProject, title, priority: selectedPriority, stage });
       }

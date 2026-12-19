@@ -504,51 +504,80 @@ test('W1 P1-13: a floorplan rebuild that stamps a desk island onto the Boss resc
   assert.ok(bestWasdDisplacement(sim) > 8, 'WASD works right after the rescue');
 });
 
-test('W1-6: reviewer and commander sit tucked into the inner side of their tables facing out; no stray outer chair', () => {
+test('W1-6: reviewer and dual-seat war room (chief dispatcher + commander) sit tucked inside tables facing out with strict clearance', () => {
   const fplan = buildFloorplan(6);
-  // [roomId, table mask, min seatWy, max seatWy] -- the band that keeps legs behind the glass and the face below the door rail
+  // [roomId, table mask, min seatWy, max seatWy, innerSeatCount]
   const cases = [
-    ['dept:review', 'v2_review_table', 412, 424],
-    ['dept:spec', 'v2_war_table', 396, 412],
+    ['dept:review', 'v2_review_table', 412, 424, 1],
+    ['dept:spec', 'v2_war_table', 396, 412, 2],
   ];
-  for (const [roomId, maskId, minSeatWy, maxSeatWy] of cases) {
+  for (const [roomId, maskId, minSeatWy, maxSeatWy, innerCount] of cases) {
     const room = fplan.roomsById[roomId];
     assert.ok(room, `${roomId} exists`);
     const mask = DIORAMA_MASKS.find((m) => m.id === maskId);
     assert.ok(mask, `${maskId} mask exists`);
     assert.equal(mask.alpha, undefined, `${maskId} draws at full alpha (1.0): the solid-wood table hides the seated legs`);
-    const [inner, outer] = room.seats;
-    assert.equal(inner.id, `${roomId}:seat:0`);
-    assert.equal(inner.facing, 'down', `${roomId} seats[0] faces out`);
-    assert.equal(inner.chairFacing, 'down');
-    const seatWy = inner.seatPoint.wy;
-    assert.ok(seatWy >= minSeatWy && seatWy <= maxSeatWy, `${roomId} seats[0] seatWy ${seatWy} within ${minSeatWy}..${maxSeatWy}`);
-    assert.ok(seatWy > mask.y && seatWy < mask.sortY, `${roomId} seats[0] sits inside the table band, strictly behind its mask (sortY ${mask.sortY})`);
-    assert.ok(Math.abs(inner.seatPoint.wx - (mask.x + mask.w / 2)) <= 8, `${roomId} seats[0] is centred on the table`);
-    assert.equal(inner.maskId, maskId, `${roomId} table mask draws over the seated lower body`);
-    assert.equal(inner.decoupledChair, false);
-
-    assert.equal(outer.id, `${roomId}:seat:1`);
-    assert.equal(outer.facing, 'up');
-    assert.equal(outer.decoupledChair, false, `${roomId} outer seat draws no standalone empty chair behind the door handles`);
-    assert.notEqual(inner.seatKey, outer.seatKey);
-    assert.deepEqual(fplan.decoupledSeats.filter((s) => s.roomId === roomId), [], `${roomId}: no independent empty chair`);
+    const innerSeats = room.seats.slice(0, innerCount);
+    const outer = room.seats[innerCount];
+    assert.equal(innerSeats.length, innerCount);
 
     // Nameplate: never over the seated agent's head, the table, the wall screen / whiteboard or the door handles
     const plaque = plaqueBodyRect(room.plaqueAnchor, roomId === 'dept:review' ? '審查設計室' : '戰略會議室');
     assert.equal(plaque.variant, 'wide', `${roomId} five-glyph name takes the wide nameplate`);
-    assert.equal(rectsOverlap(plaque, seatedHeadBox(inner.seatPoint.wx, seatWy)), false, `${roomId} nameplate must not cover the seated agent's head`);
     assert.equal(rectsOverlap(plaque, mask), false, `${roomId} nameplate must not cover the table`);
     assert.equal(rectsOverlap(plaque, roomId === 'dept:review' ? REVIEW_BOARD_RECT : WAR_SCREEN_RECT), false, `${roomId} nameplate must not cover the wall screen`);
     assert.ok(plaque.y + ROOM_PLAQUE.height <= DOOR_HANDLE_TOP_Y, `${roomId} nameplate must not press on the door handles`);
     assert.ok(plaque.x >= room.wx && plaque.x + plaque.w <= room.wx + room.w, `${roomId} nameplate stays inside its own suite`);
 
-    // Entry / exit are legal floor and reachable; the inner seat is where the dept agent actually sits
     const start = { x: fplan.bossSpawnTile.wx, y: fplan.bossSpawnTile.wy };
-    for (const pt of [inner.entryPoint, inner.exitPoint || inner.entryPoint]) {
-      assert.equal(canStandAtWorldPos(fplan, pt.wx, pt.wy, BOSS_RADIUS), true, `${roomId} inner entry/exit standable`);
-      assert.ok(pathEndsNear(fplan, start, pt, { snapRadius: 3 }), `${roomId} inner entry/exit reachable`);
+    const seenSeatKeys = new Set();
+    for (let si = 0; si < innerSeats.length; si += 1) {
+      const inner = innerSeats[si];
+      assert.equal(inner.id, `${roomId}:seat:${si}`);
+      assert.equal(inner.facing, 'down', `${roomId} seats[${si}] faces out`);
+      assert.equal(inner.chairFacing, 'down');
+      const seatWy = inner.seatPoint.wy;
+      assert.ok(seatWy >= minSeatWy && seatWy <= maxSeatWy, `${roomId} seats[${si}] seatWy ${seatWy} within ${minSeatWy}..${maxSeatWy}`);
+      assert.ok(seatWy > mask.y && seatWy < mask.sortY, `${roomId} seats[${si}] sits inside the table band, strictly behind its mask (sortY ${mask.sortY})`);
+      assert.ok(inner.seatPoint.wx > mask.x + 20 && inner.seatPoint.wx < mask.x + mask.w - 20, `${roomId} seats[${si}] stays cleanly inside tabletop width`);
+      assert.equal(inner.maskId, maskId, `${roomId} table mask draws over seated lower body[${si}]`);
+      assert.equal(inner.decoupledChair, false);
+      assert.equal(seenSeatKeys.has(inner.seatKey), false, `${roomId} unique seatKey for seats[${si}]`);
+      seenSeatKeys.add(inner.seatKey);
+      assert.equal(rectsOverlap(plaque, seatedHeadBox(inner.seatPoint.wx, seatWy)), false, `${roomId} nameplate must not cover seated head[${si}]`);
+
+      for (const pt of [inner.entryPoint, inner.exitPoint || inner.entryPoint, inner.interactPt || inner.entryPoint]) {
+        assert.equal(canStandAtWorldPos(fplan, pt.wx, pt.wy, BOSS_RADIUS), true, `${roomId} inner[${si}] entry/exit/interact standable`);
+        assert.ok(pathEndsNear(fplan, start, pt, { snapRadius: 3 }), `${roomId} inner[${si}] entry/exit/interact reachable`);
+      }
     }
+
+    if (innerCount === 1) {
+      assert.ok(Math.abs(innerSeats[0].seatPoint.wx - (mask.x + mask.w / 2)) <= 8, `${roomId} seats[0] is centred on the table`);
+    } else {
+      // Dual-seat War Room strict clearance & symmetry invariants
+      const [leftSeat, rightSeat] = innerSeats;
+      const gapX = rightSeat.seatPoint.wx - leftSeat.seatPoint.wx;
+      assert.ok(gapX >= 76, `War Room dual-seat horizontal spacing ${gapX}px must be >= 76px`);
+      const midX = (leftSeat.seatPoint.wx + rightSeat.seatPoint.wx) * 0.5;
+      assert.ok(midX >= 444 && midX <= 472, `War Room dual-seat pair midpoint (${midX}) aligned with tabletop back edge`);
+      const leftHead = seatedHeadBox(leftSeat.seatPoint.wx, leftSeat.seatPoint.wy);
+      const rightHead = seatedHeadBox(rightSeat.seatPoint.wx, rightSeat.seatPoint.wy);
+      assert.equal(rectsOverlap(leftHead, rightHead), false, 'Chief Dispatcher and Commander heads/bodies must NOT overlap');
+      assert.ok(leftHead.x >= room.wx + 10 && rightHead.x + rightHead.w <= room.wx + room.w - 10, 'Both War Room seats stay clear of glass walls');
+      // Distinct reachable interactPt anchors (each within Boss talk reach of own seat, far from sibling)
+      const lp = leftSeat.interactPt;
+      const rp = rightSeat.interactPt;
+      assert.ok(Math.hypot(lp.wx - rp.wx, lp.wy - rp.wy) >= 160, 'Dual-seat interactPt anchors must be well separated');
+      assert.ok(Math.hypot(lp.wx - leftSeat.seatPoint.wx, lp.wy - leftSeat.seatPoint.wy) <= 100);
+      assert.ok(Math.hypot(rp.wx - rightSeat.seatPoint.wx, rp.wy - rightSeat.seatPoint.wy) <= 100);
+    }
+
+    assert.equal(outer.id, `${roomId}:seat:${innerCount}`);
+    assert.equal(outer.facing, 'up');
+    assert.equal(outer.decoupledChair, false, `${roomId} outer seat draws no standalone empty chair behind the door handles`);
+    assert.equal(seenSeatKeys.has(outer.seatKey), false);
+    assert.deepEqual(fplan.decoupledSeats.filter((s) => s.roomId === roomId), [], `${roomId}: no independent empty chair`);
   }
   assert.deepEqual(
     [fplan.roomsById['dept:review'].seats[0].entryPoint.wx, fplan.roomsById['dept:review'].seats[0].entryPoint.wy],
@@ -584,13 +613,22 @@ test('W1-6: reviewer and commander sit tucked into the inner side of their table
     assert.equal(rectsOverlap(srePlaque, seatedHeadBox(seat.seatPoint.wx, seat.seatPoint.wy)), false, 'SRE nameplate must not cover its seats');
   }
 
-  // Dept agents take seats[0]: on boot the reviewer and commander are seated inside, facing out
+  // Dept agents take inner seats: on boot reviewer, chief dispatcher & commander sit inside facing out
   const sim = createOfficeSim({ blueprint: BP, projects: ['alpha'], rng: createSeededRng(4955) });
   for (let i = 0; i < 10; i += 1) sim.step(25);
-  for (const roomId of ['dept:review', 'dept:spec']) {
-    const agent = sim.state.agents.find((a) => a.homeRoomId === roomId);
-    const seat = sim.state.floorplan.roomsById[roomId].seats[0];
-    assert.deepEqual([Math.round(agent.x), Math.round(agent.y)], [seat.seatPoint.wx, seat.seatPoint.wy]);
-    assert.equal(agent.facing, 'down', `${roomId} agent faces out`);
-  }
+  const revAgent = sim.state.agents.find((a) => a.homeRoomId === 'dept:review');
+  const revSeat = sim.state.floorplan.roomsById['dept:review'].seats[0];
+  assert.deepEqual([Math.round(revAgent.x), Math.round(revAgent.y)], [revSeat.seatPoint.wx, revSeat.seatPoint.wy]);
+  assert.equal(revAgent.facing, 'down', 'dept:review agent faces out');
+
+  const warAgents = sim.state.agents.filter((a) => a.homeRoomId === 'dept:spec');
+  assert.equal(warAgents.length, 2, 'War Room hosts both Chief Dispatcher and Commander');
+  const dispAgent = warAgents.find((a) => a.role === 'dispatcher');
+  const cmdAgent = warAgents.find((a) => a.role === 'commander');
+  assert.ok(dispAgent && cmdAgent);
+  const warSeats = sim.state.floorplan.roomsById['dept:spec'].seats;
+  assert.deepEqual([Math.round(dispAgent.x), Math.round(dispAgent.y)], [warSeats[0].seatPoint.wx, warSeats[0].seatPoint.wy]);
+  assert.deepEqual([Math.round(cmdAgent.x), Math.round(cmdAgent.y)], [warSeats[1].seatPoint.wx, warSeats[1].seatPoint.wy]);
+  assert.equal(dispAgent.facing, 'down');
+  assert.equal(cmdAgent.facing, 'down');
 });

@@ -2937,6 +2937,290 @@ body.is-office-view:has(#assetUpdatePill:not([hidden])) .of-stage-wrap.has-boss-
   border: 0;
 }
 
+/* ---------------------------------------------------------------- Divergence meter (worldline detector) modal
+   The device keeps its own obsidian / amber look under day and night lighting. Hard pixel shell: square corners,
+   offset-only shadow, no blur; the soft Nixie glow lives inside the canvas. */
+
+.of-divergence {
+  position: absolute;
+  inset: 0;
+  z-index: 36;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(4, 4, 3, 0.78);
+}
+
+.of-divergence[hidden] {
+  display: none;
+}
+
+.of-dm-card {
+  width: min(660px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  background: #070807;
+  border: 2px solid #ff7418;
+  border-radius: 0;
+  box-shadow: 6px 6px 0 rgba(0, 0, 0, 0.62);
+  color: #ded8c8;
+  font-family: var(--font-mono);
+  user-select: text;
+}
+
+.of-dm-card:focus {
+  outline: none;
+}
+
+.of-dm-card[data-gate="true"] {
+  border-color: #ffe0b5;
+}
+
+.of-dm-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 10px 9px 14px;
+  border-bottom: 1px solid #704126;
+  background: #0b0c0b;
+}
+
+.of-dm-brand {
+  flex: none;
+  font-family: var(--font-pix);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #ffc072;
+}
+
+.of-dm-kicker {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: #918e84;
+}
+
+.of-dm-close,
+.of-dm-tab,
+.of-dm-btn,
+.of-dm-link {
+  font-family: var(--font-pix);
+  font-size: 12.5px;
+  line-height: 1.25;
+  color: #ffc072;
+  background: #17110d;
+  border: 2px solid #704126;
+  border-radius: 0;
+  box-shadow: none;
+  cursor: pointer;
+  transition: border-color 0.1s ease, background-color 0.1s ease, color 0.1s ease;
+}
+
+.of-dm-close:hover,
+.of-dm-tab:hover,
+.of-dm-btn:hover,
+.of-dm-link:hover {
+  border-color: #ff7418;
+  color: #ffe0b5;
+}
+
+.of-dm-close:focus-visible,
+.of-dm-tab:focus-visible,
+.of-dm-btn:focus-visible,
+.of-dm-link:focus-visible {
+  outline: 2px solid #ffe0b5;
+  outline-offset: 2px;
+}
+
+.of-dm-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+
+.of-dm-tabs {
+  display: flex;
+  gap: 8px;
+  padding: 10px 14px 0;
+}
+
+.of-dm-tab {
+  padding: 5px 14px;
+  letter-spacing: 0.04em;
+}
+
+.of-dm-tab[aria-selected="true"] {
+  background: #ff7418;
+  border-color: #ff7418;
+  color: #070807;
+}
+
+.of-dm-stage {
+  margin: 10px 14px 0;
+  border: 1px solid #704126;
+  background: #070807;
+  line-height: 0;
+}
+
+.of-dm-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 620 / 210;
+}
+
+.of-dm-readout {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px 0;
+}
+
+.of-dm-cell {
+  flex: 1 1 0;
+  min-width: 118px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  border: 1px solid #343632;
+  border-left: 2px solid #704126;
+  background: #0b0c0b;
+}
+
+.of-dm-cell[hidden],
+.of-dm-verdict[hidden],
+.of-dm-btn[hidden] {
+  display: none;
+}
+
+.of-dm-label {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: #918e84;
+}
+
+.of-dm-value {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  color: #ffc072;
+  white-space: nowrap;
+}
+
+.of-dm-verdict {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  margin: 8px 14px 0;
+  padding: 9px 12px;
+  border: 1px solid #704126;
+  background: #17110d;
+}
+
+.of-dm-grade {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 76px;
+  padding: 4px 8px;
+  border: 2px solid #ff7418;
+  font-family: var(--font-pix);
+  font-size: 14px;
+  color: #ffc072;
+  white-space: nowrap;
+}
+
+.of-dm-verdict-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.of-dm-verdict-title {
+  font-family: var(--font-pix);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #ece9e0;
+}
+
+.of-dm-verdict-copy {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 1.5;
+  color: #aaa79f;
+}
+
+.of-dm-card[data-gate="true"] .of-dm-grade {
+  border-color: #ffe0b5;
+  background: #ffe0b5;
+  color: #070807;
+}
+
+.of-dm-card[data-gate="true"] .of-dm-verdict {
+  border-color: #ffe0b5;
+}
+
+.of-dm-card[data-gate="true"] .of-dm-verdict-title,
+.of-dm-card[data-gate="true"] .of-dm-value {
+  color: #fffdf5;
+}
+
+.of-dm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid #704126;
+  background: #0b0c0b;
+}
+
+.of-dm-btn,
+.of-dm-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.of-dm-btn-gate {
+  border-color: #ffc072;
+  color: #ffe0b5;
+}
+
+.of-dm-link {
+  margin-left: auto;
+  text-decoration: none;
+  color: #ded8c8;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .of-dm-close,
+  .of-dm-tab,
+  .of-dm-btn,
+  .of-dm-link {
+    transition: none;
+  }
+}
+
 .of-pop-head {
   display: flex;
   align-items: center;
@@ -2983,7 +3267,7 @@ body.is-office-view:has(#assetUpdatePill:not([hidden])) .of-stage-wrap.has-boss-
   flex-direction: column;
   align-items: center;
   gap: 3px;
-  padding: 6px 4px 5px;
+  padding: 5px 4px 4px;
   background: var(--of-surface-alt);
   border: 1.5px solid var(--of-border);
   border-radius: 0;
@@ -3007,7 +3291,7 @@ body.is-office-view:has(#assetUpdatePill:not([hidden])) .of-stage-wrap.has-boss-
 
 .of-char-thumb-wrap {
   width: 44px;
-  height: 48px;
+  height: 42px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3044,10 +3328,14 @@ body.is-office-view:has(#assetUpdatePill:not([hidden])) .of-stage-wrap.has-boss-
 }
 
 .of-char-series {
-  font-family: var(--font-mono);
+  font-family: var(--font-pix);
   font-size: 11px;
   color: var(--of-muted);
   line-height: 1.1;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .of-char-note {

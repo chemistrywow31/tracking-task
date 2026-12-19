@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -690,6 +691,37 @@ class OfficeApiTests(unittest.TestCase):
         self.assertEqual(end['handoffs'], [])
         self.assertEqual(end['latest_id'], 7)
 
+    def test_office_handoffs_report_the_server_clock_next_to_each_rows_happened_at(self):
+        """A client tells a live row from an old one by `now - happened_at`, both on the server's clock."""
+        db = sqlite3.connect(self.db_path)
+        for key, ts in (('old-1', self.now - 3600), ('new-1', self.now - 2)):
+            db.execute(
+                'INSERT INTO event(source, event_key, task_id, run_id, kind, happened_at, seen_at, evidence_ref) '
+                "VALUES ('tt-sync', ?, 'alpha-1', NULL, 'state_change', ?, ?, 'running->review')",
+                (key, ts, ts),
+            )
+        db.commit()
+        db.close()
+
+        srv = self._start_server()
+        before = int(time.time())
+        st, _, feed = self._call(srv, 'GET', '/api/office/handoffs')
+        after = int(time.time())
+        self.assertEqual(st, 200)
+        self.assertIs(type(feed['now']), int)
+        self.assertTrue(before <= feed['now'] <= after)
+        ages = [feed['now'] - h['happened_at'] for h in feed['handoffs']]
+        self.assertEqual(len(ages), 2)
+        self.assertTrue(3600 <= ages[0] <= 3605, ages)
+        self.assertTrue(2 <= ages[1] <= 7, ages)
+
+        # The cursor form carries it too, and the fields that were already there are unchanged
+        st_inc, _, inc = self._call(srv, 'GET', f"/api/office/handoffs?since={feed['latest_id']}")
+        self.assertEqual(st_inc, 200)
+        self.assertEqual(set(inc), {'ok', 'latest_id', 'now', 'handoffs'})
+        self.assertEqual(inc['handoffs'], [])
+        self.assertEqual(office_mod.list_handoffs(self.db_path, now=1234)['now'], 1234)
+
     def test_company_sign_prefs_validation_backcompat_and_hd_assets_serving(self):
         srv = self._start_server()
 
@@ -1255,6 +1287,100 @@ class OfficeApiTests(unittest.TestCase):
             self.assertEqual(hdrs_sp.get('content-type'), 'image/png', url)
             self.assertEqual(hdrs_sp.get('content-security-policy'), SERVER['CSP'], url)
             self.assertTrue(raw_sp.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
+
+    def test_divergence_table_assets_are_served(self):
+        # The two side-table props are served as PNG with the page CSP, at the delivered size
+        srv_real = self._start_server(static_dir=SERVER['STATIC'])
+        for theme in ('day', 'night'):
+            url = f'/assets/office/props/divergence_table_{theme}.png'
+            st_png, hdrs, raw = self._raw_request(srv_real, 'GET', url)
+            self.assertEqual(st_png, 200, url)
+            self.assertEqual(hdrs.get('content-type'), 'image/png', url)
+            self.assertEqual(hdrs.get('content-security-policy'), SERVER['CSP'], url)
+            self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
+            self.assertEqual(struct.unpack('>II', raw[16:24]), (96, 84), url)
+
+    def test_divergence_meter_site_url_is_a_preference_with_no_default(self):
+        site = 'https://meter.example.test/worldline/'
+        srv = self._start_server()
+
+        # No site until the owner names one: the meter's link has nothing to point at
+        self.assertEqual(office_mod.DEFAULT_DIVERGENCE_METER, {'site_url': ''})
+        self.assertEqual(office_mod.default_prefs()['divergence_meter'], {'site_url': ''})
+        st, _, snap = self._call(srv, 'GET', '/api/office/prefs')
+        self.assertEqual(st, 200)
+        self.assertEqual(snap['divergence_meter'], {'site_url': ''})
+
+        # A plain https address is saved (trimmed), written to the file and returned by a later read
+        st, _, res = self._call(
+            srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': f'  {site} '}}, csrf=True,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(res['divergence_meter'], {'site_url': site})
+        self.assertEqual(json.loads(self.prefs_path.read_text(encoding='utf-8'))['divergence_meter'], {'site_url': site})
+        st, _, snap = self._call(srv, 'GET', '/api/office/prefs')
+        self.assertEqual(snap['divergence_meter'], {'site_url': site})
+
+        # Saving another section leaves it alone
+        st, _, res = self._call(srv, 'POST', '/api/office/prefs', {'camera': {'minimap_open': False}}, csrf=True)
+        self.assertEqual(st, 200)
+        self.assertEqual(res['divergence_meter'], {'site_url': site})
+
+        # Anything that is not a plain https address with a host is refused and the saved value stays
+        refused = (
+            'http://meter.example.test/', 'meter.example.test', '/worldline/', 'javascript:alert(1)',
+            'data:text/html,x', 'ftp://meter.example.test/', 'https://', 'https:///worldline',
+            'https://meter.example.test:8443/', 'https://meter.example.test:443/',
+            'https://meter.example.test/a b', 'https://meter.example.test/a\nb',
+            'https://meter.example.test/' + 'a' * office_mod.MAX_SITE_URL_LEN, 42, True, ['x'], {'url': site},
+        )
+        for bad in refused:
+            st, _, body = self._call(
+                srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': bad}}, csrf=True,
+            )
+            self.assertEqual(st, 400, repr(bad)[:60])
+            self.assertEqual(body['code'], 'invalid', repr(bad)[:60])
+        for bad_section in ('x', ['x'], {'site_url': site, 'href': site}):
+            st, _, body = self._call(srv, 'POST', '/api/office/prefs', {'divergence_meter': bad_section}, csrf=True)
+            self.assertEqual(st, 400, repr(bad_section)[:60])
+        # An address that carries a credential (userinfo or a token parameter) is refused as sensitive, never stored
+        # (both addresses are put together here, so the source holds nothing shaped like a mail address or a key)
+        account = 'user'
+        userinfo_url = f'https://{account}@meter.example.test/'
+        token_url = 'https://meter.example.test/?' + '='.join(('token', 'x' * 16))
+        for bad in (userinfo_url, token_url):
+            st, _, body = self._call(
+                srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': bad}}, csrf=True,
+            )
+            self.assertEqual(st, 422, bad)
+            self.assertEqual(body['code'], 'sensitive', bad)
+        # The validator itself refuses userinfo as well, should the scan ever change
+        self.assertEqual(office_mod._val_site_url(userinfo_url), (False, None))
+        self.assertEqual(office_mod._val_site_url(userinfo_url.replace(account, account + ':pw')), (False, None))
+        self.assertEqual(json.loads(self.prefs_path.read_text(encoding='utf-8'))['divergence_meter'], {'site_url': site})
+
+        # '' or null clears it again
+        for empty in ('', '   ', None):
+            self._call(srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': site}}, csrf=True)
+            st, _, res = self._call(
+                srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': empty}}, csrf=True,
+            )
+            self.assertEqual(st, 200, repr(empty))
+            self.assertEqual(res['divergence_meter'], {'site_url': ''}, repr(empty))
+
+        # A hand-edited file with an address the validator would refuse reads as unset
+        for raw in ('http://meter.example.test/', 'javascript:alert(1)', 7, None, {'x': 1}):
+            obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
+            obj['divergence_meter'] = {'site_url': raw}
+            self.prefs_path.write_text(json.dumps(obj), encoding='utf-8')
+            self.assertEqual(office_mod.load_prefs(self.prefs_path)['divergence_meter'], {'site_url': ''}, repr(raw))
+        obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
+        obj['divergence_meter'] = 'https://meter.example.test/'
+        self.prefs_path.write_text(json.dumps(obj), encoding='utf-8')
+        self.assertEqual(office_mod.load_prefs(self.prefs_path)['divergence_meter'], {'site_url': ''})
+        obj['divergence_meter'] = {'site_url': site}
+        self.prefs_path.write_text(json.dumps(obj), encoding='utf-8')
+        self.assertEqual(office_mod.load_prefs(self.prefs_path)['divergence_meter'], {'site_url': site})
 
     def test_wave_b_office_packs_discovery_validation_and_prefs(self):
         srv = self._start_server()
@@ -2081,6 +2207,71 @@ class OfficeApiTests(unittest.TestCase):
         # 5. The row is not a courier hand-off: the office feed does not replay it
         handoffs = office_mod.list_handoffs(self.db_path)['handoffs']
         self.assertEqual([h for h in handoffs if 'relay=' in json.dumps(h, ensure_ascii=False)], [])
+
+    def test_prd2_war_room_dual_cards_and_dispatcher_bot_talk(self):
+        # 1. Card spec validator accepts stage='dispatch', 'spec', 'dev' and rejects unknown stages
+        card_ok, err_ok = office_mod._validate_card_spec({'type': 'quick_dispatch', 'title': '受理派工', 'stage': 'dispatch'})
+        self.assertIsNone(err_ok)
+        self.assertEqual(card_ok['stage'], 'dispatch')
+        card_bad, err_bad = office_mod._validate_card_spec({'type': 'quick_dispatch', 'title': '壞階段', 'stage': 'unknown'})
+        self.assertIsNone(card_bad)
+        self.assertEqual(err_bad, 'invalid card stage')
+
+        # 2. software-hq war room exposes dual-role metadata + both dispatch and spec quick_dispatch cards
+        srv = self._start_server()
+        st_p, _, packs_res = self._call(srv, 'GET', '/api/office/packs')
+        self.assertEqual(st_p, 200)
+        hq = next(p for p in packs_res['packs'] if p['id'] == 'software-hq')
+        war = hq['rooms']['war']
+        self.assertIn('總指揮', war['subtitle'])
+        self.assertIn('指揮官', war['subtitle'])
+        qd_stages = [c.get('stage') for c in war['cards'] if c.get('type') == 'quick_dispatch']
+        self.assertIn('dispatch', qd_stages)
+        self.assertIn('spec', qd_stages)
+        self.assertTrue(any(c.get('type') == 'task_list' for c in war['cards']))
+
+        # 3. POST /api/office/bot-talk with target_role='dispatcher' creates a stage='dispatch' task & replays idempotently
+        req_id = str(uuid.uuid4())
+        payload = {
+            'request_id': req_id,
+            'message': '受理並分流新的排程優化需求',
+            'project': 'alpha',
+            'target_role': 'dispatcher',
+            'stage': 'dispatch',
+            'agent_id': 'agent:dept:dispatch',
+            'agent_name': '總指揮',
+            'priority': 1,
+        }
+        st_1, _, res_1 = self._call(srv, 'POST', '/api/office/bot-talk', payload, csrf=True)
+        self.assertEqual(st_1, 201, res_1)
+        self.assertEqual(res_1['ok'], True)
+        self.assertEqual(res_1['target_role'], 'dispatcher')
+        self.assertEqual(res_1['stage'], 'dispatch')
+        self.assertTrue(res_1['task_id'])
+
+        # Idempotent replay returns 200 with same task_id & stage='dispatch'
+        st_2, _, res_2 = self._call(srv, 'POST', '/api/office/bot-talk', payload, csrf=True)
+        self.assertEqual(st_2, 200, res_2)
+        self.assertEqual(res_2['replayed'], True)
+        self.assertEqual(res_2['task_id'], res_1['task_id'])
+        self.assertEqual(res_2['stage'], 'dispatch')
+
+        # Target role 'dispatcher' without explicit stage still defaults to stage='dispatch'
+        st_3, _, res_3 = self._call(
+            srv,
+            'POST',
+            '/api/office/bot-talk',
+            {
+                'request_id': str(uuid.uuid4()),
+                'message': '預設由總指揮受理分流',
+                'project': 'beta',
+                'target_role': 'dispatcher',
+                'priority': 2,
+            },
+            csrf=True,
+        )
+        self.assertEqual(st_3, 201, res_3)
+        self.assertEqual(res_3['stage'], 'dispatch')
 
 
 if __name__ == '__main__':

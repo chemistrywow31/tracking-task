@@ -5,6 +5,7 @@
 
 import {
   getStationById,
+  DIVERGENCE_METER_INTERACT_PT,
 } from './office-layout.js';
 import {
   composeAvatar,
@@ -31,6 +32,7 @@ import {
   ELEVATOR_REACH_PX,
   resolveOfficeEAction,
   isBossNearChair,
+  isBossNearDivergenceMeter,
   E_CARD_ACTIONS,
   COMMAND_DECK_WIDTH_PX,
   BOT_TALK_REACH_PX,
@@ -68,7 +70,7 @@ export function createOfficeDialogue(ctx) {
 
   // Owned by sibling modules. The modules call each other in cycles, so these are bound by link() once all exist.
   let closeCustomizerPopover, closeSignPopover, closeTvPopover, openRoomDrawer, renderRoomDrawer, toggleBossHud,
-    renderBossHud;
+    renderBossHud, openDivergenceMeter, closeDivergenceMeter;
 
   let botDialogueTarget = null;
   let botDialoguePriority = 1;
@@ -123,7 +125,7 @@ export function createOfficeDialogue(ctx) {
     link() {
       ({
         closeCustomizerPopover, closeSignPopover, closeTvPopover, openRoomDrawer, renderRoomDrawer, toggleBossHud,
-        renderBossHud,
+        renderBossHud, openDivergenceMeter, closeDivergenceMeter,
       } = ctx);
     },
     api: {
@@ -659,6 +661,7 @@ export function createOfficeDialogue(ctx) {
       hoverRoomId: state.mouseInsideStage ? state.hoverRoomId : null,
       nearElevator: Boolean(elev) && Math.hypot(boss.x - elev.wx, boss.y - elev.wy) <= ELEVATOR_REACH_PX,
       nearBossChair: isBossNearChair(boss, getStationById(sim.state.floorplan, 'boss_desk')?.entryPoint),
+      nearDivergenceMeter: isBossNearDivergenceMeter(boss, DIVERGENCE_METER_INTERACT_PT),
       totalFloors: sim.state.totalFloors || 1,
       bossNearRoomId: boss.nearRoomId,
       bossRoomId: boss.roomId,
@@ -677,6 +680,11 @@ export function createOfficeDialogue(ctx) {
       seatBossAtDesk();
       return;
     }
+    if (action.type === 'meter') {
+      cancelPendingTalk();
+      openDivergenceMeter();
+      return;
+    }
     openRoomDrawer(action.roomId);
   }
 
@@ -693,7 +701,7 @@ export function createOfficeDialogue(ctx) {
   // character under the cursor (preview), then the room the Boss stands in or next to.
   function resolveCardTarget() {
     const none = { mode: 'none', roomId: null, agentId: null };
-    if (botDialogueTarget || state.customizerOpen || state.signPopoverOpen || state.tvPopoverOpen || state.theaterLightboxOpen || state.audioPopoverOpen || state.scenePopoverOpen) {
+    if (botDialogueTarget || state.customizerOpen || state.signPopoverOpen || state.tvPopoverOpen || state.theaterLightboxOpen || state.audioPopoverOpen || state.scenePopoverOpen || state.divergenceOpen) {
       return none;
     }
     const sel = getSelectedAgent();
@@ -702,7 +710,7 @@ export function createOfficeDialogue(ctx) {
     if (state.pointerOverCard && cardLatch && sim.state.floorplan?.roomsById?.[cardLatch.roomId]) {
       return { mode: 'hover', roomId: cardLatch.roomId, agentId: cardLatch.agentId };
     }
-    if (state.isDraggingStage || state.hoverLoungeTv || state.hoverCompanySign || state.hoverElevator) return none;
+    if (state.isDraggingStage || state.hoverLoungeTv || state.hoverCompanySign || state.hoverElevator || state.hoverDivergenceMeter) return none;
     if (state.hoverRoomId && state.mouseInsideStage) {
       if (state.drawerRoomId && state.hoverRoomId === state.drawerRoomId) return none;
       if (state.bossHudOpen && state.hoverRoomId === 'boss') return none;
@@ -714,7 +722,11 @@ export function createOfficeDialogue(ctx) {
     if (bossFocus) {
       if (state.bossHudOpen && bossFocus === 'boss') return none;
       if (state.drawerRoomId && bossFocus === state.drawerRoomId) return none;
-      return { mode: 'boss', roomId: bossFocus, agentId: null };
+      const nearbyInRoom = sim.state.nearbyBot
+        && (sim.state.nearbyBot.homeRoomId === bossFocus || sim.state.nearbyBot.roomId === bossFocus)
+        ? sim.state.nearbyBot.id
+        : null;
+      return { mode: 'boss', roomId: bossFocus, agentId: nearbyInRoom };
     }
     return none;
   }
@@ -851,23 +863,47 @@ export function createOfficeDialogue(ctx) {
         || null)
       : null;
     const leadAgent = focusAgent || info.presentAgents[0] || info.agents[0] || null;
+    const isDispatcherCard = Boolean(focusAgent && focusAgent.role === 'dispatcher');
+    const isCommanderCard = Boolean(focusAgent && focusAgent.role === 'commander' && info.hasDualSeats);
+    const isDispatchTask = (t) => {
+      const stg = String(t?.stage || '').trim().toLowerCase();
+      return stg === 'dispatch' || stg === 'triage' || stg === 'assign';
+    };
+    const roleTaskPool = isDispatcherCard
+      ? info.workingTasks.filter(isDispatchTask)
+      : isCommanderCard
+        ? info.workingTasks.filter((t) => !isDispatchTask(t))
+        : info.workingTasks;
     const primaryTask = (leadAgent?.taskId
       ? info.workingTasks.find((t) => String(t.id) === String(leadAgent.taskId))
       : null)
-      || info.workingTasks[0]
-      || info.queuedTasks[0]
-      || info.blockedTasks[0]
-      || null;
+      || roleTaskPool[0]
+      || (isDispatcherCard ? null : (info.workingTasks[0] || info.queuedTasks[0] || info.blockedTasks[0] || null));
     const activePack = getCurrentOfficePack();
     const packLabels = getCounterLabels(activePack);
     const roomObj = sim.state.floorplan?.roomsById?.[info.roomId] || null;
     const roomTitle = roomObj && roomObj.kind !== 'project'
       ? roomDisplayLabel(roomObj)
       : (info.label || roomDisplayLabel(roomObj));
-    const displayTitle = focusAgent ? `${focusAgent.label} · ${roomTitle}` : roomTitle;
+    const displayTitle = isDispatcherCard
+      ? `${focusAgent.label}`
+      : (focusAgent ? `${focusAgent.label} · ${roomTitle}` : roomTitle);
+    const cardAccent = isDispatcherCard
+      ? '#f59e0b'
+      : isCommanderCard
+        ? '#38bdf8'
+        : (info.accentColor || '');
     const workCnt = info.roomId === 'boss' && info.summary ? info.summary.totalWorking : info.activeCount;
     const queueCnt = info.roomId === 'boss' && info.summary ? info.summary.totalQueued : info.queuedCount;
     const blockCnt = info.roomId === 'boss' && info.summary ? info.summary.totalBlocked : info.blockedCount;
+
+    // The dot says "someone is on it right now". With sensing (fresh, or gone quiet) that is a live worker or a
+    // working bot in this room; in-progress work nobody is seen on keeps its count in the pills but does not light
+    // the dot. With no sensing at all (and for the Boss overview / lounge) the ledger counters are all there is.
+    const livenessRoom = Boolean(roomObj) && (roomObj.kind === 'dept' || roomObj.kind === 'project' || roomObj.kind === 'terminal');
+    const roomLiveNow = livenessRoom && (info.senseFresh || info.senseQuiet)
+      ? ((info.liveCount || 0) > 0 || (info.workingBots || []).length > 0)
+      : (workCnt > 0 || Boolean(info.isLit));
 
     const eActionType = resolveEAction().type;
     const talk = info.roomId === 'boss' ? null : currentTalkTarget(target);
@@ -880,13 +916,17 @@ export function createOfficeDialogue(ctx) {
       activePack.id,
       info.roomId,
       displayTitle,
-      info.accentColor || '',
+      cardAccent,
       workCnt,
       queueCnt,
       blockCnt,
+      roomLiveNow ? 1 : 0,
+      info.dispatcherActive ? 1 : 0,
+      info.dispatchTaskCount || 0,
       talk?.bot.id || '',
       walkingOver,
       leadAgent?.id || '',
+      leadAgent?.role || '',
       leadAgent?.label || '',
       leadAgent?.activityLabel || '',
       leadAgent?.speechBubble || '',
@@ -909,17 +949,19 @@ export function createOfficeDialogue(ctx) {
     roomCard.dataset.anchor = target.mode;
     roomCard.dataset.roomId = info.roomId;
     roomCard.dataset.agentId = target.agentId || '';
+    roomCard.dataset.agentRole = focusAgent?.role || '';
     roomCard.dataset.placement = 'bottom-left';
     roomCard.replaceChildren();
 
     const head = el(doc, 'div', 'of-rc-head');
+    const dotLive = isDispatcherCard ? Boolean(info.dispatcherActive) : roomLiveNow;
     const dot = el(
       doc,
       'span',
-      'of-rc-dot ' + (blockCnt > 0 ? 'is-blocked' : workCnt > 0 || info.isLit ? 'is-live' : 'is-idle'),
+      'of-rc-dot ' + (blockCnt > 0 && !isDispatcherCard ? 'is-blocked' : dotLive ? 'is-live' : 'is-idle'),
     );
-    if (info.accentColor) {
-      dot.style.backgroundColor = info.accentColor;
+    if (cardAccent) {
+      dot.style.backgroundColor = cardAccent;
     }
     const title = el(doc, 'strong', 'of-rc-title', displayTitle);
     title.title = displayTitle;
@@ -929,14 +971,34 @@ export function createOfficeDialogue(ctx) {
     }
 
     const counts = el(doc, 'div', 'of-rc-counts');
-    counts.append(
-      el(doc, 'span', 'of-pill is-work', `${packLabels[0]} ${workCnt}`),
-      el(doc, 'span', 'of-pill is-queue', `${packLabels[1]} ${queueCnt}`),
-      el(doc, 'span', 'of-pill is-block' + (blockCnt > 0 ? ' is-hot' : ''), `${packLabels[2]} ${blockCnt}`),
-    );
+    if (isDispatcherCard) {
+      const dispStateTxt = info.dispatcherActive
+        ? '即時運作中'
+        : (sim.state.dispatcherStale ? '感測待更新' : '待命中');
+      counts.append(
+        el(doc, 'span', 'of-pill ' + (info.dispatcherActive ? 'is-work' : 'is-queue'), dispStateTxt),
+        el(doc, 'span', 'of-pill is-work', `派工任務 ${info.dispatchTaskCount || 0}`),
+      );
+    } else {
+      counts.append(
+        el(doc, 'span', 'of-pill is-work', `${packLabels[0]} ${workCnt}`),
+        el(doc, 'span', 'of-pill is-queue', `${packLabels[1]} ${queueCnt}`),
+        el(doc, 'span', 'of-pill is-block' + (blockCnt > 0 ? ' is-hot' : ''), `${packLabels[2]} ${blockCnt}`),
+      );
+    }
 
     const lines = el(doc, 'div', 'of-rc-lines');
-    if (leadAgent) {
+    if (isDispatcherCard) {
+      const quote = leadAgent?.speechBubble ? `「${leadAgent.speechBubble}」` : '';
+      lines.append(el(doc, 'p', 'of-rc-rpg', `總指揮 · 受理／分流／派工${quote ? ' ' + quote : ''}`));
+      lines.append(el(doc, 'p', 'of-rc-task', leadAgent?.activityLabel || '待命受理'));
+    } else if (isCommanderCard) {
+      const quote = leadAgent?.speechBubble ? `「${leadAgent.speechBubble}」` : '';
+      lines.append(el(doc, 'p', 'of-rc-rpg', `指揮官 · 規劃與切 PR${quote ? ' ' + quote : ''}`));
+      if (!primaryTask) {
+        lines.append(el(doc, 'p', 'of-rc-task', leadAgent?.activityLabel || '待命規劃'));
+      }
+    } else if (leadAgent) {
       const quote = leadAgent.speechBubble ? `「${leadAgent.speechBubble}」` : '';
       lines.append(el(doc, 'p', 'of-rc-rpg', `${leadAgent.label}：${leadAgent.activityLabel || '待命中'}${quote ? ' ' + quote : ''}`));
     } else if (info.roomId === 'boss') {
@@ -1027,13 +1089,17 @@ export function createOfficeDialogue(ctx) {
     const homeRoomId = live?.homeRoomId || rawBot.homeRoomId || rawBot.roomId || '';
     const homeRoom = sim.state.floorplan?.roomsById?.[homeRoomId] || null;
     const project = rawBot.project || homeRoom?.projectId || 'general';
-    let role = rawBot.role || 'dev';
-    if (!['dev', 'spec', 'review', 'sre', 'boss', 'generic'].includes(role)) {
-      if (homeRoom?.wing === 'top_left') role = 'spec';
+    let role = rawBot.role || live?.role || 'dev';
+    if (role === 'commander') role = 'spec';
+    if (!['dispatcher', 'dev', 'spec', 'review', 'sre', 'boss', 'generic'].includes(role)) {
+      if (live?.role === 'dispatcher') role = 'dispatcher';
+      else if (homeRoom?.wing === 'top_left') role = 'spec';
       else if (homeRoom?.wing === 'top_right') role = 'review';
       else if (homeRoom?.wing === 'bottom_right' || homeRoom?.kind === 'terminal') role = 'sre';
       else role = 'dev';
     }
+    const seat = homeRoom?.seats?.[live?.seatIndex ?? 0] || null;
+    const interactPt = homeRoom?.hasDualSeats && seat?.interactPt ? seat.interactPt : null;
     return {
       id: live?.id || rawBot.id,
       name: live?.label || rawBot.name || rawBot.label || rawBot.id,
@@ -1041,6 +1107,7 @@ export function createOfficeDialogue(ctx) {
       role,
       x: Number.isFinite(live?.x) ? live.x : (Number(rawBot.x) || sim.state.boss.x),
       y: Number.isFinite(live?.y) ? live.y : (Number(rawBot.y) || sim.state.boss.y),
+      interactPt,
       roomId: homeRoomId || rawBot.roomId || '',
       avatar: live?.avatar || composeAvatar(rawBot.id, { role }),
       pose: live?.pose || 'idle',
@@ -1085,6 +1152,7 @@ export function createOfficeDialogue(ctx) {
     closeCustomizerPopover({ revert: true });
     closeSignPopover({ revert: true });
     closeTvPopover({ revert: true });
+    closeDivergenceMeter();
     state.audioPopoverOpen = false;
     state.scenePopoverOpen = false;
     botDialogueTarget = desc;
@@ -1123,7 +1191,10 @@ export function createOfficeDialogue(ctx) {
       openBotDialogue(desc);
       return;
     }
-    let path = sim.commandBossToWorld(desc.x, desc.y);
+    let path = desc.interactPt && Number.isFinite(desc.interactPt.wx) && Number.isFinite(desc.interactPt.wy)
+      ? sim.commandBossToWorld(desc.interactPt.wx, desc.interactPt.wy)
+      : [];
+    if (!path || path.length === 0) path = sim.commandBossToWorld(desc.x, desc.y);
     if ((!path || path.length === 0) && desc.roomId) path = sim.commandBossToRoom(desc.roomId);
     if (!path || path.length === 0) {
       // Nowhere closer to stand: brief from here rather than leave the button dead
@@ -1174,9 +1245,14 @@ export function createOfficeDialogue(ctx) {
     const idBox = el(doc, 'div', 'of-bot-dlg-id');
     idBox.append(buildAgentPortraitEl(doc, bot.avatar, bot.pose, false, 40, 0.56));
     const nameWrap = el(doc, 'div', 'of-bot-dlg-namewrap');
+    const roleMetaTxt = bot.role === 'dispatcher'
+      ? '受理・分流・派工 · DISPATCHER'
+      : bot.role === 'spec'
+        ? '規劃・切 PR · SPEC'
+        : `${bot.project} · ${bot.role.toUpperCase()}`;
     nameWrap.append(
       el(doc, 'strong', 'of-bot-dlg-name', bot.name),
-      el(doc, 'span', 'of-bot-dlg-meta', `${bot.project} · ${bot.role.toUpperCase()}`),
+      el(doc, 'span', 'of-bot-dlg-meta', roleMetaTxt),
     );
     idBox.append(nameWrap);
 
@@ -1293,10 +1369,14 @@ export function createOfficeDialogue(ctx) {
       try {
         audio.unlock();
         audio.playSfx('stamp');
+        const targetStage = bot.role === 'dispatcher'
+          ? 'dispatch'
+          : (bot.role === 'spec' || bot.role === 'boss' ? 'spec' : 'dev');
         const briefing = {
           message: text,
           project: bot.project || 'general',
           target_role: bot.role || 'dev',
+          ...(bot.role === 'dispatcher' ? { stage: 'dispatch' } : {}),
           agent_id: bot.id,
           agent_name: bot.name,
           priority: botDialoguePriority,
@@ -1311,12 +1391,11 @@ export function createOfficeDialogue(ctx) {
         });
         botTalkRequestSlots.delete(draftKey); // HTTP 200: this draft is spent, the next briefing starts a new id
         const replyText = res?.bot_reply || '收到，馬上處理！';
-        const targetStage = bot.role === 'spec' || bot.role === 'boss' ? 'spec' : 'dev';
         sim.triggerBotReply(bot.id, replyText, {
           project: res?.project || bot.project,
           taskId: res?.task_id,
           priority: botDialoguePriority,
-          stage: targetStage,
+          stage: res?.stage || targetStage,
           title: text,
         });
         const relayMsg = formatBotTalkToast(res, bot.project);

@@ -611,6 +611,8 @@ class InstallCliAndConfigExamplesTests(unittest.TestCase):
             "tt-hub-sync",
             "tt-serve",
             "tt-track",
+            "tt-onboard",
+            "tt-doctor",
             "tt-hook-ping",
             "tt-hook-ping.sh",
             "tt-hub-webhook-pusher",
@@ -627,6 +629,8 @@ class InstallCliAndConfigExamplesTests(unittest.TestCase):
             ("tt-verify-merge", "tt verify-merge"),
             ("tt-mail", "tt mail"),
             ("tt-hub-sync", "tt hub-sync"),
+            ("tt-onboard", "tt onboard"),
+            ("tt-doctor", "--no-selftest"),
             ("tt-serve", "--fixtures"),
             ("tt-track", "Local task register"),
         ):

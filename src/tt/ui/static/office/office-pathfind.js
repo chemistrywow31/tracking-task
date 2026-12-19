@@ -791,13 +791,22 @@ function findNavWorldPath(floorplan, start, goalIn, options = {}) {
   const goalRoom = getRoomAtWorldPos(floorplan, goal.x, goal.y);
   const sameContext = (!startRoom && !goalRoom) || (startRoom && goalRoom && startRoom.id === goalRoom.id);
 
+  const orthogonal = Boolean(options.orthogonal);
   if (
     sameContext &&
     Math.hypot(goal.x - start.x, goal.y - start.y) <= 180 &&
     hasLineOfSight(floorplan, start.x, start.y, goal.x, goal.y, losRadius)
   ) {
     if (Math.hypot(goal.x - start.x, goal.y - start.y) <= 1.2) return [];
-    return subdivideWaypoints([{ x: start.x, y: start.y }, { x: goal.x, y: goal.y }], ts);
+    if (!orthogonal) {
+      return subdivideWaypoints([{ x: start.x, y: start.y }, { x: goal.x, y: goal.y }], ts);
+    }
+    // Same shortcut walked as one corner when that corner is clear; otherwise the search below finds the way round
+    const link = findOrthogonalLink(floorplan, start, goal, losRadius, null);
+    if (link) {
+      const pts = link.elbow ? [start, link.elbow, goal] : [start, goal];
+      return subdivideWaypoints(pts.map((pt) => ({ x: pt.x, y: pt.y })), ts);
+    }
   }
 
   if (sCx === gCx && sCy === gCy) {
@@ -912,7 +921,9 @@ function findNavWorldPath(floorplan, start, goalIn, options = {}) {
   }
 
   // Line-of-Sight String-Pulling / Funnel Smoothing with foot-radius clearance!
-  const pulled = stringPullPath(floorplan, rawPts, losRadius, agentRadius);
+  const pulled = orthogonal
+    ? orthogonalPullPath(floorplan, rawPts, losRadius, agentRadius)
+    : stringPullPath(floorplan, rawPts, losRadius, agentRadius);
 
   // Subdivide long straight segments gently (<=24px) so motion is razor-straight AND path preview stays rich
   return subdivideWaypoints(pulled, ts);
@@ -944,6 +955,92 @@ function stringPullPath(floorplan, rawPts, losRadius, agentRadius = DEFAULT_ANCH
     }
     out.push(rawPts[best]);
     anchor = best;
+  }
+
+  return out;
+}
+
+// Orthogonal routes (`options.orthogonal`, used for the staff and the couriers). Their sprites face four ways only,
+// so a leg walked at any other angle shows a character facing one way while drifting another. These routes are made
+// of horizontal and vertical legs with square corners instead: the same searched path, pulled tight with corners
+// rather than with free lines. A sideways offset up to this many px is not worth a corner and stays in the leg.
+const ORTHO_JOG_PX = 4;
+
+// How to walk a -> b with at most one corner and `radius` clearance all the way, or null when neither corner is
+// clear. `prevAxis` ('h' / 'v') is the axis of the leg walked into `a`: carrying on along it comes first, so two
+// links meet in a straight line when they can; a first link starts along its longer side.
+function findOrthogonalLink(floorplan, a, b, radius, prevAxis) {
+  const adx = Math.abs(b.x - a.x);
+  const ady = Math.abs(b.y - a.y);
+  if (adx <= ORTHO_JOG_PX || ady <= ORTHO_JOG_PX) {
+    if (!hasLineOfSight(floorplan, a.x, a.y, b.x, b.y, radius)) return null;
+    return { elbow: null, axis: adx >= ady ? 'h' : 'v' };
+  }
+  const horizontalFirst = prevAxis ? prevAxis === 'h' : adx >= ady;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const hFirst = pass === 0 ? horizontalFirst : !horizontalFirst;
+    const elbow = hFirst ? { x: b.x, y: a.y } : { x: a.x, y: b.y };
+    if (
+      canStandAtWorldPos(floorplan, elbow.x, elbow.y, radius) &&
+      hasLineOfSight(floorplan, a.x, a.y, elbow.x, elbow.y, radius) &&
+      hasLineOfSight(floorplan, elbow.x, elbow.y, b.x, b.y, radius)
+    ) {
+      return { elbow, axis: hFirst ? 'v' : 'h' };
+    }
+  }
+  return null;
+}
+
+// Same greedy walk as stringPullPath, but each jump is a clear one-corner link instead of a clear straight line.
+function orthogonalPullPath(floorplan, rawPts, losRadius, agentRadius = DEFAULT_ANCHOR_RADIUS) {
+  if (rawPts.length <= 1) return rawPts;
+  const out = [rawPts[0]];
+  const fallbackR = Math.min(losRadius, agentRadius);
+  let anchor = 0;
+  let prevAxis = null;
+
+  while (anchor < rawPts.length - 1) {
+    const a = rawPts[anchor];
+    const startClear = canStandAtWorldPos(floorplan, a.x, a.y, losRadius) ? losRadius : fallbackR;
+    let best = anchor + 1;
+    let link = null;
+    for (let j = rawPts.length - 1; j > anchor; j -= 1) {
+      const b = rawPts[j];
+      const rCheck = Math.min(
+        startClear,
+        canStandAtWorldPos(floorplan, b.x, b.y, losRadius) ? losRadius : fallbackR,
+      );
+      link = findOrthogonalLink(floorplan, a, b, rCheck, prevAxis);
+      if (link) {
+        best = j;
+        break;
+      }
+    }
+    if (link) {
+      if (link.elbow) out.push(link.elbow);
+      prevAxis = link.axis;
+    } else {
+      prevAxis = null; // a spot too tight for a clear corner: take the searched step itself
+    }
+    out.push(rawPts[best]);
+    anchor = best;
+  }
+
+  // A link ends on the searched path, which may run past the line the next link walks back along. Walking out and
+  // straight back is never needed: drop the turning point and go directly (a stretch of a leg already checked).
+  for (let i = 1; i < out.length - 1; i += 1) {
+    const a = out[i - 1];
+    const b = out[i];
+    const c = out[i + 1];
+    const abx = b.x - a.x;
+    const aby = b.y - a.y;
+    const bcx = c.x - b.x;
+    const bcy = c.y - b.y;
+    const lenProduct = Math.hypot(abx, aby) * Math.hypot(bcx, bcy);
+    if (lenProduct <= 1e-6 || (abx * bcx + aby * bcy) / lenProduct > -0.985) continue;
+    if (!hasLineOfSight(floorplan, a.x, a.y, c.x, c.y, fallbackR)) continue;
+    out.splice(i, 1);
+    i = Math.max(0, i - 2);
   }
 
   return out;

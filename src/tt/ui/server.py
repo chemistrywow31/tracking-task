@@ -2,7 +2,6 @@ import argparse
 import contextlib
 from email.utils import formatdate
 import errno
-from tt import compat
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -31,6 +30,7 @@ FIXTURES = SRC.parent/'fixtures'
 # Direct script entry (bin/serve runs this file with -IB): trust only our own src tree.
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+from tt import compat  # noqa: E402
 from tt import paths, migrate  # noqa: E402
 from tt.harnesses import hooks as hook_ingress, spi as hook_spi, transports as hook_transports  # noqa: E402
 from tt.ui import store as store_module, parallel_api  # noqa: E402

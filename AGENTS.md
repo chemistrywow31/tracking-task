@@ -8,6 +8,7 @@
 - **Daily multi-runner CLI**:
   - Inspect open work: `tt-sync board <project>`
   - Register a task: `tt-sync add <project> "<title>" --complexity <C0|C1|C2|C3>`
+  - Amend a task that has not started (`waiting`/`ready`/`todo`), in place instead of adding a duplicate: `tt-sync update <id> --append-note "<more requirements>"`
   - Update stage/state: `tt-sync update <id> <spec|dev|test|review|deploy|done|blocked> --runner <agent>`
   - Reconcile merged PRs: `tt-sync reconcile`
 - **Active core modules**: `bin/` (`tt`, `track`, `serve`, `reconcile`, `import-existing`, `event-source`), `src/tt/` (`cli.py`, `config.py`, `core_ops.py`, `deps.py`, `merge.py`, `paths.py`, `schema.sql`, `migrate.py`, `migrations/`), `src/tt/ops/`, `src/tt/hub/`, `src/tt/ui/` (`server.py`, `store.py`, `dashboard.py`, `projects.py`, `events.py`, `sense.py`, `pipelines.py`, `office.py`, `blocked_asks.py`, `static/`), `deploy/selfhost-hub/`, `scripts/`, `launchd/`, `tests/`.
@@ -16,7 +17,7 @@
 
 ## 2. Isolated Verification Commands
 Always test inside temporary `HOME` / DB sandboxes (`TT_TEST_SANDBOX=1` or temporary `TT_STATE_ROOT`); **never** touch live state databases or restart a live `127.0.0.1:8764` service:
-- **Full Python suite**: `pytest -p no:cacheprovider -q`
+- **Hub + Ops suites (pytest; includes the docs <-> CLI alignment lock `tests/ops/test_docs_alignment.py`)**: `pytest -p no:cacheprovider -q tests/hub tests/ops` (the Core + UI suites share module names and need the sandbox below, so they run through `scripts/test`, not through a bare root-level `pytest`)
 - **Sandboxed Core + UI suite**: `scripts/test --core-python /usr/bin/python3 --ui-python "$(which python3)"`
 - **Frontend JS module tests**: `node --test tests/ui/js/test_*.mjs`
 - **All-view browser walk (headless Chromium, own sandbox on port `0`, zero console/HTTP errors)**: `node tests/ui/js/all_views_e2e.mjs` (`TT_E2E_CHROME=<browser binary>` when Chrome is not at its default path)

@@ -7,6 +7,8 @@
 
 ## 0. Onboarding a Workstation or a New Harness
 
+> **Full ordered procedure** (preflight, standalone vs. paired with `F-Team`, `WARN` / `FAIL` triage, acceptance smoke test): [`AGENT-README.md`](../AGENT-README.md). The table below is the command reference it builds on.
+
 | Step | Command | What it does |
 |---|---|---|
 | **Install** | `./scripts/install-cli --init-config --with-skills --with-hooks --doctor` | Links `tt` + `tt-*` into `~/.local/bin`, writes `0600` config templates only where none exist, then runs the two commands below. |

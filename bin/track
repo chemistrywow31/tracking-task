@@ -4,6 +4,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
 import runpy  # noqa: E402
 try:
+    if sys.argv[1:] == ["--version"]:
+        from tt import __version__
+        print(f"tt {__version__}")
+        sys.exit(0)
     runpy.run_module('tt.cli', run_name='__main__', alter_sys=False)
 except Exception as exc:  # module-load failure (profile/paths) before tt.cli.run() exists
     import json, re

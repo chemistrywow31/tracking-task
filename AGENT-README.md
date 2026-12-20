@@ -24,6 +24,14 @@ Rules that hold in both scenarios:
 
 ---
 
+## Upgrade Mode (closed-loop verification)
+
+1. From the updated checkout run `./bin/tt doctor`. Compare `VERSION` with `${XDG_CONFIG_HOME:-$HOME/.config}/tt/installed-version`. Missing means an unknown baseline. For a newer marker, check the checkout before any downgrade.
+2. Read [UPGRADE.md](UPGRADE.md) and [CHANGELOG.md](CHANGELOG.md). List missing CLIs, skills, hooks, rules, DB migrations and config keys for each intervening release.
+3. Preview both steps with `--dry-run`. Keep custom config, data, prefixes and harness choices. After approval of any user-owned edits, run `./scripts/install-cli --init-config --with-skills && tt onboard install` with the target bin directory first on PATH. Leave schedules alone.
+4. Run `tt doctor --strict`. Apply section 3 to each warning or failure and repeat until green. In Scenario B also run `f-verify --strict` and follow the paired setup skill. Stop and report unresolved issues if a retry makes no progress.
+5. Confirm the marker is a regular file with mode `0600` matching `VERSION`, and `tt --version` agrees. Report skipped choices and run section 4.
+
 ## 1. Scenario A — `tt` Standalone
 
 ### Step A1 — Preflight (read-only)
@@ -216,6 +224,7 @@ Then start the board exactly as in §1 Step A6. The acceptance smoke test for th
 
 | Check id | Status | Meaning | What to do |
 |---|---|---|---|
+| `version` | `WARN` | Receipt missing, out of sync or wrong mode | Follow Upgrade Mode and [UPGRADE.md](UPGRADE.md) |
 | `python` | `FAIL` | Interpreter older than 3.9 | Stop; ask the human to provide Python 3.9+ |
 | `cli:<name>` | `FAIL` | A `tt` link is missing or dangling in the install prefix (`~/.local/bin` unless `--prefix DIR` was used) | Installed under another prefix: re-run as `tt doctor --prefix DIR`. Otherwise `./scripts/install-cli` (a dangling link needs `--force`: ask first) |
 | `path` | `WARN` | `~/.local/bin` is not on `PATH` | `export PATH="$HOME/.local/bin:$PATH"` for this session; show that line as the diff for the human's shell profile and ask before editing it |

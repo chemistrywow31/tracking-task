@@ -269,6 +269,11 @@ case ":${PATH}:" in
     ;;
 esac
 
+# With hooks, onboard records the version only after all requested steps succeed.
+if [ "$WITH_HOOKS" = "0" ] && [ "$DRY_RUN" = "0" ]; then
+  python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); from tt.ops.onboard_cli import record_version; record_version()' "$REPO_ROOT/src"
+fi
+
 if [ "$RUN_DOCTOR" = "1" ]; then
   echo "[doctor] Verifying the install"
   if [ "$DRY_RUN" = "1" ]; then

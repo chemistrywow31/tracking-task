@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .. import __version__
 from .. import config as cfg_mod
 
 HOOK_MARK = "tt-hook-ping"
@@ -362,10 +363,11 @@ def _backup(path: Path, stamp: str) -> Path:
     return target
 
 
-def _write_atomic(path: Path, text: str) -> None:
+def _write_atomic(path: Path, text: str, *, mode: int | None = None) -> None:
     """Replace ``path`` in one rename, keeping its mode (new files are owner-only)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+    if mode is None:
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tt-onboard.tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -566,6 +568,16 @@ def install_databases(*, dry_run: bool) -> list[dict[str, Any]]:
     return steps
 
 
+def record_version() -> None:
+    """Write only the installer-owned receipt, without following an existing symlink."""
+    marker = config_dir() / "installed-version"
+    text = __version__ + "\n"
+    if (not marker.is_symlink() and marker.is_file()
+            and stat.S_IMODE(marker.stat().st_mode) == 0o600 and marker.read_bytes() == text.encode()):
+        return
+    _write_atomic(marker, text, mode=0o600)
+
+
 def run_install(args: argparse.Namespace) -> tuple[list[dict[str, Any]], int]:
     harnesses, unknown = select_harnesses(args.harness)
     if unknown:
@@ -589,6 +601,13 @@ def run_install(args: argparse.Namespace) -> tuple[list[dict[str, Any]], int]:
     if args.db:
         steps.extend(install_databases(dry_run=args.dry_run))
     rc = 1 if any(s["action"] == "error" for s in steps) else 0
+    if not rc and not args.dry_run:
+        try:
+            record_version()
+        except OSError as exc:
+            steps.append({"harness": "tt", "step": "version", "path": str(config_dir() / "installed-version"),
+                          "action": "error", "detail": str(exc)})
+            rc = 1
     return steps, rc
 
 
@@ -633,6 +652,22 @@ def _doctor_links(prefix: str | None) -> list[dict[str, str]]:
         _check("path", PASS if on_path else WARN, f"{target} {'is' if on_path else 'is not'} on PATH", f'export PATH="{target}:$PATH"')
     )
     return checks
+
+
+def _doctor_version() -> dict[str, str]:
+    marker = config_dir() / "installed-version"
+    installed = "unknown (pre-versioning)"
+    ok = False
+    try:
+        if not marker.is_symlink() and marker.is_file():
+            value = marker.read_bytes()
+            installed = "v" + value.decode().strip() if re.fullmatch(rb"\d+\.\d+\.\d+\n?", value) else "invalid"
+            ok = installed == f"v{__version__}" and stat.S_IMODE(marker.stat().st_mode) == 0o600
+    except OSError:
+        installed = "unreadable"
+    detail = f"installed {installed} vs repo v{__version__}"
+    return _check("version", PASS if ok else WARN, detail,
+                  "See UPGRADE.md and check marker mode 0600. Run ./scripts/install-cli --init-config --with-skills && tt onboard install")
 
 
 def _doctor_configs() -> list[dict[str, str]]:
@@ -828,6 +863,7 @@ def run_doctor(args: argparse.Namespace) -> list[dict[str, str]]:
     version = ".".join(str(p) for p in sys.version_info[:3])
     checks.append(_check("python", PASS if sys.version_info >= (3, 9) else FAIL, version, "install Python 3.9 or newer"))
     checks.extend(_doctor_links(args.prefix))
+    checks.append(_doctor_version())
     checks.extend(_doctor_configs())
 
     cfg: Any = None

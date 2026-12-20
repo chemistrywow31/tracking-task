@@ -64,16 +64,17 @@ SCRIPTS = {
 # may write next to them.
 F_CLIS = {
     "f-bootstrap", "f-check", "f-codemap", "f-decide", "f-gc", "f-guard-safety.py", "f-hook-lifecycle",
-    "f-hooks", "f-new-project", "f-notify", "f-pre-commit", "f-task-sync", "f-verify", "f-verify-merge",
+    "f-hooks", "f-memory-distill", "f-new-project", "f-notify", "f-pre-commit", "f-task-sync", "f-verify", "f-verify-merge",
 }  # fmt: skip
 F_NOT_CLI = re.compile(r"^f-(team|hosted|tests|group-bridge)")
 F_CONTRACT = {
     "f-bootstrap": {
         "--dry-run", "--verify", "--prefix", "--with-skills", "--with-claude", "--with-grok", "--with-codex",
-        "--with-agy", "--init-pointer", "--link-rules", "--no-hooks", "--force", "--init-decisions",
+        "--version", "--with-agy", "--init-pointer", "--link-rules", "--no-hooks", "--force", "--init-decisions",
     },
     "f-hooks": {"--prefix", "--runners", "--json", "--dry-run", "--no-rules", "--pointer", "--repo", "--strict"},
-    "f-verify": {"--prefix", "--json", "--strict"},
+    "f-memory-distill": {"--version", "--dry-run", "--commit-state"},
+    "f-verify": {"--version", "--prefix", "--json", "--strict"},
 }  # fmt: skip
 F_SKILL = "factory-setup-doctor"
 F_SKILL_PATH = f"skills/{F_SKILL}/SKILL.md"
@@ -352,12 +353,14 @@ class DocsAlignmentTests(unittest.TestCase):
         for command, flags in F_CONTRACT.items():
             source = (fteam / "bin" / command).read_text(encoding="utf-8")
             self.assertEqual(sorted(f for f in flags if f not in source), [], f"{command}: flags gone from F-Team")
-        for skill in ("task-loop", "product-discovery"):
+        for skill in ("task-loop", "product-discovery", "memory-distill"):
             self.assertTrue((fteam / "skills" / skill / "SKILL.md").is_file(), skill)
         skill = fteam / F_SKILL_PATH
         if not skill.exists():
             self.skipTest("this F-Team checkout predates the factory-setup-doctor skill")
         skill_text = skill.read_text(encoding="utf-8")
+        self.assertIn("Upgrade Mode", skill_text)
+        self.assertIn("tt doctor --strict", skill_text)
         self.assertRegex(skill_text, rf"(?m)^name:\s*{F_SKILL}\s*$")
         # Heading anchors this repository links to exist in F-Team's AGENT-README.md.
         headings = re.findall(r"(?m)^#{1,6} (.+)$", (fteam / "AGENT-README.md").read_text(encoding="utf-8"))
@@ -519,6 +522,22 @@ class DocsAlignmentTests(unittest.TestCase):
                     self.assertIn("0 open tasks", bash("tt-sync board factory-smoke"))
             ledgers = sorted(str(p.relative_to(sandbox)) for p in sandbox.rglob("tasks.sqlite3") if "backup" not in p.parts)
             self.assertEqual(ledgers, ["home/.local/state/tt/tasks.sqlite3"], "the smoke test must only touch the configured ledger")
+
+class ReleaseDocsTests(unittest.TestCase):
+    def test_version_and_upgrade_checklist(self):
+        version = (REPO / "VERSION").read_text().strip()
+        for name in ("README.md", "AGENT-README.md"):
+            text = (REPO / name).read_text()
+            self.assertIn("v" + version if name == "README.md" else "Upgrade Mode", text)
+            for link in ("UPGRADE.md", "CHANGELOG.md"):
+                self.assertIn(f"]({link})", text)
+        for name in ("UPGRADE.md", "CHANGELOG.md"):
+            text = (REPO / name).read_text()
+            for item in ("v0.2.0", "v" + version, "New CLIs", "New Skills", "New Hooks", "New Rules",
+                         "New DB Migrations", "New Config Keys", "Auto-applied idempotently", "Manual / opt-in"):
+                self.assertIn(item, text, name)
+        self.assertIn("./scripts/install-cli --init-config --with-skills && tt onboard install", (REPO / "UPGRADE.md").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

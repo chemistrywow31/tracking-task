@@ -22,6 +22,11 @@ else
   REPO_SRC="${SCRIPT_DIR}/../src"
 fi
 
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+  printf 'tt %s\n' "$(cat "$REPO_SRC/../VERSION")"
+  exit 0
+fi
+
 if [ -f "${REPO_SRC}/tt/ops/hook_ping.py" ]; then
   "$PYTHON_BIN" -BS "${REPO_SRC}/tt/ops/hook_ping.py" "$@" 2>/dev/null
 elif [ -d "$REPO_SRC" ]; then

@@ -94,6 +94,7 @@ Web UI & Core Task Register:
   serve          Start the loopback Web UI & 8-bit Live Studio
   track          Forward directly to core task-register CLI (migrate, show, add, group, metrics, ...)
 
+Use --version to print the checkout version.
 Run `tt <command> --help` for command-specific options.
 """
 
@@ -133,6 +134,12 @@ def main(argv: list[str] | None = None, *, prog_name: str | None = None) -> int:
     else:
         args = list(argv)
         effective_prog = prog_name or ""
+
+    if args == ["--version"]:
+        from . import __version__
+
+        print(f"tt {__version__}")
+        return 0
 
     alias_cmd = _resolve_prog_alias(effective_prog)
     if alias_cmd is not None:
@@ -179,7 +186,7 @@ def main(argv: list[str] | None = None, *, prog_name: str | None = None) -> int:
 
 def _subcmd_main(cmd: str) -> Callable[[], int]:
     def _entry() -> int:
-        return main([cmd, *sys.argv[1:]], prog_name="tt")
+        return main(sys.argv[1:], prog_name=f"tt-{cmd}")
 
     _entry.__name__ = f"main_{cmd.replace('-', '_')}"
     return _entry

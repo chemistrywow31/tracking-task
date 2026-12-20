@@ -1,5 +1,9 @@
 # `tt`（tracking-task）— 不掉球的 AI 軟體工廠看板
 
+**v0.3.0** · [升級清單](UPGRADE.md) · [版本紀錄](CHANGELOG.md)
+
+用 `tt --version` 看目前指令的版本，更新原本的 repo 後，在該目錄執行 `./bin/tt doctor` 比對上次安裝紀錄。搭配 F-Team 時，可請 `factory-setup-doctor` 進入 Upgrade Mode，逐項檢查兩邊的升級結果。
+
 > **一句話**：把散落各處的 Coding Agent（Claude Code、Codex、Grok Build、Antigravity、多代理協調器）收進同一座 **Local-First、零相依** 的軟體工廠 —— 你只說目標、只決定紅線問題；任務追蹤、卡關救援、決策回查與跨 Agent 交接，都在你自己的機器上自動運作。
 
 純 **Python 3.9+ 標準函式庫** + **SQLite（WAL）**：不裝任何第三方套件、不綁雲端服務，clone 下來就能跑。

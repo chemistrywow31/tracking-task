@@ -1,6 +1,8 @@
 # Pairing `F-Team` with `tracking-task` (`tt`) — Complete Two-Repo Guide
 
 > **Audience**: Developers who already have **Orca** installed and want to clone **`F-Team`** + **`tracking-task` (`tt`)** side-by-side to run the full Personal AI Software Factory end-to-end — with **zero third-party pip dependencies**, **zero "command not found" gaps**, and **zero personal paths or secrets in Git**.
+>
+> **Installing with an AI agent?** The integrated install-and-doctor procedure for the pair has one source of truth, owned by `F-Team`: its `AGENT-README.md` and its `skills/factory-setup-doctor/SKILL.md` (the `factory-setup-doctor` skill, linked by `f-bootstrap --with-skills`). `tt` ships no copy of that skill. The `tt` side of the procedure — standalone install, the joints between the two repositories, `WARN` / `FAIL` triage and the smoke test — is [`AGENT-README.md`](../AGENT-README.md). This guide is the reference behind both: ownership map, stage mapping, complete hook snippets and the self-hosted Hub.
 
 ---
 
@@ -94,10 +96,10 @@ export PATH="$HOME/.local/bin:$PATH"
 ### Step 2: Install `F-Team` and `tt` CLIs, Skills & 0600 Config Templates
 
 ```bash
-# 1. Install F-Team (12 f-* CLIs, skills, directories, Decision Brain red lines)
+# 1. Install F-Team (14 f-* CLIs, skills, Pattern B pointer, runner hooks, Decision Brain red lines, read-only doctor)
 cd "$HOME/workspaces/F-Team"
-./bin/f-bootstrap --dry-run --with-skills --init-decisions
-./bin/f-bootstrap --with-skills --init-decisions
+./bin/f-bootstrap --dry-run --with-skills --init-pointer --init-decisions
+./bin/f-bootstrap --with-skills --init-pointer --init-decisions --verify
 
 # 2. Install tracking-task (tt + hyphenated tt-* CLIs, 0600 generic configs, canonical pipeline-builder skill)
 # NOTE: install-cli automatically upgrades an F-Team-owned `pipeline-builder` symlink to tt's Schema v1 copy
@@ -147,10 +149,8 @@ Customize two machine-local settings (strictly outside Git):
    # In ~/.config/f-team/config.env:
    FTEAM_TASK_DB="$HOME/.local/state/tt/tasks.sqlite3"
    ```
-3. Link `F-Team`'s Pattern B local pointer (once you edit it with your local paths):
+3. Edit `F-Team`'s Pattern B local pointer with your local paths. `f-bootstrap --init-pointer` (Step 2) created `~/.config/f-team/LOCAL-FACTORY-POINTER.md` and linked it into each installed runner's global rules file; to mount a pointer file kept elsewhere instead:
    ```bash
-   cp "$HOME/workspaces/F-Team/templates/pattern-b/LOCAL-FACTORY-POINTER.md.example" \
-      "$HOME/.config/f-team/LOCAL-FACTORY-POINTER.md"
    f-bootstrap --link-rules "$HOME/.config/f-team/LOCAL-FACTORY-POINTER.md"
    ```
 
@@ -160,9 +160,14 @@ Neither installer overwrites your existing hook configs.
 
 - **`tt` heartbeats and Hub MCP — automatic**: `./scripts/install-cli --with-hooks` (Step 2) or `tt onboard install` merges the `tt-hook-ping.sh` entries (`SessionStart` / `PostToolUse` / `Stop`) and the `tt-hub` MCP server into the runner configs it finds, keeping everything already there, and creates the heartbeat tables the hooks write to. Check with `tt doctor`.
 - **One heartbeat per event, in either install order**: when F-Team's lifecycle hook (`f-hook-lifecycle`) already forwards `SessionStart` / `PostToolUse` / `Stop` to `tt-hook-ping`, `tt onboard install` treats those events as wired and adds nothing; when `tt`'s own heartbeat entries are there first, F-Team's installer stops forwarding. A tool call is never recorded twice.
-- **`F-Team` safety guard (`f-guard-safety.py`, `PreToolUse`) — by hand**: merge that part of the snippets below for **only the runner(s) you actually have installed**. `tt onboard install` adds its own entries beside it and never edits or removes it.
+- **`F-Team` safety guard (`f-guard-safety.py`, `PreToolUse`) and lifecycle hook — automatic**: `f-bootstrap` (Step 2) runs `f-hooks install`, which merges them into the runners you actually have installed. `tt onboard install` adds its own entries beside them and never edits or removes them.
+- **After both installers have run**, re-run `F-Team`'s last and check it (idempotent / read-only); `f-hooks verify` reports `WARN` ("heartbeat is sent twice") until you do:
+  ```bash
+  f-hooks install && f-hooks verify --strict
+  ```
+- **Naming**: `F-Team` selects coding tools with `--runners claude,codex,agy,grok`; `tt` with `--harness claude,codex,gemini,antigravity,grok`. `f-bootstrap` has no `--with-hooks` flag (its hooks are on by default; `--no-hooks` skips them).
 
-The complete snippets (guard + heartbeat) are kept here as the reference for what a fully wired runner looks like.
+The complete snippets (guard + heartbeat) are kept here as the reference for what a fully wired runner looks like; you do not need to merge them by hand.
 
 #### Claude Code (`~/.claude/settings.json`)
 
@@ -470,7 +475,10 @@ tt-sync update pairing-demo-1 done --sha demo00000001 --note "Pairing smoke veri
 tt-sync add acme-shop "Checkout retry policy" --id pairing-demo-2 --complexity C1 --no-wake
 tt-sync update pairing-demo-2 --title "Checkout retry + idempotency keys" --append-note "also cover duplicate webhook delivery" --no-wake
 tt-sync board acme-shop      # same task, still `ready`, new title; the note history keeps both entries
+tt-sync update pairing-demo-2 done --note "pairing demo cleanup" --no-wake   # tt sync has no delete: close the demo task
 ```
+
+The install acceptance smoke test (dedicated `factory-smoke` project, closes its own task) is in [`AGENT-README.md`](../AGENT-README.md) §4.
 
 > **Rule**: When appending requirements to an unstarted/queued task (`waiting`/`ready`/`todo`) on the same topic, prefer `tt-sync update` in-place rather than creating duplicate `tt-sync add` tasks. `state` is optional on `tt-sync update`; without it the task keeps its state and nobody is woken.
 

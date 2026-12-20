@@ -377,3 +377,7 @@ binary	src/tt/ui/static/assets/office/sprites/work_right.png	e3b0c44298fc1c14	Of
 binary	src/tt/ui/static/assets/office/sprites/work_right_z.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
 binary	src/tt/ui/static/assets/office/sprites/work_up.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
 binary	src/tt/ui/static/assets/office/sprites/work_up_z.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)
+private-term-1	AGENT-README.md	b6dc933311bc2357	public GitHub repository URL
+private-term-9	AGENT-README.md	de0152f952776f09	public GitHub repository URL
+private-term-1	tests/ops/test_docs_alignment.py	b6dc933311bc2357	public GitHub repository URL
+private-term-9	tests/ops/test_docs_alignment.py	de0152f952776f09	public GitHub repository URL

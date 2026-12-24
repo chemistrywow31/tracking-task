@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { VIEWS, parseQuery, buildQuery, resolveInitialState, savePrefs, loadPrefs, createRouter, PREF_KEY } from '../../../src/tt/ui/static/router.js';
-import { computeBackoffMs, formatDisconnectMessage, createLiveClient, createAssetReloadGuard, ASSET_RELOAD_DELAY_MS, CHANGE_DEBOUNCE_MS, CHANGE_MAX_WAIT_MS, SENSE_DEBOUNCE_MS } from '../../../src/tt/ui/static/live.js';
+import { createApprovalFeed, approvalAge, computeBackoffMs, formatDisconnectMessage, createLiveClient, createAssetReloadGuard, ASSET_RELOAD_DELAY_MS, CHANGE_DEBOUNCE_MS, CHANGE_MAX_WAIT_MS, SENSE_DEBOUNCE_MS } from '../../../src/tt/ui/static/live.js';
 import { formatDurationZh, formatRelativeZh, formatQuotaText, drilldownParamsFor, renderDashboard } from '../../../src/tt/ui/static/dashboard.js';
 import { validateProjectForm } from '../../../src/tt/ui/static/projects.js';
 import {
@@ -3287,7 +3287,7 @@ test('studio: Quick Dispatch Bauhaus custom project picker lists all active proj
 });
 
 test('router & nav: ?view=parallel redirects cleanly to ?view=studio (replace: true) and top nav keeps 6 tabs only', () => {
-  assert.deepEqual(VIEWS, ['dashboard', 'studio', 'office', 'rpg', 'list', 'board', 'drafts']);
+  assert.deepEqual(VIEWS, ['dashboard', 'trends', 'studio', 'office', 'rpg', 'list', 'board', 'drafts']);
   assert.equal(parseQuery('?view=rpg').view, 'rpg');
   assert.equal(buildQuery({ view: 'rpg', days: 7 }), '/?view=rpg');
   assert.equal(parseQuery('?view=parallel').view, 'studio');
@@ -3325,6 +3325,7 @@ test('router & nav: ?view=parallel redirects cleanly to ?view=studio (replace: t
   const navButtons = [...navMatch[1].matchAll(/<button id="([^"]+)">([^<]+)<\/button>/g)].map(m => [m[1], m[2]]);
   assert.deepEqual(navButtons, [
     ['navDashboard', '總覽'],
+    ['navTrends', '趨勢報表'],
     ['navStudio', '實況'],
     ['navOffice', '辦公室'],
     ['navRpg', '魔導公會'],
@@ -4260,7 +4261,7 @@ test('app.js PR-4b B3: a heartbeat refetches /api/sense only, keeps each task\'s
   fail = false;
 
   // The stream's heartbeat report is wired to this and to nothing that loads tasks
-  assert.ok(appJs.includes('onSense:run(senseBeat),'));
+  assert.ok(appJs.includes('onSense:run(()=>{loadApprovals();return senseBeat()}),'));
   const body = appJs.slice(appJs.indexOf('async function senseBeat('), to);
   assert.ok(!/apiTasks|\/api\/tasks|refresh\(|loadGroups|loadDashboard/.test(body.replace(/^\s*\/\/.*$/gm, '')), 'senseBeat never loads tasks');
 });
@@ -4308,4 +4309,35 @@ test('app.js PR-4a F6: studio / office / RPG code is fetched on entering the vie
   assert.match(appJs, /viewModules\.studio\?\.tickStudioTimers/);
   assert.match(appJs, /viewModules\.studio\?\.destroyStudio/);
   assert.match(appJs, /viewModules\.office\?\.destroyOffice/);
+});
+
+test('an in-flight approval read cannot resurrect a resolved card and queued refreshes coalesce', async () => {
+  const urls = [], snapshots = [];
+  let finish;
+  const feed = createApprovalFeed(async url => {
+    urls.push(url);
+    if (urls.length === 2) await new Promise(resolve => { finish = resolve; });
+    return { asks: urls.length < 3 ? [{ ask_id: 'old' }] : [{ ask_id: 'next' }] };
+  });
+  const unsubscribe = feed.subscribe(data => snapshots.push(data.asks.map(a => a.ask_id)));
+  await feed.refresh();
+  const pending = feed.refresh();
+  feed.remove('old');
+  feed.refresh({ refresh: true });
+  feed.refresh();
+  finish();
+  await pending;
+  assert.deepEqual(snapshots, [['old'], [], ['next']]);
+  assert.equal(urls.length, 3);
+  assert.equal(urls.at(-1), '/api/office/blocked-asks?refresh=1');
+  unsubscribe();
+  feed.remove('next');
+  assert.equal(snapshots.length, 3);
+});
+
+test('approval clock distinguishes unknown timestamps and tolerates clock skew', () => {
+  assert.equal(approvalAge(null, 300), '等待時間未知');
+  assert.equal(approvalAge(310, 300), '已等 0 秒');
+  assert.equal(approvalAge(100, 161), '已等 1 分 1 秒');
+  assert.equal(approvalAge(100, 90100), '已等 1 天 1 時');
 });

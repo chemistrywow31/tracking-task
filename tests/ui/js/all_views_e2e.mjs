@@ -71,6 +71,7 @@ c0.close()
 migrate.ensure_migrated(db_path)
 projects.apply_004(db_path)
 migrate.ensure_req_groups(db_path)
+migrate.ensure_ai_native(db_path)
 conn = sqlite3.connect(str(db_path))
 now = int(time.time())
 
@@ -193,8 +194,8 @@ const EXPECT = Object.freeze({
   afterBlocked: ['delta-after'],
   sense: { active: 4, stuck: 1, mail: 3, decisions: 4 },
   decisions: { active: 4, all: 5, hits: { D01: 12, D02: 9, D03: 7, D04: 0 } },
-  avatarCards: 6,
-  castIds: ['cloud', 'tifa', 'mj', 'heisenberg', 'saul'],
+  avatarCards: 18,
+  castIds: ['gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji'],
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -203,9 +204,15 @@ const EXPECT = Object.freeze({
 const FAKE_RUNNER_SRC = `
 const out = (result) => { process.stdout.write(JSON.stringify({ ok: true, result }) + '\\n'); process.exit(0); };
 const verb = process.argv.slice(2).filter((a) => !a.startsWith('-')).slice(0, 3).join(' ');
-if (verb.startsWith('bot list')) out({ bots: [] });
-if (verb.startsWith('bot item list')) out({ items: [] });
-if (verb.startsWith('orchestration gate-list')) out({ gates: [] });
+const fs = require('fs'), file = __dirname + '/inbox.json';
+const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+if (verb.startsWith('bot list')) out({ bots: state.items ? [{ name: 'beta-helper' }] : [] });
+if (verb.startsWith('bot item list')) out({ items: state.items || [] });
+if (verb.startsWith('orchestration gate-list')) out({ gates: state.gates || [] });
+if (verb.startsWith('worktree ps')) out({ worktrees: state.worktrees || [] });
+if (verb.startsWith('terminal switch') && process.argv.includes('term_demo')) out({ shown: true });
+if (verb.startsWith('orchestration send')) out({ message: { id: 'demo' } });
+if (verb.startsWith('orchestration gate-resolve')) out({ gate: { status: 'resolved' } });
 process.stdout.write(JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: 'unknown command' } }) + '\\n');
 process.exit(1);
 `;
@@ -472,8 +479,9 @@ async function main() {
     await navigate('');
     await waitFor("!!document.querySelector('.tt-kpis .tt-kpi-value')");
     const endpointStatuses = await evaluate(`(async () => {
-      const paths = ['/api/tasks', '/api/sense', '/api/dashboard', '/api/dashboard?days=14', '/api/dashboard?days=30', '/api/projects',
-        '/api/pipelines', '/api/groups', '/api/quota', '/api/catalog', '/api/studio/events', '/api/office/prefs',
+      const paths = ['/api/tasks', '/api/sense', '/api/dashboard', '/api/dashboard?days=14', '/api/dashboard?days=30',
+        '/api/trends', '/api/trends?days=7', '/api/trends?days=30', '/api/trends?days=all', '/api/projects',
+        '/api/pipelines', '/api/config/models', '/api/groups', '/api/quota', '/api/catalog', '/api/studio/events', '/api/office/prefs',
         '/api/office/packs', '/api/office/decisions', '/api/office/decisions?status=all', '/api/office/handoffs?since=0',
         '/api/office/blocked-asks', '/api/rpg/state', '/api/rpg/skills', '/api/rpg/leaderboard', '/api/rpg/bestiary'];
       const out = {};
@@ -1041,10 +1049,62 @@ async function main() {
         same(Object.fromEntries(memory.cards.map((c) => [c.code, c.hits])), { D01: '命中 12', D02: '命中 9', D03: '命中 7', D04: '命中 0' }),
         memory.cards.map((c) => [c.code, c.hits]));
     }
+    // Boss Command Deck: Trends Report tab mounts the same TrendsReport component inside Office
+    const trendsTabClicked = await evaluate(`(() => {
+      const tab = document.querySelector('#officeView [data-boss-tab="trends"]');
+      if (!tab) return false;
+      tab.click();
+      return true;
+    })()`);
+    const officeTrendsReady = await waitFor("document.querySelectorAll('#officeView [data-role=\"boss-trends-wrap\"] .tr-kpi').length === 5 && !!document.querySelector('#officeView [data-role=\"boss-trends-wrap\"] .tr-svg')", 8000);
+    check('office', 'Boss Command Deck trends tab mounts the shared TrendsReport KPIs and inline SVG chart',
+      trendsTabClicked && officeTrendsReady);
+
+    if (!SNAPSHOT) {
+      // Global Model Settings entry inside Boss Command Deck opens cleanly and closes cleanly
+      const modelBtnClicked = await evaluate(`(() => {
+        const btn = document.querySelector('#officeView [data-action="open-model-settings"]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      const modelDialogOpen = await waitFor("!!document.querySelector('[data-section=\"global-default\"]')", 6000);
+      await evaluate("document.querySelector('[data-action=\"ms-close\"]')?.click()");
+      await waitFor("!document.querySelector('[data-section=\"global-default\"]')", 4000);
+      check('office', 'Boss Command Deck opens and closes the Global Model Settings dialog cleanly',
+        modelBtnClicked && modelDialogOpen, { modelBtnClicked, modelDialogOpen });
+
+      // Reversible empty-desk preference round-trip: persist hidden_empty_projects -> reload Office -> Boss Deck shows restore list -> restore clears it
+      const seededHidden = await evaluate(`(async () => {
+        const csrf = document.querySelector('meta[name="csrf"]')?.content || '';
+        const r = await fetch('/api/office/prefs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+          body: JSON.stringify({ display: { hidden_empty_projects: ['omega'] } }),
+        });
+        return r.status === 200 ? (await r.json()) : null;
+      })()`);
+      await navigate('?view=office');
+      await waitFor(`!!document.querySelector('#officeView .of-root')?.getOfficeViewSnapshot && ${SNAP}.agents.length > 0`, 15000);
+      await evaluate("document.querySelector('#officeView [data-control=\"boss-hud\"]')?.click()");
+      await waitFor(`${SNAP}.bossHud.open === true`, 5000);
+      await waitFor("document.querySelector('#officeView [data-role=\"deck-hidden-desks\"] [data-hidden-desk-project=\"omega\"]') != null", 6000);
+      const deckHiddenVisible = await evaluate("document.querySelector('#officeView [data-role=\"deck-hidden-desks\"]')?.textContent.includes('已隱藏空桌 (1)')");
+      await evaluate("document.querySelector('#officeView [data-role=\"deck-hidden-desks\"] [data-action=\"restore-hidden-desk\"]')?.click()");
+      const restoredClean = await waitFor("document.querySelector('#officeView [data-role=\"deck-hidden-desks\"]') == null", 6000);
+      const prefsPersistedClear = await waitFor(`(async () => {
+        const p = await fetch('/api/office/prefs', { cache: 'no-store' }).then((r) => r.json());
+        return Array.isArray(p?.display?.hidden_empty_projects) && p.display.hidden_empty_projects.length === 0;
+      })()`, 6000);
+      check('office', 'empty-desk hide/restore preference persists across reload, shows in Boss Deck, and restores cleanly',
+        Boolean(seededHidden?.ok) && Boolean(deckHiddenVisible) && restoredClean && prefsPersistedClear,
+        { seeded: seededHidden?.display?.hidden_empty_projects, deckHiddenVisible, restoredClean, prefsPersistedClear });
+    }
+
     await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', bubbles: true }))");
     await waitFor(`${SNAP}.bossHud.open === false`, 4000);
 
-    // Avatar picker: six cards, every portrait loaded
+    // Avatar picker: 18 cards, every portrait loaded
     await evaluate("document.querySelector('#officeView [data-control=\"scene\"]').click()");
     await waitFor("document.querySelector('#officeView [data-panel=\"scene-pop\"]')?.hidden === false", 4000);
     await evaluate("document.querySelector('#officeView [data-control=\"avatar\"]').click()");
@@ -1066,7 +1126,7 @@ async function main() {
     check('office', `avatar picker shows ${EXPECT.avatarCards} cards, every portrait loaded (0 broken sprite URLs)`,
       pickerOpen && picker.cards.length === EXPECT.avatarCards && picker.cards.every((c) => c.loaded),
       { cards: picker.cards.length, broken: picker.cards.filter((c) => !c.loaded).map((c) => c.id) });
-    check('office', 'avatar picker holds the five special characters',
+    check('office', 'avatar picker holds the nine Hunter x Hunter / Attack on Titan / Jujutsu Kaisen characters',
       EXPECT.castIds.every((id) => picker.cards.some((c) => c.id === id && c.src.endsWith(`/sprites/special/${id}_down_idle.png`))),
       picker.cards.map((c) => c.id));
     check('office', 'avatar picker layout: equal cards, all inside the popover, no scrolling',
@@ -1094,7 +1154,7 @@ async function main() {
       }
       return bad;
     })()`);
-    check('office', `all ${sheets.length} special / chair-action sprite sheets are served as PNG (${castSheets.length} for the five special characters, 24 each)`,
+    check('office', `all ${sheets.length} special / chair-action sprite sheets are served as PNG (${castSheets.length} for the nine new characters, 24 each)`,
       sheetResults.length === 0 && castSheets.length === EXPECT.castIds.length * 24, { bad: sheetResults.slice(0, 5), cast: castSheets.length });
 
     // -----------------------------------------------------------------------------------------------------------
@@ -1145,6 +1205,28 @@ async function main() {
       await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: '${key}', code: '${key === 'Escape' ? 'Escape' : 'Key' + key.toUpperCase()}', bubbles: true }))`);
       await sleep(700);
     }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // 5b. 趨勢報表 (?view=trends): KPI cards, SVG stacked chart, project expand, window switching
+    // -----------------------------------------------------------------------------------------------------------
+    begin('trends', '?view=trends');
+    await navigate('?view=trends');
+    const trendsReady = await waitFor("document.querySelectorAll('#trendsView .tr-kpi').length === 5 && !!document.querySelector('#trendsView .tr-svg')", 10000);
+    check('trends', 'standalone trends view renders 5 KPI cards and inline SVG chart', trendsReady);
+    const trendsDom = await evaluate(`(() => {
+      const firstProj = document.querySelector('#trendsView .tr-proj-card .tr-proj-row');
+      if (firstProj) firstProj.click();
+      return {
+        kpis: document.querySelectorAll('#trendsView .tr-kpi').length,
+        bars: document.querySelectorAll('#trendsView .tr-bar-col').length,
+        projects: document.querySelectorAll('#trendsView .tr-proj-card').length,
+        detailOpen: !!document.querySelector('#trendsView .tr-proj-detail'),
+        noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1,
+      };
+    })()`);
+    check('trends', 'trends view expands project details cleanly with zero horizontal overflow',
+      trendsDom.kpis === 5 && trendsDom.bars === 14 && (trendsDom.projects === 0 || trendsDom.detailOpen) && trendsDom.noOverflow,
+      trendsDom);
 
     // -----------------------------------------------------------------------------------------------------------
     // 6. Live refresh: a change made outside the page reaches every view (SSE / polling), nothing stays stale
@@ -1218,7 +1300,7 @@ async function main() {
     begin('spa', 'tab switching');
     await navigate('');
     await waitFor("!!document.querySelector('.tt-kpis .tt-kpi-value')");
-    const tabs = [['navStudio', 'studio', '[data-bay-key]'], ['navOffice', 'office', '#officeView .of-root'], ['navRpg', 'rpg', '#rpgView .rpg-root'],
+    const tabs = [['navTrends', 'trends', '#trendsView .tr-kpis'], ['navStudio', 'studio', '[data-bay-key]'], ['navOffice', 'office', '#officeView .of-root'], ['navRpg', 'rpg', '#rpgView .rpg-root'],
       ['list', 'list', '#work'], ['board', 'board', '#work.board'], ['navDashboard', null, '.tt-kpis']];
     let spaOk = true;
     for (let round = 0; round < 2; round += 1) {
@@ -1229,12 +1311,122 @@ async function main() {
         await sleep(view === 'office' || view === 'rpg' ? 2500 : 900);
       }
     }
-    check('spa', 'all six tabs mount twice in one page session', spaOk);
+    check('spa', 'all seven tabs mount twice in one page session', spaOk);
     await evaluate("history.back()");
     await sleep(800);
     await evaluate("history.forward()");
     await sleep(800);
     check('spa', 'browser back / forward keeps the page alive', await evaluate("!!document.querySelector('header nav')"));
+    if (!SNAPSHOT) {
+      begin('approvals', 'owner waits on a single page');
+      const shot = async name => {
+        if (!process.env.TT_APPROVAL_SHOTS) return;
+        const dir = process.env.TT_APPROVAL_SHOTS;
+        mkdirSync(dir, { recursive: true });
+        const img = await send('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(dir, 'approval-' + name + '.png'), Buffer.from(img.result.data, 'base64'));
+      };
+      const click = sel => evaluate(`document.querySelector(${JSON.stringify(sel)})?.click()`);
+      const match = (sel, count) => `document.querySelectorAll(${JSON.stringify(sel)}).length === ${count}`;
+      const list = '#approvalItems [data-approval-id]';
+      const center = '[data-role="approval-list"]';
+      const worktree = join(sandbox, 'workspaces', 'alpha', 'alpha-dev-8');
+      mkdirSync(worktree, { recursive: true });
+      function ping(event) {
+        const hook = spawnSync(join(REPO, 'hooks', 'tt-hook-ping.sh'), ['--runtime', 'claude', '--event', event],
+          { cwd: worktree, env: { ...srv.env, TT_AGENT_PID: String(process.pid), TT_DB_PATH: srv.dbPath },
+            input: JSON.stringify({ session_id: 'approval-test', cwd: worktree, tool_name: 'Bash' }) });
+        if (hook.status !== 0 || hook.stdout.length) throw new Error('hook failed or printed a decision');
+      }
+      await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      const stamp = Date.now() - 182000;
+      const runnerFile = join(sandbox, 'runner', 'inbox.json');
+      const runner = {
+        items: [{ number: 81, title: '確認新版上線時間', question: { text: '選擇發佈時段', eventId: 'e81',
+          decisions: [{ replies: [{ label: '週一上午', recommended: true }] }] }, updatedAt: stamp }],
+        gates: [{ id: 'example_gate', owner: 'alpha-helper', prompt: '接受規格？', createdAt: stamp }],
+        worktrees: [{ repo: 'alpha', displayName: 'alpha-dev-1', agents: [{ paneKey: 'demo', address: 'term_demo',
+          agentType: 'codex', hasLivePty: true, state: 'blocked', toolName: 'Shell',
+          agentWait: { source: 'hook', reason: 'agent-approval-prompt', since: stamp } }] }],
+      };
+      writeFileSync(runnerFile, JSON.stringify(runner));
+      runPython(`import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE task SET wait_for='owner',next_action='請核准合併',rev=rev+1 WHERE id='gamma-review'")
+    db.execute("UPDATE task SET handoff_ref=handoff_ref||'|item=81',rev=rev+1 WHERE id='beta-blocked'")`, [srv.dbPath], srv.env);
+      ping('permission_request');
+      const visible = await waitFor(`${match(list, 6)} && document.querySelector('[data-approval-id="runner_item:81"]')`, 24000);
+      const verify = `(() => {
+        const buttons = [...document.querySelectorAll('${list}')];
+        return buttons.length === 6 && new Set(buttons.map(b => b.dataset.approvalId)).size === 6 &&
+          buttons.every(b => b.getBoundingClientRect().height > 0 && b.querySelector('[data-approval-since]').textContent.includes('已等')) &&
+          ['Orca Needs you','Orca 決策關卡','Orca Worker','CLI Session','tt 決策','tt 審核','beta-helper','alpha-dev-1',
+           'alpha-dev-8','請核准合併','排行榜','Bash'].every(t => document.getElementById('approvalItems').textContent.includes(t));
+      })()`;
+      check('approvals', 'SSE + runner poll show six waits once, including a linked task, without a reload', visible && await evaluate(verify),
+        await evaluate("document.getElementById('approvalItems').textContent"));
+      const switchTab = async ([btn, view, sel]) => {
+        await click('#' + btn);
+        return waitFor(`new URLSearchParams(location.search).get('view') === ${JSON.stringify(view)} &&
+          !!document.querySelector(${JSON.stringify(sel)})?.getBoundingClientRect().height`, 12000);
+      };
+      const screens = tabs.filter(t => t[1] !== 'rpg');
+      for (const tab of screens) {
+        const name = tab[1] || 'dashboard';
+        check('approvals', name + ' displays source, target, reason and elapsed wait', await switchTab(tab) && await evaluate(verify));
+        await sleep(450);
+        await shot(name);
+      }
+      await click('#approvalOpen');
+      const ready = await waitFor(`${match(center + ' article', 6)} && document.querySelector('[data-role="approval-count"]')?.textContent === '6'`);
+      check('approvals', 'Boss center opens from dashboard with six cards and no terminal answer form', ready &&
+        await evaluate(`${match(center + ' textarea', 4)} && ${match(center + ' [data-action="locate"]', 1)} &&
+          ${match(center + ' [data-action="dismiss"]', 1)} && document.querySelector('${center}').textContent.includes('不會送出批准')`));
+      const firstAge = await evaluate("document.querySelector('#approvalItems [data-approval-since]').textContent");
+      await sleep(1250);
+      check('approvals', 'duration ticks and toolbar count matches the six actual approvals',
+        await evaluate(`document.querySelector('#approvalItems [data-approval-since]').textContent !== ${JSON.stringify(firstAge)} &&
+          document.querySelector('.of-hud-badge')?.textContent === '6'`));
+      await shot('center');
+      await click(center + ' [data-action="locate"]');
+      check('approvals', 'locate shows the named terminal without resolving it',
+        await waitFor(`document.body.textContent.includes('已請 Orca') && ${match(list, 6)}`));
+      const cli = center + ' [data-ask-kind="cli_session"]';
+      for (const end of ['tool_use', 'stop', 'dismiss']) {
+        await waitFor(match(cli, 1));
+        if (end === 'dismiss') await click(cli + ' button');
+        else ping(end);
+        check('approvals', end + ' removes the CLI prompt from both surfaces', await waitFor(`${match(cli, 0)} && ${match(list, 5)}`));
+        if (end !== 'dismiss') ping('permission_request');
+      }
+      runner.worktrees = [];
+      writeFileSync(runnerFile, JSON.stringify(runner));
+      check('approvals', 'worker resumes, terminal prompt vanishes on its own', await waitFor(match(list, 4), 24000));
+      for (const id of ['runner_item:81', 'runner_gate:example_gate', 'tt_task:alpha-decision', 'tt_task:gamma-review']) {
+        const card = center + ' [data-ask-id="' + id + '"]';
+        await evaluate(`(() => {
+          const c = document.querySelector('${card}');
+          if (!c) return;
+          if (c.querySelector('[data-ask-option]')) c.querySelector('[data-ask-option]').click();
+          else {
+            const input = c.querySelector('textarea');
+            input.value = '核准';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          c.querySelector('[data-action="ask-send"]').click();
+        })()`);
+        check('approvals', id + ' answer clears shell and center', await waitFor(`${match(card, 0)} && ${match('[data-approval-id="' + id + '"]', 0)}`));
+      }
+      await sleep(800);
+      check('approvals', 'no residual rows or count after re-fetch', await evaluate(`${match(center + ' article', 0)} &&
+        document.querySelector('[data-role="approval-count"]')?.hidden && !document.querySelector('.of-hud-badge') &&
+        document.getElementById('approvalBar').hidden`));
+      await shot('empty');
+      for (const tab of screens) {
+        check('approvals', (tab[1] || 'dashboard') + ' releases the strip completely', await switchTab(tab) &&
+          await evaluate("document.getElementById('approvalBar').getBoundingClientRect().height === 0"));
+      }
+    }
     bucket = null;
 
     // -----------------------------------------------------------------------------------------------------------

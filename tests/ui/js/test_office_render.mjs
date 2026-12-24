@@ -321,7 +321,7 @@ test('office-render: OFFICE_PALETTES dual themes and renderer contract', () => {
   renderer.dispose();
 });
 
-test('office-render v2 Wave A: 2240x1472 openplan masters + 20 v2_* masks + 8 modular props + 96 rig/chair PNGs on disk + 3-orientation pod rendering', () => {
+test('office-render v2 Wave A: 2240x1472 openplan masters + 20 v2_* masks + 8 modular props + 217 rig/chair PNGs on disk + 3-orientation pod rendering', () => {
   const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const checkPng = (url, expectedW = null, expectedH = null) => {
     assert.ok(url.startsWith('/assets/office/'), `unexpected URL ${url}`);
@@ -402,20 +402,24 @@ test('office-render v2 Wave A: 2240x1472 openplan masters + 20 v2_* masks + 8 mo
   const maskDecodedBytes = 2 * DIORAMA_MASKS.reduce((sum, m) => { const box = getDioramaMaskSourceBox(m); return sum + box.w * box.h * 4; }, 0);
   assert.ok(maskDecodedBytes < 8 * 1024 * 1024, `masks decode to ${maskDecodedBytes} bytes`);
 
-  // All 96 rig assets (6 empty chairs incl. chair_empty_left + 76 Chair-Actors incl. 6 *_work_left + 14 Default Boss)
+  // All 228 rig assets (6 empty chairs incl. chair_empty_left + 208 Chair-Actors incl. 18 *_work_left + 14 Default Boss)
   const rigEntries = Object.entries(OFFICE_ASSET_MANIFEST.rig || {});
-  assert.equal(rigEntries.length, 96, 'expected 6 empty chairs + 76 unified Chair-Actor PNGs + 14 Default Boss PNGs');
+  assert.equal(rigEntries.length, 228, 'expected 6 empty chairs + 208 unified Chair-Actor PNGs + 14 Default Boss PNGs');
   for (const [, rigUrl] of rigEntries) checkPng(rigUrl);
 
-  // Base chibi sprites & 5 Special Characters (45 unified 128x136 walk frames + 20 work/coffee)
+  // Base chibi sprites & 17 Special Characters (153 unified 128x136 walk frames + 68 work/coffee)
   const spriteKeys = Object.keys(OFFICE_ASSET_MANIFEST.sprites);
   assert.equal(spriteKeys.length, 35);
   for (const sk of spriteKeys) {
     checkPng(OFFICE_ASSET_MANIFEST.sprites[sk].base);
     checkPng(OFFICE_ASSET_MANIFEST.sprites[sk].zone);
   }
-  assert.deepEqual([...VALID_CHARACTER_IDS], ['cloud', 'tifa', 'mj', 'heisenberg', 'saul']);
-  assert.equal(SPECIAL_CHARACTERS.length, 5);
+  assert.deepEqual([...VALID_CHARACTER_IDS], [
+    'cloud', 'tifa', 'mj', 'heisenberg', 'saul', 'kurisu', 'kyouma',
+    'gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji',
+    'bikini_fish',
+  ]);
+  assert.equal(SPECIAL_CHARACTERS.length, 17);
   assert.equal(SPECIAL_SPRITE_POSES.length, 13);
   for (const sp of SPECIAL_CHARACTERS) {
     for (const pose of SPECIAL_SPRITE_POSES) {

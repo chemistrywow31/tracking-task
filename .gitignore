@@ -44,3 +44,10 @@ ui-control.sock
 ui.lock
 .DS_Store
 .worklog/
+
+# Local runner / harness overrides (not committed)
+/.claude/settings.local.json
+/.codex
+/.gemini
+/.grok
+/.harness.local

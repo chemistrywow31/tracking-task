@@ -254,7 +254,7 @@ async function main() {
       "!!document.querySelector('.grp-card[data-group-id=\"grp-alpha\"]:not(.is-expanded)') && document.querySelectorAll('.grp-card[data-group-id=\"grp-done-old\"]').length === 0"));
     check('list: collapsed card shows summary, split criteria, progress, active run, bottleneck', await evaluate(`(() => {
       const t = document.querySelector('.grp-card[data-group-id="grp-alpha"]').innerText;
-      return t.includes('已合併 1 / 3 PR') && t.includes('摘要：') && t.includes('拆刀基準：') && t.includes('累計執行') && t.includes('瓶頸：');
+      return t.includes('已完成 1/3') && t.includes('已合併 1/3') && t.includes('摘要：') && t.includes('拆刀基準：') && t.includes('累計執行') && t.includes('瓶頸：');
     })()`));
     check('list: zero unset model chips and zero parallel chips', await evaluate(
       "document.querySelectorAll('#work .chip.unset, #work .par').length === 0"));
@@ -280,9 +280,9 @@ async function main() {
       const r1 = document.querySelector('[data-id="alpha-pr1"]');
       const r2 = document.querySelector('[data-id="alpha-pr2"]');
       const r3 = document.querySelector('[data-id="alpha-pr3"]');
-      const ok1 = r1.innerText.includes('為什麼拆這顆：資料基線可獨立驗證合併') && r1.innerText.includes('SHA a1b2c3d') && r1.querySelectorAll('.grp-dur').length === 1;
-      const ok2 = r2.innerText.includes('為什麼拆這顆：隔離路由切換與錯誤處理') && r2.querySelectorAll('.grp-dur').length === 1 && r2.querySelector('.grp-dur').textContent.includes('停留');
-      const ok3 = r3.innerText.includes('為什麼拆這顆：前端獨立驗收不和後端混刀') && r3.querySelectorAll('.grp-dur').length === 0 && !r3.innerText.includes('執行 —');
+      const ok1 = r1.innerText.includes('拆單理由：資料基線可獨立驗證合併') && r1.innerText.includes('SHA a1b2c3d') && r1.querySelectorAll('.grp-dur').length === 1;
+      const ok2 = r2.innerText.includes('拆單理由：隔離路由切換與錯誤處理') && r2.querySelectorAll('.grp-dur').length === 1 && r2.querySelector('.grp-dur').textContent.includes('停留');
+      const ok3 = r3.innerText.includes('拆單理由：前端獨立驗收不和後端混刀') && r3.querySelectorAll('.grp-dur').length === 0 && !r3.innerText.includes('執行 —');
       return ok1 && ok2 && ok3;
     })()`));
 

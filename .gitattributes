@@ -1,0 +1,9 @@
+# Lock POSIX shell scripts, extensionless shebang executables, and systemd unit
+# templates to LF so Windows editors cannot introduce CRLF line endings.
+*.sh text eol=lf
+bin/* text eol=lf
+hooks/*.sh text eol=lf
+scripts/* text eol=lf
+deploy/**/*.sh text eol=lf
+deploy/selfhost-hub/hub-webhook-pusher text eol=lf
+deploy/wsl2-systemd/*.example text eol=lf

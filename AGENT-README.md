@@ -32,6 +32,30 @@ Rules that hold in both scenarios:
 4. Run `tt doctor --strict`. Apply section 3 to each warning or failure and repeat until green. In Scenario B also run `f-verify --strict` and follow the paired setup skill. Stop and report unresolved issues if a retry makes no progress.
 5. Confirm the marker is a regular file with mode `0600` matching `VERSION`, and `tt --version` agrees. Report skipped choices and run section 4.
 
+## Windows / WSL2
+
+**Official Windows environment: WSL2 (Ubuntu / Linux).** Run every Scenario A / Scenario B command inside WSL2; native Windows and Git Bash are **not supported**.
+
+- **Mandatory Linux ext4 filesystem**: Keep the repo checkout (`$HOME/workspaces/tracking-task`), `~/.config/tt/`, and SQLite databases (default `~/.local/state/tt/`) on the **WSL2 native Linux ext4 filesystem**. **Never place repos or SQLite DBs under `/mnt/c/...`**: the 9P/DrvFs bridge does not reliably support SQLite WAL `-shm` locking and maps permissions to `0777` (which breaks `tt.paths`'s `0600` check on `~/.config/tt/local.json`).
+- **Windows browser access**: `tt-serve --port 8764` binds strictly to `127.0.0.1:8764`. WSL2 forwards loopback ports automatically, so Windows Chrome / Edge can open `http://localhost:8764/` (and `http://localhost:8764/?view=office`) directly with full views and SSE live updates.
+- **Background service (replacing macOS `launchd`)**: `scripts/install-ui` and `scripts/install-poll` are macOS-only (`launchd`). On Windows 11 WSL2 with `systemd=true` enabled in `/etc/wsl.conf` (`[boot]` + `systemd=true`, then `wsl --shutdown`), use the portable `systemd --user` templates in [`deploy/wsl2-systemd/`](deploy/wsl2-systemd/) (or run `tt-serve --port 8764` in the foreground + `cron` for `tt-sense`):
+
+```bash
+mkdir -p "$HOME/.config/systemd/user"
+cp deploy/wsl2-systemd/tt-serve.service.example "$HOME/.config/systemd/user/tt-serve.service"
+# Optional: 0-token periodic sensing
+cp deploy/wsl2-systemd/tt-sense.service.example "$HOME/.config/systemd/user/tt-sense.service"
+cp deploy/wsl2-systemd/tt-sense.timer.example "$HOME/.config/systemd/user/tt-sense.timer"
+systemctl --user daemon-reload
+systemctl --user enable --now tt-serve.service
+# Optional: systemctl --user enable --now tt-sense.timer
+```
+
+- **Preventing CRLF**: [`.gitattributes`](.gitattributes) locks `bin/*`, `*.sh`, `hooks/*.sh`, `scripts/*`, `deploy/**/*.sh`, and unit templates to LF (`text eol=lf`). In WSL2, also run `git config --global core.autocrlf input` so Windows editors never break POSIX shebangs.
+- **Why native Windows / Git Bash are not supported**: `tt` relies on POSIX `fcntl` locks, `O_NOFOLLOW` / `dir_fd` path guards (incompatible with NTFS junctions and OneDrive reparse points), `os.killpg` / `AF_UNIX` / strict POSIX `0600` permission checks, extensionless `bin/*` shebangs, and UTF-8 default I/O (not legacy Windows code pages such as CP950).
+
+---
+
 ## 1. Scenario A — `tt` Standalone
 
 ### Step A1 — Preflight (read-only)
@@ -132,7 +156,7 @@ curl -sf -o /dev/null -w "GET /: %{http_code}\n" http://127.0.0.1:8764/
 curl -sf -o /dev/null -w "GET /api/tasks: %{http_code}\n" http://127.0.0.1:8764/api/tasks
 ```
 
-Both must print `200` (`HEAD /` answers `404` by design, so use `GET`). `tt-serve --stop` stops the board of this state directory — run it only for a board you started yourself, never for one that was already running (Rule 3). Views: `http://127.0.0.1:8764/` (Kanban + 8-bit Live Studio) and `http://127.0.0.1:8764/?view=office` (Office World). A board that survives reboots (macOS LaunchAgent) is a decision for the human: [`docs/PAIRING-WITH-F-TEAM.md`](docs/PAIRING-WITH-F-TEAM.md) §2 Step 5.
+Both must print `200` (`HEAD /` answers `404` by design, so use `GET`). `tt-serve --stop` stops the board of this state directory — run it only for a board you started yourself, never for one that was already running (Rule 3). Views: `http://127.0.0.1:8764/` (Kanban + 8-bit Live Studio; `http://localhost:8764/` from Windows Chrome / Edge when running in WSL2) and `http://127.0.0.1:8764/?view=office` (Office World). A board that survives reboots (macOS LaunchAgent or WSL2 `systemd --user` templates in [`deploy/wsl2-systemd/`](deploy/wsl2-systemd/)) is a decision for the human: [`docs/PAIRING-WITH-F-TEAM.md`](docs/PAIRING-WITH-F-TEAM.md) §2 Step 5.
 
 Continue with §4 (smoke test).
 
@@ -290,15 +314,34 @@ To rehearse without writing to the live ledger at all, point every command at th
 
 > **Rule**: when more requirements arrive for a task that has not started (`waiting` / `ready` / `todo`) on the same topic, edit it in place with `tt-sync update <id> --append-note "..."` rather than registering a duplicate with `tt-sync add`.
 
+### 4.1 First-Project Onboarding Handoff
+
+Once `tt doctor --strict` exits `0` and the §4 smoke test passes, onboard the first real project in four steps (full copy-pasteable guide: [`docs/PROJECT-ONBOARDING.md`](docs/PROJECT-ONBOARDING.md)):
+
+1. **Register the project in `~/.config/tt/factory.toml`** (`chmod 600`, strictly outside Git):
+   - Add `[projects.<slug>]` with `repo`, `owner_bot`, `aliases`, `confidential = false|true` (plus `redline_note` and a `[confidential]` block when `confidential = true`), and check `[defaults]` (`owner_bot`, `architect_bot`, `escalation_bot`).
+   - Under **Mode A / Mode B** (no Orca bots), `owner_bot` can stay a logical label (for example `"bot:Lead"` or a runner name); `tt-sync`, `tt-serve`, and `tt-sense` operate identically without Orca.
+2. **Register the root task & vertical slices**:
+   ```bash
+   tt-sync board <slug>                                                             # check open work first
+   tt-sync add <slug> "<title>" --stage spec --complexity <C0|C1|C2|C3>             # register the root task
+   tt-sync update <id> --append-note "<requirement>"                                # amend unstarted tasks in place (never duplicate add)
+   tt-sync split <parent_id> "PR-1: <slice>" "PR-2: <slice>" --chain                # serial vertical slices (--after auto-relay; --parallel only for disjoint modules)
+   tt-track add --task <id> --project <slug> --title "<slice>" --state ready --next-action "<step>" --parent <root_id> --segment <spec|dev|ship>
+   ```
+3. **Optional custom 3–8 stage pipeline**: trigger [`skills/pipeline-builder/SKILL.md`](skills/pipeline-builder/SKILL.md) to author `~/.config/tt/pipelines.json`, then inspect/validate/apply via `tt-sync pipelines list`, `tt-sync pipelines validate <file>`, and `tt-sync pipelines apply <file>` (or `python3 -m tt.ui.pipelines apply <file> --bind <slug>` to bind projects from the CLI).
+4. **Scenario B handoff (`F-Team` + `tt`)**: follow [`F-Team`'s `docs/GETTING-STARTED.md`](https://github.com/chemistrywow31/F-Team/blob/main/docs/GETTING-STARTED.md) for Pattern B `AGENTS.md` / `CLAUDE.md`, `f-hooks install --repo <repo>`, the 7-stage model-tier matrix, and 4-runner `ship-review` / `grill-me` launch commands.
+
 ---
 
 ## 5. After the Install
 
 | Need | Read |
 |---|---|
+| First-project onboarding (`factory.toml`, vertical slicing, `pipeline-builder`, Mode A/B/C) | [`docs/PROJECT-ONBOARDING.md`](docs/PROJECT-ONBOARDING.md) |
 | Operate the ledger, sensing, decision memory, mailbox, SRE writeback (commands, states, do-nots) | [`docs/LLM-TT-OPERATIONS.md`](docs/LLM-TT-OPERATIONS.md) |
 | Layers, the four subsystems, dynamic pipelines, directory map, command surface | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | Two-repo layout with `F-Team`: ownership map, stage mapping, full hook snippets, self-hosted Hub | [`docs/PAIRING-WITH-F-TEAM.md`](docs/PAIRING-WITH-F-TEAM.md) |
 | Heartbeat hook templates and environment overrides | [`hooks/README.md`](hooks/README.md) |
-| Design a custom 3–6 stage pipeline with the human | [`skills/pipeline-builder/SKILL.md`](skills/pipeline-builder/SKILL.md) |
+| Design a custom 3–8 stage pipeline with the human | [`skills/pipeline-builder/SKILL.md`](skills/pipeline-builder/SKILL.md) |
 | Change this repository (rules, isolated test commands, red lines) | [`AGENTS.md`](AGENTS.md), then [`docs/CODEMAP.md`](docs/CODEMAP.md) |

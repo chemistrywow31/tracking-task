@@ -3,6 +3,14 @@
 // ZERO innerHTML, ZERO outerHTML, ZERO script execution, ZERO native <select>, ZERO Unicode So.
 
 import { getCounterLabels, getRoomPackMeta } from './office-packs.js';
+import { buildSplitGroupSummary } from '../trends-report.js';
+import {
+  formatCompletionLabel,
+  formatPrOrderLabel,
+  renderRequirementBadge,
+  renderRequirementExpandPanel,
+  selectRequirementMembers,
+} from '../requirement-view.js';
 
 export const CARD_WIDGET_TYPES = Object.freeze([
   'kpi_strip',
@@ -24,21 +32,70 @@ const DIRECTION_ZH = Object.freeze({
 
 const STATE_ZH = Object.freeze({
   draft: '草稿',
-  waiting: '待命',
+  waiting: '等待中',
   ready: '排隊',
   claiming: '接手',
   running: '進行',
   saved: '交接',
   review: '審查',
-  decision: '待決',
+  decision: '待拍板',
   blocked: '卡住',
   closed: '交付',
 });
+
+function taskHasUnmetDeps(task) {
+  if (!task || typeof task !== 'object') return false;
+  if (Array.isArray(task.unmet_deps) && task.unmet_deps.length > 0) return true;
+  if (Array.isArray(task.unmet) && task.unmet.length > 0) return true;
+  return false;
+}
+
+function isTaskStuck(task) {
+  if (!task || typeof task !== 'object') return false;
+  const st = String(task.state || '').trim().toLowerCase();
+  if (st === 'closed') return false;
+  if (st === 'blocked') return true;
+  const liveState = String(task.live_state || '').trim().toLowerCase();
+  if (liveState !== 'stalled') return false;
+  const stall = String(task.stall_reason || '').trim().toLowerCase();
+  const noWorkerStall = !stall || stall === 'none' || stall === 'no_active_worker';
+  if (task._workerLive && noWorkerStall) return false;
+  return true;
+}
+
+export function describeTaskStatusBadge(task, bucket = 'queued') {
+  const st = String(task?.state || '').trim().toLowerCase();
+  const liveState = String(task?.live_state || '').trim().toLowerCase();
+  const stall = String(task?.stall_reason || '').trim().toLowerCase();
+  const noStall = !stall || stall === 'none';
+
+  if (bucket === 'blocked' || isTaskStuck(task)) {
+    return { label: '卡住', pillCls: 'is-block', rowCls: 'is-blocked' };
+  }
+  if (bucket === 'decision' || st === 'decision') {
+    return { label: '待拍板', pillCls: 'is-decision', rowCls: 'is-decision' };
+  }
+  if (bucket === 'working') {
+    return { label: STATE_ZH[st] || st || '進行', pillCls: 'is-work', rowCls: 'is-working' };
+  }
+  if (Boolean(task?.paused)) {
+    return { label: '已暫停', pillCls: 'is-wait', rowCls: 'is-wait' };
+  }
+  if ((st === 'waiting' || liveState === 'queued' || taskHasUnmetDeps(task)) && noStall) {
+    return {
+      label: taskHasUnmetDeps(task) ? '排隊中' : '等待中',
+      pillCls: 'is-wait',
+      rowCls: 'is-wait',
+    };
+  }
+  return { label: STATE_ZH[st] || st || '排隊', pillCls: 'is-queue', rowCls: 'is-queued' };
+}
 
 const ACTION_LABELS = Object.freeze({
   focus_camera: '鏡頭對焦',
   send_boss: '派老闆過來',
   open_boss_hud: '開啟指令台',
+  open_trends: '趨勢報表',
   open_tv: '電視牆設定',
   open_decisions: '決策記憶庫',
 });
@@ -79,11 +136,21 @@ function renderKpiStrip(doc, spec, room, pack, ctx) {
   const workingVal = isBoss ? Number(summary.totalWorking ?? info.activeCount ?? 0) : Number(info.activeCount ?? 0);
   const queuedVal = isBoss ? Number(summary.totalQueued ?? info.queuedCount ?? 0) : Number(info.queuedCount ?? 0);
   const blockedVal = isBoss ? Number(summary.totalBlocked ?? info.blockedCount ?? 0) : Number(info.blockedCount ?? 0);
+  const decisionVal = isBoss ? Number(summary.totalDecisions ?? info.decisionCount ?? 0) : Number(info.decisionCount ?? 0);
   const agentsVal = Array.isArray(info.presentAgents)
     ? info.presentAgents.length
     : (Array.isArray(info.agents) ? info.agents.length : 0);
   const couriersVal = Number(summary.activeCouriers ?? ctx.activeCouriers ?? 0);
   const projectsVal = Array.isArray(ctx.projects) ? ctx.projects.length : 0;
+
+  if (decisionVal > 0) {
+    const headEl = card.querySelector('.of-mcard-head');
+    if (headEl) {
+      const decPill = mk(doc, 'span', 'of-pill is-decision', `待拍板 ${decisionVal}`);
+      decPill.dataset.metric = 'decision';
+      headEl.append(decPill);
+    }
+  }
 
   const catalog = {
     working: { label: labels[0], val: workingVal, tone: workingVal > 0 ? 'is-work' : '' },
@@ -197,34 +264,165 @@ function renderTaskList(doc, spec, room, pack, ctx) {
   const isDemo = Boolean(ctx.isDemo);
 
   const combined = [];
+  const seenIds = new Set();
+  const pushTask = (t, bucket) => {
+    if (!t || typeof t !== 'object') return;
+    const tid = t.id != null ? String(t.id) : '';
+    if (tid && seenIds.has(tid)) return;
+    if (tid) seenIds.add(tid);
+    combined.push({ task: t, bucket });
+  };
+  const includeDecisions = buckets.includes('blocked') || buckets.includes('queued');
   for (const b of buckets) {
-    const arr = b === 'working'
-      ? (info.workingTasks || [])
-      : b === 'queued'
-        ? (info.queuedTasks || [])
-        : (info.blockedTasks || []);
-    for (const t of arr) {
-      combined.push({ task: t, bucket: b });
+    if (b === 'blocked') {
+      for (const t of (info.blockedTasks || [])) pushTask(t, 'blocked');
+      for (const t of (info.workingTasks || [])) {
+        if (isTaskStuck(t)) pushTask(t, 'blocked');
+      }
+      if (includeDecisions) {
+        for (const t of (info.decisionTasks || [])) pushTask(t, 'decision');
+      }
+    } else if (b === 'working') {
+      for (const t of (info.workingTasks || [])) pushTask(t, isTaskStuck(t) ? 'blocked' : 'working');
+    } else if (b === 'queued') {
+      if (includeDecisions && !buckets.includes('blocked')) {
+        for (const t of (info.decisionTasks || [])) pushTask(t, 'decision');
+      }
+      for (const t of (info.queuedTasks || [])) pushTask(t, 'queued');
     }
   }
 
   const list = mk(doc, 'div', 'of-mtask-list');
   if (focus) list.dataset.focusBucket = focus;
+
+  // Collapsible Original Requirement Groups summary for split PR tasks in this room/project
+  const visibleTasks = combined.map((e) => e.task);
+  const allTasksPool = Array.isArray(ctx.allTasks) ? ctx.allTasks : visibleTasks;
+  const splitSummary = buildSplitGroupSummary(visibleTasks);
+  if (splitSummary.groups.length > 0) {
+    const expandedSet = ctx.expandedSplitGroups instanceof Set ? ctx.expandedSplitGroups : new Set();
+    const grpWrap = mk(doc, 'div', 'of-split-groups');
+    grpWrap.dataset.role = 'office-split-groups';
+    for (const g of splitSummary.groups) {
+      const canonicalMembers = selectRequirementMembers(g.groupId, allTasksPool);
+      const members = canonicalMembers.length > 0 ? canonicalMembers : g.tasks;
+      const doneCnt = members.filter((m) => String(m.state || '').toLowerCase() === 'closed').length;
+      const pct = members.length > 0 ? Math.round((doneCnt / members.length) * 100) : 0;
+      const isOpen = expandedSet.has(g.groupId);
+      const gBox = mk(doc, 'div', `of-sgrp-box${isOpen ? ' is-open' : ''}`);
+      gBox.dataset.splitGroupId = g.groupId;
+
+      const gBtn = mk(doc, 'button', 'of-sgrp-toggle');
+      gBtn.type = 'button';
+      gBtn.setAttribute('aria-expanded', String(isOpen));
+      const gLeft = mk(doc, 'div', 'of-sgrp-left');
+      const caret = mk(doc, 'span', 'of-sgrp-caret', isOpen ? '\u2212' : '\uFF0B');
+      gLeft.append(caret, mk(doc, 'span', 'of-sgrp-tag', '原始需求'), mk(doc, 'strong', 'of-sgrp-title', g.title));
+      const gRight = mk(doc, 'div', 'of-sgrp-right');
+      const bar = mk(doc, 'span', 'of-sgrp-bar');
+      const fill = mk(doc, 'span', 'of-sgrp-bar-fill');
+      if (fill.style) fill.style.width = `${pct}%`;
+      bar.append(fill);
+      gRight.append(bar, mk(doc, 'span', 'of-sgrp-prog', formatCompletionLabel(doneCnt, members.length) || `已完成 ${doneCnt}/${members.length}`));
+      gBtn.append(gLeft, gRight);
+
+      const gBody = mk(doc, 'div', 'of-sgrp-body');
+      gBody.hidden = !isOpen;
+      for (const m of members) {
+        const itemRow = mk(doc, 'div', `of-sgrp-item${String(m.state || '').toLowerCase() === 'closed' ? ' is-closed' : ''}`);
+        itemRow.dataset.splitGroupTaskId = String(m.id || '');
+        const ord = formatPrOrderLabel(m, members.length);
+        if (ord) itemRow.append(mk(doc, 'span', 'of-pr-order-pill', ord));
+        if (m.pr) itemRow.append(mk(doc, 'span', 'of-pr-num-pill', `#${m.pr}`));
+        const ttl = (!isDemo && typeof ctx.onOpenTask === 'function')
+          ? mk(doc, 'button', 'of-sgrp-link', m.title || m.id)
+          : mk(doc, 'span', 'of-sgrp-name', m.title || m.id);
+        if (ttl.tagName === 'BUTTON') {
+          ttl.type = 'button';
+          ttl.addEventListener('click', () => ctx.onOpenTask(m.id));
+        }
+        const mSt = String(m.state || '').toLowerCase();
+        const stPill = mk(doc, 'span', `of-pill ${mSt === 'closed' ? 'is-ok' : mSt === 'blocked' ? 'is-block' : mSt === 'decision' ? 'is-decision' : 'is-queue'}`, STATE_ZH[mSt] || mSt);
+        itemRow.append(ttl, stPill);
+        gBody.append(itemRow);
+      }
+
+      gBtn.addEventListener('click', () => {
+        const nextOpen = !expandedSet.has(g.groupId);
+        if (nextOpen) expandedSet.add(g.groupId);
+        else expandedSet.delete(g.groupId);
+        gBox.classList.toggle('is-open', nextOpen);
+        gBtn.setAttribute('aria-expanded', String(nextOpen));
+        caret.textContent = nextOpen ? '\u2212' : '\uFF0B';
+        gBody.hidden = !nextOpen;
+      });
+
+      gBox.append(gBtn, gBody);
+      grpWrap.append(gBox);
+    }
+    card.append(grpWrap);
+  }
+
   if (combined.length === 0) {
     list.append(mk(doc, 'p', 'of-mcard-empty', '本區目前沒有對應任務。'));
   } else {
+    const expandedTaskReqs = ctx.expandedTaskReqs instanceof Set ? ctx.expandedTaskReqs : new Set();
     for (const entry of combined.slice(0, limit)) {
       const t = entry.task;
-      const row = mk(doc, 'div', `of-mtask-row is-${entry.bucket}`);
+      const badge = describeTaskStatusBadge(t, entry.bucket);
+      const row = mk(doc, 'div', `of-mtask-row ${badge.rowCls}`);
       row.dataset.taskId = String(t.id || '');
       const prio = Number.isFinite(Number(t.priority)) ? Math.max(0, Math.min(3, Number(t.priority))) : 2;
       const top = mk(doc, 'div', 'of-mtask-top');
       top.append(
         mk(doc, 'span', `of-prio p${prio}`, `P${prio}`),
         mk(doc, 'span', 'of-mtask-title', t.title || t.id || '未命名任務'),
-        mk(doc, 'span', `of-pill is-${entry.bucket === 'working' ? 'work' : entry.bucket === 'queued' ? 'queue' : 'block'}`, STATE_ZH[t.state] || t.state || ''),
+        mk(doc, 'span', `of-pill ${badge.pillCls}`, badge.label),
       );
       row.append(top);
+
+      if (t.requirement || t.group_id || t.parent) {
+        const taskKey = String(t.id || '');
+        const reqHost = mk(doc, 'div', 'of-mtask-req-host');
+        const renderInlineReq = () => {
+          const isOpen = Boolean(taskKey && expandedTaskReqs.has(taskKey));
+          const originRow = renderRequirementBadge(doc, t, {
+            allTasks: allTasksPool,
+            compact: true,
+            showPrNum: true,
+            showProgress: true,
+            showExpandToggle: true,
+            expanded: isOpen,
+            className: 'of-mtask-origin',
+            onToggleExpand() {
+              if (!taskKey) return;
+              if (expandedTaskReqs.has(taskKey)) expandedTaskReqs.delete(taskKey);
+              else expandedTaskReqs.add(taskKey);
+              renderInlineReq();
+            },
+          });
+          if (!originRow) {
+            reqHost.replaceChildren();
+            return;
+          }
+          originRow.dataset.splitGroup = String(t.requirement?.id || t.group_id || t.parent);
+          const children = [originRow];
+          if (isOpen) {
+            const expPanel = renderRequirementExpandPanel(doc, t, {
+              allTasks: allTasksPool,
+              compact: true,
+              interactive: !isDemo,
+              onOpenTask: !isDemo && typeof ctx.onOpenTask === 'function' ? ctx.onOpenTask : null,
+            });
+            if (expPanel) children.push(expPanel);
+          } else if (t.split_rationale) {
+            children.push(mk(doc, 'p', 'of-mtask-rationale', `拆單理由：${t.split_rationale}`));
+          }
+          reqHost.replaceChildren(...children);
+        };
+        renderInlineReq();
+        row.append(reqHost);
+      }
 
       const isSynthetic = Boolean(t._untrackedLive) || String(t.id || '').startsWith('__live__:');
       if (!isDemo && !isSynthetic && typeof ctx.onOpenTask === 'function') {
@@ -311,14 +509,41 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
     ? ctx.projectCatalog
     : [{ id: (room && room.projectId) || 'general', label: (room && room.projectId) || 'general' }];
 
-  let selectedProject = (room && room.projectId) || catalog[0].id;
-  let selectedPriority = 1;
+  const dispatchStage = spec.stage === 'dispatch' ? 'dispatch' : (spec.stage === 'spec' ? 'spec' : 'dev');
+  const draftMap = ctx.quickDispatchDrafts instanceof Map ? ctx.quickDispatchDrafts : null;
+  const draftKey = `${String(room?.roomId || room?.id || 'room')}:${dispatchStage}`;
+  form.dataset.draftKey = draftKey;
+  const savedDraft = draftMap ? draftMap.get(draftKey) : null;
+  const persistDraft = (patch) => {
+    if (!draftMap) return;
+    const prev = draftMap.get(draftKey) || { project: selectedProject, priority: selectedPriority, title: '', error: '' };
+    draftMap.set(draftKey, { ...prev, ...patch });
+  };
+
+  let selectedProject = (savedDraft && catalog.some((p) => p.id === savedDraft.project))
+    ? savedDraft.project
+    : ((room && room.projectId) || catalog[0].id);
+  let selectedPriority = (savedDraft && [0, 1, 2].includes(Number(savedDraft.priority)))
+    ? Number(savedDraft.priority)
+    : 1;
+
+  const errEl = mk(doc, 'p', 'of-bot-dlg-err', savedDraft?.error || '');
+  errEl.dataset.role = 'room-dispatch-error';
+  errEl.setAttribute('role', 'alert');
+  errEl.hidden = !savedDraft?.error;
+
+  const clearError = () => {
+    if (!errEl.hidden || errEl.textContent) {
+      errEl.textContent = '';
+      errEl.hidden = true;
+    }
+  };
 
   // Compact project + priority chip bar (zero native <select>!)
-  const dispatchStage = spec.stage === 'dispatch' ? 'dispatch' : (spec.stage === 'spec' ? 'spec' : 'dev');
   const metaRow = mk(doc, 'div', 'of-mdispatch-meta');
+  let sel = null;
   if (typeof ctx.createSelect === 'function' && catalog.length > 1) {
-    const sel = ctx.createSelect({
+    sel = ctx.createSelect({
       id: `of-mcard-proj-${String(room?.id || room?.roomId || 'room').replace(/[^A-Za-z0-9_-]/g, '_')}-${dispatchStage}`,
       name: 'project',
       ariaLabel: '派單專案',
@@ -328,6 +553,8 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
       dropUp: true,
       onChange(v) {
         selectedProject = v;
+        clearError();
+        persistDraft({ project: v, error: '' });
       },
     });
     metaRow.append(sel.el);
@@ -339,6 +566,13 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
   prioGroup.setAttribute('role', 'group');
   prioGroup.setAttribute('aria-label', '優先度');
   const prioBtns = [];
+  const syncPrioButtons = (prioVal) => {
+    for (const ob of prioBtns) {
+      const active = Number(ob.dataset.prio) === prioVal;
+      ob.classList.toggle('is-active', active);
+      ob.setAttribute('aria-pressed', String(active));
+    }
+  };
   for (const p of [0, 1, 2]) {
     const b = mk(doc, 'button', `of-mprio-btn${p === selectedPriority ? ' is-active' : ''}`, `P${p}`);
     b.type = 'button';
@@ -346,11 +580,9 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
     b.setAttribute('aria-pressed', String(p === selectedPriority));
     b.addEventListener('click', () => {
       selectedPriority = p;
-      for (const ob of prioBtns) {
-        const active = Number(ob.dataset.prio) === p;
-        ob.classList.toggle('is-active', active);
-        ob.setAttribute('aria-pressed', String(active));
-      }
+      clearError();
+      persistDraft({ priority: p, error: '' });
+      syncPrioButtons(p);
     });
     prioBtns.push(b);
     prioGroup.append(b);
@@ -363,26 +595,92 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
   inp.name = 'title';
   inp.maxLength = 120;
   inp.required = true;
+  inp.value = savedDraft?.title || '';
   inp.placeholder = spec.placeholder || '輸入任務標題，立即派工…';
+  inp.addEventListener('input', () => {
+    clearError();
+    persistDraft({ title: inp.value, error: '' });
+  });
 
   const submitBtn = mk(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '派工');
   submitBtn.type = 'submit';
   submitBtn.disabled = isDemo;
   inputRow.append(inp, submitBtn);
 
-  form.append(metaRow, inputRow);
+  const applyDraftState = ({ draft, error, restoreFields }) => {
+    if (restoreFields && draft) {
+      if (draft.project && catalog.some((p) => p.id === draft.project)) {
+        selectedProject = draft.project;
+        if (sel && typeof sel.setValue === 'function') sel.setValue(draft.project, { silent: true });
+      }
+      if ([0, 1, 2].includes(Number(draft.priority))) {
+        selectedPriority = Number(draft.priority);
+        syncPrioButtons(selectedPriority);
+      }
+      if (!String(inp.value || '').trim() && draft.title) {
+        inp.value = draft.title;
+      }
+    }
+    if (error) {
+      errEl.textContent = error;
+      errEl.hidden = false;
+    } else {
+      clearError();
+    }
+  };
+  form._applyQuickDispatchRestore = applyDraftState;
+
+  form.append(metaRow, inputRow, errEl);
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (isDemo) return;
-    const title = inp.value.trim();
+    const rawTitle = inp.value;
+    const title = rawTitle.trim();
     if (!title) return;
+    const prevDraft = { project: selectedProject, priority: selectedPriority, title: rawTitle };
     submitBtn.disabled = true;
+    clearError();
+    // Clear draft & input BEFORE awaiting onDispatch because onDispatch triggers refresh()/redraw before resolving (H5).
+    if (draftMap) draftMap.delete(draftKey);
+    inp.value = '';
     try {
       const stage = dispatchStage;
       if (typeof ctx.onDispatch === 'function') {
-        await ctx.onDispatch({ project: selectedProject, title, priority: selectedPriority, stage });
+        const res = await ctx.onDispatch({ project: selectedProject, title, priority: selectedPriority, stage });
+        if (res && res.ok === false) {
+          throw new Error(res.message || 'dispatch_failed');
+        }
       }
-      inp.value = '';
+    } catch (err) {
+      const rawMsg = String(err?.message || '').trim();
+      const errMsg = rawMsg
+        ? (rawMsg.startsWith('派單失敗') ? rawMsg : `派單失敗：${rawMsg}`)
+        : '派單失敗，請再試一次';
+      const current = draftMap ? draftMap.get(draftKey) : null;
+      const hasNewerDraft = Boolean(
+        draftMap
+          ? (current && String(current.title || '').trim())
+          : String(inp.value || '').trim(),
+      );
+      if (draftMap) {
+        if (hasNewerDraft) {
+          draftMap.set(draftKey, { ...current, error: errMsg });
+        } else {
+          draftMap.set(draftKey, { ...prevDraft, error: errMsg });
+        }
+      }
+      const restoreFields = !hasNewerDraft;
+      if (typeof ctx.onDispatchFailed === 'function') {
+        ctx.onDispatchFailed({
+          roomId: String(room?.roomId || room?.id || ''),
+          draftKey,
+          draft: prevDraft,
+          error: errMsg,
+          restoreFields,
+        });
+      } else {
+        applyDraftState({ draft: prevDraft, error: errMsg, restoreFields });
+      }
     } finally {
       submitBtn.disabled = isDemo;
     }
@@ -396,15 +694,16 @@ function renderLiveStream(doc, spec, room, pack, ctx) {
   const card = makeCardShell(doc, 'live_stream', spec.title || '即時動態流', ctx.accent);
   const limit = safeLimit(spec.limit, 6, 15);
   const rawEvents = Array.isArray(ctx.recentEvents) ? ctx.recentEvents : [];
-  const projId = room && room.projectId ? String(room.projectId) : '';
-  const filtered = projId
-    ? rawEvents.filter((e) => e && String(e.project || '') === projId)
-    : rawEvents;
-  const items = (filtered.length > 0 ? filtered : rawEvents).slice(0, limit);
+  const projId = room && room.projectId ? String(room.projectId).trim() : '';
+  const projKey = projId.toLowerCase();
+  const items = (projKey
+    ? rawEvents.filter((e) => e && String(e.project || '').trim().toLowerCase() === projKey)
+    : rawEvents
+  ).slice(0, limit);
 
   const list = mk(doc, 'div', 'of-mstream-list');
   if (items.length === 0) {
-    list.append(mk(doc, 'p', 'of-mcard-empty', '尚無近期收發或交接事件。'));
+    list.append(mk(doc, 'p', 'of-mcard-empty', projKey ? '本專案尚無近期收發或交接事件。' : '尚無近期收發或交接事件。'));
   } else {
     for (const ev of items) {
       const row = mk(doc, 'div', 'of-mstream-row');

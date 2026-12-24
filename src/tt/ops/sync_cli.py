@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from .. import config as cfg_mod
+from .. import messages, model_config, model_dispatch, split_groups
 from .. import migrate as migrate_mod
+from .. import model_config_store as model_settings
 from ..config import FactoryConfig
 from ..hub import store as hub_store
 
@@ -55,6 +57,31 @@ STAGE_ALIASES = {
     "ship": "deploy",
 }
 
+VALID_STAGES = ("dispatch", "spec", "dev", "test", "review", "deploy")
+SPEC_STAGES = frozenset({"dispatch", "triage", "assign", "spec", "plan", "intake", "research", "brief"})
+SHIP_STAGES = frozenset({"review", "approve", "audit", "qa_signoff", "deploy", "sre", "ship", "done"})
+SEGMENT_TO_STAGE = {
+    "spec": "spec",
+    "dev": "dev",
+    "ship": "review",
+}
+DETAIL_FILE_MAX_CHARS = 512
+_CARD_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS card (
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES task(id), action_scope TEXT NOT NULL,
+  question TEXT NOT NULL, options TEXT NOT NULL, advice TEXT NOT NULL, reason TEXT NOT NULL,
+  fallback TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('open','answered','skipped')),
+  answer TEXT, due_at INTEGER NOT NULL, rev INTEGER NOT NULL DEFAULT 1, used_at INTEGER
+);
+"""
+
+parse_meta = hub_store.parse_meta
+format_meta = hub_store.format_meta
+SecretLeakError = hub_store.SecretLeakError
+check_secret_leak = hub_store.check_secret_leak
+ensure_no_secret_leak = hub_store.ensure_no_secret_leak
+
+
 _IMPLICIT_STATE_STAGES = {
     "dispatch": "dispatch",
     "triage": "dispatch",
@@ -69,31 +96,69 @@ _IMPLICIT_STATE_STAGES = {
 
 _STAGE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,24}$")
 _STAGE_PLACEHOLDERS = frozenset({"none", "null"})
-_STAGE_SEGMENT_SPEC = frozenset({"dispatch", "spec", "plan", "intake", "research", "brief"})
-_STAGE_SEGMENT_SHIP = frozenset({"review", "approve", "audit", "deploy", "sre", "ship", "done"})
 
 
 def normalize_stage(raw: str | None) -> str | None:
     """Validate and normalize a pipeline stage slug (7-stage canonical + aliases + custom slugs)."""
-    if raw is None or not str(raw).strip():
+    if raw is None:
         return None
     slug = str(raw).strip().lower()
     if slug in _STAGE_PLACEHOLDERS or not _STAGE_SLUG_RE.fullmatch(slug):
         raise ValueError(
-            f"invalid stage '{raw}' (expected lowercase slug [a-z0-9][a-z0-9_-]{{0,24}}, "
+            f"invalid stage '{raw}' for --stage (expected lowercase slug [a-z0-9][a-z0-9_-]{{0,24}}, "
             "e.g. dispatch, spec, dev, test, review, deploy, done)"
         )
     return STAGE_ALIASES.get(slug, slug)
 
 
-def stage_to_segment(stage: str | None, state: str | None = None) -> str:
-    """Map a pipeline stage onto task.segment CHECK ('spec' | 'dev' | 'ship')."""
-    st = (stage or "").strip().lower()
-    if st in _STAGE_SEGMENT_SHIP or state == "review":
-        return "ship"
-    if st in _STAGE_SEGMENT_SPEC:
+def stage_to_segment(stage: str | None, state: str | None = None) -> str | None:
+    norm_state = state.strip().lower() if state else None
+    if not stage:
+        return "ship" if norm_state == "review" else None
+    norm = stage.strip().lower()
+    if not norm:
+        return "ship" if norm_state == "review" else None
+    norm = STAGE_ALIASES.get(norm, norm)
+    if norm in SPEC_STAGES:
         return "spec"
-    return "dev"
+    if norm in SHIP_STAGES or norm_state == "review":
+        return "ship"
+    if _STAGE_SLUG_RE.fullmatch(norm):
+        return "dev"
+    return None
+
+
+def default_next_for_stage(stage: str, locale: str | None = None) -> str:
+    key = f"sync.next.stage.{stage}"
+    known = messages.text(key, locale)
+    if known != key:
+        return known
+    return f"{messages.text('sync.next.stage_prefix', locale)}{stage}"
+
+
+def _all_locales(key: str) -> frozenset[str]:
+    return frozenset(messages.text(key, loc) for loc in messages.locales())
+
+
+def is_idle_next(text: str | None) -> bool:
+    """A next-action that only says "not started": blank, the ready default, or the split-child default."""
+    t = (text or "").strip()
+    return not t or t in _all_locales("sync.next.ready") or t in _all_locales("sync.next.split_child")
+
+
+def is_generic_next(text: str | None) -> bool:
+    """A next-action the CLI wrote itself (in any locale), so a real note may replace it."""
+    t = (text or "").strip()
+    if is_idle_next(t) or t in _all_locales("sync.next.running"):
+        return True
+    for stage in VALID_STAGES:
+        if t in _all_locales(f"sync.next.stage.{stage}"):
+            return True
+    return any(t.startswith(prefix) for prefix in _all_locales("sync.next.stage_prefix"))
+
+
+def _t(cfg: FactoryConfig, key: str, **fmt: Any) -> str:
+    return messages.text(key, cfg.locale, **fmt)
 
 
 def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
@@ -101,6 +166,23 @@ def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
     return column in cols
 
 _SCHEMA_SQL = Path(__file__).resolve().parents[1] / "schema.sql"
+
+
+def _has_foreign_layout(db_path: Path) -> bool:
+    """Whether an existing ledger's tables or columns contradict this schema, so it cannot be migrated.
+
+    Read-only: only the layout check of each migration runs, nothing is written or backed up.
+    """
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10.0)
+    try:
+        migrate_mod.missing(conn)
+        for _name, ddl in migrate_mod.MIGRATIONS():
+            migrate_mod.missing(conn, ddl)
+    except ValueError:
+        return True
+    finally:
+        conn.close()
+    return False
 
 
 def ensure_tasks_db(db_path: Path) -> None:
@@ -114,6 +196,10 @@ def ensure_tasks_db(db_path: Path) -> None:
             conn.commit()
     finally:
         conn.close()
+    if _has_foreign_layout(db_path):
+        # Not ours to migrate: the ledger is used as it stands, and every optional column is probed
+        # before use (see task_has_column). Any other migration failure still stops the command.
+        return
     migrate_mod.ensure_migrated(db_path)
 
 
@@ -131,13 +217,12 @@ def _resolve_tasks_db(args: argparse.Namespace, cfg: FactoryConfig) -> Path:
     return hub_store.get_tasks_db_path(getattr(args, "db", None), config=cfg)
 
 
-def _resolve_hub_db(args: argparse.Namespace, cfg: FactoryConfig) -> Path | None:
+def _resolve_hub_db(args: argparse.Namespace, cfg: FactoryConfig, tasks_db: Path | None = None) -> Path | None:
+    """Hub DB a ledger write may relay through: `--hub-db`, else the hub paired with this ledger."""
     explicit = getattr(args, "hub_db", None)
     if explicit and str(explicit).strip():
         return Path(str(explicit).strip()).expanduser()
-    if cfg.hub_db_configured or cfg.hub_db.exists():
-        return cfg.hub_db
-    return None
+    return cfg.hub_db_for_ledger(tasks_db)
 
 
 def _safe_auto_relay(
@@ -150,7 +235,7 @@ def _safe_auto_relay(
 ) -> dict[str, Any]:
     if getattr(args, "no_wake", False):
         return {"dispatched": False, "skip_reason": "no_wake"}
-    hub_db = _resolve_hub_db(args, cfg)
+    hub_db = _resolve_hub_db(args, cfg, tasks_db)
     if hub_db is None:
         return {"dispatched": False, "skip_reason": "hub_db_unconfigured"}
     try:
@@ -176,7 +261,7 @@ def _safe_unlock_and_relay(
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     if getattr(args, "no_wake", False):
         return [], None
-    hub_db = _resolve_hub_db(args, cfg)
+    hub_db = _resolve_hub_db(args, cfg, tasks_db)
     if hub_db is None:
         return [], {"dispatched": False, "skip_reason": "hub_db_unconfigured"}
     try:
@@ -243,7 +328,6 @@ def insert_event(
 
 NOTE_APPEND_SEP = " ;; "
 NOTE_MAX_CHARS = 4000
-SPLIT_CHILD_DEFAULT_NEXT = "Ready to start (split from parent)"
 _TRANSIENT_LIVE_KEYS = ("live_stage", "live_state", "live_worker")
 
 
@@ -271,38 +355,13 @@ def _has_table(conn: sqlite3.Connection, table: str) -> bool:
 
 
 def record_done_milestones(conn: sqlite3.Connection, task_id: str, evidence: str, now: int) -> None:
-    """Write the ``DONE`` milestone that ``dep`` edges created by ``tt sync`` wait on.
-
-    The Web UI, task detail, and core ledger decide whether a dependency is met from ``milestone``
-    rows, so every close path has to write one or a closed parent keeps showing as an unmet edge.
-    """
-    if not _has_table(conn, "milestone"):
-        return
-    ev = (evidence or "closed")[:300]
-    conn.execute(
-        "INSERT OR REPLACE INTO milestone (task_id, name, scope, evidence, at) VALUES (?, 'DONE', 'tt-sync', ?, ?)",
-        (task_id, ev, int(now)),
-    )
-    if not _has_table(conn, "dep"):
-        return
-    scopes = conn.execute(
-        "SELECT DISTINCT scope FROM dep WHERE parent = ? AND needs = 'DONE' AND scope != 'tt-sync'",
-        (task_id,),
-    ).fetchall()
-    for row in scopes:
-        scope = str(row[0] or "").strip()
-        if scope:
-            conn.execute(
-                "INSERT OR IGNORE INTO milestone (task_id, name, scope, evidence, at) VALUES (?, 'DONE', ?, ?, ?)",
-                (task_id, scope, ev, int(now)),
-            )
+    """Write the ``DONE`` milestones that ``dep`` edges on this task wait on (every scope, see hub store)."""
+    hub_store.record_done_milestones(conn, task_id, evidence, now)
 
 
 def clear_done_milestones(conn: sqlite3.Connection, task_id: str) -> None:
-    """Drop the ``tt-sync`` ``DONE`` milestone when a closed task is reopened."""
-    if not _has_table(conn, "milestone"):
-        return
-    conn.execute("DELETE FROM milestone WHERE task_id = ? AND name = 'DONE' AND scope = 'tt-sync'", (task_id,))
+    """Drop the ``DONE`` milestones when a closed task is reopened."""
+    hub_store.clear_done_milestones(conn, task_id)
 
 
 def maybe_auto_close_parent(
@@ -310,10 +369,25 @@ def maybe_auto_close_parent(
     child_meta: dict[str, str],
     now: int,
     merge_sha: str = "",
+    locale: str | None = None,
+    *,
+    dry_run: bool = False,
+    virtual_closed: set[str] | None = None,
+    clear_stall: bool = False,
+    event_source: str = "tt-sync",
 ) -> str | None:
-    """Close a split parent once every child carrying ``parent=<id>`` is closed."""
+    """Close a split parent once every child carrying ``parent=<id>`` is closed.
+
+    ``virtual_closed`` names tasks the caller has decided to close in this pass but may not have
+    written yet (a dry run writes nothing): they count as closed children, and a parent already in
+    the set is not closed twice. With ``dry_run`` the parent id is returned without any write.
+    ``clear_stall`` also resets the parent's sensed stall reason (the sensor's own close does).
+    """
     parent_id = (child_meta.get("parent") or "").strip()
     if not parent_id or parent_id.lower() in ("none", "null", "-"):
+        return None
+    vclosed = virtual_closed or set()
+    if parent_id in vclosed:
         return None
     parent = conn.execute("SELECT id, state, handoff_ref FROM task WHERE id = ?", (parent_id,)).fetchone()
     if not parent or parent["state"] == "closed":
@@ -326,12 +400,16 @@ def maybe_auto_close_parent(
         for r in candidates
         if r["id"] != parent_id and hub_store.parse_meta(r["handoff_ref"]).get("parent") == parent_id
     ]
-    if not children or not all(r["state"] == "closed" for r in children):
+    if not children or not all(r["state"] == "closed" or r["id"] in vclosed for r in children):
         return None
+    if dry_run:
+        return parent_id
 
     p_meta = hub_store.parse_meta(parent["handoff_ref"])
     for key in _TRANSIENT_LIVE_KEYS:
         p_meta.pop(key, None)
+    if clear_stall:
+        p_meta["stall_reason"] = "none"
     if merge_sha:
         p_meta["merge_sha"] = merge_sha
     last_act = f"auto-close parent ({len(children)}/{len(children)} children done)"
@@ -339,15 +417,190 @@ def maybe_auto_close_parent(
         """
         UPDATE task
         SET state = 'closed', rev = rev + 1, ui_rev = ui_rev + 1, runner = 'idle', term = NULL,
-            paused = 0, paused_at = NULL, wait_for = NULL, next_action = 'All child tasks delivered',
+            paused = 0, paused_at = NULL, wait_for = NULL, next_action = ?,
             last_action = ?, last_at = ?, handoff_ref = ?
         WHERE id = ?
         """,
-        (last_act, now, hub_store.format_meta(p_meta) or None, parent_id),
+        (
+            messages.text("sync.next.children_delivered", locale),
+            last_act,
+            now,
+            hub_store.format_meta(p_meta) or None,
+            parent_id,
+        ),
     )
     record_done_milestones(conn, parent_id, last_act, now)
-    insert_event(conn, parent_id, "closed", f"{parent['state']}->closed | {last_act}", now)
+    insert_event(conn, parent_id, "closed", f"{parent['state']}->closed | {last_act}", now, source=event_source)
     return parent_id
+
+
+def _parse_decision_options(
+    raw_options: list[str] | None,
+    recommend: str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Parse repeatable ``--option`` values (``label`` or ``label::detail``) into card option dicts."""
+    rec_clean = (recommend or "").strip()
+    parsed: list[dict[str, Any]] = []
+    for raw in raw_options or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if "::" in text:
+            label_part, detail_part = text.split("::", 1)
+            label = label_part.strip()
+            detail = detail_part.strip()
+        else:
+            label = text
+            detail = ""
+        if not label:
+            continue
+        is_rec = bool(rec_clean and label == rec_clean)
+        parsed.append({"label": label, "detail": detail, "recommended": is_rec})
+    advice = rec_clean or next((o["label"] for o in parsed if o["recommended"]), "")
+    return parsed, advice
+
+
+def segment_to_stage(segment: str | None) -> str | None:
+    if not segment:
+        return None
+    return SEGMENT_TO_STAGE.get(segment.strip().lower())
+
+
+def task_has_column(conn: sqlite3.Connection, col_name: str) -> bool:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(task)").fetchall()}
+    return col_name in cols
+
+
+def _validate_detail_file(raw: str | None) -> str | None:
+    """Validate and normalize ``--detail-file`` before storing in ``handoff_ref``."""
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val:
+        raise ValueError("--detail-file must be non-empty")
+    if len(val) > DETAIL_FILE_MAX_CHARS:
+        raise ValueError(f"--detail-file exceeds max length ({DETAIL_FILE_MAX_CHARS} chars)")
+    if "|" in val or any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+        raise ValueError("--detail-file must not contain control characters or '|'")
+    return val
+
+
+def _validate_decision_card_args(
+    question: str | None,
+    raw_options: list[str] | None,
+) -> None:
+    """Reject malformed explicit decision-card arguments before opening the DB."""
+    if question is not None and not str(question).strip():
+        raise ValueError("--question must be non-empty")
+    for raw in raw_options or []:
+        text = str(raw or "").strip()
+        if not text:
+            raise ValueError("--option must be non-empty")
+        label = text.split("::", 1)[0].strip() if "::" in text else text
+        if not label:
+            raise ValueError("--option label must be non-empty")
+
+
+def upsert_decision_card(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    question: str | None,
+    options_raw: list[str] | None,
+    recommend: str | None,
+    reason: str | None,
+    fallback: str | None,
+    default_question: str,
+    now: int,
+) -> dict[str, Any] | None:
+    """Create or update an open ``card`` row with structured decision details for a task."""
+    has_payload = any(
+        val not in (None, "", [])
+        for val in (question, options_raw, recommend, reason, fallback)
+    )
+    if not has_payload:
+        return None
+    has_card = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='card'"
+    ).fetchone()
+    if not has_card:
+        conn.executescript(_CARD_TABLE_DDL)
+
+    opts, advice = _parse_decision_options(options_raw, recommend=recommend)
+    q_text = (question or "").strip() or default_question
+    reason_text = (reason or "").strip()
+    fb_text = (fallback or "").strip() or advice or "pause"
+    opts_json = json.dumps(opts, ensure_ascii=False)
+
+    existing = conn.execute(
+        "SELECT id, question, options, advice, reason, fallback, rev FROM card "
+        "WHERE task_id = ? AND status = 'open' AND action_scope = 'decision' "
+        "ORDER BY due_at ASC, id ASC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if existing:
+        card_id = existing["id"]
+        new_rev = int(existing["rev"] or 1) + 1
+        final_q = (question or "").strip() or existing["question"]
+        if options_raw:
+            final_opts = opts_json
+        elif recommend is not None:
+            rec_clean = recommend.strip()
+            try:
+                prev_opts = json.loads(existing["options"] or "[]")
+            except ValueError:
+                prev_opts = []
+            rebuilt: list[dict[str, Any]] = []
+            for item in prev_opts if isinstance(prev_opts, list) else []:
+                if isinstance(item, str) and item.strip():
+                    lbl = item.strip()
+                    rebuilt.append({"label": lbl, "detail": "", "recommended": bool(rec_clean and lbl == rec_clean)})
+                elif isinstance(item, dict):
+                    lbl = str(item.get("label") or "").strip()
+                    if not lbl:
+                        continue
+                    rebuilt.append({
+                        **item,
+                        "label": lbl,
+                        "recommended": bool(rec_clean and lbl == rec_clean),
+                    })
+            final_opts = json.dumps(rebuilt, ensure_ascii=False)
+        else:
+            final_opts = existing["options"]
+        final_advice = advice if (recommend or options_raw) else existing["advice"]
+        final_reason = reason_text if reason is not None else existing["reason"]
+        final_fb = (fallback or "").strip() or (final_advice if (recommend or options_raw) else existing["fallback"]) or "pause"
+        conn.execute(
+            """
+            UPDATE card
+            SET question = ?, options = ?, advice = ?, reason = ?, fallback = ?, rev = rev + 1
+            WHERE id = ?
+            """,
+            (final_q, final_opts, final_advice, final_reason, final_fb, card_id),
+        )
+        return {
+            "id": card_id,
+            "rev": new_rev,
+            "question": final_q,
+            "options_count": len(json.loads(final_opts or "[]")),
+            "advice": final_advice,
+        }
+
+    card_id = f"card-{task_id}-{uuid.uuid4().hex[:6]}"
+    conn.execute(
+        """
+        INSERT INTO card (id, task_id, action_scope, question, options, advice, reason, fallback, status, due_at)
+        VALUES (?, ?, 'decision', ?, ?, ?, ?, ?, 'open', ?)
+        """,
+        (card_id, task_id, q_text, opts_json, advice, reason_text, fb_text, now + 86400),
+    )
+    return {
+        "id": card_id,
+        "rev": 1,
+        "question": q_text,
+        "options_count": len(opts),
+        "advice": advice,
+    }
 
 
 def cmd_add(args: argparse.Namespace, cfg: FactoryConfig) -> int:
@@ -355,7 +608,6 @@ def cmd_add(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     proj = cfg.norm_project(args.project)
     now = int(time.time())
     task_id = args.id or f"{proj}-{time.strftime('%m%d')}-{uuid.uuid4().hex[:6]}"
-
     meta: dict[str, str] = {}
     if args.complexity:
         meta["complexity"] = args.complexity
@@ -363,40 +615,79 @@ def cmd_add(args: argparse.Namespace, cfg: FactoryConfig) -> int:
         meta["pr"] = str(args.pr)
     if args.item:
         meta["item"] = str(args.item)
+    try:
+        detail_file = _validate_detail_file(getattr(args, "detail_file", None))
+        _validate_decision_card_args(getattr(args, "question", None), getattr(args, "option", None))
+    except ValueError as exc:
+        return _fail(str(exc))
     if args.contract:
         meta["contract"] = args.contract
+    if detail_file:
+        meta["detail_file"] = detail_file
     if args.runner:
         meta["harness"] = args.runner
     after_ids = parse_after_args(args.after)
     if after_ids:
         meta["after"] = ",".join(after_ids)
 
-    try:
-        stage_val = normalize_stage(getattr(args, "stage", None))
-    except ValueError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
-        return 2
-    if stage_val is None and args.state in _IMPLICIT_STATE_STAGES:
-        stage_val = _IMPLICIT_STATE_STAGES[args.state]
-    if stage_val:
-        meta["stage"] = stage_val
-
     state = STATE_MAP[args.state]
+    raw_stage = getattr(args, "stage", None)
+    explicit_stage: str | None = None
+    if raw_stage is not None:
+        try:
+            explicit_stage = normalize_stage(raw_stage)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+
+    if explicit_stage:
+        stage: str | None = explicit_stage
+    elif args.state in _IMPLICIT_STATE_STAGES:
+        stage = _IMPLICIT_STATE_STAGES[args.state]
+    elif state == "review":
+        stage = "review"
+    elif state == "running":
+        stage = "dev"
+    else:
+        stage = None
+
+    segment = stage_to_segment(stage, state=state)
+    if stage:
+        meta["stage"] = stage
+
     runner_col = "active" if state in ("running", "review") else "idle"
-    next_act = args.next or ("In progress" if state == "running" else "Ready for dispatch")
-    last_act = args.note or f"tt sync add ({args.complexity})"
+    if args.next:
+        next_act = args.next
+    elif stage:
+        next_act = default_next_for_stage(stage, cfg.locale)
+    else:
+        next_act = _t(cfg, "sync.next.running" if state == "running" else "sync.next.ready")
+    last_act = args.note or f"{PROG} add ({args.complexity})"
     title_clean = args.title.strip()
+    if not title_clean:
+        return _fail("title must be non-empty")
 
     try:
-        hub_store.ensure_no_secret_leak(title_clean, next_act, last_act)
-    except hub_store.SecretLeakError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
-        return 2
+        ensure_no_secret_leak(
+            title_clean,
+            next_act,
+            last_act,
+            args.contract,
+            detail_file,
+            getattr(args, "question", None),
+            getattr(args, "reason", None),
+            getattr(args, "recommend", None),
+            getattr(args, "fallback", None),
+            *(getattr(args, "option", None) or []),
+        )
+    except SecretLeakError as exc:
+        return _fail(str(exc))
 
+    card_out: dict[str, Any] | None = None
     try:
         with connect_tasks_db(tasks_db) as conn:
-            has_seg = _has_column(conn, "task", "segment")
-            if has_seg and stage_val:
+            has_segment = task_has_column(conn, "segment")
+            if has_segment:
                 conn.execute(
                     """
                     INSERT INTO task (
@@ -408,18 +699,18 @@ def cmd_add(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                     (
                         task_id,
                         proj,
-                        title_clean,
+                        args.title.strip(),
                         state,
                         args.driver,
                         next_act,
                         last_act,
                         now,
                         now + 86400,
-                        hub_store.format_meta(meta) or None,
+                        format_meta(meta) or None,
                         runner_col,
                         args.priority,
                         float(now),
-                        stage_to_segment(stage_val, state),
+                        segment,
                     ),
                 )
             else:
@@ -434,36 +725,52 @@ def cmd_add(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                     (
                         task_id,
                         proj,
-                        title_clean,
+                        args.title.strip(),
                         state,
                         args.driver,
                         next_act,
                         last_act,
                         now,
                         now + 86400,
-                        hub_store.format_meta(meta) or None,
+                        format_meta(meta) or None,
                         runner_col,
                         args.priority,
                         float(now),
                     ),
                 )
             insert_deps(conn, task_id, after_ids)
+            card_out = upsert_decision_card(
+                conn,
+                task_id,
+                question=getattr(args, "question", None),
+                options_raw=getattr(args, "option", None),
+                recommend=getattr(args, "recommend", None),
+                reason=getattr(args, "reason", None),
+                fallback=getattr(args, "fallback", None),
+                default_question=next_act or title_clean,
+                now=now,
+            )
             if state == "closed":
                 record_done_milestones(conn, task_id, last_act, now)
-            insert_event(conn, task_id, "add", f"{title_clean} [{hub_store.format_meta(meta)}]", now)
+            insert_event(conn, task_id, "add", f"{title_clean} [{format_meta(meta)}]", now)
             conn.commit()
     except sqlite3.IntegrityError as exc:
         print(json.dumps({"ok": False, "error": f"dependency/integrity error: {exc}"}, ensure_ascii=False), file=sys.stderr)
         return 2
 
     out: dict[str, Any] = {"ok": True, "id": task_id, "project": proj, "state": state, "meta": meta, "after": after_ids}
-    if stage_val:
-        out["stage"] = stage_val
+    if card_out is not None:
+        out["card"] = card_out
+    if stage:
+        out["stage"] = stage
+        out["segment"] = segment
     if state == "ready":
         if args.no_wake:
             out["auto_relay"] = {"dispatched": False, "skip_reason": "no_wake"}
         else:
             out["auto_relay"] = _safe_auto_relay(args, cfg, tasks_db=tasks_db, task_id=task_id, reason="new_ready")
+    out["effective_model_config"] = model_dispatch.resolve_task_effective_model(
+        tasks_db, out["id"], factory=cfg)["effective_model_config"]
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
@@ -475,6 +782,8 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     mode = args.mode or "chain"
     parent_state = args.parent_state
     now = int(time.time())
+    raw_rationale = getattr(args, "rationale", None)
+    rationale = split_groups.sanitize_meta_value(raw_rationale, limit=240) if raw_rationale is not None else ""
 
     clean_titles: list[str] = []
     for raw_title in args.titles:
@@ -485,7 +794,7 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             return _fail(f"duplicate child title in split: {title}")
         clean_titles.append(title)
     try:
-        hub_store.ensure_no_secret_leak(*clean_titles)
+        hub_store.ensure_no_secret_leak(*clean_titles, raw_rationale)
     except hub_store.SecretLeakError as exc:
         return _fail(str(exc))
 
@@ -493,6 +802,8 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     created_ids: set[str] = set()
     reused_count = 0
     proj = ""
+    group_id = parent_id
+    group_title = ""
 
     conn = connect_tasks_db(tasks_db)
     try:
@@ -505,18 +816,55 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
         has_seg = _has_column(conn, "task", "segment")
         proj = cfg.norm_project(parent["project"])
         parent_meta = hub_store.parse_meta(parent["handoff_ref"])
+        group_id = (parent_meta.get("group_id") or "").strip() or parent_id
+        group_title = (
+            (parent_meta.get("group_title") or "").strip()
+            or split_groups.sanitize_meta_value(parent["title"], limit=160)
+            or parent_id
+        )
         complexity = args.complexity or parent_meta.get("complexity") or "C1"
         item_val = str(args.item) if args.item is not None else parent_meta.get("item")
         priority = args.priority if args.priority is not None else int(parent["priority"] if parent["priority"] is not None else 2)
         driver = parent["driver"] or "harness"
 
         # Children already created for this parent make a re-run a no-op for them.
+        existing_children: list[sqlite3.Row] = []
         existing_by_title: dict[str, sqlite3.Row] = {}
-        all_child_ids: set[str] = set()
-        for er in conn.execute("SELECT * FROM task WHERE project = ?", (parent["project"],)).fetchall():
+        all_child_ids: list[str] = []
+        for er in conn.execute(
+            "SELECT * FROM task WHERE project = ? ORDER BY sort_key ASC, last_at ASC, id ASC",
+            (parent["project"],),
+        ).fetchall():
             if hub_store.parse_meta(er["handoff_ref"]).get("parent") == parent_id:
-                all_child_ids.add(er["id"])
+                existing_children.append(er)
+                all_child_ids.append(er["id"])
                 existing_by_title[er["title"].strip()] = er
+
+        new_titles_count = sum(1 for title in clean_titles if title not in existing_by_title)
+        total_children_planned = len(existing_children) + new_titles_count
+        next_pos = len(existing_children) + 1
+        existing_pos_by_id = {er["id"]: idx for idx, er in enumerate(existing_children, start=1)}
+
+        # If appending new children to an existing split, keep existing auto pr_order denominators in sync.
+        if new_titles_count > 0:
+            for er in existing_children:
+                e_meta = hub_store.parse_meta(er["handoff_ref"])
+                changed = False
+                if not (e_meta.get("group_id") or "").strip():
+                    e_meta["group_id"] = group_id
+                    changed = True
+                if not (e_meta.get("group_title") or "").strip() and group_title:
+                    e_meta["group_title"] = group_title
+                    changed = True
+                target_order = f"{existing_pos_by_id[er['id']]}/{total_children_planned}"
+                if split_groups.is_auto_pr_order(e_meta.get("pr_order")) and e_meta.get("pr_order") != target_order:
+                    e_meta["pr_order"] = target_order
+                    changed = True
+                if changed:
+                    conn.execute(
+                        "UPDATE task SET handoff_ref = ?, rev = rev + 1, ui_rev = ui_rev + 1 WHERE id = ?",
+                        (hub_store.format_meta(e_meta) or None, er["id"]),
+                    )
 
         prev_child_id: str | None = None
         for idx, title in enumerate(clean_titles):
@@ -524,23 +872,63 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             existing = existing_by_title.get(title)
             if existing is not None:
                 cid = existing["id"]
-                c_meta = hub_store.parse_meta(existing["handoff_ref"])
+                fresh_row = conn.execute("SELECT state, handoff_ref FROM task WHERE id = ?", (cid,)).fetchone()
+                c_meta = hub_store.parse_meta(fresh_row["handoff_ref"] if fresh_row else existing["handoff_ref"])
                 had_after = parse_after_args(None, existing_csv=c_meta.get("after", ""))
                 merged_after = parse_after_args(after_list, existing_csv=c_meta.get("after", ""))
+                meta_dirty = False
                 if after_list and prev_child_id not in had_after:
                     c_meta["after"] = ",".join(merged_after)
+                    meta_dirty = True
+                if not (c_meta.get("group_id") or "").strip():
+                    c_meta["group_id"] = group_id
+                    meta_dirty = True
+                if not (c_meta.get("group_title") or "").strip() and group_title:
+                    c_meta["group_title"] = group_title
+                    meta_dirty = True
+                if not (c_meta.get("pr_order") or "").strip():
+                    c_meta["pr_order"] = f"{existing_pos_by_id[cid]}/{total_children_planned}"
+                    meta_dirty = True
+                if rationale and c_meta.get("split_rationale") != rationale:
+                    c_meta["split_rationale"] = rationale
+                    meta_dirty = True
+                if meta_dirty:
                     conn.execute(
                         "UPDATE task SET handoff_ref = ?, rev = rev + 1, ui_rev = ui_rev + 1 WHERE id = ?",
                         (hub_store.format_meta(c_meta) or None, cid),
                     )
+                if after_list and prev_child_id not in had_after:
                     insert_deps(conn, cid, after_list)
                 reused_count += 1
-                children_out.append({"id": cid, "title": title, "state": existing["state"], "after": merged_after})
+                child_rec: dict[str, Any] = {
+                    "id": cid,
+                    "title": title,
+                    "state": existing["state"],
+                    "after": merged_after,
+                    "parent": parent_id,
+                    "group_id": c_meta.get("group_id") or group_id,
+                    "group_title": c_meta.get("group_title") or group_title,
+                    "pr_order": c_meta.get("pr_order") or f"{existing_pos_by_id[cid]}/{total_children_planned}",
+                }
+                if c_meta.get("split_rationale"):
+                    child_rec["split_rationale"] = c_meta["split_rationale"]
+                children_out.append(child_rec)
                 prev_child_id = cid
                 continue
 
             cid = f"{proj}-{time.strftime('%m%d')}-{uuid.uuid4().hex[:6]}"
-            c_meta = {"parent": parent_id, "stage": "dev", "complexity": complexity}
+            pr_order = f"{next_pos}/{total_children_planned}"
+            next_pos += 1
+            c_meta = {
+                "parent": parent_id,
+                "group_id": group_id,
+                "group_title": group_title,
+                "pr_order": pr_order,
+                "stage": "dev",
+                "complexity": complexity,
+            }
+            if rationale:
+                c_meta["split_rationale"] = rationale
             if item_val:
                 c_meta["item"] = str(item_val)
             if parent_meta.get("contract"):
@@ -555,7 +943,7 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                 "check_at", "handoff_ref", "baseline", "runner", "priority", "sort_key", "paused", "ui_rev",
             ]  # fmt: skip
             values: list[Any] = [
-                cid, parent["project"], title, "ready", driver, 1, SPLIT_CHILD_DEFAULT_NEXT,
+                cid, parent["project"], title, "ready", driver, 1, _t(cfg, "sync.next.split_child"),
                 f"split from {parent_id}", now, now + 86400, ref_str or None, 0, "idle", priority,
                 float(now) + idx * 0.001, 0, 0,
             ]  # fmt: skip
@@ -569,19 +957,31 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             insert_deps(conn, cid, after_list)
             insert_event(conn, cid, "add", f"split_from={parent_id} | {title} [{ref_str}]", now)
             created_ids.add(cid)
-            all_child_ids.add(cid)
-            children_out.append({"id": cid, "title": title, "state": "ready", "after": after_list})
+            all_child_ids.append(cid)
+            child_rec = {
+                "id": cid,
+                "title": title,
+                "state": "ready",
+                "after": after_list,
+                "parent": parent_id,
+                "group_id": group_id,
+                "group_title": group_title,
+                "pr_order": pr_order,
+            }
+            if rationale:
+                child_rec["split_rationale"] = rationale
+            children_out.append(child_rec)
             prev_child_id = cid
 
         total_children = len(all_child_ids)
         if parent_state == "waiting":
-            parent_wait_for: str | None = f"child tasks in progress ({total_children})"
+            parent_wait_for: str | None = _t(cfg, "sync.split.parent_wait", n=total_children)
         elif parent_state == "closed":
             parent_wait_for = None
         else:
             parent_wait_for = parent["wait_for"]
-        parent_next = f"Split into {total_children} child tasks"
-        parent_last = f"tt sync split ({mode}) -> {total_children} children"
+        parent_next = _t(cfg, "sync.split.parent_next", n=total_children)
+        parent_last = f"{PROG} split ({mode}) -> {total_children} children"
         if parent_state == "closed":
             for key in _TRANSIENT_LIVE_KEYS:
                 parent_meta.pop(key, None)
@@ -629,6 +1029,8 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                 now,
             )
         conn.commit()
+        models = model_dispatch.ModelSnapshot(conn, factory=cfg)
+        summaries = models.summaries(conn, [parent_id, *(child["id"] for child in children_out)])
     except sqlite3.IntegrityError as exc:
         conn.rollback()
         return _fail(f"dependency/integrity error: {exc}")
@@ -642,6 +1044,7 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     # relayed when it was first created, so re-running a split never wakes anyone twice.
     auto_relays: list[dict[str, Any]] = []
     for child in children_out:
+        child["effective_model_config"] = summaries[child["id"]]
         if child["after"] or child["id"] not in created_ids:
             continue
         if args.no_wake:
@@ -654,9 +1057,12 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             {
                 "ok": True,
                 "parent_id": parent_id,
+                "group_id": group_id,
+                "group_title": group_title,
                 "project": proj,
                 "mode": mode,
                 "parent_state": parent_state,
+                "effective_model_config": summaries[parent_id],
                 "children": children_out,
                 "created_count": len(created_ids),
                 "reused_count": reused_count,
@@ -681,6 +1087,12 @@ _IN_PLACE_EDIT_FLAGS = (
     "complexity",
     "item",
     "contract",
+    "detail_file",
+    "question",
+    "reason",
+    "option",
+    "recommend",
+    "fallback",
     "after",
 )
 
@@ -691,15 +1103,9 @@ def _fail(message: str) -> int:
 
 
 def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
-    """Update a task in one atomic write.
-
-    With a ``state`` argument this is a state transition (unchanged behaviour). Without one it is an
-    in-place metadata edit: ``state``, ``runner``, ``wait_for``, ``term``, ``last_at`` and ``check_at``
-    stay exactly as they are, the event is an ``edit`` (never ``progress``/``closed``), and no
-    auto-relay or dependency unlock runs, so editing a queued task never wakes anyone or moves it
-    in the ready queue.
-    """
     tasks_db = _resolve_tasks_db(args, cfg)
+    # No state given = in-place edit: state, runner, wait_for, term, last_at and check_at stay as
+    # stored, the event is 'edit' (never progress/closed), and nothing is relayed or unlocked.
     raw_state = getattr(args, "state", None)
     in_place = raw_state is None
     now = int(time.time())
@@ -716,35 +1122,58 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             return _fail("--append-note must be non-empty")
     if append_text is not None and args.note is not None:
         return _fail("--note replaces the note and --append-note adds to it; pass only one of them")
-
-    if in_place and not any(getattr(args, name, None) not in (None, "") for name in _IN_PLACE_EDIT_FLAGS):
+    if in_place and not any(getattr(args, name, None) not in (None, "", []) for name in _IN_PLACE_EDIT_FLAGS):
         return _fail(
             "nothing to update: pass a state (e.g. running) or at least one edit flag "
             "(--title, --append-note, --note, --next, --wait-for, --stage, --pr, --sha, --runner, "
-            "--complexity, --item, --contract, --after)"
+            "--complexity, --item, --contract, --detail-file, --question, --reason, --option, "
+            "--recommend, --fallback, --after)"
         )
 
     try:
-        hub_store.ensure_no_secret_leak(args.next, args.note, args.wait_for, title_new, append_text)
-    except hub_store.SecretLeakError as exc:
-        return _fail(str(exc))
-
-    try:
-        explicit_stage = normalize_stage(getattr(args, "stage", None))
+        detail_file = _validate_detail_file(getattr(args, "detail_file", None))
+        _validate_decision_card_args(getattr(args, "question", None), getattr(args, "option", None))
     except ValueError as exc:
         return _fail(str(exc))
 
-    auto_closed_parent: str | None = None
+    try:
+        ensure_no_secret_leak(
+            args.next,
+            args.note,
+            args.wait_for,
+            title_new,
+            append_text,
+            args.contract,
+            detail_file,
+            getattr(args, "question", None),
+            getattr(args, "reason", None),
+            getattr(args, "recommend", None),
+            getattr(args, "fallback", None),
+            *(getattr(args, "option", None) or []),
+        )
+    except SecretLeakError as exc:
+        return _fail(str(exc))
+
+    raw_stage = getattr(args, "stage", None)
+    explicit_stage: str | None = None
+    if raw_stage is not None:
+        try:
+            explicit_stage = normalize_stage(raw_stage)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+
     with connect_tasks_db(tasks_db) as conn:
         row = conn.execute("SELECT * FROM task WHERE id = ?", (args.id,)).fetchone()
         if not row:
-            return _fail(f"task not found: {args.id}")
+            print(json.dumps({"ok": False, "error": f"task not found: {args.id}"}, ensure_ascii=False), file=sys.stderr)
+            return 2
 
-        prev_state = row["state"]
         # An in-place edit keeps the stored state verbatim (it may be one STATE_MAP cannot name, e.g. claiming).
-        new_state = prev_state if in_place else STATE_MAP[raw_state]
-
-        meta = hub_store.parse_meta(row["handoff_ref"])
+        new_state = row["state"] if in_place else STATE_MAP[raw_state]
+        has_segment = task_has_column(conn, "segment")
+        existing_segment = row["segment"] if has_segment else None
+        meta = parse_meta(row["handoff_ref"])
         if args.pr is not None:
             meta["pr"] = str(args.pr)
         if args.sha:
@@ -760,23 +1189,58 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             meta["item"] = str(args.item)
         if args.contract:
             meta["contract"] = args.contract
+        if detail_file:
+            meta["detail_file"] = detail_file
         after_ids = parse_after_args(args.after, existing_csv=meta.get("after", ""))
         if args.after:
             meta["after"] = ",".join(after_ids)
 
-        stage_val = explicit_stage
-        if not in_place:
-            if stage_val is None and raw_state in _IMPLICIT_STATE_STAGES:
-                stage_val = _IMPLICIT_STATE_STAGES[raw_state]
-            elif stage_val is None and new_state == "closed" and "stage" in meta:
-                stage_val = "done"
-            elif stage_val is None and new_state == "review" and "stage" in meta:
-                stage_val = "review"
-        if stage_val:
-            meta["stage"] = stage_val
-        if not in_place and new_state == "closed":
-            for key in _TRANSIENT_LIVE_KEYS:
-                meta.pop(key, None)
+        if explicit_stage:
+            target_stage: str | None = explicit_stage
+            meta["stage"] = explicit_stage
+            new_segment = stage_to_segment(explicit_stage, state=new_state)
+        elif not in_place and raw_state in _IMPLICIT_STATE_STAGES:
+            target_stage = _IMPLICIT_STATE_STAGES[raw_state]
+            meta["stage"] = target_stage
+            new_segment = stage_to_segment(target_stage, state=new_state)
+        elif new_state == "review" and not in_place:
+            target_stage = "review"
+            meta["stage"] = "review"
+            new_segment = stage_to_segment("review", state=new_state)
+        elif not in_place and new_state == "closed" and "stage" in meta:
+            # A staged task that closes lands on the terminal stage
+            target_stage = None
+            meta["stage"] = "done"
+            new_segment = stage_to_segment("done", state=new_state)
+        else:
+            target_stage = None
+            new_segment = existing_segment
+
+        if new_state == "closed" and not in_place:
+            meta.pop("live_stage", None)
+            meta.pop("live_state", None)
+            meta.pop("live_worker", None)
+
+        runner_col = "active" if new_state in ("running", "review") else "idle"
+        old_next = (row["next_action"] or "").strip()
+        note_clean = (args.note or "").strip()
+        if args.next is not None:
+            next_act = args.next
+        elif in_place:
+            next_act = row["next_action"]
+        elif new_state == "closed":
+            next_act = _t(cfg, "sync.next.done")
+        elif target_stage is not None:
+            if note_clean and is_generic_next(old_next):
+                next_act = note_clean[:120]
+            else:
+                next_act = default_next_for_stage(target_stage, cfg.locale)
+        elif note_clean and is_generic_next(old_next):
+            next_act = note_clean[:120]
+        elif new_state == "running" and is_idle_next(old_next):
+            next_act = _t(cfg, "sync.next.running")
+        else:
+            next_act = row["next_action"]
 
         try:
             if append_text is not None:
@@ -786,53 +1250,113 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             elif in_place:
                 last_act = row["last_action"]
             else:
-                last_act = f"tt sync -> {new_state}"
+                last_act = f"{PROG} -> {new_state}"
         except ValueError as exc:
             return _fail(str(exc))
-
-        if args.next is not None:
-            next_act = args.next
-        elif not in_place and new_state == "closed":
-            next_act = "Done"
+        if args.wait_for is not None:
+            wait_for = args.wait_for
+        elif in_place:
+            wait_for = row["wait_for"]
         else:
-            next_act = row["next_action"]
+            wait_for = None if new_state in ("running", "closed", "ready") else row["wait_for"]
+        term_val = None if new_state == "closed" else row["term"]
 
-        fields: dict[str, Any] = {
-            "next_action": next_act,
-            "last_action": last_act,
-            "handoff_ref": hub_store.format_meta(meta) or None,
-        }
-        if title_new is not None:
-            fields["title"] = title_new
-        if in_place:
-            if args.wait_for is not None:
-                fields["wait_for"] = args.wait_for
-        else:
-            fields["state"] = new_state
-            fields["runner"] = "active" if new_state in ("running", "review") else "idle"
-            fields["term"] = None if new_state == "closed" else row["term"]
-            fields["wait_for"] = (
-                args.wait_for
-                if args.wait_for is not None
-                else (None if new_state in ("running", "closed", "ready") else row["wait_for"])
-            )
-            fields["last_at"] = now
-            fields["check_at"] = now + 86400
-            if new_state == "closed":
-                fields["paused"] = 0
-                fields["paused_at"] = None
-        if stage_val and _has_column(conn, "task", "segment"):
-            fields["segment"] = stage_to_segment(stage_val, new_state)
-
-        assignments = ", ".join(f"{col} = ?" for col in fields)
+        auto_closed_parent: str | None = None
+        card_out: dict[str, Any] | None = None
         try:
-            conn.execute(
-                f"UPDATE task SET rev = rev + 1, ui_rev = ui_rev + 1, {assignments} WHERE id = ?",
-                (*fields.values(), args.id),
-            )
+            if in_place:
+                sets = ["rev = rev + 1", "ui_rev = ui_rev + 1", "wait_for = ?", "next_action = ?", "last_action = ?", "handoff_ref = ?"]
+                params: list[Any] = [wait_for, next_act, last_act, format_meta(meta) or None]
+                if title_new is not None:
+                    sets.append("title = ?")
+                    params.append(title_new)
+                if has_segment:
+                    sets.append("segment = ?")
+                    params.append(new_segment)
+                conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", (*params, args.id))
+            elif has_segment:
+                conn.execute(
+                    """
+                    UPDATE task
+                    SET state = ?,
+                        rev = rev + 1,
+                        ui_rev = ui_rev + 1,
+                        runner = ?,
+                        term = ?,
+                        paused = CASE WHEN ? = 'closed' THEN 0 ELSE paused END,
+                        paused_at = CASE WHEN ? = 'closed' THEN NULL ELSE paused_at END,
+                        wait_for = ?,
+                        next_action = ?,
+                        last_action = ?,
+                        last_at = ?,
+                        check_at = ?,
+                        handoff_ref = ?,
+                        segment = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_state,
+                        runner_col,
+                        term_val,
+                        new_state,
+                        new_state,
+                        wait_for,
+                        next_act,
+                        last_act,
+                        now,
+                        now + 86400,
+                        format_meta(meta) or None,
+                        new_segment,
+                        args.id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE task
+                    SET state = ?,
+                        rev = rev + 1,
+                        ui_rev = ui_rev + 1,
+                        runner = ?,
+                        term = ?,
+                        paused = CASE WHEN ? = 'closed' THEN 0 ELSE paused END,
+                        paused_at = CASE WHEN ? = 'closed' THEN NULL ELSE paused_at END,
+                        wait_for = ?,
+                        next_action = ?,
+                        last_action = ?,
+                        last_at = ?,
+                        check_at = ?,
+                        handoff_ref = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_state,
+                        runner_col,
+                        term_val,
+                        new_state,
+                        new_state,
+                        wait_for,
+                        next_act,
+                        last_act,
+                        now,
+                        now + 86400,
+                        format_meta(meta) or None,
+                        args.id,
+                    ),
+                )
             if args.after:
                 insert_deps(conn, args.id, after_ids)
-            meta_str = hub_store.format_meta(meta)
+            card_out = upsert_decision_card(
+                conn,
+                args.id,
+                question=getattr(args, "question", None),
+                options_raw=getattr(args, "option", None),
+                recommend=getattr(args, "recommend", None),
+                reason=getattr(args, "reason", None),
+                fallback=getattr(args, "fallback", None),
+                default_question=next_act or title_new or row["title"],
+                now=now,
+            )
             if in_place:
                 changes: list[str] = []
                 if title_new is not None and title_new != row["title"]:
@@ -845,63 +1369,78 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                     changes.append(f"next: {args.next}")
                 if args.wait_for is not None:
                     changes.append(f"wait_for: {args.wait_for}")
+                if detail_file:
+                    changes.append(f"detail_file: {detail_file}")
+                if card_out is not None:
+                    changes.append(f"card: {card_out['id']}@rev{card_out['rev']}")
                 detail = " | ".join(changes) or "meta"
-                insert_event(conn, args.id, "edit", f"edit[{prev_state}] | {detail} | {meta_str}", now)
+                insert_event(conn, args.id, "edit", f"edit[{row['state']}] | {detail} | {format_meta(meta)}", now)
             else:
+                if title_new is not None:
+                    conn.execute("UPDATE task SET title = ? WHERE id = ?", (title_new, args.id))
                 if new_state == "closed":
-                    record_done_milestones(conn, args.id, f"{last_act} | {meta_str}", now)
-                elif prev_state == "closed":
+                    record_done_milestones(conn, args.id, f"{last_act} | {format_meta(meta)}", now)
+                elif row["state"] == "closed":
                     clear_done_milestones(conn, args.id)
                 ev_kind = "closed" if new_state == "closed" else "progress"
-                insert_event(conn, args.id, ev_kind, f"{prev_state}->{new_state} | {last_act} | {meta_str}", now)
+                insert_event(conn, args.id, ev_kind, f"{row['state']}->{new_state} | {last_act} | {format_meta(meta)}", now)
                 if new_state == "closed":
-                    auto_closed_parent = maybe_auto_close_parent(conn, meta, now, merge_sha=meta.get("merge_sha", ""))
+                    auto_closed_parent = maybe_auto_close_parent(
+                        conn, meta, now, merge_sha=meta.get("merge_sha", ""), locale=cfg.locale
+                    )
             conn.commit()
         except sqlite3.IntegrityError as exc:
             conn.rollback()
-            return _fail(f"dependency/integrity error: {exc}")
+            print(json.dumps({"ok": False, "error": f"dependency/integrity error: {exc}"}, ensure_ascii=False), file=sys.stderr)
+            return 2
 
-    out: dict[str, Any] = {"ok": True, "id": args.id, "prev_state": prev_state, "state": new_state, "meta": meta}
+    out: dict[str, Any] = {"ok": True, "id": args.id, "prev_state": row["state"], "state": new_state, "meta": meta}
+    if card_out is not None:
+        out["card"] = card_out
+    if auto_closed_parent:
+        out["auto_closed_parent"] = auto_closed_parent
     if meta.get("stage"):
         out["stage"] = meta["stage"]
+    if has_segment and new_segment is not None:
+        out["segment"] = new_segment
     if title_new is not None:
         out["title"] = title_new
     if append_text is not None:
         out["last_action"] = last_act
-    if auto_closed_parent:
-        out["auto_closed_parent"] = auto_closed_parent
-
     if in_place:
         # A metadata edit is not a state transition: never relay, never unlock.
         out["in_place"] = True
         out["auto_relay"] = {"dispatched": False, "skip_reason": "in_place_edit"}
-    elif args.no_wake:
-        out["auto_relay"] = {"dispatched": False, "skip_reason": "no_wake"}
-    elif new_state == "closed":
-        unlocked_relays, relay_err = _safe_unlock_and_relay(
-            args,
-            cfg,
-            tasks_db=tasks_db,
-            completed_task_id=args.id,
-            merge_sha=meta.get("merge_sha", ""),
-        )
-        if auto_closed_parent:
-            parent_relays, _ = _safe_unlock_and_relay(
+    elif not args.no_wake:
+        if new_state == "closed":
+            unlocked_relays, relay_err = _safe_unlock_and_relay(
                 args,
                 cfg,
                 tasks_db=tasks_db,
-                completed_task_id=auto_closed_parent,
+                completed_task_id=args.id,
                 merge_sha=meta.get("merge_sha", ""),
             )
-            unlocked_relays.extend(parent_relays)
-        out["unlocked_relays"] = unlocked_relays
-        if relay_err is not None:
-            out["auto_relay"] = relay_err
-    elif new_state == "review" and meta.get("complexity") == "C3":
-        out["auto_relay"] = _safe_auto_relay(args, cfg, tasks_db=tasks_db, task_id=args.id, reason="c3_review_ready")
-    elif new_state == "ready":
-        out["auto_relay"] = _safe_auto_relay(args, cfg, tasks_db=tasks_db, task_id=args.id, reason="new_ready")
+            if auto_closed_parent:
+                parent_relays, _ = _safe_unlock_and_relay(
+                args,
+                cfg,
+                tasks_db=tasks_db,
+                    completed_task_id=auto_closed_parent,
+                    merge_sha=meta.get("merge_sha", ""),
+                )
+                unlocked_relays.extend(parent_relays)
+            out["unlocked_relays"] = unlocked_relays
+            if relay_err is not None:
+                out["auto_relay"] = relay_err
+        elif new_state == "review" and meta.get("complexity") == "C3":
+            out["auto_relay"] = _safe_auto_relay(args, cfg, tasks_db=tasks_db, task_id=args.id, reason="c3_review_ready")
+        elif new_state == "ready":
+            out["auto_relay"] = _safe_auto_relay(args, cfg, tasks_db=tasks_db, task_id=args.id, reason="new_ready")
+    else:
+        out["auto_relay"] = {"dispatched": False, "skip_reason": "no_wake"}
 
+    out["effective_model_config"] = model_dispatch.resolve_task_effective_model(
+        tasks_db, out["id"], factory=cfg)["effective_model_config"]
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
@@ -910,44 +1449,51 @@ def cmd_board(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     tasks_db = _resolve_tasks_db(args, cfg)
     proj = cfg.norm_project(args.project) if args.project else None
     with connect_tasks_db(tasks_db) as conn:
-        sql = (
-            "SELECT id, project, title, state, priority, wait_for, next_action, last_action, last_at, handoff_ref "
-            "FROM task WHERE 1=1"
-        )
+        has_segment = task_has_column(conn, "segment")
+        seg_col = ", segment" if has_segment else ""
+        sql = f"SELECT id, project, title, state, priority, wait_for, next_action, last_action, last_at, handoff_ref{seg_col} FROM task WHERE 1=1"
         params: list[Any] = []
         if not args.all:
             sql += " AND state != 'closed'"
         if proj:
             sql += " AND project = ?"
             params.append(proj)
-        sql += (
-            " ORDER BY project ASC, CASE state WHEN 'running' THEN 1 WHEN 'review' THEN 2 "
-            "WHEN 'decision' THEN 3 WHEN 'ready' THEN 4 WHEN 'waiting' THEN 5 WHEN 'blocked' THEN 6 ELSE 9 END, "
-            "priority ASC, last_at DESC"
-        )
+        sql += " ORDER BY project ASC, CASE state WHEN 'running' THEN 1 WHEN 'review' THEN 2 WHEN 'decision' THEN 3 WHEN 'ready' THEN 4 WHEN 'waiting' THEN 5 WHEN 'blocked' THEN 6 ELSE 9 END, priority ASC, last_at DESC"
         rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        if args.json:
+            models = model_dispatch.ModelSnapshot(conn, factory=cfg)
+            for row in rows:
+                row["effective_model_config"] = models.resolve(row)
+
+    for r in rows:
+        meta = parse_meta(r.get("handoff_ref"))
+        eff_stage = meta.get("live_stage") or meta.get("stage") or segment_to_stage(r.get("segment"))
+        if eff_stage:
+            r["stage"] = eff_stage
+        if meta.get("live_stage"):
+            r["live_stage"] = meta["live_stage"]
 
     if args.json:
         print(json.dumps({"count": len(rows), "tasks": rows}, ensure_ascii=False, indent=2))
         return 0
 
-    scope = proj or "all"
+    scope = proj or _t(cfg, "sync.board.all_projects")
     if not rows:
-        print(f"[tt sync board | {scope}] 0 open tasks.")
+        print(_t(cfg, "sync.board.empty", prog=PROG, scope=scope))
         return 0
 
-    print(f"[tt sync board | {scope} | {len(rows)} tasks]")
+    print(_t(cfg, "sync.board.header", prog=PROG, scope=scope, n=len(rows)))
     cur_p = None
     for r in rows:
         if r["project"] != cur_p:
             cur_p = r["project"]
             print(f"\n[{cur_p}]")
-        meta = hub_store.parse_meta(r.get("handoff_ref"))
+        meta = parse_meta(r.get("handoff_ref"))
         tags = []
+        if r.get("stage"):
+            tags.append(f"stage:{r['stage']}")
         if meta.get("complexity"):
             tags.append(meta["complexity"])
-        if meta.get("stage"):
-            tags.append(f"stage:{meta['stage']}")
         if meta.get("pr"):
             tags.append(f"PR#{meta['pr']}")
         if meta.get("item"):
@@ -1008,15 +1554,21 @@ def cmd_reconcile(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                         UPDATE task
                         SET state = 'closed', rev = rev + 1, ui_rev = ui_rev + 1,
                             runner = 'idle', term = NULL, paused = 0, paused_at = NULL,
-                            next_action = 'Auto-closed (PR merged)',
+                            next_action = ?,
                             last_action = ?, last_at = ?, handoff_ref = ?
                         WHERE id = ?
                         """,
-                        (f"tt sync reconcile: PR #{pr_num} merged ({msha})", now, hub_store.format_meta(meta), r["id"]),
+                        (
+                            _t(cfg, "sync.next.merged"),
+                            f"{PROG} reconcile: PR #{pr_num} merged ({msha})",
+                            now,
+                            hub_store.format_meta(meta),
+                            r["id"],
+                        ),
                     )
                     record_done_milestones(conn, r["id"], f"reconcile PR #{pr_num} merged {msha}", now)
                     insert_event(conn, r["id"], "closed", f"reconcile PR #{pr_num} merged {msha}", now)
-                    closed_parent = maybe_auto_close_parent(conn, meta, now, merge_sha=msha)
+                    closed_parent = maybe_auto_close_parent(conn, meta, now, merge_sha=msha, locale=cfg.locale)
                     if closed_parent:
                         item_rec["auto_closed_parent"] = closed_parent
                         auto_closed_parents.append(closed_parent)
@@ -1031,6 +1583,7 @@ def cmd_reconcile(args: argparse.Namespace, cfg: FactoryConfig) -> int:
         "items": closed_ids,
     }
     if auto_closed_parents:
+        out["auto_closed_parent"] = auto_closed_parents[0]
         out["auto_closed_parents"] = auto_closed_parents
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
@@ -1059,12 +1612,12 @@ def cmd_archive_stale(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                         paused = 0,
                         paused_at = NULL,
                         wait_for = NULL,
-                        next_action = 'Archived (stale backlog cleanup)',
+                        next_action = ?,
                         last_action = 'archived-stale',
                         last_at = ?
                     WHERE id = ?
                     """,
-                    (now, tid),
+                    (_t(cfg, "sync.next.archived"), now, tid),
                 )
                 record_done_milestones(conn, tid, "archived-stale (stale backlog cleanup)", now)
                 insert_event(conn, tid, "closed", "archived-stale (stale backlog cleanup)", now)
@@ -1079,6 +1632,11 @@ def cmd_archive_stale(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     return 0
 
 
+# Command the `sense` subcommand hands its arguments to. Empty: the sensing engine runs in this
+# process. A wrapper that ships its own sensing entry point names it here, so both are one program.
+SENSE_COMMAND: tuple[str, ...] = ()
+
+
 def cmd_sense(args: argparse.Namespace, extra_args: list[str]) -> int:
     from . import sense_cli
 
@@ -1089,23 +1647,150 @@ def cmd_sense(args: argparse.Namespace, extra_args: list[str]) -> int:
         fwd = ["--hub-db", str(args.hub_db), *fwd]
     if args.config and "--config" not in fwd:
         fwd = ["--config", str(args.config), *fwd]
+    if SENSE_COMMAND:
+        return int(subprocess.run([*SENSE_COMMAND, *fwd], check=False).returncode)
     return sense_cli.main(fwd)
 
 
-def cmd_pipelines(extra_args: list[str]) -> int:
-    from ..ui import pipelines as pipelines_mod
+# What a bare `pipelines` runs: "list" prints the stored blueprint file as JSON (`tt.ui.pipelines`);
+# "show" prints the merged read-only view. A wrapper that predates `list` sets this to "show".
+PIPELINES_DEFAULT_COMMAND = "list"
+_PIPELINES_STORE_COMMANDS = ("list", "validate", "apply")
 
-    fwd = list(extra_args) if extra_args else ["list"]
-    return int(pipelines_mod.main(fwd))
+
+def cmd_pipelines(args: argparse.Namespace, extra_args: list[str]) -> int:
+    fwd = list(extra_args)
+    if not fwd and PIPELINES_DEFAULT_COMMAND in _PIPELINES_STORE_COMMANDS:
+        fwd = [PIPELINES_DEFAULT_COMMAND]
+    if fwd and fwd[0] in _PIPELINES_STORE_COMMANDS:
+        from ..ui import pipelines as pipelines_mod
+
+        return int(pipelines_mod.main(fwd))
+
+    from . import pipelines_view
+
+    if fwd and fwd[0] == "show":
+        fwd = fwd[1:]
+    view_args = pipelines_view.build_show_parser(PROG).parse_args(fwd)
+    return pipelines_view.show(view_args, cfg_mod.load_config(args.config), PROG)
+
+
+# Program name shown in usage and error text; a wrapper installed under another name sets it before main()
+PROG = "tt sync"
+
+
+def _add_models_parser(sub):
+    models = sub.add_parser("models", help="Inspect model settings and report worker adoption")
+    actions = models.add_subparsers(dest="action", required=True)
+    for name in ("resolve", "show", "set-global", "set-task", "reset-task", "receipt"):
+        parser = actions.add_parser(name)
+        parser.set_defaults(func=cmd_models)
+        parser.add_argument("--json", action="store_true", help="Compact JSON")
+        if name not in ("show", "set-global"):
+            parser.add_argument("id")
+        if name not in ("resolve", "show"):
+            parser.add_argument("--request-id")
+            parser.add_argument("--expected-revision", type=int)
+        if name in ("resolve", "set-global", "set-task", "receipt"):
+            parser.add_argument("--stage", type=_model_stage, help="Exact pipeline stage key")
+        if name in ("set-global", "set-task", "receipt"):
+            for field in ("runner", "model", "effort"):
+                parser.add_argument("--" + field)
+        if name.startswith("set-"):
+            parser.add_argument("--fallback", type=json.loads, help="Ordered JSON array of runner/model/effort objects")
+            parser.add_argument("--config-json", type=json.loads, help="Replace the entire configuration")
+        if name == "receipt":
+            parser.add_argument("--status", required=True, choices=("dispatched", "adopted", "fallback_used", "unsupported"))
+            parser.add_argument("--config-revision", required=True, help="Opaque resolution from the launch")
+            parser.add_argument("--reason", help="Short machine-readable reason code")
+
+
+def _model_stage(value):
+    if not model_config.STAGE_KEY_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError("invalid pipeline stage key")
+    return value
+
+
+def _model_change(args, current, fields):
+    stage = args.stage
+    if args.fallback is not None:
+        fields["fallback"] = args.fallback
+    if args.config_json is not None:
+        if stage or fields:
+            raise ValueError("use either --config-json or individual settings")
+        return args.config_json
+    if not fields:
+        raise ValueError("missing model settings")
+    if args.action == "set-task":
+        current = current or {}
+        current["mode"] = "override"
+    if stage:
+        rule = current.setdefault("stages", {}).setdefault(stage, {})
+    else:
+        rule = current.setdefault("default", {})
+    rule.update(fields)
+    return current
+
+
+def _models_result(args, cfg):
+    db = _resolve_tasks_db(args, cfg)
+    action = args.action
+    if action in ("show", "set-global"):
+        snapshot = model_settings.load_global_config()
+        if action == "show":
+            return dict(snapshot, revision=snapshot["config"]["revision"])
+        current = snapshot["config"]
+    else:
+        resolved = model_dispatch.resolve_task_effective_model(
+            db, args.id, stage_override=args.stage if action == "resolve" else None, factory=cfg
+        )
+        if action == "resolve":
+            return resolved
+        current = resolved["task_model_config"]
+
+    revision = args.expected_revision if args.expected_revision is not None else current["revision"]
+    options = {"expected_revision": revision, "request_id": args.request_id or str(uuid.uuid4())}
+    fields = {k: getattr(args, k) for k in ("runner", "model", "effort") if getattr(args, k, None) is not None}
+    if action == "set-global":
+        config = _model_change(args, current, fields)
+        if args.config_json is None:
+            config["revision"] = revision
+        return model_settings.save_global_config(config, **options)
+    if action == "receipt":
+        effective = resolved["effective_model_config"]
+        receipt = dict(fields, status=args.status, config_revision=args.config_revision,
+                       stage_key=args.stage or effective["stage_key"])
+        if args.reason is not None:
+            receipt["reason"] = args.reason
+        result = model_dispatch.record_receipt(resolved, receipt, db_path=db, **options)
+    else:
+        override = {"mode": "inherit"}
+        if action == "set-task":
+            override = _model_change(args, current["task_override"], fields)
+            if not isinstance(override, dict) or override.get("mode") != "override":
+                raise ValueError("set-task requires override mode")
+        result = model_settings.save_task_override(args.id, override, db_path=db, **options)
+    return dict(result, effective_model_config=model_dispatch.resolve_task_effective_model(
+        db, args.id, factory=cfg)["effective_model_config"])
+
+
+def cmd_models(args, cfg):
+    try:
+        result = _models_result(args, cfg)
+    except (LookupError, ValueError, OSError, sqlite3.Error) as exc:
+        return _fail(str(exc) if isinstance(exc, (LookupError, ValueError)) else "model settings unavailable")
+    print(json.dumps(dict(ok=True, **result), ensure_ascii=False, indent=None if args.json else 2))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="tt sync", description="Zero-friction anti-drop backlog CLI")
+    ap = argparse.ArgumentParser(prog=PROG, description="Zero-friction anti-drop backlog CLI")
     ap.add_argument("--db", default=None, help="Path to tasks.sqlite3 (default: TT_DB_PATH or factory.toml)")
     ap.add_argument("--hub-db", default=None, help="Path to hub SQLite DB (default: TT_HUB_DB or factory.toml)")
     ap.add_argument("--config", default=None, help="Path to factory.toml")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    _add_models_parser(sub)
     p_add = sub.add_parser("add", help="Register a task immediately (anti-drop)")
     p_add.add_argument("project")
     p_add.add_argument("title")
@@ -1116,7 +1801,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--pr", type=int)
     p_add.add_argument("--item", type=int)
     p_add.add_argument("--contract")
-    p_add.add_argument("--runner", default="agent")
+    p_add.add_argument("--detail-file", dest="detail_file", default=None, help="Whitelisted detail/choice-card file path (Markdown/JSON) for Boss UI preview")
+    p_add.add_argument("--question", default=None, help="Plain-language core decision question with zero bare IDs (creates an open decision card)")
+    p_add.add_argument("--reason", default=None, help="Complete plain-language background & current progress (multiline ok; state project/goal, what is done, and why this decision is needed)")
+    p_add.add_argument("--option", action="append", default=None, help="Decision option with tradeoffs: 'Label::Pros, cons, and impact' (repeatable; include >=2 options when asking)")
+    p_add.add_argument("--recommend", default=None, help="Recommended option label (matches one --option label; state rationale in --reason or option detail)")
+    p_add.add_argument("--fallback", default=None, help="Safe default action if the decision card goes unanswered")
+    p_add.add_argument("--runner", default=None, help="Runner label (default: [defaults] runner_name, else 'agent')")
     p_add.add_argument("--driver", default="harness")
     p_add.add_argument("--priority", type=int, choices=(0, 1, 2, 3), default=2)
     p_add.add_argument("--after", action="append", help="Parent task ID(s) this task waits on (repeatable or CSV)")
@@ -1136,6 +1827,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_spl.add_argument("--complexity", choices=("C0", "C1", "C2", "C3"), default=None, help="Child complexity (default: inherit from parent)")
     p_spl.add_argument("--item", type=int, default=None)
     p_spl.add_argument("--priority", type=int, choices=(0, 1, 2, 3), default=None, help="Child priority (default: inherit from parent)")
+    p_spl.add_argument("--rationale", default=None, help="Optional split rationale explaining why this requirement is sliced")
     p_spl.add_argument("--parent-state", choices=("waiting", "running", "closed"), default="waiting", help="State the parent moves to after the split (default: waiting; auto-closes when all children are done)")
     p_spl.add_argument("--no-wake", action="store_true", help="Disable 0-token auto-relay wake after split")
     p_spl.add_argument("--hub-db", dest="hub_db", default=argparse.SUPPRESS)
@@ -1157,7 +1849,11 @@ def build_parser() -> argparse.ArgumentParser:
             "  tt sync update T1 dev --runner claude --next 'implement'      # state transition\n"
             "  tt sync update T1 --title 'New title'                          # in-place, state kept\n"
             "  tt sync update T1 --append-note 'also cover the retry path'    # in-place, note history kept\n"
-            "  tt sync update T1 review --pr 12 --append-note 'PR opened'     # transition + appended note"
+            "  tt sync update T1 review --pr 12 --append-note 'PR opened'     # transition + appended note\n"
+            "  tt sync update T1 decision --reason 'Project background & status' \\\n"
+            "    --question 'Plain-language decision question?' \\\n"
+            "    --option 'Option A::Pros & cons' --option 'Option B::Pros & cons' \\\n"
+            "    --recommend 'Option A' --fallback 'Wait for confirmation'   # 5-element decision card"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1177,6 +1873,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--complexity", choices=("C0", "C1", "C2", "C3"))
     p_upd.add_argument("--item", type=int)
     p_upd.add_argument("--contract")
+    p_upd.add_argument("--detail-file", dest="detail_file", default=None, help="Whitelisted detail/choice-card file path (Markdown/JSON) for Boss UI preview")
+    p_upd.add_argument("--question", default=None, help="Plain-language core decision question with zero bare IDs (creates/updates an open decision card)")
+    p_upd.add_argument("--reason", default=None, help="Complete plain-language background & current progress (multiline ok; state project/goal, what is done, and why this decision is needed)")
+    p_upd.add_argument("--option", action="append", default=None, help="Decision option with tradeoffs: 'Label::Pros, cons, and impact' (repeatable; include >=2 options when asking)")
+    p_upd.add_argument("--recommend", default=None, help="Recommended option label (matches one --option label; state rationale in --reason or option detail)")
+    p_upd.add_argument("--fallback", default=None, help="Safe default action if the decision card goes unanswered")
     p_upd.add_argument("--after", action="append", help="Parent task ID(s) this task waits on (repeatable or CSV)")
     p_upd.add_argument("--wait-for")
     p_upd.add_argument("--next")
@@ -1219,7 +1921,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "sense":
         return cmd_sense(args, extra)
     if args.cmd == "pipelines":
-        return cmd_pipelines(extra)
+        return cmd_pipelines(args, extra)
     if args.cmd == "update" and args.state is None and len(extra) == 1 and extra[0] in STATE_MAP:
         # Python < 3.12 argparse settles an optional positional before it has read the options, so
         # `update <id> --note x running` leaves the state in the leftovers; put it back.
@@ -1227,6 +1929,8 @@ def main(argv: list[str] | None = None) -> int:
     if extra:
         ap.error(f"unrecognized arguments: {' '.join(extra)}")
     cfg = cfg_mod.load_config(args.config)
+    if args.cmd == "add" and not args.runner:
+        args.runner = cfg.runner_name or "agent"
     return int(args.func(args, cfg))
 
 

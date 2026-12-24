@@ -1,11 +1,11 @@
-// Node unit tests for the divergence meter office slice: the side table with the divergence meter by the Boss doorway
-// (collider, draw pass, live tube digits, hover / click target, walk-up E action, the 0.HHMMSS clock, the world-line
-// reading and the site link that exists only when the Office preferences name a site), and the tactical console table
-// of the Command Room (mask rectangle, collider, seats, draw order).
-// Run directly: node --test tests/ui/js/test_office_divergence_meter.mjs
+// Node unit tests for the Steins;Gate office slice: two more special characters (kurisu / kyouma) with their
+// standing, walking and chair-action sheets, the side table with the divergence meter by the Boss doorway (collider,
+// draw pass, live tube digits, hover / click target, walk-up E action, the 0.HHMMSS clock and the world-line reading),
+// and the tactical console table of the Command Room (mask rectangle, collider, seats, draw order).
+// Run directly: node --test tests/ui/js/test_office_sg_divergence.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -18,7 +18,21 @@ import {
 } from '../../../src/tt/ui/static/office/office-layout.js';
 import { canStandAtWorldPos, findWorldPath } from '../../../src/tt/ui/static/office/office-pathfind.js';
 import { createCameraState } from '../../../src/tt/ui/static/office/office-camera.js';
-import { createSeededRng } from '../../../src/tt/ui/static/office/office-sim.js';
+import { createOfficeSim, createSeededRng } from '../../../src/tt/ui/static/office/office-sim.js';
+import {
+  SPECIAL_CHARACTERS,
+  SPECIAL_SPRITE_POSES,
+  VALID_CHARACTER_IDS,
+  getSpecialCharacter,
+  selectSpecialSpritePose,
+} from '../../../src/tt/ui/static/office/office-avatar.js';
+import {
+  CHAIR_ACTION_CHARS,
+  CHAIR_ACTION_DIRS,
+  CHAIR_ACTION_MANIFEST,
+  OFFICE_RIG_SKINS,
+  SEAT_EMOTIONS,
+} from '../../../src/tt/ui/static/office/office-rig.js';
 import {
   DIORAMA_MASKS,
   OFFICE_ASSET_MANIFEST,
@@ -28,13 +42,11 @@ import {
 import {
   DIVERGENCE_METER_REACH_PX,
   DIVERGENCE_ROLL_MS,
-  DIVERGENCE_SITE_URL_MAX,
+  DIVERGENCE_SITE_URL,
   DIVERGENCE_TARGET,
   E_CARD_ACTIONS,
   formatDivergenceTime,
   isBossNearDivergenceMeter,
-  normalizeDivergenceSiteUrl,
-  normalizeInitialPrefs,
   rateDivergence,
   resolveDivergenceRoll,
   resolveOfficeEAction,
@@ -52,6 +64,7 @@ const VIEW_SRC = readOfficeViewFamily();
 const POPOVERS_SRC = readFileSync(resolve(OFFICE_DIR, 'office-popovers.js'), 'utf8');
 const DEFS_SRC = readFileSync(resolve(OFFICE_DIR, 'office-chrome-defs.js'), 'utf8');
 const BP = BUILTIN_BLUEPRINTS['software-factory'];
+const SG_IDS = ['kurisu', 'kyouma'];
 const BOSS_RADIUS = 7;
 
 const pngSize = (rel) => {
@@ -140,6 +153,119 @@ function renderFrame(ui = {}, { cam = identityCam(), state = bareSimState(), ass
   renderer.renderWorld(ctx, cam.viewW, cam.viewH, state, cam, { theme: 'dark', ...ui });
   return { ctx, frame: renderer.getFrameTelemetry(), renderer, state, cam };
 }
+
+// ---------------------------------------------------------------- A. kurisu / kyouma
+
+test('SG characters: kurisu and kyouma are pickable special characters on both sides of the prefs API', () => {
+  assert.deepEqual(VALID_CHARACTER_IDS.slice(5, 7), SG_IDS, 'appended after the five earlier characters');
+  assert.deepEqual(
+    SG_IDS.map((id) => { const c = getSpecialCharacter(id); return [c.label, c.series, c.subtitle]; }),
+    [['牧瀨紅莉棲', 'Steins;Gate', 'Makise Kurisu'], ['鳳凰院凶真', 'Steins;Gate', '岡部倫太郎']],
+  );
+  for (const id of SG_IDS) {
+    const c = SPECIAL_CHARACTERS.find((sp) => sp.id === id);
+    // The picker card sets <img src> to this path: it has to be a bundled file
+    assert.equal(c.preview, `/assets/office/sprites/special/${id}_down_idle.png`);
+    assert.equal(existsSync(resolve(STATIC_DIR, c.preview.slice(1))), true, `${id} picker preview is bundled`);
+    assert.ok(CHAIR_ACTION_CHARS.includes(id), `${id} has chair actions`);
+    assert.ok(OFFICE_RIG_SKINS[id], `${id} has a rig skin`);
+  }
+  // The server accepts exactly the ids the picker offers, in the same order
+  const pyIds = /VALID_CHARACTER_IDS\s*=\s*\(([^)]*)\)/.exec(OFFICE_PY_SRC)[1].match(/'([a-z_]+)'/g).map((s) => s.slice(1, -1));
+  assert.deepEqual(pyIds, [...VALID_CHARACTER_IDS]);
+});
+
+test('SG characters: every standing / walking / seated sheet a pose can select is bundled at the unified size', () => {
+  const facings = ['down', 'up', 'left', 'right'];
+  const poses = ['idle', 'walk', 'carry_doc', 'sit_type', 'coffee', 'tv', 'nap', 'smoke', 'boss_desk'];
+  for (const id of SG_IDS) {
+    const selected = new Set();
+    for (const facing of facings) {
+      for (const pose of poses) {
+        for (const step of [0, 1, 2, 3]) {
+          const sel = selectSpecialSpritePose(id, { facing, pose, step });
+          assert.equal(sel.cid, id);
+          assert.ok(SPECIAL_SPRITE_POSES.includes(sel.poseKey), `${id} ${pose}/${facing} selects a known sheet (${sel.poseKey})`);
+          selected.add(sel.poseKey);
+        }
+      }
+      // Four-phase stride in every direction; left is the right sheet mirrored
+      const stride = [0, 1, 2, 3].map((step) => selectSpecialSpritePose(id, { facing, pose: 'walk', step }));
+      const stem = facing === 'left' ? 'right' : facing;
+      assert.deepEqual(stride.map((s) => s.poseKey), [`${stem}_walk_a`, `${stem}_idle`, `${stem}_walk_b`, `${stem}_idle`]);
+      assert.ok(stride.every((s) => s.flipX === (facing === 'left')), `${id} walk ${facing} mirror flag`);
+      assert.equal(selectSpecialSpritePose(id, { facing, pose: 'idle' }).poseKey, `${stem}_idle`);
+    }
+    assert.equal(selected.size, SPECIAL_SPRITE_POSES.length, `${id}: all 13 sheets are reachable`);
+    for (const pose of SPECIAL_SPRITE_POSES) {
+      const size = pngSize(`sprites/special/${id}_${pose}.png`);
+      if (/^(down|up|right)_(idle|walk_a|walk_b)$/.test(pose)) assert.deepEqual(size, [128, 136], `${id}_${pose} is 128 x 136`);
+      else assert.ok(size[0] > 0 && size[1] > 0);
+    }
+    assert.equal(selectSpecialSpritePose(id, { pose: 'coffee', facing: 'right' }).flipX, true, 'coffee faces the bar either way');
+    assert.equal(selectSpecialSpritePose(id, { pose: 'nap' }).verticalNap, true);
+    assert.equal(selectSpecialSpritePose(id, { pose: 'boss_desk' }).poseKey, 'work_down');
+  }
+});
+
+test('SG characters: five seat emotions in both chair directions plus the side-on work sheet are bundled', () => {
+  const entries = Object.entries(CHAIR_ACTION_MANIFEST);
+  for (const id of SG_IDS) {
+    const mine = entries.filter(([key]) => key.startsWith(`chair_actions/${id}_`) || key.startsWith(`${id}_`));
+    assert.equal(mine.length, 11, `${id}: 5 emotions x 2 directions + work_left`);
+    for (const emotion of SEAT_EMOTIONS) {
+      for (const dir of ['down', 'up']) {
+        assert.ok(mine.some(([key]) => key.endsWith(`${id}_${emotion}_${dir}`)), `${id} ${emotion} ${dir}`);
+      }
+    }
+    for (const [, url] of mine) {
+      assert.match(url, new RegExp(`^/assets/office/sprites/chair_actions/${id}_[a-z_]+\\.png$`));
+      const [w, h] = pngSize(url.replace('/assets/office/', ''));
+      assert.ok(w >= 48 && w <= 256 && h >= 96 && h <= 256, `${url} is a chair-actor sheet (${w} x ${h})`);
+    }
+  }
+  assert.ok(CHAIR_ACTION_DIRS.includes('down') && CHAIR_ACTION_DIRS.includes('up'));
+});
+
+test('SG characters: as the Boss they walk the four directions and the four diagonals without leaving the floor', () => {
+  for (const id of SG_IDS) {
+    const sim = createOfficeSim({ blueprint: BP, projects: ['alpha'], rng: createSeededRng(558) });
+    sim.syncWorldData({ blueprint: BP, projects: ['alpha'], tasks: [], senseData: null });
+    sim.setBossAvatar({ character_id: id });
+    assert.equal(sim.state.boss.avatar.characterId, id);
+    const fplan = sim.state.floorplan;
+    // Out of the chair and down to the open concourse first
+    sim.commandBossToWorld(1160, 690);
+    for (let i = 0; i < 600 && (sim.state.boss.path.length > 0 || sim.state.boss.inChair); i += 1) sim.step(25);
+    assert.ok(Math.hypot(sim.state.boss.x - 1160, sim.state.boss.y - 690) < 12, `${id} reached the concourse`);
+    const legs = [
+      [{ right: true }, 1, 0, 'right'], [{ left: true }, -1, 0, 'left'], [{ down: true }, 0, 1, 'down'], [{ up: true }, 0, -1, 'up'],
+      [{ down: true, right: true }, 1, 1, null], [{ up: true, left: true }, -1, -1, null],
+      [{ down: true, left: true }, -1, 1, null], [{ up: true, right: true }, 1, -1, null],
+    ];
+    for (const [keys, sx, sy, facing] of legs) {
+      const from = { x: sim.state.boss.x, y: sim.state.boss.y };
+      sim.setBossKeys(keys);
+      for (let i = 0; i < 10; i += 1) {
+        sim.step(25);
+        assert.equal(canStandAtWorldPos(fplan, sim.state.boss.x, sim.state.boss.y, BOSS_RADIUS), true);
+      }
+      const moving = sim.state.boss.pose;
+      sim.setBossKeys({});
+      sim.step(25);
+      const dx = sim.state.boss.x - from.x;
+      const dy = sim.state.boss.y - from.y;
+      const label = `${id} ${JSON.stringify(keys)}`;
+      assert.equal(moving, 'walk', `${label} is walking`);
+      // A straight leg may slide a few pixels along furniture, never turn into a diagonal
+      if (sx) assert.ok(dx * sx > 18, `${label} moved on x (${dx.toFixed(1)})`); else assert.ok(Math.abs(dx) < 10, `${label} kept x (${dx.toFixed(1)})`);
+      if (sy) assert.ok(dy * sy > 18, `${label} moved on y (${dy.toFixed(1)})`); else assert.ok(Math.abs(dy) < 10, `${label} kept y (${dy.toFixed(1)})`);
+      if (facing) assert.equal(sim.state.boss.facing, facing, `${label} faces ${facing}`);
+      const sel = selectSpecialSpritePose(id, { facing: sim.state.boss.facing, pose: 'walk', step: 0 });
+      assert.match(sel.poseKey, /^(down|up|right)_walk_a$/, `${label} has a walk sheet for its facing`);
+    }
+  }
+});
 
 // ---------------------------------------------------------------- B. Side table + divergence meter
 
@@ -316,14 +442,14 @@ test('divergence meter: mode 02 observes a world line, rates it against 1.048596
     assert.equal(rated.score === 100, reading === DIVERGENCE_TARGET, '100 is reserved for the exact world line');
   }
 
-  // Exact hit: the gate
+  // Exact hit: the Steins Gate
   assert.deepEqual(
-    (({ label, title, score, distance, isGate }) => ({ label, title, score, distance, isGate }))(rateDivergence('1.048596')),
-    { label: '完全收束', title: '觀測值抵達收束目標。', score: 100, distance: 0, isGate: true },
+    (({ label, title, score, distance, isSteinsGate }) => ({ label, title, score, distance, isSteinsGate }))(rateDivergence('1.048596')),
+    { label: '命運石之門', title: '境界面上的命運石之門', score: 100, distance: 0, isSteinsGate: true },
   );
   // One step away is 99 at best, never the gate
   const near = rateDivergence('1.048597');
-  assert.deepEqual([near.score, near.label, near.isGate], [99, '極吉', false]);
+  assert.deepEqual([near.score, near.label, near.isSteinsGate], [99, '極吉', false]);
   // The five tiers, by distance from the target
   const tiers = [['1.130000', '極吉'], ['0.750000', '上吉'], ['0.550000', '安定'], ['0.330000', '偏移'], ['0.100000', '大凶'], ['1.999999', '大凶']];
   for (const [reading, label] of tiers) assert.equal(rateDivergence(reading).label, label, `${reading} is ${label}`);
@@ -350,42 +476,11 @@ test('divergence meter: mode 02 observes a world line, rates it against 1.048596
   for (let ms = 0; ms < 850; ms += 37) assert.match(resolveDivergenceRoll('0.337187', ms, createSeededRng(ms + 1)), /^\d\.\d{6}$/);
 });
 
-test('divergence site link: no address in the source, taken from the Office preferences, https only', () => {
-  const SITE = 'https://meter.example.test/worldline/';
-  // An address with userinfo, put together here so the source holds nothing shaped like a mail address
-  const USERINFO_URL = ['https://user', 'meter.example.test/'].join('@');
-  // Unset by default: a fresh install has no site and so no link
-  assert.equal(normalizeInitialPrefs(undefined).divergence_meter.site_url, '');
-  assert.equal(normalizeInitialPrefs({ divergence_meter: {} }).divergence_meter.site_url, '');
-  assert.equal(normalizeInitialPrefs({ divergence_meter: { site_url: `  ${SITE}  ` } }).divergence_meter.site_url, SITE);
-  assert.equal(normalizeDivergenceSiteUrl(SITE), SITE);
-  assert.equal(normalizeDivergenceSiteUrl('https://meter.example.test'), 'https://meter.example.test');
-  // Anything that is not a plain https address with a host reads as unset
-  const refused = [
-    undefined, null, 42, {}, '', '   ', 'meter.example.test', '/worldline/', 'http://meter.example.test/',
-    'javascript:alert(1)', 'data:text/html,x', 'ftp://meter.example.test/', 'https://', 'https:///worldline',
-    USERINFO_URL, USERINFO_URL.replace('user', 'user:pw'), 'https://meter.example.test:8443/',
-    'https://meter.example.test/a b', 'https://meter.example.test/a\nb', 'https://meter.example.test/a\u0000b', `https://meter.example.test/${'a'.repeat(DIVERGENCE_SITE_URL_MAX)}`,
-  ];
-  for (const raw of refused) assert.equal(normalizeDivergenceSiteUrl(raw), '', `refused: ${String(raw).slice(0, 48)}`);
-  assert.equal(normalizeInitialPrefs({ divergence_meter: { site_url: 'http://meter.example.test/' } }).divergence_meter.site_url, '');
-
-  // The view family spells out no site address of its own: the only https literals are the lounge TV ones
-  const literals = (VIEW_SRC.match(/https?:\/\/[^\s'"`)]*/gi) || [])
-    .filter((u) => !/^https:\/\/(www\.youtube\.com|www\.youtube-nocookie\.com|youtu\.be)\//.test(u) && u !== 'http://www.w3.org/2000/svg');
-  assert.deepEqual(literals, [], 'no built-in site address');
-  assert.doesNotMatch(DEFS_SRC, /DIVERGENCE_SITE_URL\s*=/, 'no site constant');
-  // The link joins the action row only while a site is set, and leaves it when the preference is cleared
-  assert.match(POPOVERS_SRC, /actions\.append\(rescanBtn, gateBtn\);/, 'built without the link');
-  assert.match(POPOVERS_SRC, /const url = normalizeDivergenceSiteUrl\(raw\);\n    if \(!url\) \{\n      dom\.siteLink\.remove\(\);\n      dom\.siteLink\.removeAttribute\('href'\);/);
-  assert.match(POPOVERS_SRC, /dom\.siteLink\.href = url;\n    if \(dom\.siteLink\.parentNode !== dom\.actions\) dom\.actions\.append\(dom\.siteLink\);/);
-  assert.match(VIEW_SRC, /prefs\.divergence_meter = incoming\.divergence_meter;/, 'a live preference change reaches the modal');
-  // The server accepts the same shape under the same key
-  assert.match(OFFICE_PY_SRC, /DEFAULT_DIVERGENCE_METER = \{\n    'site_url': '',\n\}/);
-  assert.match(OFFICE_PY_SRC, /'site_url': _val_site_url,/);
-});
-
 test('divergence modal: zero-radius obsidian shell, a link that only ever opens in a new tab, nothing fetched', () => {
+  assert.equal(DIVERGENCE_SITE_URL, 'https://chemistry-wow.com/worldline-detector/');
+  // The address lives in one place and is only ever an href
+  assert.equal(VIEW_SRC.split(DIVERGENCE_SITE_URL).length - 1, 1, 'the site address appears once in the view family');
+  assert.match(POPOVERS_SRC, /siteLink\.href = DIVERGENCE_SITE_URL;/);
   assert.match(POPOVERS_SRC, /siteLink\.target = '_blank';/);
   assert.match(POPOVERS_SRC, /siteLink\.rel = 'noopener noreferrer';/);
   // The modal's own code: built from DOM nodes and one canvas, no request, no frame, no navigation
@@ -396,7 +491,7 @@ test('divergence modal: zero-radius obsidian shell, a link that only ever opens 
   assert.match(DEFS_SRC, /^  external: '/m, 'the link carries a pixel icon');
   assert.match(POPOVERS_SRC, /makeIcon\(doc, 'external', \d+\)/);
   assert.doesNotMatch(POPOVERS_SRC, /\u2197/, 'no arrow glyph');
-  for (const text of ['世界線探測儀', '時序觀測 // LOCAL TIME', '分歧率觀測 // WORLDLINE', '01 時間', '02 世界線', '重新觀測世界線', '收束至 ', '開啟世界線探測儀網站']) {
+  for (const text of ['FGL // 世界線探測儀', '時序觀測 // El Psy Kongroo', '01 時間', '02 世界線', '重新觀測世界線', '收束至 ', '開啟 FGL 世界線探測儀網站']) {
     assert.ok(POPOVERS_SRC.includes(text), `modal copy: ${text}`);
   }
   assert.match(POPOVERS_SRC, /prefers-reduced-motion: reduce/);

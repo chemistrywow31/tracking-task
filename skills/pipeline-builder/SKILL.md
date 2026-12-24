@@ -1,11 +1,13 @@
 ---
 name: pipeline-builder
-description: 透過 5 題結構化訪談為 tracking-task (tt) 設計自訂動態流水線藍圖（3 至 6 站工作坊），輸出符合 Schema v1 的 JSON、驗證並寫入 ~/.config/tt/pipelines.json，即時熱更新本機 8-bit 實況看板。
+description: 透過 5 題結構化訪談為 tracking-task (tt) 設計自訂動態流水線藍圖（3 至 8 站工作坊），輸出符合 Schema v1 的 JSON、驗證並寫入 ~/.config/tt/pipelines.json，即時熱更新本機 8-bit 實況看板。
 ---
 
 # `pipeline-builder` — tt 動態流水線藍圖訪談設計器
 
-透過簡潔的 5 題訪談決策樹，為任何團隊或個人工作流（軟體開發、內容影音、研究分析、案件審查、日常營運或自訂流程）打造專屬的 3 至 6 站工作坊藍圖，並直接寫入本機設定檔 `~/.config/tt/pipelines.json`，讓 `tt` 實況看板透過 SSE 即時熱更新生效。
+透過簡潔的 5 題訪談決策樹，為任何團隊或個人工作流（軟體開發、內容影音、研究分析、案件審查、日常營運／行銷或自訂流程）打造專屬的 **3 至 8 站**工作坊藍圖，並直接寫入本機設定檔 `~/.config/tt/pipelines.json`，讓 `tt` 實況看板透過 SSE 即時熱更新生效。
+
+> **重要定位**：內建的 `software-factory`（7 站軟體工程產線）只是開箱即用的**預設範本（Default Preset），絕非寫死上限**。所有非軟體工作坊一律預設關閉軟體感測（`sensing.worktree_roles = false`、`sensing.pr_ci = false`），不強迫 Git、PR 或 CI。
 
 ## 執行模式與基本紀律
 
@@ -23,23 +25,23 @@ description: 透過 5 題結構化訪談為 tracking-task (tt) 設計自訂動�
 
 ### Q1：場景與工作類型
 
-先確認使用者想打造的工作坊定位，再決定後續預設骨架：
+先確認使用者想打造的工作坊定位（提醒：內建 `software-factory` 7 站僅為預設範本，非軟體情境 B／C／D 與非程式類 E 一律預設 `sensing.worktree_roles = false`、`sensing.pr_ci = false`），再決定後續預設骨架：
 
-- **A. 軟體工程變體**（例如精簡 3 站快修、6 站含部署驗收）
-- **B. 內容影音製作**（選題調研 -> 腳本撰寫 -> 剪輯後製 -> 校稿終審 -> 上架發布）
+- **A. 軟體工程變體**（例如精簡 3 站快修、4 站原型、預設 7 站軟體產線，或 8 站含合規／預發布）
+- **B. 內容影音製作**（選題調研 -> 腳本撰寫 -> 剪輯後製 -> 校稿終審 -> 上架發布，可依需求擴至 5–8 站）
 - **C. 研究分析／案件審查**（資料蒐集 -> 深度分析 -> 同儕覆核 -> 結案定稿）
-- **D. 輕量營運與日常作業**（收件分派 -> 專案執行 -> 完成歸檔）
-- **E. 完全自訂工作流**（請用一句話說明起點到終點的核心交付物）
+- **D. 輕量營運與行銷作業**（收件分派 -> 專案執行 -> 完成歸檔，或企劃 -> 製作 -> 審核 -> 上線）
+- **E. 完全自訂工作流（3 至 8 站）**（請用一句話說明起點、關鍵關卡與終點核心交付物）
 
 > **互動建議**：若使用者已在指令中提到領域（例如「幫我做一個 Podcast 製作流水線」），可直接確認 Q1 歸類並附帶推薦草案直接進入 Q2。
 
 ---
 
-### Q2：站點設計（3 至 6 站）
+### Q2：站點設計（3 至 8 站）
 
 依 Q1 結果先**主動端出一份推薦站點草案**（包含站點數、每站 `key`、中文全稱 `label` 與 2 至 4 字簡稱 `short_label`），請使用者確認或調整：
 
-- 站點總數須介於 **3 至 6 站**之間。
+- 站點總數須介於 **3 至 8 站**之間。
 - **最後一站固定為終點交付站**（`staffing: "terminal"`、`state_hint: "closed"`），不設緩衝貨架。
 - 每個工作站（非最終站）可填寫 2 至 8 個領域關鍵字 `keywords`（供無明確 `--stage` 標籤時自動歸位）與緩衝貨架名稱 `shelf_label`（例如 `待剪輯貨架`）。
 - 檢查每站 `key` 必須為小寫英數字、底線或連字號（1 至 25 字）且全藍圖不重複。
@@ -125,7 +127,7 @@ python3 -m tt.ui.pipelines apply "$TMP_BP" --bind proj-a,proj-b
 4. **生效確認與日常操作提示**：
    - 寫入完成後，提示使用者打開本機 `tt` 實況看板（無須重整頁面，SSE 會在 `<250ms` 內自動於頂部工作坊切換列顯示新藍圖）。
    - 提醒使用者後續日常操作指令：
-     - 查詢所有可用藍圖與站點代號：`tt-sync pipelines`（或 `python3 -m tt.ui.pipelines list`）
+     - 查詢所有可用藍圖與站點代號：`tt-sync pipelines list`（或 `python3 -m tt.ui.pipelines list`）；驗證與套用亦可用 `tt-sync pipelines validate <file>` 與 `tt-sync pipelines apply <file>`（需一次綁定專案時請用 `python3 -m tt.ui.pipelines apply <file> --bind proj-a,proj-b`）
      - 將任務推進至自訂站點：`tt-sync update <task_id> running --stage <stage_key>`（審核站改用 `review`，完成交付改用 `done`）
      - 或直接在實況頁工位卡、員工檔案卡點選藍圖自動生成的「**送往下一站**」一鍵按鈕。
 
@@ -143,7 +145,7 @@ python3 -m tt.ui.pipelines apply "$TMP_BP" --bind proj-a,proj-b
 | `theme` | `string` | 否 | 預設 `"factory"`；允許 `"factory"` 或 `"office"`。 |
 | `sensing` | `object` | 否 | `{ "worktree_roles": boolean, "pr_ci": boolean }`，預設皆為 `false`。 |
 | `fast_tracks` | `string[]` | 否 | 最多 8 項、每項 1..16 字（如 `["C0", "C1"]`）；預設 `[]`。 |
-| `stages` | `Stage[]` | 是 | **3 至 6 站**陣列；最後一站必須為 `terminal`，其餘站點不得為 `terminal`。 |
+| `stages` | `Stage[]` | 是 | **3 至 8 站**陣列；最後一站必須為 `terminal`，其餘站點不得為 `terminal`。 |
 
 ### 站點欄位（Stage Object）
 

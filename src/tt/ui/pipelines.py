@@ -18,13 +18,13 @@ import unicodedata
 import uuid
 
 from .. import paths as paths_module
+from ..model_config import STAGE_KEY_RE, select_pipeline
 from . import projects as projects_module, store as store_module
 
 SCHEMA_VERSION = 1
 DEFAULT_PIPELINE_ID = 'software-factory'
 
 PIPELINE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,39}$')
-STAGE_KEY_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,24}$')
 PROJECT_SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
 
 RESERVED_IDS = frozenset({
@@ -260,14 +260,22 @@ _LOCK = threading.Lock()
 _REQUEST_CACHE = {}
 
 
-def default_pipelines_path(explicit=None):
-    """Resolve externalized pipelines.json path (explicit -> TT_PIPELINES_PATH -> ~/.config/tt/pipelines.json)."""
+def default_pipelines_path(explicit=None, *, state_root=None, fixtures=False, env=None, home=None):
+    """Resolve externalized pipelines.json path via explicit -> TT_PIPELINES_PATH -> resolve_config_dir."""
     if explicit:
         return Path(explicit).expanduser()
-    env_val = os.environ.get('TT_PIPELINES_PATH')
+    environ = os.environ if env is None else env
+    env_val = environ.get('TT_PIPELINES_PATH')
     if env_val:
         return Path(env_val).expanduser()
-    return Path.home() / '.config' / 'tt' / 'pipelines.json'
+    from .. import model_config_store
+
+    return (
+        model_config_store.resolve_config_dir(
+            state_root=state_root, fixtures=fixtures, env=env, home=home
+        )
+        / 'pipelines.json'
+    )
 
 
 def pipelines_stat_sig(path=None):
@@ -526,51 +534,61 @@ def normalize_blueprint(raw):
 
 def _read_store_file(target):
     """Read custom pipelines and project bindings from disk gracefully (missing/corrupt -> empty)."""
-    if not target.is_file():
-        return {'version': SCHEMA_VERSION, 'default_pipeline': DEFAULT_PIPELINE_ID, 'pipelines': [], 'project_bindings': {}}
     try:
         raw = json.loads(target.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return {'version': SCHEMA_VERSION, 'default_pipeline': DEFAULT_PIPELINE_ID, 'pipelines': [], 'project_bindings': {}}
-    if not isinstance(raw, dict):
-        return {'version': SCHEMA_VERSION, 'default_pipeline': DEFAULT_PIPELINE_ID, 'pipelines': [], 'project_bindings': {}}
-    raw_pipes = raw.get('pipelines') if isinstance(raw.get('pipelines'), list) else []
-    raw_bindings = raw.get('project_bindings') if isinstance(raw.get('project_bindings'), dict) else {}
-    return {
-        'version': SCHEMA_VERSION,
-        'default_pipeline': DEFAULT_PIPELINE_ID,
-        'pipelines': raw_pipes,
-        'project_bindings': raw_bindings,
-    }
+        if (not isinstance(raw, dict) or not isinstance(raw.get('pipelines', []), list)
+                or not isinstance(raw.get('project_bindings', {}), dict)):
+            raise TypeError('invalid pipeline configuration')
+        return raw, None
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, TypeError, ValueError):
+        return {}, 'Could not read pipelines.json, using built-in pipelines.'
 
 
 def _merge_state(stored):
     """Merge built-in presets with validated custom pipelines and sanitized project bindings."""
-    ordered_ids = [p['id'] for p in BUILTIN_PIPELINES]
     by_id = {p['id']: copy.deepcopy(p) for p in BUILTIN_PIPELINES}
-
+    custom = {}
     for entry in stored.get('pipelines') or ():
         norm, errs, _ = _inspect_blueprint(entry)
         if errs or norm is None:
             continue
         pid = norm['id']
-        if pid == DEFAULT_PIPELINE_ID:
+        if pid == DEFAULT_PIPELINE_ID or pid in custom:
             continue  # Golden baseline software-factory is strictly immutable.
+        custom[pid] = dict(norm)
         norm['builtin'] = pid in BUILTIN_PIPELINE_IDS
         by_id[pid] = norm
-        if pid not in ordered_ids:
-            ordered_ids.append(pid)
 
+    merged = list(by_id.values())
+    default, _ = select_pipeline({'pipelines': merged, 'default_pipeline': stored.get('default_pipeline')})
     bindings = {}
     for proj, pid in sorted((stored.get('project_bindings') or {}).items()):
         if not isinstance(proj, str) or not PROJECT_SLUG_RE.fullmatch(proj):
             continue
         if proj.lower() in projects_module.RESERVED:
             continue
-        if isinstance(pid, str) and pid in by_id and pid != DEFAULT_PIPELINE_ID:
+        if isinstance(pid, str):
+            pid = pid.strip().lower()
+        if isinstance(pid, str) and pid in by_id and pid != default['id']:
             bindings[proj] = pid
 
-    return [by_id[i] for i in ordered_ids], bindings, by_id
+    return {
+        'version': SCHEMA_VERSION,
+        'default_pipeline': default['id'],
+        'pipelines': merged,
+        'project_bindings': bindings,
+    }, list(custom.values())
+
+
+def load_pipeline_state(path=None):
+    """Shared blueprint snapshot without UI profile enrichment."""
+    stored, warning = _read_store_file(default_pipelines_path(path))
+    state, _ = _merge_state(stored)
+    if warning:
+        state['warning'] = warning
+    return state
 
 
 def resolve_dispatcher_identity(profile=None):
@@ -598,18 +616,37 @@ def resolve_dispatcher_identity(profile=None):
     return name, label
 
 
+def _configured_factory_projects():
+    """Public-safe list of project slugs explicitly declared in factory.toml or local profile repositories."""
+    slugs = {}
+    try:
+        from .. import config as config_module
+        cfg = config_module.load_factory_config()
+        for raw_slug in (cfg.projects or {}):
+            slug = str(raw_slug or '').strip()
+            if slug and PROJECT_SLUG_RE.fullmatch(slug) and not store_module.scan(slug):
+                slugs.setdefault(slug.lower(), slug)
+    except (OSError, ValueError, RuntimeError, AttributeError, ImportError):
+        slugs = slugs
+    try:
+        repos = projects_module.repositories()
+        for raw_slug in repos:
+            slug = str(raw_slug or '').strip()
+            if slug and PROJECT_SLUG_RE.fullmatch(slug) and not store_module.scan(slug):
+                slugs.setdefault(slug.lower(), slug)
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        slugs = slugs
+    return sorted(slugs.values(), key=lambda s: (s.lower(), s))
+
+
 def load_pipelines(path=None):
     """Load merged built-in presets, custom pipelines, and project bindings."""
-    target = default_pipelines_path(path)
-    stored = _read_store_file(target)
-    merged, bindings, _ = _merge_state(stored)
+    state = load_pipeline_state(path)
     dispatcher_name, dispatcher_label = resolve_dispatcher_identity()
     return {
         'ok': True,
-        'version': SCHEMA_VERSION,
-        'default_pipeline': DEFAULT_PIPELINE_ID,
-        'pipelines': merged,
-        'project_bindings': bindings,
+        **state,
+        'configured_projects': _configured_factory_projects(),
         'builtin_ids': [p['id'] for p in BUILTIN_PIPELINES],
         'dispatcher_name': dispatcher_name,
         'dispatcher_label': dispatcher_label,
@@ -696,18 +733,11 @@ def mutate_pipelines(path, payload):
                 snap['replayed'] = True
                 return snap
 
-        stored = _read_store_file(target)
-        # Keep only valid persisted custom pipelines (never persist software-factory).
-        custom_list = []
-        custom_ids = set()
-        for entry in stored.get('pipelines') or ():
-            norm, errs, _ = _inspect_blueprint(entry)
-            if errs or norm is None or norm['id'] == DEFAULT_PIPELINE_ID or norm['id'] in custom_ids:
-                continue
-            custom_ids.add(norm['id'])
-            custom_list.append(norm)
-
-        _, bindings, by_id = _merge_state({'pipelines': custom_list, 'project_bindings': stored.get('project_bindings') or {}})
+        stored, _ = _read_store_file(target)
+        state, custom_list = _merge_state(stored)
+        default_id = state['default_pipeline']
+        bindings = state['project_bindings']
+        by_id = {p['id']: p for p in state['pipelines']}
 
         if action == 'upsert_pipeline':
             store_module.require(set(payload) <= {'action', 'request_id', 'pipeline'}, 400, 'invalid', '包含不支援的欄位')
@@ -738,6 +768,8 @@ def mutate_pipelines(path, payload):
             if len(custom_list) == before_len:
                 raise store_module.Error(404, 'missing', f'找不到自訂流水線「{pid}」')
             # Automatically reset any project bound to the deleted pipeline back to default.
+            if pid == default_id:
+                default_id = DEFAULT_PIPELINE_ID
             bindings = {proj: target_id for proj, target_id in bindings.items() if target_id != pid}
 
         elif action == 'bind_project':
@@ -754,7 +786,7 @@ def mutate_pipelines(path, payload):
             store_module.require(not store_module.scan(project), 422, 'sensitive', '專案代號含敏感資料')
 
             pid = payload.get('pipeline_id')
-            if pid is None or pid == '' or pid == DEFAULT_PIPELINE_ID:
+            if pid is None or pid == '' or pid == default_id:
                 bindings.pop(project, None)
             else:
                 store_module.require(
@@ -767,7 +799,7 @@ def mutate_pipelines(path, payload):
 
         persisted = {
             'version': SCHEMA_VERSION,
-            'default_pipeline': DEFAULT_PIPELINE_ID,
+            'default_pipeline': default_id,
             'pipelines': custom_list,
             'project_bindings': dict(sorted(bindings.items())),
         }

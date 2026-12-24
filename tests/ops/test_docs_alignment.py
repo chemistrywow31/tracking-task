@@ -64,7 +64,8 @@ SCRIPTS = {
 # may write next to them.
 F_CLIS = {
     "f-bootstrap", "f-check", "f-codemap", "f-decide", "f-gc", "f-guard-safety.py", "f-hook-lifecycle",
-    "f-hooks", "f-memory-distill", "f-new-project", "f-notify", "f-pre-commit", "f-task-sync", "f-verify", "f-verify-merge",
+    "f-hooks", "f-memory-distill", "f-memory-distill-bg", "f-new-project", "f-notify", "f-pre-commit",
+    "f-ship-preflight", "f-task-sync", "f-verify", "f-verify-merge",
 }  # fmt: skip
 F_NOT_CLI = re.compile(r"^f-(team|hosted|tests|group-bridge)")
 F_CONTRACT = {
@@ -74,12 +75,16 @@ F_CONTRACT = {
     },
     "f-hooks": {"--prefix", "--runners", "--json", "--dry-run", "--no-rules", "--pointer", "--repo", "--strict"},
     "f-memory-distill": {"--version", "--dry-run", "--commit-state"},
+    "f-ship-preflight": {
+        "--pr", "--base", "--repo", "--local-only", "--json", "--skip-checks", "--check-timeout", "--version",
+    },
     "f-verify": {"--version", "--prefix", "--json", "--strict"},
 }  # fmt: skip
 F_SKILL = "factory-setup-doctor"
 F_SKILL_PATH = f"skills/{F_SKILL}/SKILL.md"
 # Sections of F-Team's AGENT-README.md that this repository links to (GitHub heading anchors).
 F_AGENT_README_URL = "https://github.com/chemistrywow31/F-Team/blob/main/AGENT-README.md"
+F_GETTING_STARTED_URL = "https://github.com/chemistrywow31/F-Team/blob/main/docs/GETTING-STARTED.md"
 F_ANCHORS = (
     "3-install-path-b--f-team--tracking-task-tt",
     "8-warn--fail-handling-summary",
@@ -353,8 +358,9 @@ class DocsAlignmentTests(unittest.TestCase):
         for command, flags in F_CONTRACT.items():
             source = (fteam / "bin" / command).read_text(encoding="utf-8")
             self.assertEqual(sorted(f for f in flags if f not in source), [], f"{command}: flags gone from F-Team")
-        for skill in ("task-loop", "product-discovery", "memory-distill"):
+        for skill in ("task-loop", "product-discovery", "memory-distill", "ship-review"):
             self.assertTrue((fteam / "skills" / skill / "SKILL.md").is_file(), skill)
+        self.assertTrue((fteam / "docs" / "GETTING-STARTED.md").is_file(), "docs/GETTING-STARTED.md")
         skill = fteam / F_SKILL_PATH
         if not skill.exists():
             self.skipTest("this F-Team checkout predates the factory-setup-doctor skill")
@@ -441,12 +447,39 @@ class DocsAlignmentTests(unittest.TestCase):
 
     def test_install_procedure_has_one_home(self) -> None:
         """Other guides point at AGENT-README.md; the root files point back at the references."""
-        for rel in ("docs/LLM-TT-OPERATIONS.md", "docs/PAIRING-WITH-F-TEAM.md", "docs/ARCHITECTURE.md"):
+        for rel in ("docs/LLM-TT-OPERATIONS.md", "docs/PAIRING-WITH-F-TEAM.md", "docs/ARCHITECTURE.md", "docs/PROJECT-ONBOARDING.md"):
             self.assertIn("(../AGENT-README.md)", self.docs[REPO / rel], rel)
-        for target in ("docs/LLM-TT-OPERATIONS.md", "docs/PAIRING-WITH-F-TEAM.md", "docs/ARCHITECTURE.md", "hooks/README.md", "AGENTS.md"):
+        for target in ("docs/PROJECT-ONBOARDING.md", "docs/LLM-TT-OPERATIONS.md", "docs/PAIRING-WITH-F-TEAM.md", "docs/ARCHITECTURE.md", "hooks/README.md", "AGENTS.md"):
             self.assertIn(f"]({target})", self.docs[AGENT_README], target)
         self.assertNotIn("## 1. Task Lifecycle Command Sequence", self.docs[AGENT_README], "the operating runbook is linked, not copied")
         self.assertIn("(AGENT-README.md)", self.docs[README])
+
+    def test_project_onboarding_and_f_team_v041_alignment(self) -> None:
+        onboarding_path = REPO / "docs" / "PROJECT-ONBOARDING.md"
+        self.assertTrue(onboarding_path.is_file(), "docs/PROJECT-ONBOARDING.md must exist")
+        onboarding = self.docs[onboarding_path]
+        for needle in (
+            "(../AGENT-README.md)",
+            "factory.toml",
+            "tt-sync split",
+            "--append-note",
+            "pipeline-builder",
+            "Mode A",
+            "Mode B",
+            "Mode C",
+            F_GETTING_STARTED_URL,
+        ):
+            self.assertIn(needle, onboarding, f"docs/PROJECT-ONBOARDING.md missing {needle!r}")
+        for root_path in (README, AGENT_README):
+            root_text = self.docs[root_path]
+            self.assertIn("docs/PROJECT-ONBOARDING.md", root_text, self.rel(root_path))
+            self.assertIn(F_GETTING_STARTED_URL, root_text, self.rel(root_path))
+        pairing = self.docs[REPO / "docs" / "PAIRING-WITH-F-TEAM.md"]
+        for needle in ("PROJECT-ONBOARDING.md", F_GETTING_STARTED_URL, "f-ship-preflight", "ship-review"):
+            self.assertIn(needle, pairing, f"docs/PAIRING-WITH-F-TEAM.md missing {needle!r}")
+        skill_text = self.docs[REPO / "skills" / "pipeline-builder" / "SKILL.md"]
+        self.assertIn("3 至 8 站", skill_text)
+        self.assertNotIn("3 至 6 站", skill_text)
 
     def test_setup_doctor_skill_lives_only_in_f_team(self) -> None:
         for rel in ("README.md", "AGENT-README.md", "docs/PAIRING-WITH-F-TEAM.md"):

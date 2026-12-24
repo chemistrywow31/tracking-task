@@ -198,6 +198,59 @@
       ],
       "models": [
         {
+          "id": "gpt-6.3-astra",
+          "label": "gpt-6.3-astra",
+          "resolves_to": "gpt-6.3-astra",
+          "verified": true,
+          "source": "models_cache.json",
+          "unavailable_until": null,
+          "unavailable_reason": null,
+          "efforts": [
+            {
+              "id": "low",
+              "cli_model": "gpt-6.3-astra",
+              "cli_effort": "low",
+              "verified": true,
+              "source": "models_cache.json"
+            },
+            {
+              "id": "medium",
+              "cli_model": "gpt-6.3-astra",
+              "cli_effort": "medium",
+              "verified": true,
+              "source": "models_cache.json"
+            },
+            {
+              "id": "high",
+              "cli_model": "gpt-6.3-astra",
+              "cli_effort": "high",
+              "verified": true,
+              "source": "models_cache.json"
+            },
+            {
+              "id": "xhigh",
+              "cli_model": "gpt-6.3-astra",
+              "cli_effort": "xhigh",
+              "verified": true,
+              "source": "models_cache.json"
+            },
+            {
+              "id": "max",
+              "cli_model": "gpt-6.3-astra",
+              "cli_effort": "max",
+              "verified": true,
+              "source": "models_cache.json"
+            },
+            {
+              "id": "ultra",
+              "cli_model": "gpt-6.3-astra",
+              "cli_effort": "ultra",
+              "verified": true,
+              "source": "models_cache.json"
+            }
+          ]
+        },
+        {
           "id": "gpt-6.2-sol",
           "label": "gpt-6.2-sol",
           "resolves_to": "gpt-6.2-sol",

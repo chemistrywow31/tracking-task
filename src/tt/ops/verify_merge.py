@@ -59,8 +59,12 @@ def verify_merge_sha(
     }
 
 
+# Program name shown in usage and error text; a wrapper installed under another name sets it before main()
+PROG = "tt verify-merge"
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="tt verify-merge", description="Deterministic git merge verification")
+    ap = argparse.ArgumentParser(prog=PROG, description="Deterministic git merge verification")
     ap.add_argument("repo", help="Path to git repository")
     ap.add_argument("sha", help="Commit SHA to verify on target ref")
     ap.add_argument("--ref", default="origin/main", help="Target main ref (default: origin/main)")

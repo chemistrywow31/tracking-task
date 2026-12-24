@@ -21,8 +21,8 @@ Options:
   --dry-run       Show planned actions without modifying any files
   --prefix DIR    Install CLI symlinks into DIR/bin (default: $HOME/.local)
   --force         Replace existing symlinks pointing to a different target (prints previous target)
-  --init-config   Copy generic factory.toml / local.json / pipelines.json into ~/.config/tt/
-                  only when absent (chmod 600; NEVER overwrites existing files)
+  --init-config   Copy generic factory.toml / local.json / pipelines.json / model-catalog.json
+                  into ~/.config/tt/ only when absent (chmod 600; NEVER overwrites existing files)
   --with-skills   Symlink skills/pipeline-builder into $HOME/.agents/skills/
   --with-claude   Also symlink skills into $HOME/.claude/skills/
   --with-codex    Also symlink skills into $HOME/.codex/skills/
@@ -209,8 +209,9 @@ if [ "$INIT_CONFIG" = "1" ]; then
   copy_if_missing_0600 "${REPO_ROOT}/examples/factory.toml.example" "${CONFIG_DIR}/factory.toml"
   copy_if_missing_0600 "${REPO_ROOT}/examples/local.json.example" "${CONFIG_DIR}/local.json"
   copy_if_missing_0600 "${REPO_ROOT}/examples/pipelines.json.example" "${CONFIG_DIR}/pipelines.json"
+  copy_if_missing_0600 "${REPO_ROOT}/examples/model-catalog.example.json" "${CONFIG_DIR}/model-catalog.json"
 else
-  echo "  [skip] Re-run with --init-config to initialize 0600 ~/.config/tt/{factory.toml,local.json,pipelines.json}."
+  echo "  [skip] Re-run with --init-config to initialize 0600 ~/.config/tt/{factory.toml,local.json,pipelines.json,model-catalog.json}."
 fi
 echo ""
 

@@ -16,7 +16,15 @@ Open `/?view=office` and use the top toolbar **辦公室類型** dropdown to swi
 
 - Each Scenic Elevator floor (`F1`, `F2`, …) can independently select its own Office Type.
 - Selections persist outside Git in `~/.config/tt/office.json` (overridable via `TT_OFFICE_PREFS_PATH`) under `office_type` and `floor_packs: { "0": "software-hq", "1": "creative-studio" }`.
-- The divergence meter by the Boss doorway has an optional "open the site" link. No address ships with `tt`: set `"divergence_meter": { "site_url": "https://…" }` in the same file (or `POST /api/office/prefs`). Only a plain `https://` address without userinfo or a port is accepted; while the value is empty the link is not shown. The Office view reads its preferences when it opens, so reopen it after a change.
+
+### Reversible Empty-Desk Hiding (`display.hidden_empty_projects`)
+
+Office preferences also support reversible view-only hiding of idle project desks under `display.hidden_empty_projects` (`string[]`, normalized lowercase, deduplicated, up to 200 valid project codes, persisted atomically with `0600` permissions in `~/.config/tt/office.json`):
+
+- **Coexistence**: stored alongside `display.active_projects_only` and `display.show_path_preview`, operating independently from the global active-only toggle.
+- **Strict eligibility**: a desk can be hidden only when the project has `0` open tasks (`draft`, `waiting`, `ready`, `claiming`, `running`, `saved`, `review`, `decision`, `blocked`, and `paused` tasks all count as open) and no credible active worker/bot from a fresh sensor snapshot. When data is insufficient or any source reports open work, the desk stays visible.
+- **Automatic reappearance**: when a hidden project receives a new open task or credible active worker, its desk and Boss Health Matrix card reappear immediately and the project is pruned from `display.hidden_empty_projects` so it will not unexpectedly vanish the next time it empties.
+- **View-only scope**: hiding an empty desk never calls `/api/studio/project-update`, never writes `project.archived`, never alters `factory.toml` or `pipelines.json`, and never removes projects from Quick Dispatch candidates, Board/List history filters, Search, Dashboard metrics, Trends reports, or task deep links. Users can restore individual desks or all hidden desks at any time from the Boss Command Deck or the Office Scene popover.
 
 ---
 

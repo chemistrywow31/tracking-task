@@ -549,7 +549,7 @@ async function main() {
       'direct mount & assets: 2048x1280 map, walkmask.json, manifest.json, 9 masks, 47 paper-dolls, 18 monsters loaded with 0 native selects',
       mountedOk && hasCoreAssets && maskAssets.length === 9 && dollAssets.length === 47 && monAssets.length === 18
         && initInspect.nativeSelects === 0 && initInspect.noHScroll && initInspect.uniqueColors >= 30
-        && initInspect.navBtns.join(',') === 'navDashboard,navStudio,navOffice,navRpg,list,board',
+        && initInspect.navBtns.join(',') === 'navDashboard,navTrends,navStudio,navOffice,navRpg,list,board',
       JSON.stringify({
         mountedOk, hasCoreAssets,
         masks: maskAssets.length, paperdoll: dollAssets.length, monsters: monAssets.length,

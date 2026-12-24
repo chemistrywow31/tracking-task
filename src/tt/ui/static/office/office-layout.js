@@ -73,7 +73,11 @@ const NORTH_DESK_H = 130;
 // >= 90px clear of left panoramic planters x<=238, >= 224px clear of Espresso Bar x=1280!).
 export const ISLAND_COL_XS = Object.freeze([290, 484, 678, 872]);
 const ISLAND_COL_TXS = Object.freeze([9, 15, 21, 27]);
+const NORTH_DESK_FG_SORT_OFFSET = 56;
+
 function makePodSlot(slotId, row, col, tx, ty, x, y, w, h, facing, podStyle, hasFg, seatWx, seatWy, entryWx, entryWy, fgSortY = 0) {
+  const layerProp = hasFg ? 'pod_desk_south_fg' : 'pod_desk_north_fg';
+  const layerSortY = hasFg ? fgSortY : (y + NORTH_DESK_FG_SORT_OFFSET);
   return Object.freeze({
     slotId,
     row,
@@ -92,6 +96,8 @@ function makePodSlot(slotId, row, col, tx, ty, x, y, w, h, facing, podStyle, has
     hasFg,
     fgProp: hasFg ? 'pod_desk_south_fg' : null,
     fgSortY: hasFg ? fgSortY : 0,
+    layerProp,
+    layerSortY,
     seatWx,
     seatWy,
     entryWx,
@@ -325,7 +331,7 @@ function normalizeBlueprint(blueprint) {
 
 function normalizeProjects(projects) {
   if (!Array.isArray(projects)) return [];
-  const seen = new Set();
+  const byLower = new Map();
   const out = [];
   for (const item of projects) {
     let id = '';
@@ -337,9 +343,18 @@ function normalizeProjects(projects) {
       id = String(item.id || item.project || '').trim();
       label = String(item.label || item.name || id).trim();
     }
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    out.push({ id, label: label || id });
+    if (!id) continue;
+    const lower = id.toLowerCase();
+    const existing = byLower.get(lower);
+    if (existing) {
+      if ((!existing.label || existing.label === existing.id) && label && label !== id) {
+        existing.label = label;
+      }
+      continue;
+    }
+    const entry = { id, label: label || id };
+    byLower.set(lower, entry);
+    out.push(entry);
   }
   return out;
 }
@@ -1718,6 +1733,8 @@ export function computeOfficeFloorplan(blueprint, projects = [], options = {}) {
         hasFg: Boolean(sl.hasFg),
         fgProp: sl.fgProp || null,
         fgSortY: Number(sl.fgSortY) || 0,
+        layerProp: sl.layerProp || (sl.hasFg ? 'pod_desk_south_fg' : 'pod_desk_north_fg'),
+        layerSortY: Number(sl.layerSortY) || (sl.hasFg ? (Number(sl.fgSortY) || (sl.y + 84)) : (sl.y + NORTH_DESK_FG_SORT_OFFSET)),
         podRect: { x: sl.x, y: sl.y, w: sl.w, h: sl.h },
         counterRect: buildCounterRectForSlot(sl),
         seatPoint: { x: sl.seatWx, y: sl.seatWy, wx: sl.seatWx, wy: sl.seatWy },
@@ -1752,6 +1769,8 @@ export function computeOfficeFloorplan(blueprint, projects = [], options = {}) {
       hasFg: Boolean(sl.hasFg),
       fgProp: sl.fgProp || null,
       fgSortY: Number(sl.fgSortY) || 0,
+      layerProp: sl.layerProp || (sl.hasFg ? 'pod_desk_south_fg' : 'pod_desk_north_fg'),
+      layerSortY: Number(sl.layerSortY) || (sl.hasFg ? (Number(sl.fgSortY) || (sl.y + 84)) : (sl.y + NORTH_DESK_FG_SORT_OFFSET)),
       podRect: { x: sl.x, y: sl.y, w: sl.w, h: sl.h },
       counterRect: null,
       seatPoint: { x: sl.seatWx, y: sl.seatWy, wx: sl.seatWx, wy: sl.seatWy },
@@ -1956,6 +1975,13 @@ export function getRoomForTask(floorplan, stageKey, projectId = null) {
   if (pid) {
     const projectRoom = floorplan.roomsById[`project:${key}:${pid}`];
     if (projectRoom) return projectRoom;
+    const lowerPid = pid.toLowerCase();
+    if (Array.isArray(floorplan.rooms)) {
+      const ciRoom = floorplan.rooms.find(
+        (r) => r.kind === 'project' && r.stageKey === key && String(r.projectId || '').toLowerCase() === lowerPid,
+      );
+      if (ciRoom) return ciRoom;
+    }
   }
 
   const deptRoom = floorplan.roomsById[`dept:${key}`];
@@ -2006,7 +2032,10 @@ export function getRoomForTask(floorplan, stageKey, projectId = null) {
       return aliasedRoom;
     }
     if (pid && Array.isArray(floorplan.rooms)) {
-      const projPod = floorplan.rooms.find((r) => r.kind === 'project' && r.projectId === pid);
+      const lowerPid = pid.toLowerCase();
+      const projPod = floorplan.rooms.find(
+        (r) => r.kind === 'project' && (r.projectId === pid || String(r.projectId || '').toLowerCase() === lowerPid),
+      );
       if (projPod) return projPod;
     }
     if (aliasedRoom) {

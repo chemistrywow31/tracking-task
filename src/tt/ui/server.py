@@ -31,17 +31,21 @@ FIXTURES = SRC.parent/'fixtures'
 # Direct script entry (bin/serve runs this file with -IB): trust only our own src tree.
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
-from tt import paths, migrate  # noqa: E402
+from tt import paths, migrate, model_config_store  # noqa: E402
 from tt.harnesses import hooks as hook_ingress, spi as hook_spi, transports as hook_transports  # noqa: E402
-from tt.ui import store as store_module, parallel_api  # noqa: E402
-from tt.ui import blocked_asks as blocked_asks_module, dashboard as dashboard_module, dbconn, events as events_module, groups_api, office as office_module, pipelines as pipelines_module, projects as projects_module, rpg as rpg_module, sense as sense_module  # noqa: E402
+from tt.ui import store as store_module, parallel_api, models_api  # noqa: E402
+from tt.ui import blocked_asks as blocked_asks_module, dashboard as dashboard_module, dbconn, events as events_module, groups_api, office as office_module, pipelines as pipelines_module, projects as projects_module, rpg as rpg_module, sense as sense_module, trends as trends_module  # noqa: E402
 store = vars(store_module)
 Error = store['Error']
 require = store['require']
 RESOURCES = {'/': ('index.html','text/html'), '/app.css': ('app.css','text/css'),
              '/app.js': ('app.js','text/javascript'), '/md.js': ('md.js','text/javascript'),
              '/dashboard.css': ('dashboard.css','text/css'), '/dashboard.js': ('dashboard.js','text/javascript'),
+             '/trends-report.css': ('trends-report.css','text/css'), '/trends-report.js': ('trends-report.js','text/javascript'),
              '/groups.css': ('groups.css','text/css'), '/groups.js': ('groups.js','text/javascript'),
+             '/requirement-view.js': ('requirement-view.js','text/javascript'),
+             '/model-settings.css': ('model-settings.css','text/css'), '/model-settings.js': ('model-settings.js','text/javascript'),
+             '/scroll-guard.js': ('scroll-guard.js','text/javascript'),
              '/studio.css': ('studio.css','text/css'), '/studio.js': ('studio.js','text/javascript'),
              '/studio-scene.js': ('studio-scene.js','text/javascript'),
              '/router.js': ('router.js','text/javascript'), '/live.js': ('live.js','text/javascript'),
@@ -93,7 +97,7 @@ _RPG_STATIC_PREFIXES = frozenset({'/static/rpg/', '/static/assets/rpg/', '/rpg/'
 _ASSET_VER_QUERY_RE = re.compile(r'v=[A-Za-z0-9_-]{1,32}')
 _FORBIDDEN_ENCODED_RE = re.compile(r'%(?:00|2[ef]|5c)', re.I)
 # Overview routes (Stage 2b), dispatched to _handle_v2 before the task routes.
-V2 = {'/api/dashboard','/api/projects','/api/events','/api/events/poll'}
+V2 = {'/api/dashboard','/api/trends','/api/projects','/api/events','/api/events/poll'}
 _live_lock = threading.Lock()
 # Stage E POST routes under /api/parallel/tasks/<id>/ → store.mutate action (gate-resolve: CLI only).
 PARALLEL_POST = {'inputs': 'parallel/scope', 'judge': 'parallel/judge', 'retry': 'parallel/retry',
@@ -183,6 +187,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith('/api/v1/hooks/') or parts.path.startswith('/api/v1/hooks/'):
             return self._handle_hook(parts, host)
         require(host in (f'127.0.0.1:{port}',f'localhost:{port}'),403,'host','主機不符')
+        model_route = re.fullmatch(r'/api/tasks/([^/?#]+)/model/(config|inherit|receipt)', self.path)
+        if self.path == '/api/config/models' or model_route:
+            if self.command == 'GET' and not model_route:
+                return self.reply(200, models_api.show(self.server))
+            require(self.command == 'POST' or (self.command == 'PUT' and not model_route),
+                    405, 'method_not_allowed', '不支援的方法')
+            result = models_api.write(self.server, self.json_body(host),
+                                      unquote(model_route[1]) if model_route else None,
+                                      model_route[2] if model_route else None)
+            if not result['replayed']:
+                tasks_cache(self.server).invalidate()
+                self._poke_events()
+            return self.reply(200, result)
+        require(self.command != 'PUT', 404, 'missing', '找不到操作')
         if self.path.startswith('/api/parallel/'):
             return self._handle_parallel(parts)
         if parts.path == '/api/groups' or parts.path.startswith('/api/groups/'):
@@ -208,6 +226,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.database,
                     unquote(m_nudge[1]),
                     data,
+                    model_options=models_api.location(self.server),
                     hub_path=getattr(self.server, 'hub_db', None),
                 )
                 if status == 200:
@@ -219,7 +238,8 @@ class Handler(BaseHTTPRequestHandler):
                 m = re.fullmatch(r'/api/tasks/([^/?#]+)/(priority|move|pause|resume|draft/(?:save|ready|unready)|model/(?:set|reset|defaults|chain_set|chain_reset)|parallel/set)',self.path)
                 require(m,404,'missing','找不到操作')
                 key,action = unquote(m[1]),m[2]
-            result = store['write'](self.server.database,key,action,data,catalog_path=self.server.catalog_path)
+            result = store['write'](self.server.database,key,action,data,catalog_path=self.server.catalog_path,
+                                    model_options=models_api.location(self.server))
             self._poke_events()
             return self.reply(201 if action=='create' else 200,result)
         # Static files keep exact paths; only "/" may carry a query (the overview keeps its state in the URL).
@@ -267,7 +287,9 @@ class Handler(BaseHTTPRequestHandler):
         with contextlib.closing(store['connection'](self.server.database,True)) as db:
             db.execute('BEGIN')
             result = store['read'](db,unquote(route[1]),'draft' if route[2] else 'tasks',
-                                   catalog_path=self.server.catalog_path)
+                                   catalog_path=self.server.catalog_path,
+                                   full_requirement=not route[2], full_model=not route[2],
+                                   model_options=models_api.location(self.server))
         self.reply(200,result)
 
     def _handle_hook(self, parts, host):
@@ -415,7 +437,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 out.update(api.echoed(db,data.get('request_id')))
             return out
-        result = store['write'](self.server.database,key,action,data,catalog_path=self.server.catalog_path,after=after)
+        result = store['write'](self.server.database,key,action,data,catalog_path=self.server.catalog_path,after=after,
+                                model_options=models_api.location(self.server))
         self._poke_events()
         return self.reply(200,result)
 
@@ -425,11 +448,13 @@ class Handler(BaseHTTPRequestHandler):
         hub_db = getattr(self.server, 'hub_db', None)
         if parts.path == '/api/sense':
             require(self.command == 'GET', 404, 'missing', '找不到操作')
-            return self.reply(200, sense_module.read_hub_sense(hub_db, tt_db_path=self.server.database))
+            return self.reply(200, sense_module.read_hub_sense(
+                hub_db, tt_db_path=self.server.database, model_options=models_api.location(self.server)))
         require(self.command == 'POST', 404, 'missing', '找不到操作')
         self.json_body(host)
         self.connection.settimeout(20)
-        status, payload = sense_module.run_sense(self.server.database, hub_path=hub_db)
+        status, payload = sense_module.run_sense(
+            self.server.database, hub_path=hub_db, model_options=models_api.location(self.server))
         if status == 200:
             self._poke_events()
         return self.reply(status, payload)
@@ -437,7 +462,11 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_pipelines(self, parts, host):
         """GET /api/pipelines (presets + custom + bindings) and POST /api/pipelines (CSRF-protected CRUD)."""
         require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
-        p_path = pipelines_module.default_pipelines_path(getattr(self.server, 'pipelines_path', None))
+        p_path = pipelines_module.default_pipelines_path(
+            getattr(self.server, 'pipelines_path', None),
+            state_root=getattr(self.server, 'state_root', None),
+            fixtures=bool(getattr(self.server, 'fixtures_mode', False)),
+        )
         if self.command == 'GET':
             return self.reply(200, pipelines_module.load_pipelines(p_path))
         require(self.command == 'POST', 404, 'missing', '找不到操作')
@@ -577,7 +606,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(200, data, mime)
 
     def _handle_office(self, parts, host):
-        """Office World API: prefs, handoffs, packs, pack-asset, decisions, bot-talk, and blocked asks."""
+        """Office World API: prefs, handoffs, packs, pack-asset, decisions, bot-talk, and blocked asks
+        (the list of everything that waits on the owner, read by every view)."""
         packs_dir = getattr(self.server, 'office_packs_dir', None)
         if parts.path == '/api/office/blocked-asks':
             # On-demand and cached: never part of the first paint (/api/tasks, /api/dashboard)
@@ -591,6 +621,7 @@ class Handler(BaseHTTPRequestHandler):
                 refresh=bool(params),
                 owner_aliases=_owner_aliases(),
                 runner=getattr(self.server, 'blocked_asks_runner', None),
+                detail_roots=getattr(self.server, 'detail_roots', None),
             ))
 
         if parts.path == '/api/office/blocked-asks/answer':
@@ -603,10 +634,26 @@ class Handler(BaseHTTPRequestHandler):
                 data,
                 hub_path=getattr(self.server, 'hub_db', None),
                 relay_config_path=getattr(self.server, 'office_relay_path', None),
+                model_options=models_api.location(self.server),
                 runner=getattr(self.server, 'blocked_asks_runner', None),
             )
             if status == 200 and payload.get('kind') == 'tt_task' and not payload.get('replayed'):
                 self._poke_events()
+            return self.reply(status, payload)
+
+        if parts.path in ('/api/office/blocked-asks/dismiss', '/api/office/blocked-asks/locate'):
+            # Neither approves anything: one relabels a stale coding-tool prompt, the other shows a terminal
+            require(self.command == 'POST', 405, 'method_not_allowed', '不支援的方法')
+            require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
+            data = self.json_body(host)
+            if parts.path.endswith('/dismiss'):
+                status, payload = blocked_asks_module.dismiss_cli_wait(self.server.database, data)
+                if payload.get('dismissed'):
+                    self._poke_events()
+            else:
+                self.connection.settimeout(20)
+                status, payload = blocked_asks_module.locate_worker_wait(
+                    data, runner=getattr(self.server, 'blocked_asks_runner', None))
             return self.reply(status, payload)
 
         if parts.path == '/api/office/prefs':
@@ -680,6 +727,7 @@ class Handler(BaseHTTPRequestHandler):
                 data,
                 hub_path=getattr(self.server, 'hub_db', None),
                 relay_config_path=getattr(self.server, 'office_relay_path', None),
+                model_options=models_api.location(self.server),
             )
             if status == 201:
                 self._poke_events()
@@ -715,7 +763,8 @@ class Handler(BaseHTTPRequestHandler):
         task under ``ship:<task_id>``: a tier computed from the wrong rows would stay wrong for good.
         """
         try:
-            snap = store['read'](db, None, 'tasks', catalog_path=self.server.catalog_path)
+            snap = store['read'](db, None, 'tasks', catalog_path=self.server.catalog_path,
+                                 model_options=models_api.location(self.server))
             task_list = list(snap.get('tasks', [])) if isinstance(snap, dict) else []
             if task_list:
                 cols = {r[1] for r in db.execute('PRAGMA table_info(task)').fetchall()}
@@ -802,7 +851,7 @@ class Handler(BaseHTTPRequestHandler):
                     payload['relay'] = sense_module.trigger_instant_relay(
                         self.server.database,
                         getattr(self.server, 'hub_db', None),
-                        payload['task_id'],
+                        payload['task_id'], model_options=models_api.location(self.server),
                     )
             return self.reply(status, payload)
         if parts.path == '/api/studio/project-update':
@@ -818,7 +867,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload['relay'] = sense_module.trigger_instant_relay(
                     self.server.database,
                     getattr(self.server, 'hub_db', None),
-                    payload['id'],
+                    payload['id'], model_options=models_api.location(self.server),
                 )
             else:
                 payload['relay'] = dict(relay_status='skipped', reason='wake_disabled')
@@ -854,12 +903,12 @@ class Handler(BaseHTTPRequestHandler):
             require(not parts.query and '?' not in self.path, 404, 'missing', '找不到頁面')
             with contextlib.closing(store['connection'](self.server.database, True)) as db:
                 db.execute('BEGIN')
-                result = groups_api.get_group(db, gid, owner_aliases=aliases)
+                result = groups_api.get_group(db, gid, owner_aliases=aliases, model_options=models_api.location(self.server))
             return self.reply(200, result)
         params = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query))
         with contextlib.closing(store['connection'](self.server.database, True)) as db:
             db.execute('BEGIN')
-            result = groups_api.list_tree(db, params, owner_aliases=aliases)
+            result = groups_api.list_tree(db, params, owner_aliases=aliases, model_options=models_api.location(self.server))
         return self.reply(200, result)
 
     def _handle_v2(self, parts, host):
@@ -885,6 +934,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,board.get(query))
             except dashboard_module.Invalid as exc:
                 return self.reply(400,dict(code='invalid',message=str(exc)))
+        if parts.path=='/api/trends':
+            try:
+                q = trends_module.parse_query(params)
+                with contextlib.closing(store['connection'](self.server.database, True)) as db:
+                    db.execute('BEGIN')
+                    payload = trends_module.aggregate(db, days=q['days'], project=q['project'])
+                return self.reply(200, payload)
+            except trends_module.Invalid as exc:
+                return self.reply(400, dict(code='invalid', message=str(exc)))
         if parts.path=='/api/projects':
             require(not parts.query,404,'missing','找不到頁面')
             db = events_module.read_only(self.server.database)
@@ -963,6 +1021,7 @@ class Handler(BaseHTTPRequestHandler):
     internal = _internal_error
 
     do_POST = do_GET
+    do_PUT = do_GET
 
 
 db_busy = dbconn.busy  # SQLITE_BUSY / SQLITE_LOCKED / SQLITE_IOERR_LOCK: transient lock contention -> 503, never 500
@@ -1003,10 +1062,11 @@ class TasksCache:
 
       - the database: its file signature (a commit rewrites the file, or its -wal), the content revision and
         the liveness revision (live_seen_at comes from heartbeats);
-      - the model catalog file signature and the asset version;
+      - the catalog, model settings and pipeline file signatures and the asset version;
       - a TASKS_CACHE_TTL-second time bucket, because a few figures move with the clock alone.
 
-    The ETag is a SHA-256 of the body, so it changes exactly when the bytes do. Errors are never stored.
+    The ETag hashes the body and model and pipeline signatures, including changes that affect
+    detail views alone. Errors are never stored.
     """
 
     def __init__(self, ttl=TASKS_CACHE_TTL, clock=time.time):
@@ -1020,8 +1080,15 @@ class TasksCache:
         """File signatures, taken before the snapshot they are stored with: a write landing in between can only
         make the stored body newer than its key (one extra rebuild), never older."""
         database = str(http.database)
+        options = models_api.location(http)
         return (_file_sig(database), _file_sig(database + '-wal'),
-                _file_sig(store['catalog']['locate'](http.catalog_path)), _server_asset_ver(http))
+                _file_sig(store['catalog']['locate'](http.catalog_path)), _server_asset_ver(http),
+                model_config_store.get_model_config_signature(options['config_dir']),
+                pipelines_module.pipelines_stat_sig(options['pipelines_path']))
+
+    def invalidate(self):
+        with self.lock:
+            self.entry = None
 
     def _lookup(self, key):
         with self.lock:
@@ -1050,11 +1117,12 @@ class TasksCache:
                 db.execute('BEGIN')  # one snapshot for the revisions and the list
                 tables = events_module.table_names(db)
                 key = (inputs, events_module.data_rev(db, tables), events_module.sense_rev(db, tables), now // self.ttl)
-                result = store['read'](db, None, 'tasks', catalog_path=http.catalog_path, now=now)
+                result = store['read'](db, None, 'tasks', catalog_path=http.catalog_path, now=now,
+                                       model_options=models_api.location(http))
             if isinstance(result, dict):
                 result = dict(result, asset_ver=_server_asset_ver(http))
             body = json.dumps(result, ensure_ascii=False).encode()
-            etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+            etag = '"' + hashlib.sha256(body + repr(inputs[-2:]).encode()).hexdigest()[:32] + '"'
             with self.lock:
                 self.misses += 1
                 self.entry = (key, etag, body)
@@ -1090,11 +1158,16 @@ def live(http):
         if getattr(http,'events_hub',None) is None:
             http.stop_event = getattr(http,'stop_event',None) or threading.Event()
             hub_db = sense_module.hub_db_path(getattr(http, 'hub_db', None))
-            p_path = pipelines_module.default_pipelines_path(getattr(http, 'pipelines_path', None))
+            p_path = pipelines_module.default_pipelines_path(
+                getattr(http, 'pipelines_path', None),
+                state_root=getattr(http, 'state_root', None),
+                fixtures=bool(getattr(http, 'fixtures_mode', False)),
+            )
             o_path = office_module.default_prefs_path(getattr(http, 'office_prefs_path', None))
             http.events_hub = events_module.Hub(
                 http.database, http.stop_event, hub_db=hub_db,
                 asset_ver=ver, pipelines_path=p_path, office_prefs_path=o_path,
+                config_dir=models_api.location(http)['config_dir'],
             ).start()
         elif getattr(http.events_hub,'asset_ver',None) is None:
             http.events_hub.asset_ver = ver
@@ -1165,7 +1238,7 @@ def stop(root,record,control):
 
 def run(args):
     os.umask(0o077)
-    root = Path(args.state_root).absolute()
+    root = Path(args.state_root or paths.state).absolute()
     root.mkdir(mode=0o700,parents=True,exist_ok=True)
     checked(root,stat.S_ISDIR)
     record,control = root/'ui-instance.json',root/'ui-control.sock'
@@ -1184,6 +1257,17 @@ def run(args):
             return
         mode = 'fixtures' if args.fixtures else 'production'
         with tempfile.TemporaryDirectory(prefix='tracker-ui-') as folder, bind(0 if args.fixtures else args.port) as http, socket.socket(socket.AF_UNIX) as listener:
+            http.fixtures_mode = bool(args.fixtures)
+            effective_state_root = root if args.state_root else os.environ.get('TT_STATE_ROOT')
+            if args.fixtures:
+                http.state_root = root
+                http.config_dir = root / 'config'
+                http.pipelines_path = os.environ.get('TT_PIPELINES_PATH') or root / 'config' / 'pipelines.json'
+            else:
+                if effective_state_root:
+                    http.state_root = Path(effective_state_root).expanduser()
+                http.config_dir = model_config_store.resolve_config_dir(state_root=effective_state_root)
+                http.pipelines_path = pipelines_module.default_pipelines_path(state_root=effective_state_root)
             http.catalog_path = args.catalog
             http.hook_token_path = getattr(args, 'hook_token_file', None)
             http.hook_enabled = bool(http.hook_token_path)
@@ -1247,7 +1331,7 @@ if __name__=='__main__':
     group.add_argument('--stop',action='store_true')
     group.add_argument('--production',action='store_true',help=argparse.SUPPRESS)
     group.add_argument('--fixtures',action='store_true')
-    parser.add_argument('--state-root',default=paths.state)
+    parser.add_argument('--state-root')
     parser.add_argument('--port',type=int,default=0,help='fixed loopback port for a managed launcher (default: random)')
     parser.add_argument('--catalog',help='model catalog path (fixture mode defaults to fixtures/catalog.sample.json)')
     parser.add_argument('--hook-token-file',help='optional 0600 bearer token file to enable POST /api/v1/hooks/<h>/<e>')

@@ -733,10 +733,12 @@ export function createRpgView({
         return data;
       }
     } catch (err) {
-      // The host's api() throws the server's JSON body as the error: its `code` tells a busy database from a
-      // real failure.
+      // The host's api() throws the server's JSON body as the error: its `code` and `detail` tell a busy
+      // database or a runner failure apart from an offline host.
       const failure = { ok: false, offline: true, message: err?.message || 'offline' };
       if (typeof err?.code === 'string') failure.code = err.code;
+      if (typeof err?.detail === 'string' && err.detail.trim()) failure.detail = err.detail.trim();
+      if (Number.isInteger(err?.status)) failure.status = err.status;
       return failure;
     }
     return { ok: false, offline: true, message: 'no_api' };

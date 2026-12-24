@@ -1,15 +1,15 @@
 """Bidirectional Local-First <-> Self-Hosted Hub Sync Client (`tt hub-sync`).
 
 Hard Red-Line Guarantee (enforced BEFORE any HTTP request leaves this machine AND on pull):
-- Decisions: ONLY rows with ``cloud_sync = 1``, non-confidential scope/markers, and 0 secret leaks.
+- Decisions: ONLY rows whose ``cloud_sync`` is exactly 1, non-confidential scope/markers, and 0 secret leaks.
 - Mailbox: ONLY rows with non-confidential scope/agents/markers and 0 secret leaks.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
-import os
 import sys
 import time
 import urllib.error
@@ -32,7 +32,7 @@ def resolve_client_env_path(
 ) -> Path:
     if env_file is not None and str(env_file).strip():
         return Path(str(env_file)).expanduser()
-    override = os.environ.get("TT_HUB_CLIENT_ENV", "").strip()
+    override = cfg_mod.env("TT_HUB_CLIENT_ENV").strip()
     if override:
         return Path(override).expanduser()
     if config is not None:
@@ -78,6 +78,21 @@ def _read_token_file(path_str: str) -> str:
     return val
 
 
+def _file_value(file_cfg: dict[str, str], name: str) -> str:
+    """A client.env value under the setting's own name or any legacy name registered for it."""
+    for key in cfg_mod.env_names(name):
+        val = file_cfg.get(key, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _state_keys(cfg: FactoryConfig) -> tuple[str, str, str]:
+    """(push cursor key, pull cursor key, delivery state of a pulled mail) for this deployment."""
+    prefix = cfg.hub_sync.state_prefix
+    return f"{prefix}_last_push_at", f"{prefix}_last_pull_at", f"{prefix}_synced"
+
+
 def _http_json(
     url: str,
     bearer: str,
@@ -98,31 +113,63 @@ def _http_json(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {"ok": True}
+            parsed = json.loads(raw) if raw else {"ok": True}
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:300]
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+        except (http.client.HTTPException, OSError):
+            body = ""
         raise RuntimeError(f"HTTP {exc.code} from {url}: {body}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Network error calling {url}: {exc.reason}") from exc
+    except (http.client.HTTPException, OSError, ValueError) as exc:
+        # A reply cut off mid-body (IncompleteRead), a read timeout or a non-JSON body: the peer
+        # restarted or the link dropped. One clear error, never a traceback in the caller.
+        raise RuntimeError(f"Bad response from {url}: {type(exc).__name__}: {str(exc)[:200]}") from exc
+    if not isinstance(parsed, dict):
+        # RuntimeError like every other transport failure: that is the one type callers report
+        raise RuntimeError(f"Bad response from {url}: expected a JSON object, got {type(parsed).__name__}")  # noqa: TRY004
+    return parsed
+
+
+def _is_cloud_sync_row(row: dict[str, Any]) -> bool:
+    """Only a decision whose `cloud_sync` is exactly 1 may leave this machine (anything else stays local)."""
+    try:
+        return int(row.get("cloud_sync")) == 1  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
 
 
 def collect_push_payload(
     db_path: Path | str | None,
-    *,
     since: int = 0,
+    *,
+    now: int | None = None,
     config: FactoryConfig | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
     cfg = config if config is not None else cfg_mod.load_config()
     decisions: list[dict[str, Any]] = []
     mailbox: list[dict[str, Any]] = []
-    skipped = {"decisions_local_or_confidential": 0, "mailbox_confidential_or_secret": 0}
+    skipped = {
+        "decisions_local_or_confidential": 0,
+        "mailbox_confidential_or_secret": 0,
+        "decisions_future_timestamp": 0,
+        "mailbox_future_timestamp": 0,
+    }
+    ts_now = int(time.time()) if now is None else int(now)
 
     with store.connect_hub(db_path, config=cfg) as conn:
         for r in conn.execute("SELECT * FROM decisions WHERE updated_at >= ? ORDER BY updated_at ASC", (since,)).fetchall():
             d = dict(r)
-            if hubd.check_decision_redline(d, require_cloud_sync=True, config=cfg) is not None:
+            if not _is_cloud_sync_row(d) or hubd.check_decision_redline(d, require_cloud_sync=True, config=cfg) is not None:
                 skipped["decisions_local_or_confidential"] += 1
                 continue
+            if store.is_future_sync_ts(d.get("updated_at"), ts_now):
+                skipped["decisions_future_timestamp"] += 1
+                continue
+            if cfg.hub_sync.legacy_ttl_compat:
+                # Only the outgoing copy is rewritten; the local row keeps its class
+                d["ttl_class"] = store.LEGACY_TTL_CLASS_MAP.get(str(d.get("ttl_class") or ""), d.get("ttl_class"))
             decisions.append(d)
 
         for r in conn.execute(
@@ -134,6 +181,10 @@ def collect_push_payload(
                 skipped["mailbox_confidential_or_secret"] += 1
                 continue
             m["updated_at"] = max(int(m["created_at"]), int(m.get("claimed_at") or 0), int(m.get("acked_at") or 0))
+            if store.is_future_sync_ts(m["updated_at"], ts_now):
+                # Would match `>= since` on every run and be re-pushed forever
+                skipped["mailbox_future_timestamp"] += 1
+                continue
             mailbox.append(m)
 
     return decisions, mailbox, skipped
@@ -149,8 +200,9 @@ def do_push(
     config: FactoryConfig | None = None,
 ) -> dict[str, Any]:
     cfg = config if config is not None else cfg_mod.load_config()
+    push_key = _state_keys(cfg)[0]
     with store.connect_hub(db_path, config=cfg) as conn:
-        row = conn.execute("SELECT value FROM sense_state WHERE key = 'hub_last_push_at'").fetchone()
+        row = conn.execute("SELECT value FROM sense_state WHERE key = ?", (push_key,)).fetchone()
         since = int(row["value"]) if row and str(row["value"]).isdigit() else 0
 
     decisions, mailbox, skipped = collect_push_payload(db_path, since=since, config=cfg)
@@ -173,7 +225,7 @@ def do_push(
     )
     now = int(time.time())
     with store.connect_hub(db_path, config=cfg) as conn:
-        store.set_sense_state(conn, {"hub_last_push_at": str(now)}, now)
+        store.set_sense_state(conn, {push_key: str(now)}, now)
         conn.commit()
     return {
         "ok": True,
@@ -196,18 +248,23 @@ def do_pull(
     config: FactoryConfig | None = None,
 ) -> dict[str, Any]:
     cfg = config if config is not None else cfg_mod.load_config()
+    _push_key, pull_key, synced_state = _state_keys(cfg)
     with store.connect_hub(db_path, config=cfg) as conn:
-        row = conn.execute("SELECT value FROM sense_state WHERE key = 'hub_last_pull_at'").fetchone()
+        row = conn.execute("SELECT value FROM sense_state WHERE key = ?", (pull_key,)).fetchone()
         since = int(row["value"]) if row and str(row["value"]).isdigit() else 0
 
     resp = _http_json(f"{base_url.rstrip('/')}/api/sync/pull?since={since}", bearer, method="GET", timeout=timeout)
-    remote_decs = resp.get("decisions") or []
-    remote_mail = resp.get("mailbox") or []
+    now = int(time.time())
+    all_remote_decs = resp.get("decisions") or []
+    all_remote_mail = resp.get("mailbox") or []
+    # A peer that predates this filter keeps returning future-stamped rows on every pull: never merge them
+    remote_decs = [d for d in all_remote_decs if not store.is_future_sync_ts(d.get("updated_at"), now)]
+    remote_mail = [m for m in all_remote_mail if not store.is_future_sync_ts(store.mail_sync_ts(m), now)]
+    rejected_future = (len(all_remote_decs) - len(remote_decs)) + (len(all_remote_mail) - len(remote_mail))
 
     merged_decs = 0
     merged_mail = 0
     rejected_remote = 0
-    now = int(time.time())
 
     if not dry_run:
         with store.connect_hub(db_path, config=cfg) as conn:
@@ -215,67 +272,136 @@ def do_pull(
                 if hubd.check_decision_redline(d, require_cloud_sync=False, config=cfg) is not None:
                     rejected_remote += 1
                     continue
-                cur = conn.execute("SELECT updated_at FROM decisions WHERE id = ?", (d["id"],)).fetchone()
-                if cur and int(cur["updated_at"]) > int(d.get("updated_at") or 0):
-                    continue
-                conn.execute(
-                    """
-                    INSERT INTO decisions (
-                      id, scope, topic, decision, source, tags_json, status,
-                      supersedes_id, cloud_sync, created_at, updated_at,
-                      policy_code, category, when_trigger, principle, default_action,
-                      authority, exceptions, evidence, ttl_class, hit_count, last_hit_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                      scope = excluded.scope,
-                      topic = excluded.topic,
-                      decision = excluded.decision,
-                      source = excluded.source,
-                      tags_json = excluded.tags_json,
-                      status = excluded.status,
-                      supersedes_id = excluded.supersedes_id,
-                      cloud_sync = 1,
-                      updated_at = excluded.updated_at,
-                      policy_code = excluded.policy_code,
-                      category = excluded.category,
-                      when_trigger = excluded.when_trigger,
-                      principle = excluded.principle,
-                      default_action = excluded.default_action,
-                      authority = excluded.authority,
-                      exceptions = excluded.exceptions,
-                      evidence = excluded.evidence,
-                      ttl_class = excluded.ttl_class,
-                      hit_count = MAX(decisions.hit_count, excluded.hit_count),
-                      last_hit_at = COALESCE(
-                        MAX(COALESCE(decisions.last_hit_at, 0), COALESCE(excluded.last_hit_at, 0)),
-                        decisions.last_hit_at
-                      )
-                    WHERE excluded.updated_at >= decisions.updated_at
-                    """,
-                    (
-                        d["id"],
-                        d["scope"],
-                        d["topic"],
-                        d["decision"],
-                        d.get("source", ""),
-                        d.get("tags_json", "[]"),
-                        d.get("status", "active"),
-                        d.get("supersedes_id"),
-                        int(d.get("created_at") or now),
-                        int(d.get("updated_at") or now),
-                        str(d.get("policy_code") or ""),
-                        str(d.get("category") or "general"),
-                        str(d.get("when_trigger") or ""),
-                        str(d.get("principle") or ""),
-                        str(d.get("default_action") or ""),
-                        str(d.get("authority") or "decide_and_notify"),
-                        str(d.get("exceptions") or ""),
-                        str(d.get("evidence") or ""),
-                        str(d.get("ttl_class") or "evergreen"),
-                        int(d.get("hit_count") or 0),
-                        int(d["last_hit_at"]) if d.get("last_hit_at") is not None else None,
-                    ),
+                rem_updated = int(d.get("updated_at") or 0)
+                has_structured = any(
+                    k in d
+                    for k in (
+                        "policy_code",
+                        "category",
+                        "when_trigger",
+                        "principle",
+                        "default_action",
+                        "authority",
+                        "exceptions",
+                        "evidence",
+                        "ttl_class",
+                    )
                 )
+                cur = conn.execute(
+                    "SELECT updated_at, policy_code, category, when_trigger, ttl_class FROM decisions WHERE id = ?",
+                    (d["id"],),
+                ).fetchone()
+                if cur:
+                    local_updated = int(cur["updated_at"])
+                    if local_updated > rem_updated:
+                        continue
+                    if local_updated == rem_updated and not has_structured:
+                        # Older peer echoed back our own row without the policy columns; preserve local structured data.
+                        continue
+                if has_structured:
+                    # A value this side does not know falls back to the deployment default, never to a refusal
+                    raw_cat = str(d.get("category") or "general").strip().lower()
+                    eff_cat = raw_cat if raw_cat in store.VALID_CATEGORIES else "general"
+                    raw_auth = str(d.get("authority") or cfg.decisions.default_authority).strip().lower()
+                    eff_auth = raw_auth if raw_auth in store.VALID_AUTHORITIES else cfg.decisions.default_authority
+                    raw_ttl = str(d.get("ttl_class") or cfg.decisions.default_ttl_class).strip().lower()
+                    eff_ttl = raw_ttl if raw_ttl in store.VALID_TTL_CLASSES else cfg.decisions.default_ttl_class
+                    if cfg.hub_sync.legacy_ttl_compat and cur:
+                        # The peer echoes back the class this side downgraded for it on push: keep the local one
+                        local_ttl = str(cur["ttl_class"] or "")
+                        if store.LEGACY_TTL_CLASS_MAP.get(local_ttl) == eff_ttl:
+                            eff_ttl = local_ttl
+                    conn.execute(
+                        """
+                        INSERT INTO decisions (
+                          id, scope, topic, decision, source, tags_json, status,
+                          supersedes_id, cloud_sync, created_at, updated_at,
+                          policy_code, category, when_trigger, principle, default_action,
+                          authority, exceptions, evidence, ttl_class, hit_count, last_hit_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                          scope = excluded.scope,
+                          topic = excluded.topic,
+                          decision = excluded.decision,
+                          source = excluded.source,
+                          tags_json = excluded.tags_json,
+                          status = excluded.status,
+                          supersedes_id = excluded.supersedes_id,
+                          cloud_sync = 1,
+                          updated_at = excluded.updated_at,
+                          policy_code = excluded.policy_code,
+                          category = excluded.category,
+                          when_trigger = excluded.when_trigger,
+                          principle = excluded.principle,
+                          default_action = excluded.default_action,
+                          authority = excluded.authority,
+                          exceptions = excluded.exceptions,
+                          evidence = excluded.evidence,
+                          ttl_class = excluded.ttl_class,
+                          hit_count = MAX(decisions.hit_count, excluded.hit_count),
+                          last_hit_at = COALESCE(
+                            MAX(COALESCE(decisions.last_hit_at, 0), COALESCE(excluded.last_hit_at, 0)),
+                            decisions.last_hit_at
+                          )
+                        WHERE excluded.updated_at >= decisions.updated_at
+                        """,
+                        (
+                            d["id"],
+                            d["scope"],
+                            d["topic"],
+                            d["decision"],
+                            d.get("source", ""),
+                            d.get("tags_json", "[]"),
+                            d.get("status", "active"),
+                            d.get("supersedes_id"),
+                            int(d.get("created_at") or now),
+                            rem_updated or now,
+                            str(d.get("policy_code") or "").strip().upper(),
+                            eff_cat,
+                            str(d.get("when_trigger") or "").strip(),
+                            str(d.get("principle") or "").strip(),
+                            str(d.get("default_action") or "").strip(),
+                            eff_auth,
+                            str(d.get("exceptions") or "").strip(),
+                            str(d.get("evidence") or "").strip(),
+                            eff_ttl,
+                            max(0, int(d.get("hit_count") or 0)),
+                            max(0, int(d.get("last_hit_at") or 0)),
+                        ),
+                    )
+                else:
+                    # Backward-compatible upsert from an older peer: never overwrite local structured policy columns.
+                    conn.execute(
+                        """
+                        INSERT INTO decisions (
+                          id, scope, topic, decision, source, tags_json, status,
+                          supersedes_id, cloud_sync, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                          scope = excluded.scope,
+                          topic = excluded.topic,
+                          decision = excluded.decision,
+                          source = excluded.source,
+                          tags_json = excluded.tags_json,
+                          status = excluded.status,
+                          supersedes_id = excluded.supersedes_id,
+                          cloud_sync = 1,
+                          updated_at = excluded.updated_at
+                        WHERE excluded.updated_at > decisions.updated_at
+                        """,
+                        (
+                            d["id"],
+                            d["scope"],
+                            d["topic"],
+                            d["decision"],
+                            d.get("source", ""),
+                            d.get("tags_json", "[]"),
+                            d.get("status", "active"),
+                            d.get("supersedes_id"),
+                            int(d.get("created_at") or now),
+                            rem_updated or now,
+                        ),
+                    )
                 merged_decs += 1
 
             for m in remote_mail:
@@ -314,7 +440,7 @@ def do_pull(
                         m.get("scope", "global"),
                         m.get("priority", "normal"),
                         m.get("status", "pending"),
-                        m.get("delivery_state", "hub_synced"),
+                        m.get("delivery_state", synced_state),
                         int(m.get("delivery_attempts") or 0),
                         m.get("last_delivery_error"),
                         m.get("claimed_by"),
@@ -327,7 +453,7 @@ def do_pull(
                 )
                 merged_mail += 1
 
-            store.set_sense_state(conn, {"hub_last_pull_at": str(now)}, now)
+            store.set_sense_state(conn, {pull_key: str(now)}, now)
             conn.commit()
 
     return {
@@ -337,6 +463,7 @@ def do_pull(
         "pulled_decisions": len(remote_decs) if dry_run else merged_decs,
         "pulled_mailbox": len(remote_mail) if dry_run else merged_mail,
         "rejected_remote": rejected_remote,
+        "rejected_future": rejected_future,
     }
 
 
@@ -353,11 +480,11 @@ def resolve_endpoint(
 
     def _pick(keys: tuple[str, ...]) -> str:
         for k in keys:
-            v = os.environ.get(k, "").strip()
+            v = cfg_mod.env(k).strip()
             if v:
                 return v
         for k in keys:
-            v = file_cfg.get(k, "").strip()
+            v = _file_value(file_cfg, k)
             if v:
                 return v
         return ""
@@ -368,15 +495,15 @@ def resolve_endpoint(
     if not eff_bearer and token_file and str(token_file).strip():
         eff_bearer = _read_token_file(str(token_file).strip())
     if not eff_bearer:
-        eff_bearer = os.environ.get("TT_HUB_TOKEN", "").strip()
+        eff_bearer = cfg_mod.env("TT_HUB_TOKEN").strip()
     if not eff_bearer:
-        tf_env = os.environ.get("TT_HUB_TOKEN_FILE", "").strip()
+        tf_env = cfg_mod.env("TT_HUB_TOKEN_FILE").strip()
         if tf_env:
             eff_bearer = _read_token_file(tf_env)
     if not eff_bearer:
-        eff_bearer = file_cfg.get("TT_HUB_TOKEN", "").strip()
+        eff_bearer = _file_value(file_cfg, "TT_HUB_TOKEN")
     if not eff_bearer:
-        tf_file = file_cfg.get("TT_HUB_TOKEN_FILE", "").strip()
+        tf_file = _file_value(file_cfg, "TT_HUB_TOKEN_FILE")
         if tf_file:
             eff_bearer = _read_token_file(tf_file)
     if not eff_bearer and cfg.hub_sync.token_file.is_file():
@@ -402,8 +529,12 @@ def _require_endpoint(args: argparse.Namespace, cfg: FactoryConfig) -> tuple[str
     return url, bearer
 
 
+# Program name shown in usage and error text; a wrapper installed under another name sets it before main()
+PROG = "tt hub-sync"
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="tt hub-sync", description="Bidirectional Hub Sync CLI")
+    ap = argparse.ArgumentParser(prog=PROG, description="Bidirectional Hub Sync CLI")
     ap.add_argument("--db", default=None, help="Path to hub SQLite DB")
     ap.add_argument("--config", default=None, help="Path to factory.toml")
     ap.add_argument("--url", default=None, help="Hub base URL (default: TT_HUB_URL / factory.toml / client.env)")
@@ -432,12 +563,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "status":
         state = store.get_sense_state(args.db, config=cfg)
+        push_key, pull_key, _synced = _state_keys(cfg)
         env_path = resolve_client_env_path(args.env_file, config=cfg)
         file_cfg = load_client_env(env_path, config=cfg)
         url_configured = bool(
             args.url
-            or os.environ.get("TT_HUB_URL")
-            or file_cfg.get("TT_HUB_URL")
+            or cfg_mod.env("TT_HUB_URL")
+            or _file_value(file_cfg, "TT_HUB_URL")
             or cfg.hub_sync.url
         )
         out = {
@@ -446,8 +578,8 @@ def main(argv: list[str] | None = None) -> int:
             "client_env_path": str(env_path),
             "client_env_exists": env_path.is_file(),
             "hub_url_configured": url_configured,
-            "hub_last_push_at": state.get("hub_last_push_at", {}).get("value"),
-            "hub_last_pull_at": state.get("hub_last_pull_at", {}).get("value"),
+            push_key: state.get(push_key, {}).get("value"),
+            pull_key: state.get(pull_key, {}).get("value"),
         }
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0

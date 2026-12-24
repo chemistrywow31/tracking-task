@@ -24,12 +24,16 @@ def _load_cfg(args: argparse.Namespace) -> cfg_mod.FactoryConfig:
 
 def cmd_put(args: argparse.Namespace) -> int:
     cfg = _load_cfg(args)
+    # No --decision: the default action stands in for it (the store falls back to the principle after that)
+    eff_decision = (args.decision or "").strip() or (args.default_action or "").strip()
+    if not eff_decision and not (args.principle or "").strip():
+        return _emit_error("either --decision or --default-action must be non-empty", bool(args.json))
     try:
         dec = store.mem_put(
             args.db,
             scope=args.scope,
             topic=args.topic,
-            decision=args.decision or "",
+            decision=eff_decision,
             source=args.source or "",
             tags=args.tags,
             supersedes_id=args.supersedes,
@@ -43,6 +47,7 @@ def cmd_put(args: argparse.Namespace) -> int:
             exceptions=args.exceptions or "",
             evidence=args.evidence or "",
             ttl_class=args.ttl_class,
+            merge_if_similar=bool(args.merge_if_similar),
             config=cfg,
         )
     except (store.SecretLeakError, store.ConfidentialRedLineError, LookupError, ValueError) as exc:
@@ -52,8 +57,19 @@ def cmd_put(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": True, "decision": dec}, ensure_ascii=False))
     else:
         sync_label = "cloud_sync=1" if dec["cloud_sync"] else "local-only"
-        code = f"{dec['policy_code']} " if dec.get("policy_code") else ""
-        print(f"OK {dec['id']} [{dec['scope']}/{dec['category']}/{dec['authority']}] ({sync_label}) {code}{dec['topic']}")
+        code_tag = f" #{dec['policy_code']}" if dec.get("policy_code") else ""
+        print(
+            f"OK {dec['id']}{code_tag} [{dec['scope']}/{dec['category']}] "
+            f"({dec['authority']}, {sync_label}) {dec['topic']}"
+        )
+        if dec.get("merged_from"):
+            print(f"  merged_from: {dec['merged_from']}")
+        if dec.get("similar_existing"):
+            sim_ids = ", ".join(
+                f"{s['id']}({s['policy_code'] or s['topic'][:20]}:{s['similarity']})"
+                for s in dec["similar_existing"]
+            )
+            print(f"  warning: similar active decisions exist: {sim_ids}")
     return 0
 
 
@@ -64,8 +80,8 @@ def cmd_match(args: argparse.Namespace) -> int:
             args.db,
             args.query,
             project=args.project,
-            scope=args.scope,
             category=args.category,
+            scope=args.scope,
             limit=args.limit,
             record_hit=bool(args.record_hit),
             now=args.now,
@@ -78,17 +94,37 @@ def cmd_match(args: argparse.Namespace) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
-    print(
-        f"VERDICT={res['verdict']} reason={res['reason']} "
-        f"matches={len(res['matches'])}/{res['matched_count']} (scanned={res['total_candidates']})"
-    )
-    for m in res["matches"]:
-        code = f"{m['policy_code']} " if m.get("policy_code") else ""
-        decayed = " [decayed]" if m.get("decayed") else ""
+    print(f"Verdict: {res['verdict']} ({res['reason']})")
+    primary = res.get("primary_policy")
+    if primary:
+        code = f"#{primary['policy_code']} " if primary.get("policy_code") else ""
         print(
-            f"- [{m['scope']}/{m['category']}/{m['authority']}] {code}{m['topic']} "
-            f"(score={m['score']}{decayed}): {m['default_action'] or m['decision']}"
+            f"Primary: {code}[{primary['scope']}/{primary['category']}] "
+            f"(score={primary['score']:.2f}, authority={primary['authority']}) {primary['topic']}"
         )
+        if primary.get("when_trigger"):
+            print(f"  When: {primary['when_trigger']}")
+        if primary.get("principle"):
+            print(f"  Principle: {primary['principle']}")
+        if primary.get("default_action"):
+            print(f"  Default: {primary['default_action']}")
+        if primary.get("exceptions"):
+            print(f"  Exceptions: {primary['exceptions']}")
+
+    matches = res.get("matches") or []
+    if not matches:
+        print("Matches: 0")
+        return 0
+
+    print(f"Matches ({len(matches)}):")
+    for idx, m in enumerate(matches, 1):
+        code = f"#{m['policy_code']} " if m.get("policy_code") else ""
+        print(
+            f"  {idx}. {code}[{m['scope']}/{m['category']}] "
+            f"score={m['score']:.2f} authority={m['authority']} — {m['topic']}"
+        )
+        if m.get("default_action"):
+            print(f"     Default: {m['default_action']}")
     return 0
 
 
@@ -118,7 +154,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     for d in rows:
         tags = f" tags={','.join(d['tags'])}" if d["tags"] else ""
         st = f" ({d['status']})" if d["status"] != "active" else ""
-        print(f"- [{d['scope']}/{d['category']}] {d['id']}{st} {d['topic']}{tags}\n  {d['decision']}")
+        print(f"- [{d['scope']}] {d['id']}{st} {d['topic']}{tags}\n  {d['decision']}")
     return 0
 
 
@@ -141,7 +177,9 @@ def cmd_list(args: argparse.Namespace) -> int:
     for d in rows:
         sync_tag = "sync" if d["cloud_sync"] else "local"
         st = f" [{d['status']}]" if d["status"] != "active" else ""
-        print(f"- [{d['scope']}/{d['category']}/{d['authority']}] {d['id']} ({sync_tag}){st} {d['topic']}: {d['decision']}")
+        code = f"#{d['policy_code']} " if d.get("policy_code") else ""
+        cat_auth = f"{d.get('category', 'general')}/{d.get('authority', '')}"
+        print(f"- {code}[{d['scope']}] {d['id']} ({cat_auth}, {sync_tag}){st} {d['topic']}: {d['decision']}")
     return 0
 
 
@@ -173,35 +211,31 @@ def cmd_supersede(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"ok": True, "superseded_id": args.old_id, "decision": dec}, ensure_ascii=False))
     else:
-        print(f"OK {dec['id']} supersedes {args.old_id} [{dec['scope']}] {dec['topic']}")
+        code = f" #{dec['policy_code']}" if dec.get("policy_code") else ""
+        print(f"OK {dec['id']}{code} supersedes {args.old_id} [{dec['scope']}] {dec['topic']}")
     return 0
 
 
 def cmd_stale(args: argparse.Namespace) -> int:
     cfg = _load_cfg(args)
-    rows = store.mem_stale_candidates(
-        args.db,
-        days=args.days,
-        scope=args.scope,
-        now=args.now,
-        config=cfg,
-    )
+    rows = store.mem_stale_candidates(args.db, days=args.days, scope=args.scope, now=args.now, config=cfg)
     if args.json:
         print(
             json.dumps(
-                {"ok": True, "days": args.days, "count": len(rows), "candidates": rows},
+                {"ok": True, "days": args.days, "older_than_days": args.days, "count": len(rows), "candidates": rows},
                 ensure_ascii=False,
                 indent=2,
             )
         )
         return 0
     if not rows:
-        print(f"No stale seasonal/temporary decisions (>= {args.days}d).")
+        print(f"No stale seasonal/temporary decisions (>= {args.days} days untouched).")
         return 0
     for d in rows:
+        code = f"#{d['policy_code']} " if d.get("policy_code") else ""
         print(
-            f"- [{d['scope']}/{d['ttl_class']}] {d['id']} idle={d['idle_days']}d "
-            f"hits={d['hit_count']} {d['topic']}: {d['decision']}"
+            f"- {code}[{d['scope']}/{d['category']}] {d['id']} "
+            f"({d['days_since_touch']}d untouched, hits={d['hit_count']}) {d['topic']}"
         )
     return 0
 
@@ -212,8 +246,12 @@ def cmd_export_summary(args: argparse.Namespace) -> int:
     return 0
 
 
+# Program name shown in usage and error text; a wrapper installed under another name sets it before main()
+PROG = "tt mem"
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="tt mem", description="Anti-Rot Shared Decision Brain CLI")
+    ap = argparse.ArgumentParser(prog=PROG, description="Anti-Rot Shared Decision Brain CLI")
     ap.add_argument("--db", default=None, help="Path to hub SQLite DB (default: TT_HUB_DB or factory.toml)")
     ap.add_argument("--config", default=None, help="Path to factory.toml (default: TT_FACTORY_CONFIG)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -224,13 +262,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_put.add_argument("--decision", default="", help="Summary decision text (or derived from principle/default-action)")
     p_put.add_argument("--policy-code", default="")
     p_put.add_argument("--category", choices=store.VALID_CATEGORIES, default="general")
-    p_put.add_argument("--when-trigger", default="")
+    p_put.add_argument("--when-trigger", "--when", dest="when_trigger", default="")
     p_put.add_argument("--principle", default="")
     p_put.add_argument("--default-action", default="")
-    p_put.add_argument("--authority", choices=store.VALID_AUTHORITIES, default="decide_and_notify")
+    p_put.add_argument(
+        "--authority",
+        choices=store.VALID_AUTHORITIES,
+        default=None,
+        help="Delegated authority level (default: [decisions] default_authority)",
+    )
     p_put.add_argument("--exceptions", default="")
     p_put.add_argument("--evidence", default="")
-    p_put.add_argument("--ttl-class", choices=store.VALID_TTL_CLASSES, default="evergreen")
+    p_put.add_argument(
+        "--ttl-class",
+        choices=store.VALID_TTL_CLASSES,
+        default=None,
+        help="Policy lifetime class (default: [decisions] default_ttl_class)",
+    )
+    p_put.add_argument(
+        "--merge-if-similar",
+        action="store_true",
+        help="Automatically supersede a highly similar active policy in the same scope+category",
+    )
     p_put.add_argument("--source", default="")
     p_put.add_argument("--tags", default="")
     p_put.add_argument("--supersedes", default=None, help="Old decision ID to mark superseded atomically")
@@ -285,7 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sup.add_argument("--topic", default=None)
     p_sup.add_argument("--policy-code", default=None)
     p_sup.add_argument("--category", choices=store.VALID_CATEGORIES, default=None)
-    p_sup.add_argument("--when-trigger", default=None)
+    p_sup.add_argument("--when-trigger", "--when", dest="when_trigger", default=None)
     p_sup.add_argument("--principle", default=None)
     p_sup.add_argument("--default-action", default=None)
     p_sup.add_argument("--authority", choices=store.VALID_AUTHORITIES, default=None)

@@ -53,20 +53,53 @@ def _load(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+CLAUDE_WAITS = ["PermissionRequest", "PreToolUse", "Notification", "Elicitation", "ElicitationResult",
+                "PostToolUseFailure", "UserPromptSubmit", "StopFailure", "Interrupt", "SessionEnd"]
+GROK_WAITS = ["Notification", "PreToolUse", "PostToolUseFailure", "UserPromptSubmit", "StopFailure", "StopCancelled", "SessionEnd"]
+
+
 class HookMergeTests(unittest.TestCase):
     def test_fresh_document_equals_the_shipped_template(self) -> None:
         for key, template in HOOK_TEMPLATES.items():
             with self.subTest(harness=key):
                 self.assertEqual(ob.hook_template(ob.HARNESSES[key]), _load(REPO_ROOT / "hooks" / template))
 
+    def test_wait_coverage_is_per_harness_and_per_event(self) -> None:
+        codex = ob.HARNESSES["codex"]
+        hooks = ob.hook_template(codex)
+        self.assertEqual(set(hooks["hooks"]), {"SessionStart", "Stop", "PostToolUse", "PermissionRequest",
+                                              "PreToolUse", "UserPromptSubmit", "SessionEnd", "Interrupt"})
+        self.assertEqual(hooks["hooks"]["PreToolUse"][0]["matcher"], "^request_user_input$")
+        del hooks["hooks"]["PermissionRequest"]
+        self.assertEqual(ob.missing_hook_events(hooks, codex), ["PermissionRequest"])
+        restored, added = ob.merge_hooks(hooks, codex, "tt-hook-ping.sh")
+        self.assertEqual(added, ["PermissionRequest"])
+        self.assertEqual(restored, ob.hook_template(codex))
+        hooks["hooks"]["PreToolUse"][0]["matcher"] = "^Bash$"
+        self.assertEqual(ob.missing_hook_events(hooks, codex), ["PermissionRequest", "PreToolUse"])
+        fixed, added = ob.merge_hooks(hooks, codex, "tt-hook-ping.sh")
+        self.assertEqual(added, ["PermissionRequest", "PreToolUse"])
+        self.assertEqual(ob.missing_hook_events(fixed, codex), [])
+        self.assertEqual(len(fixed["hooks"]["PreToolUse"]), 2)
+        agy = ob.HARNESSES["antigravity"]
+        legacy = ob.hook_template(agy)
+        group = legacy["tt-heartbeat"]
+        group["SessionStart"] = group.pop("PreInvocation")
+        self.assertEqual(ob.missing_hook_events(legacy, agy), ["PreInvocation"])
+        updated, added = ob.merge_hooks(legacy, agy, "tt-hook-ping.sh")
+        self.assertEqual(added, ["PreInvocation"])
+        self.assertEqual(updated["tt-heartbeat"]["SessionStart"], group["SessionStart"])
+        self.assertNotIn("PermissionRequest", updated["tt-heartbeat"])
+
     def test_existing_user_hooks_and_settings_survive(self) -> None:
         before = json.dumps(USER_CLAUDE_SETTINGS, sort_keys=True)
         doc, added = ob.merge_hooks(USER_CLAUDE_SETTINGS, ob.HARNESSES["claude"], "tt-hook-ping.sh")
         self.assertEqual(json.dumps(USER_CLAUDE_SETTINGS, sort_keys=True), before, "input must not be mutated")
-        self.assertEqual(added, ["SessionStart", "PostToolUse", "Stop"])
+        self.assertEqual(added, ["SessionStart", "PostToolUse", "Stop", *CLAUDE_WAITS])
         self.assertEqual(doc["theme"], "dark")
         self.assertEqual(doc["permissions"], USER_CLAUDE_SETTINGS["permissions"])
-        self.assertEqual(doc["hooks"]["PreToolUse"], USER_CLAUDE_SETTINGS["hooks"]["PreToolUse"])
+        self.assertEqual(doc["hooks"]["PreToolUse"][:-1], USER_CLAUDE_SETTINGS["hooks"]["PreToolUse"])
+        self.assertEqual(doc["hooks"]["PreToolUse"][-1]["matcher"], "^AskUserQuestion$")
         self.assertEqual(doc["hooks"]["PostToolUse"][0], USER_CLAUDE_SETTINGS["hooks"]["PostToolUse"][0])
         self.assertEqual(len(doc["hooks"]["PostToolUse"]), 2)
 
@@ -83,7 +116,7 @@ class HookMergeTests(unittest.TestCase):
     def test_only_the_missing_event_is_added_and_a_custom_command_is_kept(self) -> None:
         mine = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/custom/tt-hook-ping.sh --runtime claude --event=stop", "timeout": 9}]}]}}
         doc, added = ob.merge_hooks(mine, ob.HARNESSES["claude"], "tt-hook-ping.sh")
-        self.assertEqual(added, ["SessionStart", "PostToolUse"])
+        self.assertEqual(added, ["SessionStart", "PostToolUse", *CLAUDE_WAITS])
         self.assertEqual(doc["hooks"]["Stop"], mine["hooks"]["Stop"])
 
     def test_unexpected_shapes_are_refused(self) -> None:
@@ -96,7 +129,7 @@ class HookMergeTests(unittest.TestCase):
     def test_gemini_keeps_other_named_groups(self) -> None:
         mine = {"my-group": {"Stop": [{"type": "command", "command": "mine"}]}}
         doc, added = ob.merge_hooks(mine, ob.HARNESSES["gemini"], "tt-hook-ping.sh")
-        self.assertEqual(added, ["SessionStart", "PostToolUse", "Stop"])
+        self.assertEqual(added, ["PreInvocation", "PostToolUse", "Stop"])
         self.assertEqual(doc["my-group"], mine["my-group"])
 
 
@@ -126,16 +159,18 @@ class HeartbeatForwarderTests(unittest.TestCase):
     def test_forwarded_events_are_not_wired_a_second_time(self) -> None:
         mine = _forwarder_doc("/opt/bin/f-hook-lifecycle", "claude")
         doc, added = ob.merge_hooks(mine, ob.HARNESSES["claude"], "tt-hook-ping.sh")
-        self.assertEqual(added, [])
-        self.assertEqual(doc, mine)
-        self.assertEqual(ob.missing_hook_events(mine, ob.HARNESSES["claude"]), [])
+        self.assertEqual(added, CLAUDE_WAITS)
+        for key, groups in mine["hooks"].items():
+            self.assertEqual(doc["hooks"][key][:len(groups)], groups)
+        self.assertEqual(ob.missing_hook_events(mine, ob.HARNESSES["claude"]), CLAUDE_WAITS)
+        self.assertEqual(ob.missing_hook_events(doc, ob.HARNESSES["claude"]), [])
 
     def test_events_whose_forwarding_is_off_are_wired(self) -> None:
         mine = _forwarder_doc("/opt/bin/f-hook-lifecycle", "claude", off=("session-start", "post-tool", "stop"))
         doc, added = ob.merge_hooks(mine, ob.HARNESSES["claude"], "tt-hook-ping.sh")
-        self.assertEqual(added, ["SessionStart", "PostToolUse", "Stop"])
+        self.assertEqual(added, ["SessionStart", "PostToolUse", "Stop", *CLAUDE_WAITS])
         self.assertEqual(doc["hooks"]["Stop"][0], mine["hooks"]["Stop"][0])
-        self.assertEqual(doc["hooks"]["UserPromptSubmit"], mine["hooks"]["UserPromptSubmit"])
+        self.assertEqual(doc["hooks"]["UserPromptSubmit"][:-1], mine["hooks"]["UserPromptSubmit"])
 
     def test_named_group_forwarder_counts_for_gemini(self) -> None:
         life = "/opt/bin/f-hook-lifecycle --runtime agy --event"
@@ -153,8 +188,8 @@ class HeartbeatForwarderTests(unittest.TestCase):
             with self.subTest(harness=key):
                 self.assertEqual(ob.merge_hooks({}, ob.HARNESSES[key], "tt-hook-ping.sh", skip=ob.HOOK_NAMES), ({}, []))
         doc, added = ob.merge_hooks({}, ob.HARNESSES["grok"], "tt-hook-ping.sh", skip=("Stop",))
-        self.assertEqual(added, ["SessionStart", "PostToolUse"])
-        self.assertEqual(sorted(doc["hooks"]), ["PostToolUse", "SessionStart"])
+        self.assertEqual(added, ["SessionStart", "PostToolUse", *GROK_WAITS])
+        self.assertEqual(sorted(doc["hooks"]), sorted(["PostToolUse", "SessionStart", *GROK_WAITS]))
 
 
 class McpMergeTests(unittest.TestCase):
@@ -324,7 +359,7 @@ class BlankHomeQuickstartTests(_BlankHome):
         settings = _load(self.home / ".claude" / "settings.json")
         self.assertEqual(settings["theme"], "dark")
         self.assertEqual(settings["permissions"], USER_CLAUDE_SETTINGS["permissions"])
-        self.assertEqual(settings["hooks"]["PreToolUse"], USER_CLAUDE_SETTINGS["hooks"]["PreToolUse"])
+        self.assertEqual(settings["hooks"]["PreToolUse"][:-1], USER_CLAUDE_SETTINGS["hooks"]["PreToolUse"])
         self.assertEqual(settings["hooks"]["PostToolUse"][0], USER_CLAUDE_SETTINGS["hooks"]["PostToolUse"][0])
         self.assertEqual(ob.missing_hook_events(settings, ob.HARNESSES["claude"]), [])
         codex_toml = (self.home / ".codex" / "config.toml").read_text(encoding="utf-8")
@@ -555,7 +590,7 @@ class InstallSafetyTests(_BlankHome):
         prefix = self.tmp / "my tools"
         self.assertEqual(self.run_cmd(str(INSTALL_CLI), "--prefix", str(prefix), "--with-hooks", "--harness", "claude").returncode, 0)
         commands = ob._commands_in(_load(self.home / ".claude" / "settings.json"))
-        self.assertEqual(len(commands), 3)
+        self.assertEqual(len(commands), 3 + len(CLAUDE_WAITS))
         for command in commands:
             self.assertTrue(command.startswith(f"'{prefix}/bin/tt-hook-ping.sh' --runtime claude --event "), command)
             self.assertTrue(ob._command_resolves(command), command)
@@ -598,7 +633,8 @@ class InstallSafetyTests(_BlankHome):
         proc = self.tt("onboard", "install", "--harness", "grok", "--no-mcp", "--no-db")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("not duplicated", proc.stdout)
-        self.assertFalse((self.home / ".grok" / "hooks" / "tt-heartbeat.json").exists())
+        own = _load(self.home / ".grok" / "hooks" / "tt-heartbeat.json")
+        self.assertEqual(sorted(own["hooks"]), sorted(GROK_WAITS))
         self.assertEqual(drop_in.read_bytes(), before)
         report = json.loads(self.tt("doctor", "--harness", "grok", "--no-selftest", "--json").stdout)
         hooks = next(c for c in report["checks"] if c["check"] == "hooks:grok")
@@ -613,7 +649,7 @@ class InstallSafetyTests(_BlankHome):
 
         self.assertEqual(self.tt("onboard", "install", "--harness", "grok", "--no-mcp", "--no-db").returncode, 0)
         own = _load(self.home / ".grok" / "hooks" / "tt-heartbeat.json")
-        self.assertEqual(sorted(own["hooks"]), ["PostToolUse", "SessionStart"])
+        self.assertEqual(sorted(own["hooks"]), sorted(["PostToolUse", "SessionStart", *GROK_WAITS]))
         report = json.loads(self.tt("doctor", "--harness", "grok", "--no-selftest", "--json").stdout)
         self.assertEqual(next(c for c in report["checks"] if c["check"] == "hooks:grok")["status"], "PASS")
         # Running it again still adds nothing.

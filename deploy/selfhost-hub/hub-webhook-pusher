@@ -5,9 +5,11 @@ Zero-restart, dual-DB sidecar that tails a Hub SQLite mailbox strictly in read-o
 mode and pushes coalesced, red-line-screened dispatch batches over outbound HTTPS POST.
 
 Architecture invariants:
-- Zero inbound ports, zero modifications to the Hub SQLite DB schema or rows.
-- Hub SQLite DB opened strictly read-only (`file:<path>?mode=ro`, `busy_timeout=5000`,
-  `query_only=ON`) and closed promptly after each poll/check cycle.
+- Zero inbound ports, zero modifications to the Hub SQLite DB schema or mailbox `status`.
+- Hub SQLite DB polled strictly read-only (`file:<path>?mode=ro`, `busy_timeout=5000`,
+  `query_only=ON`) and closed promptly after each poll/check cycle; on confirmed HTTP 2xx
+  delivery, performs a best-effort `delivery_state='delivered_webhook'` writeback without
+  mutating `status`, `claimed_by`, `claimed_at`, or `acked_at`.
 - Dedicated `0600` SQLite WAL state DB for dedupe, coalescing, exponential backoff,
   red-line quarantine, and optional repush-once tracking.
 - Fail-closed recipient/op filtering + 3-layer hard red-line interception (L1 scope/marker/
@@ -47,6 +49,22 @@ DEFAULT_ENV_FILE = "~/.config/tt-hub/webhook-pusher.env"
 
 DEFAULT_AUTH_MODE = "bearer"
 VALID_AUTH_MODES = frozenset({"bearer", "hmac-sha256"})
+DEFAULT_PAYLOAD_MODE = "sre_v1"
+VALID_PAYLOAD_MODES = frozenset({"sre_v1", "cmo_publish_v1"})
+CMO_PUBLISH_REQUIRED_REASON = "L4:cmo_publish_requires_public_and_owner_approval"
+CMO_CORE_FIELDS: tuple[str, ...] = (
+    "task_id",
+    "project",
+    "mode",
+    "public",
+    "approved_by_owner",
+    "channels",
+    "language",
+    "ai_disclosure",
+    "asset_transport",
+    "assets",
+    "copy",
+)
 DEFAULT_BATCH_WINDOW_SEC = 20
 DEFAULT_POLL_INTERVAL_SEC = 3.0
 DEFAULT_REPUSH_TIMEOUT_SEC = 0
@@ -58,12 +76,17 @@ MIN_SELF_KEY_GUARD_LEN = 8
 RETRY_BACKOFF_SECS: tuple[int, ...] = (30, 120, 300)
 
 ELIGIBLE_OPS = frozenset({"add", "dispatch"})
+CMO_ELIGIBLE_OPS = frozenset({"dispatch"})
 EXCLUDED_OPS = frozenset({"update", "done", "start", "block", "heartbeat", "ping", "ack", "reply"})
 ACTIVITY_OPS = frozenset({"start", "update", "block", "done"})
 ELIGIBLE_SUBJECT_PREFIXES: tuple[str, ...] = (
     "[tt-sre:add]",
     "[tt-sre:dispatch]",
     "[sre:dispatch]",
+)
+CMO_ELIGIBLE_SUBJECT_PREFIXES: tuple[str, ...] = (
+    "[tt-cmo:dispatch]",
+    "[cmo:dispatch]",
 )
 
 _PRIORITY_MAP: dict[str, str] = {
@@ -107,7 +130,7 @@ _PLAIN_EXCLUDED_KV_RE = re.compile(
     re.IGNORECASE,
 )
 _PLAIN_EXCLUDED_BRACKET_RE = re.compile(
-    r"\[(?:tt-sre:|sre:)?(?:update|done|start|block|heartbeat|ping|ack|reply)\]",
+    r"\[(?:tt-sre:|sre:|tt-cmo:|cmo:)?(?:update|done|start|block|heartbeat|ping|ack|reply)\]",
     re.IGNORECASE,
 )
 _PLAIN_EXCLUDED_LEAD_RE = re.compile(
@@ -121,7 +144,7 @@ _PLAIN_EXCLUDED_BODY_LINE_RE = re.compile(
 _HEARTBEAT_WORD_RE = re.compile(r"\bheartbeat\b", re.IGNORECASE)
 
 _ACTIVITY_SUBJECT_RE = re.compile(
-    r"^\s*\[(?:tt-sre:|sre:)?(?:start|update|block|done)\]",
+    r"^\s*\[(?:tt-sre:|sre:|tt-cmo:|cmo:)?(?:start|update|block|done)\]",
     re.IGNORECASE,
 )
 _ACTIVITY_LEAD_RE = re.compile(
@@ -184,6 +207,7 @@ class PusherConfig:
     webhook_url: str = ""
     webhook_key: str = ""
     auth_mode: str = DEFAULT_AUTH_MODE
+    payload_mode: str = DEFAULT_PAYLOAD_MODE
     recipients: tuple[str, ...] = ()
     batch_window_sec: int = DEFAULT_BATCH_WINDOW_SEC
     poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC
@@ -346,7 +370,13 @@ def load_config(
     webhook_url = (raw.get("WEBHOOK_URL") or "").strip()
     webhook_key = (raw.get("WEBHOOK_KEY") or "").strip()
     auth_mode = (raw.get("WEBHOOK_AUTH_MODE") or DEFAULT_AUTH_MODE).strip().lower()
-    recipients = _parse_csv_lower(raw.get("WEBHOOK_RECIPIENTS"))
+    payload_mode = (raw.get("WEBHOOK_PAYLOAD_MODE") or DEFAULT_PAYLOAD_MODE).strip().lower()
+    if payload_mode not in VALID_PAYLOAD_MODES:
+        raise ConfigError(
+            f"invalid WEBHOOK_PAYLOAD_MODE {payload_mode!r}; expected one of {sorted(VALID_PAYLOAD_MODES)}"
+        )
+    recipients_raw = raw.get("WEBHOOK_RECIPIENTS") or raw.get("WEBHOOK_TO_AGENT")
+    recipients = _parse_csv_lower(recipients_raw)
     batch_window_sec = _parse_int(raw.get("WEBHOOK_BATCH_WINDOW_SEC"), DEFAULT_BATCH_WINDOW_SEC, minimum=0)
     poll_interval_sec = _parse_float(raw.get("WEBHOOK_POLL_INTERVAL_SEC"), DEFAULT_POLL_INTERVAL_SEC, minimum=0.05)
     repush_timeout_sec = _parse_int(raw.get("WEBHOOK_REPUSH_TIMEOUT_SEC"), DEFAULT_REPUSH_TIMEOUT_SEC, minimum=0)
@@ -366,6 +396,7 @@ def load_config(
         webhook_url=webhook_url,
         webhook_key=webhook_key,
         auth_mode=auth_mode,
+        payload_mode=payload_mode,
         recipients=recipients,
         batch_window_sec=batch_window_sec,
         poll_interval_sec=poll_interval_sec,
@@ -424,6 +455,10 @@ def validate_live_config(
         check_env_file_permissions(cfg.env_file)
     if cfg.auth_mode not in VALID_AUTH_MODES:
         raise ConfigError(f"invalid WEBHOOK_AUTH_MODE {cfg.auth_mode!r}; expected one of {sorted(VALID_AUTH_MODES)}")
+    if cfg.payload_mode not in VALID_PAYLOAD_MODES:
+        raise ConfigError(
+            f"invalid WEBHOOK_PAYLOAD_MODE {cfg.payload_mode!r}; expected one of {sorted(VALID_PAYLOAD_MODES)}"
+        )
     validate_webhook_url(cfg.webhook_url, allow_insecure_http_local=cfg.allow_insecure_http_local)
     if not cfg.webhook_key:
         raise ConfigError("WEBHOOK_KEY is required when live webhook pushing is enabled")
@@ -519,10 +554,15 @@ def _clip_summary(text: str) -> str:
     return collapsed[: MAX_SUMMARY_LEN - 3] + "..."
 
 
-def _subject_has_eligible_prefix(subject: str) -> tuple[bool, str]:
+def _subject_has_eligible_prefix(
+    subject: str,
+    *,
+    payload_mode: str = DEFAULT_PAYLOAD_MODE,
+) -> tuple[bool, str]:
     stripped = (subject or "").strip()
     lower = stripped.lower()
-    for prefix in ELIGIBLE_SUBJECT_PREFIXES:
+    prefixes = CMO_ELIGIBLE_SUBJECT_PREFIXES if payload_mode == "cmo_publish_v1" else ELIGIBLE_SUBJECT_PREFIXES
+    for prefix in prefixes:
         if lower.startswith(prefix):
             return True, stripped[len(prefix) :].strip()
     return False, stripped
@@ -551,11 +591,16 @@ def parse_and_filter_mail(
     row: dict[str, Any],
     *,
     recipients: tuple[str, ...],
+    payload_mode: str = DEFAULT_PAYLOAD_MODE,
 ) -> tuple[bool, dict[str, Any] | None, str]:
     """Fail-closed recipient & op filter + task field extraction.
 
     Returns `(eligible, task_dict_or_none, reason)`.
     """
+    if payload_mode not in VALID_PAYLOAD_MODES:
+        raise ConfigError(
+            f"invalid WEBHOOK_PAYLOAD_MODE {payload_mode!r}; expected one of {sorted(VALID_PAYLOAD_MODES)}"
+        )
     if not recipients:
         return False, None, "recipients_empty"
     if str(row.get("status") or "").strip().lower() != "pending":
@@ -567,7 +612,7 @@ def parse_and_filter_mail(
 
     subject = str(row.get("subject") or "")
     body = str(row.get("body") or "")
-    prefix_ok, subject_rest = _subject_has_eligible_prefix(subject)
+    prefix_ok, subject_rest = _subject_has_eligible_prefix(subject, payload_mode=payload_mode)
 
     parsed_obj: dict[str, Any] | None = None
     body_stripped = body.strip()
@@ -578,6 +623,90 @@ def parse_and_filter_mail(
                 parsed_obj = candidate
         except ValueError:
             parsed_obj = None
+
+    if payload_mode == "cmo_publish_v1":
+        mail_id = str(row.get("id") or "").strip()
+        row_task_id = str(row.get("task_id") or "").strip()
+        scope_raw = str(row.get("scope") or "").strip()
+        scope_project = ""
+        if scope_raw.lower().startswith("project:"):
+            scope_project = scope_raw.split(":", 1)[1].strip()
+        elif scope_raw and scope_raw.lower() != "global":
+            scope_project = scope_raw
+
+        if parsed_obj is None:
+            if not prefix_ok and _plain_text_indicates_excluded(subject_rest, body):
+                return False, None, "plain_indicates_excluded"
+            # Fail closed on non-JSON or malformed JSON in cmo_publish_v1 mode so L4 quarantines it.
+            stub_task = {
+                "task_id": row_task_id or f"mail:{mail_id}",
+                "project": scope_project,
+                "op": "dispatch",
+                "priority": _normalize_priority(row.get("priority")),
+                "commit_sha": "",
+                "deploy_card_path": str(row.get("contract_path") or "").strip(),
+                "summary": _clip_summary(subject_rest or subject.strip()),
+                "_cmo_invalid_json": True,
+            }
+            return True, stub_task, "cmo_invalid_json"
+
+        raw_op = parsed_obj.get("op")
+        op_str = str(raw_op).strip().lower() if raw_op is not None else ""
+        if op_str:
+            if op_str not in CMO_ELIGIBLE_OPS:
+                return False, None, f"excluded_op:{op_str}"
+        else:
+            if not prefix_ok:
+                return False, None, "json_missing_op_and_prefix"
+            for alt_key in ("event", "action", "type"):
+                alt_val = str(parsed_obj.get(alt_key) or "").strip().lower()
+                if alt_val in EXCLUDED_OPS:
+                    return False, None, f"excluded_alt_op:{alt_val}"
+            if _plain_text_indicates_excluded(subject_rest, ""):
+                return False, None, "subject_indicates_excluded"
+
+        json_task_id = str(parsed_obj.get("task_id") or "").strip()
+        task_id = json_task_id or row_task_id or f"mail:{mail_id}"
+
+        project = ""
+        if parsed_obj.get("project") is not None:
+            project = str(parsed_obj.get("project") or "").strip()
+        if not project:
+            project = scope_project
+
+        raw_prio = (
+            parsed_obj.get("priority")
+            if parsed_obj.get("priority") is not None and str(parsed_obj.get("priority")).strip()
+            else row.get("priority")
+        )
+        priority = _normalize_priority(raw_prio)
+
+        summary_raw = ""
+        for sum_key in ("summary", "title", "message", "note"):
+            val = str(parsed_obj.get(sum_key) or "").strip()
+            if val:
+                summary_raw = val
+                break
+        if not summary_raw:
+            summary_raw = subject_rest or subject.strip()
+
+        cmo_task_payload: dict[str, Any] = {
+            "task_id": task_id,
+            "project": project,
+            "op": "dispatch",
+            "priority": priority,
+            "mode": parsed_obj.get("mode"),
+            "public": parsed_obj.get("public", False),
+            "approved_by_owner": parsed_obj.get("approved_by_owner", False),
+            "channels": parsed_obj.get("channels", []),
+            "language": parsed_obj.get("language", ""),
+            "ai_disclosure": parsed_obj.get("ai_disclosure", False),
+            "asset_transport": parsed_obj.get("asset_transport", ""),
+            "assets": parsed_obj.get("assets", {}),
+            "copy": parsed_obj.get("copy", {}),
+            "summary": _clip_summary(summary_raw),
+        }
+        return True, cmo_task_payload, "eligible"
 
     if parsed_obj is not None:
         raw_op = parsed_obj.get("op")
@@ -713,7 +842,7 @@ def _call_hub_lib_redline(hub_lib: Any, candidate: dict[str, Any]) -> str | None
     if hub_lib is None:
         return None
 
-    for fn_name in ("check_sre_redline", "check_mail_redline"):
+    for fn_name in ("check_sre_redline", "check_cmo_redline", "check_mail_redline"):
         fn = getattr(hub_lib, fn_name, None)
         if not callable(fn):
             continue
@@ -794,6 +923,15 @@ def check_layer1_redline(
         "commit_sha": str(task.get("commit_sha") or ""),
         "summary": str(task.get("summary") or ""),
     }
+    if cfg.payload_mode == "cmo_publish_v1":
+        candidate["cmo_payload"] = json.dumps(
+            {
+                k: task.get(k)
+                for k in ("channels", "language", "asset_transport", "assets", "copy")
+                if k in task
+            },
+            ensure_ascii=False,
+        )
 
     lib_hit = _call_hub_lib_redline(hub_lib, candidate)
     if lib_hit:
@@ -856,6 +994,15 @@ def check_layer2_secrets(
         "commit_sha": str(task.get("commit_sha") or ""),
         "summary": str(task.get("summary") or ""),
     }
+    if cfg.payload_mode == "cmo_publish_v1":
+        fields["cmo_payload"] = json.dumps(
+            {
+                k: task.get(k)
+                for k in ("channels", "language", "asset_transport", "assets", "copy")
+                if k in task
+            },
+            ensure_ascii=False,
+        )
     for field, val in fields.items():
         hit = _check_text_secrets(val, webhook_key=cfg.webhook_key, hub_lib=hub_lib)
         if hit:
@@ -904,6 +1051,41 @@ def check_layer3_serialized_json(
             return f"L3:{lib_hit}"
 
     return None
+
+
+def check_layer4_cmo_redline(
+    task: dict[str, Any],
+    *,
+    cfg: PusherConfig,
+) -> str | None:
+    """Layer 4: Unbypassable fail-closed CMO publish gate (#D16 / public=no).
+
+    Enforced strictly BEFORE any outbound HTTP transport in `cmo_publish_v1` mode:
+    - Non-JSON / malformed JSON body -> blocked_redline.
+    - `mode` MUST be a non-empty string normalizing to `"draft"` or `"publish"` (never defaults unknown to draft).
+    - `mode == "publish"` MUST satisfy BOTH `type(public) is bool and public is True`
+      AND `type(approved_by_owner) is bool and approved_by_owner is True`.
+    """
+    if cfg.payload_mode != "cmo_publish_v1":
+        return None
+    if not isinstance(task, dict):
+        return "L4:cmo_invalid_payload"
+    if task.get("_cmo_invalid_json"):
+        return "L4:cmo_invalid_json_body"
+
+    raw_mode = task.get("mode")
+    if not isinstance(raw_mode, str) or not raw_mode.strip():
+        return "L4:cmo_invalid_or_missing_mode"
+    mode_norm = raw_mode.strip().lower()
+    if mode_norm == "draft":
+        return None
+    if mode_norm == "publish":
+        pub = task.get("public")
+        approved = task.get("approved_by_owner")
+        if type(pub) is bool and pub is True and type(approved) is bool and approved is True:
+            return None
+        return CMO_PUBLISH_REQUIRED_REASON
+    return "L4:cmo_invalid_or_missing_mode"
 
 
 def build_batch_payload(tasks: list[dict[str, Any]]) -> tuple[dict[str, Any], bytes]:
@@ -1207,6 +1389,67 @@ def _quarantine_redline(
     )
 
 
+def _mark_hub_mailbox_delivered_webhook(
+    hub_db_path: Path,
+    mail_ids: list[str],
+    *,
+    cfg: PusherConfig,
+) -> dict[str, Any]:
+    """Best-effort writeback of delivery_state='delivered_webhook' on confirmed HTTP 2xx delivery.
+
+    NEVER mutates status, claimed_by, claimed_at, or acked_at. All SQLite/OS errors (read-only DB,
+    locked DB, missing file/table) are caught and logged as non-fatal warnings so the pusher loop
+    never crashes or retries an already-delivered webhook.
+    """
+    clean_ids = [mid.strip() for mid in mail_ids if mid and mid.strip()]
+    if not clean_ids:
+        return {"updated": 0, "warning": None}
+    resolved = hub_db_path.expanduser()
+    if not resolved.is_file():
+        warn = "hub_writeback_skipped:hub_db_missing"
+        print(f"hub-webhook-pusher warning: {warn}", file=sys.stderr, flush=True)
+        return {"updated": 0, "warning": warn}
+
+    conn: sqlite3.Connection | None = None
+    try:
+        quoted = urllib.parse.quote(str(resolved.resolve()), safe="/:")
+        uri = f"file:{quoted}?mode=rw"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.execute("PRAGMA busy_timeout = 2000")
+        updated = 0
+        for mid in clean_ids:
+            cur = conn.execute(
+                "UPDATE mailbox "
+                "SET delivery_state = 'delivered_webhook', last_delivery_error = NULL "
+                "WHERE id = ? "
+                "  AND (delivery_state IN ('queued', 'offline_queued', 'hub_synced') "
+                "       OR delivery_state LIKE '%_synced')",
+                (mid,),
+            )
+            updated += max(0, int(cur.rowcount or 0))
+        conn.commit()
+        return {"updated": updated, "warning": None}
+    except (sqlite3.Error, OSError) as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        safe_warn = sanitize_text(
+            f"hub_writeback_failed:{type(exc).__name__}:{exc}",
+            webhook_key=cfg.webhook_key,
+            webhook_url=cfg.webhook_url,
+        )
+        print(f"hub-webhook-pusher warning: {safe_warn}", file=sys.stderr, flush=True)
+        return {"updated": 0, "warning": safe_warn}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
 def _select_flush_candidates(state_conn: sqlite3.Connection, *, now: int) -> list[sqlite3.Row]:
     """Select coalesced queued tasks (when MIN(batch_ready_at) <= now) + due retry_wait tasks."""
     selected: list[sqlite3.Row] = []
@@ -1241,7 +1484,11 @@ def run_cycle(
     hub_lib: Any | None = None,
     sender: Any | None = None,
 ) -> dict[str, Any]:
-    """Execute one complete poll -> filter -> L1/L2 -> repush check -> coalesce -> L3 -> push cycle."""
+    """Execute one complete poll -> filter -> L1/L2/L4 -> repush check -> coalesce -> L3/L4 -> push cycle."""
+    if cfg.payload_mode not in VALID_PAYLOAD_MODES:
+        raise ConfigError(
+            f"invalid WEBHOOK_PAYLOAD_MODE {cfg.payload_mode!r}; expected one of {sorted(VALID_PAYLOAD_MODES)}"
+        )
     ts = int(time.time()) if now is None else int(now)
     effective_dry_run = bool(dry_run_flag or (not cfg.enabled))
 
@@ -1270,7 +1517,11 @@ def run_cycle(
         seen_in_cycle: set[str] = set()
 
         for mrow in mailbox_rows:
-            eligible, task, _reason = parse_and_filter_mail(mrow, recipients=cfg.recipients)
+            eligible, task, _reason = parse_and_filter_mail(
+                mrow,
+                recipients=cfg.recipients,
+                payload_mode=cfg.payload_mode,
+            )
             if not eligible or task is None:
                 skipped_filtered += 1
                 continue
@@ -1293,10 +1544,12 @@ def run_cycle(
 
             seen_in_cycle.add(task_id)
 
-            # Layer 1 & Layer 2 hard red-line interception BEFORE queueing (even in dry-run)
+            # Layer 1, Layer 2 & Layer 4 hard red-line interception BEFORE queueing (even in dry-run)
             redline_reason = check_layer1_redline(mrow, task, cfg=cfg, hub_lib=hub_lib)
             if not redline_reason:
                 redline_reason = check_layer2_secrets(mrow, task, cfg=cfg, hub_lib=hub_lib)
+            if not redline_reason:
+                redline_reason = check_layer4_cmo_redline(task, cfg=cfg)
 
             if redline_reason:
                 _quarantine_redline(
@@ -1321,6 +1574,10 @@ def run_cycle(
                 )
                 continue
 
+            if cfg.payload_mode == "cmo_publish_v1" and isinstance(task.get("mode"), str):
+                task = dict(task)
+                task["mode"] = task["mode"].strip().lower()
+
             batch_ready_at = ts + max(0, int(cfg.batch_window_sec))
             state_conn.execute(
                 "INSERT INTO webhook_deliveries ("
@@ -1332,12 +1589,12 @@ def run_cycle(
                     task_id,
                     mail_id,
                     recipient,
-                    task["project"],
-                    task["op"],
-                    task["priority"],
-                    task["commit_sha"],
-                    task["deploy_card_path"],
-                    task["summary"],
+                    str(task.get("project") or ""),
+                    str(task.get("op") or "dispatch"),
+                    str(task.get("priority") or "P2"),
+                    str(task.get("commit_sha") or ""),
+                    str(task.get("deploy_card_path") or ""),
+                    str(task.get("summary") or ""),
                     json.dumps(task, ensure_ascii=False),
                     ts,
                     batch_ready_at,
@@ -1365,6 +1622,7 @@ def run_cycle(
             "mode": "dry_run" if effective_dry_run else "live",
             "webhook_enabled": cfg.enabled,
             "auth_mode": cfg.auth_mode,
+            "payload_mode": cfg.payload_mode,
             "url_configured": bool(cfg.webhook_url),
             "recipients_count": len(cfg.recipients),
             "now": ts,
@@ -1395,16 +1653,63 @@ def run_cycle(
             except ValueError:
                 parsed_task = None
             if parsed_task is None:
-                parsed_task = {
-                    "task_id": str(drow["task_id"]),
-                    "project": str(drow["project"]),
-                    "op": "dispatch",
-                    "priority": _normalize_priority(drow["priority"]),
-                    "commit_sha": str(drow["commit_sha"]),
-                    "deploy_card_path": str(drow["deploy_card_path"]),
-                    "summary": _clip_summary(str(drow["summary"])),
-                }
+                if cfg.payload_mode == "cmo_publish_v1":
+                    parsed_task = {
+                        "task_id": str(drow["task_id"]),
+                        "project": str(drow["project"]),
+                        "op": "dispatch",
+                        "priority": _normalize_priority(drow["priority"]),
+                        "_cmo_invalid_json": True,
+                    }
+                else:
+                    parsed_task = {
+                        "task_id": str(drow["task_id"]),
+                        "project": str(drow["project"]),
+                        "op": "dispatch",
+                        "priority": _normalize_priority(drow["priority"]),
+                        "commit_sha": str(drow["commit_sha"]),
+                        "deploy_card_path": str(drow["deploy_card_path"]),
+                        "summary": _clip_summary(str(drow["summary"])),
+                    }
             tasks_batch.append(parsed_task)
+
+        # 4a. Layer 4 (pre-POST re-verification): unbypassable fail-closed CMO gate even on tampered state rows
+        if cfg.payload_mode == "cmo_publish_v1":
+            l4_first_reason: str | None = None
+            for drow, task_obj in zip(due_rows, tasks_batch):
+                l4_hit = check_layer4_cmo_redline(task_obj, cfg=cfg)
+                if l4_hit:
+                    if l4_first_reason is None:
+                        l4_first_reason = l4_hit
+                    _quarantine_redline(
+                        state_conn,
+                        task_id=str(drow["task_id"]),
+                        mail_id=str(drow["mail_id"]),
+                        recipient=str(drow["recipient"]),
+                        task=task_obj,
+                        reason=l4_hit,
+                        now=ts,
+                        cfg=cfg,
+                    )
+                    blocked_redline.append(
+                        {
+                            "task_id": "[REDACTED]" if "self_webhook_key" in l4_hit else str(drow["task_id"]),
+                            "reason": sanitize_text(
+                                l4_hit,
+                                webhook_key=cfg.webhook_key,
+                                webhook_url=cfg.webhook_url,
+                            ),
+                        }
+                    )
+            if l4_first_reason is not None:
+                state_conn.commit()
+                result["blocked_redline"] = blocked_redline
+                result["error"] = sanitize_text(
+                    l4_first_reason,
+                    webhook_key=cfg.webhook_key,
+                    webhook_url=cfg.webhook_url,
+                )
+                return result
 
         envelope, body_bytes = build_batch_payload(tasks_batch)
 
@@ -1480,6 +1785,7 @@ def run_cycle(
         safe_err = sanitize_text(err_msg, webhook_key=cfg.webhook_key, webhook_url=cfg.webhook_url)
 
         if ok and http_status is not None and 200 <= http_status <= 299:
+            mail_ids: list[str] = []
             for drow in due_rows:
                 new_attempts = int(drow["attempt_count"]) + 1
                 state_conn.execute(
@@ -1489,10 +1795,15 @@ def run_cycle(
                     "WHERE task_id = ?",
                     (new_attempts, ts, http_status, ts, str(drow["task_id"])),
                 )
+                mid = str(drow["mail_id"] or "").strip()
+                if mid:
+                    mail_ids.append(mid)
             state_conn.commit()
+            wb = _mark_hub_mailbox_delivered_webhook(hub_db_path, mail_ids, cfg=cfg)
             result["sent"] = True
             result["http_status"] = http_status
             result["payload"] = envelope
+            result["hub_writeback"] = wb
             return result
 
         # Failure -> exponential backoff [30, 120, 300] then failed_permanent after 4 failures
@@ -1558,6 +1869,7 @@ def collect_status(state_db_path: Path, *, cfg: PusherConfig) -> dict[str, Any]:
         "webhook_enabled": cfg.enabled,
         "mode": "live" if cfg.enabled else "dry_run",
         "auth_mode": cfg.auth_mode,
+        "payload_mode": cfg.payload_mode,
         "url_configured": bool(cfg.webhook_url),
         "recipients_count": len(cfg.recipients),
         "batch_window_sec": cfg.batch_window_sec,
@@ -1691,6 +2003,7 @@ def main(argv: list[str] | None = None) -> int:
                 "event": "started",
                 "mode": "dry_run" if effective_dry_run else "live",
                 "auth_mode": cfg.auth_mode,
+                "payload_mode": cfg.payload_mode,
                 "recipients_count": len(cfg.recipients),
                 "poll_interval_sec": cfg.poll_interval_sec,
                 "batch_window_sec": cfg.batch_window_sec,

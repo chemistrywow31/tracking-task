@@ -16,13 +16,55 @@ import time
 import unicodedata
 import uuid
 
+from .. import model_dispatch
 from . import dbconn
 
+_SECRET_TOKEN_RE = re.compile(
+    r'(?:sk-|gh[pousr]_|github_pat_|xox[abpr]-|AKIA)[A-Za-z0-9_-]{8,}|'
+    r'(?<![A-Za-z0-9_])(?i:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|'
+    r'-----BEGIN [A-Z ]*PRIVATE KEY-----'
+)
 _SECRET_RE = re.compile(
     r'(?:sk-|gh[pousr]_|github_pat_|xox[abpr]-|AKIA)[A-Za-z0-9_-]{8,}|'
-    r'\b(?i:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|'
-    r'(?i:\b(?:api[_-]?key|secret|token|passw(?:or)?d)\s*[:=]\s*\S+)|'
+    r'(?<![A-Za-z0-9_])(?i:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|'
+    r'(?i:(?<![A-Za-z0-9_])(?:api[_-]?key|secret|token|passw(?:or)?d|pwd|aws_secret_access_key|aws_session_token)\s*[:=]\s*\S+)|'
     r'-----BEGIN [A-Z ]*PRIVATE KEY-----'
+)
+_URI_CRED_RE = re.compile(
+    r'(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{1,15}://[^/\s:@]*:[^/\s@]+@',
+    re.IGNORECASE,
+)
+_SENSITIVE_KEY_SEGMENTS = frozenset({
+    'pwd', 'passwd', 'password', 'secret', 'secrets', 'token',
+    'apikey', 'credential', 'credentials', 'dsn', 'cookie', 'cookies', 'pass',
+})
+_SENSITIVE_KEY_EXACT = frozenset({'auth', 'authorization'})
+_SENSITIVE_KEY_PAIRS = frozenset({
+    ('api', 'key'),
+    ('private', 'key'),
+    ('access', 'key'),
+    ('secret', 'key'),
+    ('signing', 'key'),
+    ('auth', 'token'),
+    ('auth', 'key'),
+    ('session', 'key'),
+    ('master', 'key'),
+    ('client', 'secret'),
+})
+_KEY_SEG_SPLIT_RE = re.compile(r'[_-]+')
+_INLINE_KV_KEY_RE = re.compile(
+    r'(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]{1,63})(?=\s*[:=]\s*\S)'
+)
+_INLINE_KV_TAIL_RE = re.compile(r'(\s*[:=]\s*)(\S+)')
+_STORE_KEY_TRIGGER_RE = re.compile(
+    r'(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-]){0,3}(?:token|secret|password|passwd|api[_-]?key)$',
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r'https?://[^\s<>"\'）)》」】，。！？]+', re.IGNORECASE)
+_URL_PARAM_RE = re.compile(r'([?&#])([^=&#\s]{1,128})=([^&#\s]*)')
+_URL_EXTRA_SENSITIVE_KEYS = frozenset({'sig', 'signature', 'key', 'sas'})
+_SPACE_USER_PATH_RE = re.compile(
+    r'(?:/' + r'Users/|/' + r'home/|[A-Za-z]:\\' + r'Users\\)[^/\\\r\n\'"]+?(?=/|\\|$)'
 )
 _USER_PATH_RE = re.compile(
     r'(?:/' + r'Users/|/' + r'home/|[A-Za-z]:\\' + r'Users\\)[^/\\\s\'"]+'
@@ -157,9 +199,88 @@ def stage_to_segment(stage, state=None):
     return 'dev'
 
 
+def is_sensitive_key_name(key):
+    """True when a key name split on ``_``/``-`` denotes a credential/secret without false-matching benign keys."""
+    norm = str(key or '').strip().lower()
+    if not norm:
+        return False
+    if norm in _SENSITIVE_KEY_EXACT:
+        return True
+    segs = [s for s in _KEY_SEG_SPLIT_RE.split(norm) if s]
+    if not segs:
+        return False
+    if any(s in _SENSITIVE_KEY_SEGMENTS for s in segs):
+        return True
+    if any((segs[i], segs[i + 1]) in _SENSITIVE_KEY_PAIRS for i in range(len(segs) - 1)):
+        return True
+    return False
+
+
+def _scrub_url_param(m):
+    sep, param_name, param_val = m.group(1), m.group(2), m.group(3)
+    if not param_val:
+        return m.group(0)
+    norm = param_name.strip().lower()
+    if norm in _URL_EXTRA_SENSITIVE_KEYS or is_sensitive_key_name(norm):
+        return f'{sep}{param_name}=[REDACTED]'
+    segs = [s for s in _KEY_SEG_SPLIT_RE.split(norm) if s]
+    if any(s in ('sig', 'signature') for s in segs):
+        return f'{sep}{param_name}=[REDACTED]'
+    return m.group(0)
+
+
+def _scrub_url_match(m):
+    url = m.group(0)
+    if '?' not in url and '#' not in url:
+        return url
+    return _URL_PARAM_RE.sub(_scrub_url_param, url)
+
+
+def _scrub_inline_kv(text):
+    """Single-pass O(N) key=value / key: value scrubber that never eats sensitive keys after benign labels."""
+    out = []
+    pos = 0
+    for m in _INLINE_KV_KEY_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        key = m.group(1)
+        if not is_sensitive_key_name(key):
+            continue
+        tail = _INLINE_KV_TAIL_RE.match(text, m.end())
+        if not tail:
+            continue
+        out.append(text[pos:m.start()])
+        sep = tail.group(1)
+        if _STORE_KEY_TRIGGER_RE.search(key):
+            out.append('[redacted]')
+        else:
+            out.append(f'{key}{sep}[REDACTED]')
+        pos = tail.end()
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return ''.join(out)
+
+
+def scrub_line(line):
+    """Shared single-pass O(N) scrubber for signed URLs, URI creds, compound secret keys, tokens, PEM, and paths."""
+    clean = str(line or '')
+    if not clean:
+        return ''
+    if '://' in clean:
+        clean = _URL_RE.sub(_scrub_url_match, clean)
+        clean = _URI_CRED_RE.sub('[redacted]@', clean)
+    if ':' in clean or '=' in clean:
+        clean = _scrub_inline_kv(clean)
+    clean = _SECRET_TOKEN_RE.sub('[redacted]', clean)
+    if '/Users/' in clean or '/home/' in clean or ':\\Users\\' in clean:
+        clean = _SPACE_USER_PATH_RE.sub('~', clean)
+        clean = _USER_PATH_RE.sub('~', clean)
+    return clean
+
+
 def _scrub(text, limit=240):
-    clean = _SECRET_RE.sub('[redacted]', str(text or ''))
-    clean = _USER_PATH_RE.sub('~', clean)
+    clean = scrub_line(text)
     clean = ' '.join(clean.splitlines()).strip()
     return clean[:limit]
 
@@ -570,7 +691,8 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
         if 'hook_delivery' in tables:
             heartbeat_times.append(db.execute(
                 """SELECT max(seen_at) FROM hook_delivery
-                   WHERE canonical_event IN ('heartbeat_active', 'heartbeat_idle') AND seen_at <= ?""",
+                   WHERE (canonical_event IN ('heartbeat_active', 'heartbeat_idle') OR canonical_event LIKE 'owner_wait.%')
+                     AND seen_at <= ?""",
                 (now,),
             ).fetchone()[0])
         for raw_seen in heartbeat_times:
@@ -634,7 +756,8 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                                ORDER BY seen_at DESC, rowid DESC
                              ) AS _rn
                       FROM hook_delivery
-                      WHERE canonical_event IN ('heartbeat_active', 'heartbeat_idle')
+                      WHERE (canonical_event IN ('heartbeat_active', 'heartbeat_idle')
+                             OR canonical_event LIKE 'owner_wait.%')
                         AND external_session_id IS NOT NULL
                         AND external_session_id != ''
                         AND seen_at >= ?
@@ -652,7 +775,8 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                               ORDER BY seen_at DESC, rowid DESC
                             ) AS _rn
                      FROM hook_delivery
-                     WHERE canonical_event IN ('heartbeat_active', 'heartbeat_idle')
+                     WHERE (canonical_event IN ('heartbeat_active', 'heartbeat_idle')
+                            OR canonical_event LIKE 'owner_wait.%')
                        AND external_session_id IS NOT NULL
                        AND external_session_id != ''
                        AND seen_at >= ?
@@ -664,6 +788,7 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                 ext_sid = str(row['external_session_id'] or '').strip()
                 if not ext_sid or ext_sid in seen_session_keys:
                     continue
+                # Newest row wins: a stop, or a session parked on its owner (owner_wait.*), is not a worker at work
                 if row['canonical_event'] != 'heartbeat_active':
                     continue
                 seen_at = _int_default(row['seen_at'], now)
@@ -798,7 +923,33 @@ def _name_dispatch_tasks(db, dispatches):
             unnamed[mail_id]['task_id'] = task_id
 
 
-def read_hub_sense(hub_path=None, now=None, tt_db_path=None):
+def _attach_models(out, path, model_options):
+    dispatcher = out['dispatcher_status']
+    matches = {}
+    for items, key in ((out['active_workers'], 'task_id'), (out['active_bots'], 'task_id'),
+                       (dispatcher['active_dispatch_tasks'], 'id'), (dispatcher['recent_dispatches'], 'task_id')):
+        for item in items:
+            if isinstance(item, dict):
+                # Do not trust adoption claims copied from old sensor telemetry.
+                item.pop('effective_model_config', None)
+                if isinstance(item.get(key), str) and item[key]:
+                    matches.setdefault(item[key], []).append(item)
+    if not matches:
+        return
+    try:
+        with contextlib.closing(dbconn.reader(path)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            snapshot = model_dispatch.ModelSnapshot(db, **(model_options or {}))
+            for tid, effective in snapshot.summaries(db, list(matches)).items():
+                for item in matches[tid]:
+                    item['effective_model_config'] = effective
+    except sqlite3.Error:
+        # The optional ledger can be absent or busy during a heartbeat read.
+        return
+
+
+def read_hub_sense(hub_path=None, now=None, tt_db_path=None, *, model_options=None):
     """Read real-time sensing state, mailbox pending count, and active decisions read-only."""
     from . import pipelines as pipelines_module
 
@@ -1020,6 +1171,7 @@ def read_hub_sense(hub_path=None, now=None, tt_db_path=None):
             out['sensor_age_s'] = age
             out['stale_sensor'] = age > STALE_SENSOR_SEC
 
+        _attach_models(out, tt_db_path, model_options)
     return out
 
 
@@ -1102,7 +1254,7 @@ def _parse_json_output(stdout):
     return None
 
 
-def run_sense(db_path, hub_path=None, timeout=SUBPROCESS_TIMEOUT):
+def run_sense(db_path, hub_path=None, timeout=SUBPROCESS_TIMEOUT, *, model_options=None):
     """Run tt-sense synchronously with shell=False and return (http_status, payload)."""
     sense_bin = resolve_binary('TT_SENSE_BIN', 'tt-sense')
     if sense_bin is None:
@@ -1115,8 +1267,14 @@ def run_sense(db_path, hub_path=None, timeout=SUBPROCESS_TIMEOUT):
         '--no-nudge',
         '--json',
     ]
+    env = dict(os.environ)
+    if model_options:
+        if model_options.get('config_dir'):
+            env['TT_CONFIG_DIR'] = str(model_options['config_dir'])
+        if model_options.get('pipelines_path'):
+            env['TT_PIPELINES_PATH'] = str(model_options['pipelines_path'])
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, shell=False, timeout=timeout)
+        proc = subprocess.run(argv, capture_output=True, text=True, shell=False, timeout=timeout, env=env, check=False)
     except subprocess.TimeoutExpired:
         return 503, dict(ok=False, code='sense_timeout', message='即時感測逾時，請稍後再試')
     except OSError as exc:
@@ -1135,7 +1293,7 @@ def run_sense(db_path, hub_path=None, timeout=SUBPROCESS_TIMEOUT):
     raw = _parse_json_output(proc.stdout)
     if raw is None:
         return 503, dict(ok=False, code='sense_invalid_output', message='即時感測回傳格式錯誤')
-    fresh = read_hub_sense(resolved_hub, tt_db_path=db_path)
+    fresh = read_hub_sense(resolved_hub, tt_db_path=db_path, model_options=model_options)
     return 200, dict(ok=True, sense=fresh, raw=raw)
 
 
@@ -1165,7 +1323,7 @@ def _record_nudge_event(db_path, task_id, target_bot, event_key, now):
     raise store.Error(503, 'busy', '資料庫忙碌，請重試')
 
 
-def nudge_task(db_path, task_id, data=None, hub_path=None, timeout=SUBPROCESS_TIMEOUT):
+def nudge_task(db_path, task_id, data=None, hub_path=None, timeout=SUBPROCESS_TIMEOUT, *, model_options=None):
     """Validate task, send owner-bot wake mail via cw-mail, log nudge event and bump ui_rev."""
     from . import store
     data = data if isinstance(data, dict) else {}
@@ -1211,7 +1369,8 @@ def nudge_task(db_path, task_id, data=None, hub_path=None, timeout=SUBPROCESS_TI
         body_lines.append(f"下一步：{row['next_action']}")
     if note:
         body_lines.append(f"人工備註：{note}")
-    body = '\n'.join(body_lines)
+    resolved = model_dispatch.resolve_task_effective_model(db_path, task_id, **(model_options or {}))
+    body = model_dispatch.inject_model_context_into_body('\n'.join(body_lines), resolved)
 
     project = str(row['project'] or '').strip().lower()
     argv = [
@@ -1436,7 +1595,7 @@ def dispatch_studio_task(db_path, data, source='ui', now=None):
     raise store.Error(503, 'busy', '資料庫忙碌，請重試')
 
 
-def trigger_instant_relay(db_path, hub_path=None, task_id=None):
+def trigger_instant_relay(db_path, hub_path=None, task_id=None, *, model_options=None):
     """Non-blocking 0-token relay wake after quick dispatch; never raises or fails HTTP 201."""
     try:
         if not task_id:
@@ -1502,6 +1661,8 @@ def trigger_instant_relay(db_path, hub_path=None, task_id=None):
             f"下一步：{_scrub(row['next_action'], limit=180)}",
             '來源：工坊快速派單（請依專案規範檢視並接手，勿自動 push／merge／封包）。',
         ])
+        resolved = model_dispatch.resolve_task_effective_model(db_path, task_id, **(model_options or {}))
+        body = model_dispatch.inject_model_context_into_body(body, resolved)
         argv = [
             str(mail_bin), 'send',
             '--from', 'ui:tt',

@@ -40,7 +40,7 @@ export const BUILTIN_OFFICE_PACKS = Object.freeze([
           Object.freeze({ type: 'kpi_strip', title: '全公司即時概況', metrics: Object.freeze(['working', 'queued', 'blocked', 'couriers']) }),
           Object.freeze({ type: 'status_matrix', title: '各專案健康矩陣', source: 'projects' }),
           Object.freeze({ type: 'decision_feed', title: '核心決策記憶', limit: 4 }),
-          Object.freeze({ type: 'action_bar', title: '總控捷徑', actions: Object.freeze(['open_boss_hud', 'open_decisions', 'focus_camera']) }),
+          Object.freeze({ type: 'action_bar', title: '總控捷徑', actions: Object.freeze(['open_boss_hud', 'open_trends', 'open_decisions', 'focus_camera']) }),
         ]),
       }),
       war: Object.freeze({

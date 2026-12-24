@@ -1,0 +1,26 @@
+# WSL2 / Linux `systemd --user` template for the loopback `tt` Web UI (127.0.0.1:8764).
+# Prerequisites (inside WSL2 native Linux ext4, never /mnt/c/...):
+#   1. Enable systemd in /etc/wsl.conf (`[boot]` + `systemd=true`), then restart WSL (`wsl --shutdown`).
+#   2. Run `./scripts/install-cli --init-config --with-skills` and `tt-sync board` once.
+# Install:
+#   mkdir -p "$HOME/.config/systemd/user"
+#   cp deploy/wsl2-systemd/tt-serve.service.example "$HOME/.config/systemd/user/tt-serve.service"
+#   systemctl --user daemon-reload && systemctl --user enable --now tt-serve.service
+# If you installed with `--prefix DIR`, replace `%h/.local/bin` below with `DIR/bin`.
+
+[Unit]
+Description=tt Loopback Web UI & 8-bit Live Studio (127.0.0.1:8764)
+After=network.target
+
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/tt-serve --port 8764
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1844,12 +1844,37 @@ body.is-rpg-view .rpg-view:not([hidden]) {
 
 .rpg-ask-context {
   color: var(--rpg-muted);
+  white-space: pre-wrap;
+}
+
+.rpg-ask-demand {
+  margin: 0;
+  padding: 4px 7px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--rpg-ink-2);
+  background: var(--rpg-surface-alt);
+  border-left: 2px solid var(--rpg-border-hi);
+  overflow-wrap: anywhere;
+}
+
+.rpg-ask-rec-reason {
+  margin: 0;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #fff4cf;
+  background: color-mix(in srgb, var(--state-queued) 18%, var(--rpg-surface-solid));
+  border: 1px solid var(--state-queued);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .rpg-ask-question {
   padding-left: 8px;
   color: var(--rpg-ink-2);
   border-left: 2px solid var(--state-queued);
+  white-space: pre-wrap;
 }
 
 .rpg-ask-error {
@@ -1871,11 +1896,13 @@ body.is-rpg-view .rpg-view:not([hidden]) {
 }
 
 .rpg-ask-opt {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  flex: 1 1 100%;
   min-height: 28px;
-  padding: 4px 9px;
+  padding: 6px 9px;
   font-size: 12px;
   font-weight: 600;
   text-align: left;
@@ -1883,6 +1910,22 @@ body.is-rpg-view .rpg-view:not([hidden]) {
   background: var(--rpg-surface-alt);
   border: 2px solid var(--rpg-border);
   cursor: pointer;
+}
+
+.rpg-ask-opt-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rpg-ask-opt-detail {
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--rpg-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .rpg-ask-opt:hover {

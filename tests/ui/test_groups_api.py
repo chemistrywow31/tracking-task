@@ -1,5 +1,6 @@
 """PR-1B Backend Group Tree & Metrics API, O(1) SQL budget, legacy compat, CSRF/busy/SSE and pure-Chinese audit."""
 import contextlib
+import hashlib
 import http.client
 import io
 import json
@@ -91,7 +92,7 @@ def seed_934_db(directory, *, apply_006=True, backfill=True):
         groups['apply_006'](path)
     db = sqlite3.connect(path)
     projects = [f'proj{i}' for i in range(10)]
-    tasks_rows, ev_rows, dep_rows, ms_rows, card_rows = [], [], [], [], []
+    tasks_rows, ev_rows, dep_rows, ms_rows = [], [], [], []
     # 5 formal groups × 5 tasks = 25 tasks (15 open, 10 closed).
     group_specs = []
     idx = 0
@@ -553,6 +554,41 @@ class GroupsApiCrudSecurityAndSseTests(unittest.TestCase, HttpServerMixin):
         self.assertEqual(by_id['web-auth-pr3']['route_alert']['kind'], 'fallback')
         assert_pure_zh(self, [by_id['web-auth-pr2']['route_alert']['reason_zh'],
                               by_id['web-auth-pr3']['route_alert']['reason_zh']])
+
+    def test_groups_list_applies_split_groups_to_ungrouped_tasks_zero_db_write(self):
+        db = sqlite3.connect(self.path)
+        ui_synth.add_task(db, 'web-epic', 'web', 'waiting', self.now, title='未歸組父需求')
+        ui_synth.add_task(db, 'web-epic-1', 'web', 'closed', self.now, title='未歸組子單一',
+                          handoff_ref='parent=web-epic|pr=77|split_rationale=拆第一刀')
+        ui_synth.add_task(db, 'web-epic-2', 'web', 'running', self.now, title='未歸組子單二',
+                          handoff_ref='parent=web-epic|split_rationale=拆第二刀')
+        db.commit()
+        db.close()
+
+        before_sha = hashlib.sha256(Path(self.path).read_bytes()).hexdigest()
+        st, body = self.get('/api/groups?include_closed=1&infer_legacy=1')
+        self.assertEqual(st, 200)
+        ug = (
+            [t for sg in body['legacy']['inferred_groups'] for t in sg['tasks']]
+            + body['legacy']['standalone_open']
+            + body['legacy']['closed_ungrouped']
+        )
+        ug_map = {t['id']: t for t in ug}
+        self.assertIn('web-epic-2', ug_map)
+        c2 = ug_map['web-epic-2']
+        self.assertEqual(c2['group_id'], 'web-epic')
+        self.assertEqual(c2['group_title'], '未歸組父需求')
+        self.assertEqual(c2['group_source'], 'split')
+        self.assertEqual(c2['split_rationale'], '拆第二刀')
+        self.assertEqual(c2['requirement']['order_label'], 'PR 2/2')
+        self.assertEqual(c2['requirement']['completed_count'], 1)
+        self.assertEqual(c2['requirement']['root_task_id'], 'web-epic')
+        self.assertFalse(c2['requirement']['has_original_quote'])
+        # Search by original requirement title finds ungrouped split child.
+        st_q, searched = self.get('/api/groups?infer_legacy=0&q=%E6%9C%AA%E6%AD%B8%E7%B5%84%E7%88%B6%E9%9C%80%E6%B1%82')
+        self.assertEqual(st_q, 200)
+        self.assertTrue(any(t['id'] == 'web-epic-2' for t in searched['legacy']['standalone_open']))
+        self.assertEqual(before_sha, hashlib.sha256(Path(self.path).read_bytes()).hexdigest())
 
 
 class BusyContentionAndFixtureTests(unittest.TestCase, HttpServerMixin):

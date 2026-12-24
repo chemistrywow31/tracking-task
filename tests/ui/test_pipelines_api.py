@@ -17,6 +17,8 @@ import unittest
 import uuid
 
 from ttenv import FIXTURES, SRC, load
+from tt import model_config
+from tt.ops import pipelines_view
 from tt.ui import events as events_mod, pipelines as pipelines_mod, projects as projects_mod
 import ui_synth
 
@@ -179,6 +181,58 @@ class PipelinesApiTests(unittest.TestCase):
         for preset in snap['pipelines']:
             ok, errs = pipelines_mod.validate_blueprint(preset)
             self.assertTrue(ok, f'{preset["id"]} failed validation: {errs}')
+
+    def test_external_default_bindings_and_stage_lists_match_cli_ui_and_resolver(self):
+        flows = [_make_custom_blueprint(f'flow-{n}', stage_count=n) for n in (3, 7, 8)]
+        invalid = _make_custom_blueprint('short', stage_count=2)
+        self.pipe_path.write_text(json.dumps({
+            'version': 1, 'default_pipeline': ' FLOW-8 ', 'pipelines': [*flows, invalid],
+            'project_bindings': {'shortapp': 'flow-3', 'longapp': 'flow-7', 'core': 'software-factory',
+                                 'bad': 'short', 'missing': 'other'},
+        }), encoding='utf-8')
+        ui = pipelines_mod.load_pipelines(self.pipe_path)
+        cli = pipelines_view.load_pipelines_config(self.pipe_path)
+        self.assertEqual(ui['default_pipeline'], 'flow-8')
+        self.assertEqual(cli['default_pipeline'], ui['default_pipeline'])
+        self.assertEqual(ui['project_bindings'], {'shortapp': 'flow-3', 'longapp': 'flow-7', 'core': 'software-factory'})
+        self.assertEqual(cli['project_bindings'], ui['project_bindings'])
+        self.assertNotIn('short', [p['id'] for p in cli['pipelines']])
+        for project, pid, count, bound in [('shortapp', 'flow-3', 3, True), ('longapp', 'flow-7', 7, True),
+                                           ('core', 'software-factory', 7, True), ('bad', 'flow-8', 8, False),
+                                           ('unknown', 'flow-8', 8, False)]:
+            selected, matched = model_config.select_pipeline(cli, project)
+            self.assertEqual((selected['id'], matched), (pid, bound))
+            blueprint, _ = model_config.select_pipeline(ui, project)
+            self.assertEqual(blueprint['stages'], selected['stages'])
+            self.assertEqual(len(selected['stage_keys']), count)
+            self.assertEqual(selected['active_stages'], selected['stage_keys'][:-1])
+            for key in selected['stage_keys']:
+                result = model_config.resolve_effective_model_config(
+                    model_config.default_model_config(), pipelines=ui, project=project, stage_key=key)
+                self.assertEqual((result['pipeline_id'], result['stage_key']), (pid, key))
+                self.assertEqual(result['dispatchable'], key in selected['active_stages'])
+                self.assertEqual(result['diagnostics'], [])
+        self.assertEqual(model_config.select_pipeline(ui, 'alias', 'shortapp')[0]['id'], 'flow-3')
+        state = pipelines_mod.mutate_pipelines(self.pipe_path, {
+            'action': 'bind_project', 'project': 'newapp', 'pipeline_id': 'software-factory',
+        })
+        self.assertEqual(state['default_pipeline'], 'flow-8')
+        self.assertEqual(state['project_bindings']['newapp'], 'software-factory')
+        deleted = pipelines_mod.mutate_pipelines(self.pipe_path, {'action': 'delete_pipeline', 'id': 'flow-8'})
+        self.assertEqual(deleted['default_pipeline'], 'software-factory')
+        self.assertEqual(pipelines_view.load_pipelines_config(self.pipe_path)['default_pipeline'], 'software-factory')
+
+    def test_invalid_pipeline_file_uses_same_baseline_and_warning(self):
+        for invalid in ('{', '[]', '{"pipelines":{}}', '{"project_bindings":[]}'):
+            self.pipe_path.write_text(invalid, encoding='utf-8')
+            cli = pipelines_view.load_pipelines_config(self.pipe_path)
+            ui = pipelines_mod.load_pipelines(self.pipe_path)
+            self.assertTrue(cli['fallback'])
+            self.assertFalse(cli['config_loaded'])
+            self.assertEqual(cli['warning'], ui['warning'])
+            self.assertEqual(cli['default_pipeline'], ui['default_pipeline'])
+            self.assertEqual(ui['default_pipeline'], 'software-factory')
+            self.assertEqual(self.pipe_path.read_text(encoding='utf-8'), invalid)
 
     def test_validate_blueprint_enforces_3_to_8_stages_and_strict_schema(self):
         # 3..8 stage valid blueprints all pass
@@ -470,6 +524,44 @@ class PipelinesApiTests(unittest.TestCase):
         self.assertEqual(app_out['bound_projects'], ['video', 'design_team'])
         self.assertEqual(app_out['project_bindings'], {'design_team': 'cli-studio', 'video': 'cli-studio'})
         self.assertEqual(stat.S_IMODE(self.pipe_path.stat().st_mode), 0o600)
+
+    def test_cli_sync_pipelines_validate_3_to_8_stage_boundaries(self):
+        env = dict(os.environ)
+        env['PYTHONPATH'] = str(SRC)
+        env['TT_PIPELINES_PATH'] = str(self.pipe_path)
+        env['TT_TEST_SANDBOX'] = '1'
+        bin_tt = SRC.parent / 'bin' / 'tt'
+
+        for n in (7, 8):
+            bp_file = Path(self.folder.name) / f'valid-{n}.json'
+            bp = _make_custom_blueprint(pid=f'custom-{n}stage', name=f'{n} 站自訂流程', stage_count=n)
+            bp_file.write_text(json.dumps(bp, ensure_ascii=False), encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(bin_tt), 'sync', 'pipelines', 'validate', str(bp_file)],
+                capture_output=True, text=True, env=env, timeout=10, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f'{n}-stage should pass: {proc.stdout}{proc.stderr}')
+            out = json.loads(proc.stdout)
+            self.assertTrue(out['ok'])
+            self.assertEqual(out['stage_count'], n)
+
+        bp2 = _make_custom_blueprint(pid='too-short', name='兩站流程', stage_count=3)
+        bp2['stages'] = [bp2['stages'][0], bp2['stages'][-1]]
+        bp9 = _make_custom_blueprint(pid='too-long', name='九站流程', stage_count=8)
+        extra = copy.deepcopy(bp9['stages'][0])
+        extra['key'] = 'extra_stage'
+        bp9['stages'].insert(1, extra)
+        for label, bad_bp in (('2-stage', bp2), ('9-stage', bp9)):
+            bad_file = Path(self.folder.name) / f'invalid-{label}.json'
+            bad_file.write_text(json.dumps(bad_bp, ensure_ascii=False), encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(bin_tt), 'sync', 'pipelines', 'validate', str(bad_file)],
+                capture_output=True, text=True, env=env, timeout=10, check=False,
+            )
+            self.assertEqual(proc.returncode, 1, f'{label} should fail: {proc.stdout}{proc.stderr}')
+            out = json.loads(proc.stdout)
+            self.assertFalse(out['ok'])
+            self.assertTrue(any('3' in err and '8' in err for err in out['errors']), out['errors'])
 
     def test_dispatcher_identity_from_local_profile_and_fallback(self):
         from unittest.mock import patch

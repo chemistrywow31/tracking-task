@@ -15,7 +15,6 @@ import argparse
 import hmac
 import http.server
 import json
-import os
 import re
 import signal
 import sqlite3
@@ -32,7 +31,11 @@ from .. import config as cfg_mod
 from ..config import FactoryConfig
 from . import store
 
+# Service name in health / MCP serverInfo / log lines; a wrapper installed under another name sets it
 SERVER_NAME = "tt-hubd"
+# Public MCP tool name -> core tool name. A wrapper that must keep older tool names fills this in:
+# tools/list then advertises the public names (in this order) and calls under either name work.
+TOOL_ALIASES: dict[str, str] = {}
 SERVER_VERSION = "2.4.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_DB_PATH = "~/.local/state/tt/hub.sqlite3"
@@ -96,10 +99,19 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "when_trigger": {"type": "string", "default": ""},
                 "principle": {"type": "string", "default": ""},
                 "default_action": {"type": "string", "default": ""},
-                "authority": {"type": "string", "enum": list(store.VALID_AUTHORITIES), "default": "decide_and_notify"},
+                "authority": {
+                    "type": "string",
+                    "enum": list(store.VALID_AUTHORITIES),
+                    "description": "Defaults to [decisions] default_authority",
+                },
                 "exceptions": {"type": "string", "default": ""},
                 "evidence": {"type": "string", "default": ""},
-                "ttl_class": {"type": "string", "enum": list(store.VALID_TTL_CLASSES), "default": "evergreen"},
+                "ttl_class": {
+                    "type": "string",
+                    "enum": list(store.VALID_TTL_CLASSES),
+                    "description": "Defaults to [decisions] default_ttl_class",
+                },
+                "merge_if_similar": {"type": "boolean", "default": False},
                 "source": {"type": "string", "default": ""},
                 "tags": {"type": "string"},
                 "supersedes": {"type": "string"},
@@ -188,6 +200,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _listed_tools() -> list[dict[str, Any]]:
+    """Tools as clients see them: aliased ones first, in alias order, under their public names."""
+    if not TOOL_ALIASES:
+        return MCP_TOOLS
+    by_name = {tool["name"]: tool for tool in MCP_TOOLS}
+    listed = [dict(by_name[core], name=alias) for alias, core in TOOL_ALIASES.items() if core in by_name]
+    aliased = set(TOOL_ALIASES.values())
+    return listed + [tool for tool in MCP_TOOLS if tool["name"] not in aliased]
+
+
 def _tags_to_text(tags: Any, tags_json: Any = None) -> str:
     parts: list[str] = []
     if isinstance(tags, list):
@@ -213,7 +235,7 @@ def check_decision_redline(
         return "red-line forbidden: cloud_sync=0 decisions MUST remain local-only"
     if cfg.is_confidential_scope(item.get("scope")) or cfg.has_blocked_marker(item.get("scope")):
         return "red-line forbidden: confidential scope MUST NEVER enter remote hub"
-    if cfg.has_blocked_marker(item.get("task_id")):
+    if cfg.is_confidential_task_id(item.get("task_id")):
         return "red-line forbidden: confidential task_id MUST NEVER enter remote hub"
     if cfg.has_blocked_marker(item.get("contract_path")):
         return "red-line forbidden: confidential contract_path MUST NEVER enter remote hub"
@@ -254,7 +276,7 @@ def check_mail_redline(
     cfg = config if config is not None else cfg_mod.load_config()
     if cfg.is_confidential_scope(item.get("scope")) or cfg.has_blocked_marker(item.get("scope")):
         return "red-line forbidden: confidential scope MUST NEVER enter remote hub"
-    if cfg.has_blocked_marker(item.get("task_id")):
+    if cfg.is_confidential_task_id(item.get("task_id")):
         return "red-line forbidden: confidential task_id MUST NEVER enter remote hub"
     if cfg.has_blocked_marker(item.get("contract_path")):
         return "red-line forbidden: confidential contract_path MUST NEVER enter remote hub"
@@ -317,7 +339,7 @@ class HubService:
                 "ts": ts,
             }
         except (sqlite3.Error, OSError) as exc:
-            print(f"tt-hubd health check error: {type(exc).__name__}", file=sys.stderr)
+            print(f"{SERVER_NAME} health check error: {type(exc).__name__}", file=sys.stderr)
             return 503, {
                 "ok": False,
                 "service": SERVER_NAME,
@@ -363,6 +385,12 @@ class HubService:
         if self.config.is_confidential_scope(item.get("scope")) or self.config.is_confidential_project(item.get("project")):
             return 403, {"ok": False, "error": "red-line forbidden: confidential scope/project MUST remain local-only"}
         query = str(item.get("query") or item.get("q") or "").strip()
+        if not query:
+            return 400, {"ok": False, "error": "query is required"}
+        try:
+            safe_limit = max(1, min(50, int(item.get("limit", 5))))
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "limit must be an integer"}
         raw_record_hit = item.get("record_hit", True)
         record_hit = True if raw_record_hit is None else bool(raw_record_hit)
         try:
@@ -373,7 +401,7 @@ class HubService:
                     project=item.get("project"),
                     scope=item.get("scope"),
                     category=item.get("category"),
-                    limit=int(item.get("limit", 5)),
+                    limit=safe_limit,
                     record_hit=record_hit,
                     config=self.config,
                 )
@@ -383,6 +411,8 @@ class HubService:
         safe_matches = [m for m in res.get("matches", []) if check_decision_redline(m, config=self.config) is None]
         if len(safe_matches) != len(res.get("matches", [])):
             res["matches"] = safe_matches
+            if "count" in res:
+                res["count"] = len(safe_matches)
             rec = res.get("recommended_policy")
             if rec is not None and check_decision_redline(rec, config=self.config) is not None:
                 replacement = safe_matches[0] if safe_matches else None
@@ -424,10 +454,11 @@ class HubService:
                     when_trigger=str(item.get("when_trigger") or ""),
                     principle=principle,
                     default_action=default_action,
-                    authority=str(item.get("authority") or "decide_and_notify"),
+                    authority=str(item.get("authority") or "") or None,
                     exceptions=str(item.get("exceptions") or ""),
                     evidence=str(item.get("evidence") or ""),
-                    ttl_class=str(item.get("ttl_class") or "evergreen"),
+                    ttl_class=str(item.get("ttl_class") or "") or None,
+                    merge_if_similar=bool(item.get("merge_if_similar", False)),
                     config=self.config,
                 )
             except (store.SecretLeakError, store.ConfidentialRedLineError) as exc:
@@ -561,6 +592,10 @@ class HubService:
             st = str(d.get("status") or "active")
             if st not in ("active", "superseded", "archived"):
                 return 400, {"ok": False, "error": f"invalid decision status: {st}"}
+            try:
+                store._validate_policy_enums(d.get("category"), d.get("authority"), d.get("ttl_class"), self.config)
+            except ValueError as exc:
+                return 400, {"ok": False, "error": str(exc)}
 
         for m in mailbox:
             if not isinstance(m, dict):
@@ -585,77 +620,133 @@ class HubService:
         now = int(time.time())
         dec_count = 0
         mail_count = 0
+        skipped_future = {"decisions": 0, "mailbox": 0}
 
-        # Phase 2: atomic SQLite upsert batch preserving all structured policy columns.
+        # Phase 2: atomic SQLite upsert batch. Future-stamped rows are skipped one by one (and counted)
+        # rather than failing the batch: stored, they would match every later `since` cursor forever.
         with self._write_lock, store.connect_hub(self.db_path, config=self.config) as conn:
             for d in decisions:
                 dec_id = str(d.get("id") or f"dec_{now}_{uuid.uuid4().hex[:6]}")
                 created_at = int(d.get("created_at") or now)
                 updated_at = int(d.get("updated_at") or created_at)
+                if store.is_future_sync_ts(updated_at, now):
+                    skipped_future["decisions"] += 1
+                    continue
                 supersedes_id = d.get("supersedes_id") or d.get("supersedes")
                 if supersedes_id:
                     conn.execute(
                         "UPDATE decisions SET status = 'superseded', updated_at = MAX(updated_at, ?) WHERE id = ?",
                         (updated_at, str(supersedes_id)),
                     )
-                conn.execute(
-                    """
-                    INSERT INTO decisions (
-                      id, scope, topic, decision, source, tags_json, status,
-                      supersedes_id, cloud_sync, created_at, updated_at,
-                      policy_code, category, when_trigger, principle, default_action,
-                      authority, exceptions, evidence, ttl_class, hit_count, last_hit_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                      scope = excluded.scope,
-                      topic = excluded.topic,
-                      decision = excluded.decision,
-                      source = excluded.source,
-                      tags_json = excluded.tags_json,
-                      status = excluded.status,
-                      supersedes_id = excluded.supersedes_id,
-                      cloud_sync = 1,
-                      updated_at = excluded.updated_at,
-                      policy_code = excluded.policy_code,
-                      category = excluded.category,
-                      when_trigger = excluded.when_trigger,
-                      principle = excluded.principle,
-                      default_action = excluded.default_action,
-                      authority = excluded.authority,
-                      exceptions = excluded.exceptions,
-                      evidence = excluded.evidence,
-                      ttl_class = excluded.ttl_class,
-                      hit_count = MAX(decisions.hit_count, excluded.hit_count),
-                      last_hit_at = COALESCE(
-                        MAX(COALESCE(decisions.last_hit_at, 0), COALESCE(excluded.last_hit_at, 0)),
-                        decisions.last_hit_at
-                      )
-                    WHERE excluded.updated_at >= decisions.updated_at
-                    """,
-                    (
-                        dec_id,
-                        str(d["scope"]).strip(),
-                        str(d["topic"]).strip(),
-                        str(d["decision"]).strip(),
-                        str(d.get("source") or "").strip(),
-                        _normalize_tags_json(d),
-                        str(d.get("status") or "active"),
-                        str(supersedes_id) if supersedes_id else None,
-                        created_at,
-                        updated_at,
-                        str(d.get("policy_code") or "").strip(),
-                        str(d.get("category") or "general").strip().lower(),
-                        str(d.get("when_trigger") or "").strip(),
-                        str(d.get("principle") or "").strip(),
-                        str(d.get("default_action") or "").strip(),
-                        str(d.get("authority") or "decide_and_notify").strip().lower(),
-                        str(d.get("exceptions") or "").strip(),
-                        str(d.get("evidence") or "").strip(),
-                        str(d.get("ttl_class") or "evergreen").strip().lower(),
-                        int(d.get("hit_count") or 0),
-                        int(d["last_hit_at"]) if d.get("last_hit_at") is not None else None,
-                    ),
+                has_structured = any(
+                    k in d
+                    for k in (
+                        "policy_code",
+                        "category",
+                        "when_trigger",
+                        "principle",
+                        "default_action",
+                        "authority",
+                        "exceptions",
+                        "evidence",
+                        "ttl_class",
+                    )
                 )
+                if has_structured:
+                    eff_cat, eff_auth, eff_ttl = store._validate_policy_enums(
+                        d.get("category"), d.get("authority"), d.get("ttl_class"), self.config
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO decisions (
+                          id, scope, topic, decision, source, tags_json, status,
+                          supersedes_id, cloud_sync, created_at, updated_at,
+                          policy_code, category, when_trigger, principle, default_action,
+                          authority, exceptions, evidence, ttl_class, hit_count, last_hit_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                          scope = excluded.scope,
+                          topic = excluded.topic,
+                          decision = excluded.decision,
+                          source = excluded.source,
+                          tags_json = excluded.tags_json,
+                          status = excluded.status,
+                          supersedes_id = excluded.supersedes_id,
+                          cloud_sync = 1,
+                          updated_at = excluded.updated_at,
+                          policy_code = excluded.policy_code,
+                          category = excluded.category,
+                          when_trigger = excluded.when_trigger,
+                          principle = excluded.principle,
+                          default_action = excluded.default_action,
+                          authority = excluded.authority,
+                          exceptions = excluded.exceptions,
+                          evidence = excluded.evidence,
+                          ttl_class = excluded.ttl_class,
+                          hit_count = MAX(decisions.hit_count, excluded.hit_count),
+                          last_hit_at = COALESCE(
+                            MAX(COALESCE(decisions.last_hit_at, 0), COALESCE(excluded.last_hit_at, 0)),
+                            decisions.last_hit_at
+                          )
+                        WHERE excluded.updated_at >= decisions.updated_at
+                        """,
+                        (
+                            dec_id,
+                            str(d["scope"]).strip(),
+                            str(d["topic"]).strip(),
+                            str(d["decision"]).strip(),
+                            str(d.get("source") or "").strip(),
+                            _normalize_tags_json(d),
+                            str(d.get("status") or "active"),
+                            str(supersedes_id) if supersedes_id else None,
+                            created_at,
+                            updated_at,
+                            str(d.get("policy_code") or "").strip().upper(),
+                            eff_cat,
+                            str(d.get("when_trigger") or "").strip(),
+                            str(d.get("principle") or "").strip(),
+                            str(d.get("default_action") or "").strip(),
+                            eff_auth,
+                            str(d.get("exceptions") or "").strip(),
+                            str(d.get("evidence") or "").strip(),
+                            eff_ttl,
+                            max(0, int(d.get("hit_count") or 0)),
+                            max(0, int(d.get("last_hit_at") or 0)),
+                        ),
+                    )
+                else:
+                    # Older peer push without the structured policy columns: never clobber existing structured fields.
+                    conn.execute(
+                        """
+                        INSERT INTO decisions (
+                          id, scope, topic, decision, source, tags_json, status,
+                          supersedes_id, cloud_sync, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                          scope = excluded.scope,
+                          topic = excluded.topic,
+                          decision = excluded.decision,
+                          source = excluded.source,
+                          tags_json = excluded.tags_json,
+                          status = excluded.status,
+                          supersedes_id = excluded.supersedes_id,
+                          cloud_sync = 1,
+                          updated_at = excluded.updated_at
+                        WHERE excluded.updated_at > decisions.updated_at
+                        """,
+                        (
+                            dec_id,
+                            str(d["scope"]).strip(),
+                            str(d["topic"]).strip(),
+                            str(d["decision"]).strip(),
+                            str(d.get("source") or "").strip(),
+                            _normalize_tags_json(d),
+                            str(d.get("status") or "active"),
+                            str(supersedes_id) if supersedes_id else None,
+                            created_at,
+                            updated_at,
+                        ),
+                    )
                 dec_count += 1
 
             for m in mailbox:
@@ -663,6 +754,9 @@ class HubService:
                 created_at = int(m.get("created_at") or now)
                 claimed_at = int(m["claimed_at"]) if m.get("claimed_at") is not None else None
                 acked_at = int(m["acked_at"]) if m.get("acked_at") is not None else None
+                if store.is_future_sync_ts(max(created_at, claimed_at or 0, acked_at or 0), now):
+                    skipped_future["mailbox"] += 1
+                    continue
                 conn.execute(
                     """
                     INSERT INTO mailbox (
@@ -713,18 +807,23 @@ class HubService:
             "ok": True,
             "accepted_decisions": dec_count,
             "accepted_mailbox": mail_count,
+            "skipped_future": skipped_future,
             "server_time": now,
         }
 
     def sync_pull(self, *, since: int = 0, limit: int = 200) -> tuple[int, dict[str, Any]]:
         safe_since = max(0, int(since))
         safe_limit = max(1, min(1000, int(limit)))
+        now = int(time.time())
+        # Rows stamped beyond clock skew match every `since` cursor: keep them out of the response
+        # (and report how many are held back) instead of re-serving them on every pull.
+        horizon = now + store.SYNC_FUTURE_SKEW_SEC
         with store.connect_hub(self.db_path, config=self.config) as conn:
             dec_rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM decisions WHERE updated_at >= ? ORDER BY updated_at ASC LIMIT ?",
-                    (safe_since, safe_limit),
+                    "SELECT * FROM decisions WHERE updated_at >= ? AND updated_at <= ? ORDER BY updated_at ASC LIMIT ?",
+                    (safe_since, horizon, safe_limit),
                 ).fetchall()
             ]
             mail_rows = [
@@ -733,15 +832,23 @@ class HubService:
                     """
                     SELECT * FROM mailbox
                     WHERE MAX(created_at, COALESCE(claimed_at, 0), COALESCE(acked_at, 0)) >= ?
+                      AND MAX(created_at, COALESCE(claimed_at, 0), COALESCE(acked_at, 0)) <= ?
                     ORDER BY MAX(created_at, COALESCE(claimed_at, 0), COALESCE(acked_at, 0)) ASC
                     LIMIT ?
                     """,
-                    (safe_since, safe_limit),
+                    (safe_since, horizon, safe_limit),
                 ).fetchall()
             ]
-        decisions = [
-            d for d in dec_rows if check_decision_redline(d, require_cloud_sync=True, config=self.config) is None
-        ]
+            skipped_future = {
+                "decisions": int(conn.execute("SELECT COUNT(*) FROM decisions WHERE updated_at > ?", (horizon,)).fetchone()[0]),
+                "mailbox": int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM mailbox WHERE MAX(created_at, COALESCE(claimed_at, 0), COALESCE(acked_at, 0)) > ?",
+                        (horizon,),
+                    ).fetchone()[0]
+                ),
+            }
+        decisions = [d for d in dec_rows if check_decision_redline(d, require_cloud_sync=True, config=self.config) is None]
         mailbox: list[dict[str, Any]] = []
         for m in mail_rows:
             if check_mail_redline(m, config=self.config) is None:
@@ -750,7 +857,8 @@ class HubService:
         return 200, {
             "ok": True,
             "since": safe_since,
-            "server_time": int(time.time()),
+            "server_time": now,
+            "skipped_future": skipped_future,
             "decisions": decisions,
             "mailbox": mailbox,
         }
@@ -784,7 +892,7 @@ class HubService:
             return 200, {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
-            return 200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+            return 200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _listed_tools()}}
 
         if method == "tools/call":
             tname = params.get("name")
@@ -814,6 +922,7 @@ class HubService:
         }
 
     def _call_mcp_tool(self, name: str, args: dict[str, Any]) -> tuple[int, dict[str, Any], bool]:
+        name = TOOL_ALIASES.get(name, name)
         if name == "mem_match":
             if "query" not in args:
                 return 200, {"ok": False, "error": "query is required"}, True
@@ -907,7 +1016,7 @@ class HubHTTPServer(http.server.ThreadingHTTPServer):
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc_type = sys.exc_info()[0]
         name = exc_type.__name__ if exc_type else "UnknownError"
-        print(f"tt-hubd connection error from {client_address[0]}: {name}", file=sys.stderr, flush=True)
+        print(f"{SERVER_NAME} connection error from {client_address[0]}: {name}", file=sys.stderr, flush=True)
 
 
 class HubRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -919,7 +1028,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         cmd = getattr(self, "command", "-")
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         status = str(args[1]) if len(args) >= 2 else "-"
-        print(f"[{ts}] tt-hubd {self.client_address[0]} {cmd} {path_only} {status}", file=sys.stderr, flush=True)
+        print(f"[{ts}] {SERVER_NAME} {self.client_address[0]} {cmd} {path_only} {status}", file=sys.stderr, flush=True)
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1040,7 +1149,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
 
             self._send_json(404, {"ok": False, "error": "not found"})
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
-            print(f"tt-hubd GET error: {type(exc).__name__}", file=sys.stderr, flush=True)
+            print(f"{SERVER_NAME} GET error: {type(exc).__name__}", file=sys.stderr, flush=True)
             self._send_json(500, {"ok": False, "error": "internal server error"})
 
     def do_POST(self) -> None:
@@ -1129,7 +1238,7 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
 
             self._send_json(404, {"ok": False, "error": "not found"})
         except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
-            print(f"tt-hubd POST error: {type(exc).__name__}", file=sys.stderr, flush=True)
+            print(f"{SERVER_NAME} POST error: {type(exc).__name__}", file=sys.stderr, flush=True)
             self._send_json(500, {"ok": False, "error": "internal server error"})
 
 
@@ -1148,20 +1257,20 @@ def load_bearer_secret(
         mode = stat.S_IMODE(tf_path.stat().st_mode)
         if mode != 0o600:
             print(
-                f"tt-hubd warning: token file {tf_path} permissions are {oct(mode)}, expected 0o600",
+                f"{SERVER_NAME} warning: token file {tf_path} permissions are {oct(mode)}, expected 0o600",
                 file=sys.stderr,
                 flush=True,
             )
         val = tf_path.read_text(encoding="utf-8").strip()
-    elif os.environ.get("TT_HUB_TOKEN", "").strip():
-        val = os.environ["TT_HUB_TOKEN"].strip()
+    elif cfg_mod.env("TT_HUB_TOKEN").strip():
+        val = cfg_mod.env("TT_HUB_TOKEN").strip()
     else:
         default_tf = Path(DEFAULT_TOKEN_FILE).expanduser()
         if default_tf.is_file():
             mode = stat.S_IMODE(default_tf.stat().st_mode)
             if mode != 0o600:
                 print(
-                    f"tt-hubd warning: token file {default_tf} permissions are {oct(mode)}, expected 0o600",
+                    f"{SERVER_NAME} warning: token file {default_tf} permissions are {oct(mode)}, expected 0o600",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1198,9 +1307,13 @@ def build_server(
     )
 
 
+# Program name shown in usage and error text; a wrapper installed under another name sets it before main()
+PROG = "tt hubd"
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="tt hubd",
+        prog=PROG,
         description="Self-Hosted LAN/Tailscale Hub Daemon (Pure Python 3.9+ stdlib)",
     )
     ap.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; use Tailscale IPv4 on server)")
@@ -1232,7 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = cfg_mod.load_config(args.config)
 
     if args.max_body_bytes <= 0:
-        print("tt-hubd error: --max-body-bytes must be positive", file=sys.stderr)
+        print(f"{SERVER_NAME} error: --max-body-bytes must be positive", file=sys.stderr)
         return 2
 
     try:
@@ -1242,7 +1355,7 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
         )
     except (OSError, ValueError) as exc:
-        print(f"tt-hubd startup error: {exc}", file=sys.stderr)
+        print(f"{SERVER_NAME} startup error: {exc}", file=sys.stderr)
         return 2
 
     db_path = store.get_hub_db_path(args.db, config=cfg)
@@ -1256,7 +1369,7 @@ def main(argv: list[str] | None = None) -> int:
             config=cfg,
         )
     except OSError as exc:
-        print(f"tt-hubd failed to bind {args.host}:{args.port}: {exc}", file=sys.stderr)
+        print(f"{SERVER_NAME} failed to bind {args.host}:{args.port}: {exc}", file=sys.stderr)
         return 1
 
     shutting_down = threading.Event()
@@ -1265,7 +1378,7 @@ def main(argv: list[str] | None = None) -> int:
         if shutting_down.is_set():
             return
         shutting_down.set()
-        print(f"tt-hubd received signal {signum}; shutting down...", file=sys.stderr, flush=True)
+        print(f"{SERVER_NAME} received signal {signum}; shutting down...", file=sys.stderr, flush=True)
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -1273,7 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
 
     actual_host, actual_port = server.server_address[:2]
     print(
-        f"tt-hubd v{SERVER_VERSION} listening on http://{actual_host}:{actual_port} (db={db_path})",
+        f"{SERVER_NAME} v{SERVER_VERSION} listening on http://{actual_host}:{actual_port} (db={db_path})",
         file=sys.stderr,
         flush=True,
     )

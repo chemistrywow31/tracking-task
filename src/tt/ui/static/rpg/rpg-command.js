@@ -18,8 +18,10 @@ import {
   asksForProject,
   botTalkSignature,
   buildAskAnswerPayload,
+  buildAskDisplayModel,
   flattenBriefing,
   formatAskAnsweredToast,
+  formatAskErrorDetail,
   formatBotTalkToast,
   groupAskOptions,
   makeAskRequestId,
@@ -290,9 +292,29 @@ export function createRpgCommand(ctx = {}) {
     asks = next;
     source = nextSource;
     loadedAt = now();
-    const live = new Set(asks.map((a) => a.ask_id));
+    const askById = new Map(asks.map((a) => [a.ask_id, a]));
     for (const [askId, draft] of drafts) {
-      if (!live.has(askId) && !draft.submitting) drafts.delete(askId);
+      const nextAsk = askById.get(askId);
+      if (!nextAsk) {
+        if (!draft.submitting) drafts.delete(askId);
+        continue;
+      }
+      const nextCardKey = `${nextAsk.card_id || ''}:${nextAsk.card_rev ?? ''}`;
+      if (draft.cardKey !== undefined && draft.cardKey !== nextCardKey) {
+        draft.picks = {};
+        draft.request = null;
+      }
+      draft.cardKey = nextCardKey;
+      if (draft.picks) {
+        const validByGroup = new Map(
+          groupAskOptions(nextAsk.options).map((g) => [String(g.key), new Set(g.options.map((o) => o.label))]),
+        );
+        for (const [gKey, pickedVal] of Object.entries(draft.picks)) {
+          if (typeof pickedVal !== 'string') continue;
+          const labels = validByGroup.get(String(gKey));
+          if (!labels || !labels.has(pickedVal)) delete draft.picks[gKey];
+        }
+      }
     }
     pushToWorld();
     renderAll();
@@ -410,7 +432,17 @@ export function createRpgCommand(ctx = {}) {
       handleAnswered(ask, res);
       return true;
     }
-    const why = res && typeof res.message === 'string' && res.message && res.message !== 'offline' ? res.message : '';
+    if (res && (res.code === 'ask_changed' || (res.status === 409 && !res.code))) {
+      draft.picks = {};
+      draft.request = null;
+      draft.error = '題目已更新，已重新載入最新內容';
+      showToast('題目已更新，已重新載入最新內容');
+      renderAll();
+      refresh({ force: true });
+      return false;
+    }
+    const hasMsg = res && typeof res.message === 'string' && res.message && res.message !== 'offline';
+    const why = hasMsg ? formatAskErrorDetail(res, '') : (typeof res?.detail === 'string' ? res.detail.trim() : '');
     draft.error = why ? `送出失敗：${why}` : '送出失敗，請再送一次（會沿用同一筆送出編號，不會重複回覆）';
     renderAll();
     return false;
@@ -438,9 +470,13 @@ export function createRpgCommand(ctx = {}) {
 
   // What a card shows; a change here rebuilds that one card and no other
   function cardSignature(ask, draft) {
+    const od = ask.original_demand && typeof ask.original_demand === 'object'
+      ? [ask.original_demand.id || '', ask.original_demand.title || '', ask.original_demand.order_label || '']
+      : null;
     return JSON.stringify([
-      ask.kind, ask.title, ask.context, ask.question, ask.project, ask.bot_name, ask.snoozed === true,
-      ask.item_number, ask.derived === true,
+      ask.kind, ask.title, ask.context, ask.background || '', ask.question, ask.recommendation_reason || '',
+      ask.project, ask.project_label || '', ask.task_title || '', od, ask.bot_name, ask.snoozed === true,
+      ask.item_number, ask.derived === true, ask.card_id || '', ask.card_rev ?? null,
       (Array.isArray(ask.options) ? ask.options : []).map((o) => [o?.label, o?.detail, o?.recommended === true, o?.group_index]),
       draft.submitting === true, draft.error || '',
     ]);
@@ -448,32 +484,46 @@ export function createRpgCommand(ctx = {}) {
 
   function syncPickButtons(refs, draft) {
     for (const entry of refs.optionButtons) {
-      const picked = draft.picks[entry.group] === entry.index;
+      const pickedVal = draft.picks[entry.group];
+      const picked = pickedVal === entry.label || pickedVal === entry.index;
       entry.btn.classList.toggle('is-picked', picked);
       entry.btn.setAttribute('aria-pressed', String(picked));
     }
   }
 
   function fillCard(node, ask, draft) {
+    const cardKey = `${ask.card_id || ''}:${ask.card_rev ?? ''}`;
+    if (draft.cardKey !== undefined && draft.cardKey !== cardKey) {
+      draft.picks = {};
+      draft.request = null;
+    }
+    draft.cardKey = cardKey;
     const who = askSourceLabel(ask);
     const refs = { optionButtons: [], textEl: null, sendBtn: null };
     node.className = `rpg-ask-card${ask.snoozed ? ' is-snoozed' : ''}${draft.submitting ? ' is-sending' : ''}`;
     node.dataset.askId = ask.ask_id;
     node.dataset.askKind = ask.kind;
 
+    const model = buildAskDisplayModel(ask);
     const head = el(doc, 'div', 'rpg-ask-head');
     const ref = ask.kind === 'runner_item' && ask.item_number != null ? `#${ask.item_number}` : '';
     head.append(
       el(doc, 'span', 'rpg-ask-kind', ask.snoozed ? '已延後' : (ASK_KIND_LABELS[ask.kind] || '提問')),
       el(doc, 'strong', 'rpg-ask-who', who),
     );
-    const metaBits = [ask.project && ask.project !== who ? ask.project : '', ref].filter(Boolean);
+    const projDisplay = model.projectLabel || ask.project || '';
+    const metaBits = [projDisplay && projDisplay !== who ? projDisplay : '', ref].filter(Boolean);
     if (metaBits.length > 0) head.append(el(doc, 'span', 'rpg-ask-meta', metaBits.join(' · ')));
     const body = [head, el(doc, 'h4', 'rpg-ask-title', ask.title || ask.ask_id)];
-    if (ask.context && ask.context !== ask.title) body.push(el(doc, 'p', 'rpg-ask-context', ask.context));
-    if (ask.question && ask.question !== ask.title) body.push(el(doc, 'p', 'rpg-ask-question', ask.question));
+    if (model.originalDemand) {
+      const prefix = model.originalDemand.orderLabel ? `${model.originalDemand.orderLabel} · ` : '';
+      body.push(el(doc, 'p', 'rpg-ask-demand', `${prefix}原始需求：${model.originalDemand.title}`));
+    }
+    if (model.background) body.push(el(doc, 'p', 'rpg-ask-context', model.background));
+    if (model.question) body.push(el(doc, 'p', 'rpg-ask-question', model.question));
+    if (model.recommendationReason) body.push(el(doc, 'p', 'rpg-ask-rec-reason', model.recommendationReason));
 
-    const groups = groupAskOptions(ask.options);
+    const groups = model.optionGroups;
     for (const group of groups) {
       const box = el(doc, 'div', 'rpg-ask-options');
       box.setAttribute('role', 'group');
@@ -484,17 +534,19 @@ export function createRpgCommand(ctx = {}) {
         btn.type = 'button';
         btn.dataset.askOption = String(opt.index);
         btn.disabled = draft.submitting;
-        btn.append(el(doc, 'span', 'rpg-ask-opt-label', opt.label));
-        if (opt.recommended) btn.append(el(doc, 'span', 'rpg-ask-rec', '建議'));
-        if (opt.detail) btn.title = opt.detail;
+        const optLine = el(doc, 'span', 'rpg-ask-opt-line');
+        optLine.append(el(doc, 'span', 'rpg-ask-opt-label', opt.label));
+        if (opt.recommended) optLine.append(el(doc, 'span', 'rpg-ask-rec', '建議'));
+        btn.append(optLine);
+        if (opt.detail) btn.append(el(doc, 'span', 'rpg-ask-opt-detail', opt.detail));
         btn.addEventListener('click', () => {
-          // Pick (or un-pick) one option of this group. Choosing is not sending.
+          // Pick (or un-pick) one option of this group by label so option reordering preserves intent.
           if (draft.submitting) return;
-          if (draft.picks[group.key] === opt.index) delete draft.picks[group.key];
-          else draft.picks[group.key] = opt.index;
+          if (draft.picks[group.key] === opt.label || draft.picks[group.key] === opt.index) delete draft.picks[group.key];
+          else draft.picks[group.key] = opt.label;
           syncPickButtons(refs, draft);
         });
-        refs.optionButtons.push({ btn, group: group.key, index: opt.index });
+        refs.optionButtons.push({ btn, group: group.key, index: opt.index, label: opt.label });
         box.append(btn);
       }
       body.push(box);

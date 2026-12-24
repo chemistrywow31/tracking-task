@@ -5,10 +5,11 @@ through TT_RUNNER_CLI. The fake answers from a JSON state file and logs every ca
 session variables it could see), so the tests assert on what a real runner would have received.
 
 Covers:
-- GET /api/office/blocked-asks: the three sources in one normalized list (runner items with
-  decisions / replies / recommended, decision gates, local tasks), a linked task folded into its item,
-  paused / badly named bots never queried, snoozed items last, the 12 s cache and ?refresh=1,
+- GET /api/office/blocked-asks: runner items (decisions / replies / recommended), decision gates and local
+  tasks in one normalized list, a linked task folded into its item, a paused bot's item listed but kept out
+  of the count, badly named bots never queried, snoozed items last, the 12 s runner cache and ?refresh=1,
   graceful degradation (no runner, failing runner, failing gates, a runner that hangs)
+  (workers and coding-tool sessions parked on a prompt: test_owner_waits.py)
 - POST /api/office/blocked-asks/answer: Host / Origin / CSRF, strict identifier and answer validation,
   free text only ever on stdin or inside --resolution=, idempotent request_id (sequential, concurrent,
   conflicting, retry after a failure), all three kinds end to end, scrubbed 502, 503 without a runner
@@ -37,17 +38,21 @@ PROJECTS = vars(projects_mod)
 MIGRATE = load('migrate')
 
 FAKE_RUNNER = r'''
-import json, os, sys, time
+import json, os, re, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, 'state.json'), encoding='utf-8') as fh:
     state = json.load(fh)
 argv = sys.argv[1:]
 verb = ' '.join(argv[:3]) if argv[:2] == ['bot', 'item'] else ' '.join(argv[:2])
 stdin_text = sys.stdin.read() if '-' in argv else ''
+UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 with open(os.path.join(here, 'calls.jsonl'), 'a', encoding='utf-8') as fh:
     fh.write(json.dumps({
         'argv': argv, 'verb': verb, 'stdin': stdin_text,
-        'session_env': sorted(k for k in os.environ if k in ('ORCA_SESSION_ID', 'ORCA_TERMINAL_HANDLE')),
+        'session_env': sorted(k for k in os.environ if k in (
+            'ORCA_SESSION_ID', 'ORCA_TERMINAL_HANDLE', 'ORCA_AGENT_SESSION_ID',
+            'ORCA_AGENT_SESSION_TOOL_TOKEN', 'ORCA_SHARED_TOOL_PROCESS_PROVIDER',
+        )),
     }, ensure_ascii=False) + '\n')
 delay = state.get('delay', {}).get(verb)
 if delay:
@@ -68,9 +73,24 @@ if verb == 'bot list':
     out({'bots': state.get('bots', []), 'unreachable': [], 'clients': []})
 if verb == 'bot item list':
     bot = argv[argv.index('--bot') + 1]
+    if '--environment' in argv:  # a bot on a paired server is only known there
+        bot = bot + '@' + argv[argv.index('--environment') + 1]
+    elif bot in state.get('remote_only', []):
+        fail('not_found', 'No bot named ' + bot)
     out({'botName': bot, 'counts': {}, 'items': state.get('items', {}).get(bot, [])})
+if verb == 'worktree ps':
+    out({'worktrees': state.get('worktrees', []), 'truncated': False})
+if verb == 'terminal switch':
+    out({'terminal': argv[argv.index('--terminal') + 1], 'shown': True})
 if verb == 'orchestration gate-list':
     out({'gates': state.get('gates', [])})
+if verb in ('orchestration send', 'orchestration gate-resolve'):
+    if '--from' not in argv and not os.environ.get('ORCA_TERMINAL_HANDLE'):
+        fail('no_active_sender_terminal', 'Could not determine the calling terminal; pass --from.')
+    if '--retry-request' in argv:
+        retry_val = argv[argv.index('--retry-request') + 1]
+        if not UUID_RE.fullmatch(retry_val):
+            fail('invalid_argument', '--retry-request must be a canonical UUID.')
 if verb == 'orchestration send':
     out({'message': {'id': 'msg_' + str(state.get('seq', 1))}, 'delivered': True})
 if verb == 'orchestration gate-resolve':
@@ -252,7 +272,8 @@ class BlockedAsksApiTests(unittest.TestCase):
         asks = self._by_id(body)
         self.assertEqual(
             set(asks),
-            {'runner_item:413', 'runner_item:77', 'runner_gate:gate_ab12', 'tt_task:gamma-1', 'tt_task:gamma-2'},
+            {'runner_item:413', 'runner_item:77', 'runner_item:900', 'runner_gate:gate_ab12',
+             'tt_task:gamma-1', 'tt_task:gamma-2'},
         )
         for ask in body['asks']:
             self.assertLessEqual(
@@ -299,9 +320,30 @@ class BlockedAsksApiTests(unittest.TestCase):
         self.assertEqual(body['asks'][-1]['ask_id'], 'runner_item:77')
         self.assertEqual(body['asks'][0]['ask_id'], 'runner_item:413')
 
-        # Only active, well-named bots are queried; the session variables never reach the child
+        # What a paused bot asked before it was paused still waits on the owner: listed, marked, after the
+        # live ones, and kept out of the number the badges show (so is the snoozed item)
+        parked = asks['runner_item:900']
+        self.assertTrue(parked['bot_paused'])
+        self.assertFalse(parked['approval'])
+        self.assertFalse(parked['can_answer'])
+        self.assertEqual([a['ask_id'] for a in body['asks'][-2:]], ['runner_item:900', 'runner_item:77'])
+        self.assertFalse(asks['runner_item:77']['approval'])
+        self.assertTrue(all(asks[k]['approval'] for k in
+                            ('runner_item:413', 'runner_gate:gate_ab12', 'tt_task:gamma-1', 'tt_task:gamma-2')))
+        self.assertEqual(body['counts']['total'], 4)
+        self.assertEqual(body['counts']['listed'], 6)
+        self.assertEqual(body['counts']['by_source'],
+                         {'runner_item': 1, 'runner_gate': 1, 'tt_decision': 1, 'tt_owner_wait': 1})
+        self.assertEqual(
+            {k: asks[k]['source'] for k in asks},
+            {'runner_item:413': 'runner_item', 'runner_item:77': 'runner_item', 'runner_item:900': 'runner_item',
+             'runner_gate:gate_ab12': 'runner_gate', 'tt_task:gamma-1': 'tt_decision', 'tt_task:gamma-2': 'tt_owner_wait'})
+        self.assertEqual(body['counts']['oldest_since'], min(a['waiting_since'] for a in body['asks'] if a['approval']))
+        self.assertEqual(body['now'], body['updated_at'])
+
+        # Every well-named bot is queried, paused or not; the session variables never reach the child
         queried = sorted(c['argv'][c['argv'].index('--bot') + 1] for c in self._calls('bot item list'))
-        self.assertEqual(queried, ['alpha-bot', 'beta-bot'])
+        self.assertEqual(queried, ['alpha-bot', 'beta-bot', 'paused-bot'])
         self.assertEqual(self._calls('bot item list')[0]['argv'],
                          ['bot', 'item', 'list', '--bot', self._calls('bot item list')[0]['argv'][4], '--status', 'needs-you', '--json'])
         self.assertEqual(self._calls('bot list')[0]['argv'], ['bot', 'list', '--json'])
@@ -339,7 +381,7 @@ class BlockedAsksApiTests(unittest.TestCase):
         first = self._get(srv)
         self.assertFalse(first['cached'])
         n_calls = len(self._calls())
-        self.assertEqual(n_calls, 4)  # bot list + 2 bots + gate-list
+        self.assertEqual(n_calls, 6)  # bot list + 3 bots + gate-list + worker list
 
         second = self._get(srv)
         self.assertTrue(second['cached'])
@@ -482,7 +524,7 @@ class BlockedAsksApiTests(unittest.TestCase):
             self._item_answer(answer_text=None),
             self._item_answer(answer_text=12),
             self._item_answer(answer_text='字' * 2001),
-            self._item_answer(selected_option='選' * 301),
+            self._item_answer(selected_option='選' * (asks_mod.MAX_OPTION_CHARS + 1)),
             self._item_answer(selected_option=['直接上線']),
             self._item_answer(kind='runner'),
             self._item_answer(kind=None),
@@ -518,8 +560,8 @@ class BlockedAsksApiTests(unittest.TestCase):
             'orchestration', 'send', '--to', 'bot:alpha-bot', '--item', '413', '--type', 'handoff',
             '--subject', 'Owner decision on item #413', '--body-file', '-', '--retry-request',
         ])
-        self.assertEqual(call['argv'][14:], ['--json'])
-        self.assertEqual(len(call['argv']), 15)
+        self.assertEqual(call['argv'][14:], ['--from', 'sys:tt', '--json'])
+        self.assertEqual(len(call['argv']), 17)
         self.assertFalse(any('danger' in part or 'force' in part or '/etc/hosts' in part for part in call['argv']))
         self.assertIn(hostile, call['stdin'])
         self.assertIn('Selected option: --force', call['stdin'])
@@ -539,7 +581,7 @@ class BlockedAsksApiTests(unittest.TestCase):
         self.assertLessEqual(len(resolution), len('--resolution=') + 2000)
         self.assertFalse(any(ord(ch) < 32 for ch in resolution))
         self.assertEqual(gate_call['argv'][5], '--retry-request')
-        self.assertEqual(gate_call['argv'][7:], ['--json'])
+        self.assertEqual(gate_call['argv'][7:], ['--from', 'sys:tt', '--json'])
         self.assertEqual(gate_call['stdin'], '')
 
     # ------------------------------------------------------------ POST: idempotency
@@ -557,7 +599,8 @@ class BlockedAsksApiTests(unittest.TestCase):
         self.assertTrue(second['replayed'])
         self.assertNotIn('replayed', first)
         sent = self._calls('orchestration send')[0]['argv']
-        self.assertEqual(sent[sent.index('--retry-request') + 1], body['request_id'])
+        self.assertEqual(sent[sent.index('--retry-request') + 1], asks_mod._retry_request_uuid(body['request_id']))
+        self.assertEqual(sent[sent.index('--from') + 1], 'sys:tt')
 
         # The same id with a different answer is a conflict, not a second delivery
         status3, third = self._call(srv, 'POST', path, {**body, 'answer_text': '改用另一個方案'}, csrf=True)
@@ -654,7 +697,7 @@ class BlockedAsksApiTests(unittest.TestCase):
         self.assertIn('runner_item:413', self._by_id(self._get(srv)))
         self.assertTrue(self._get(srv)['cached'])
 
-        request_id = 'req-' + uuid.uuid4().hex
+        request_id = str(uuid.uuid4())
         status, payload = self._call(srv, 'POST', '/api/office/blocked-asks/answer', {
             'request_id': request_id, 'kind': 'runner_item', 'ask_id': 'runner_item:413', 'bot_name': 'alpha-bot',
             'item_number': 413, 'selected_option': '先灰度 10%', 'answer_text': '週五前完成\n有問題先停',
@@ -670,7 +713,8 @@ class BlockedAsksApiTests(unittest.TestCase):
         call = self._calls('orchestration send')[0]
         self.assertEqual(call['argv'], [
             'orchestration', 'send', '--to', 'bot:alpha-bot', '--item', '413', '--type', 'handoff',
-            '--subject', 'Owner decision on item #413', '--body-file', '-', '--retry-request', request_id, '--json',
+            '--subject', 'Owner decision on item #413', '--body-file', '-', '--retry-request', request_id,
+            '--from', 'sys:tt', '--json',
         ])
         self.assertEqual(call['stdin'], '\n'.join([
             'Owner decision on item #413 (answered in the tt office).',
@@ -692,6 +736,10 @@ class BlockedAsksApiTests(unittest.TestCase):
         self.assertNotIn('runner_item:413', self._by_id(after))
         self.assertGreaterEqual(after['answered_recent'], 1)
         self.assertNotIn('tt_task:alpha-1', self._by_id(after))  # its linked task is the same matter: answered too
+
+        self.state['items']['alpha-bot'] = []
+        self._write_state()
+        self.assertNotIn('tt_task:alpha-1', self._by_id(self._get(srv, refresh=True)))
 
         # A new question on the same item (new event id) is a new ask
         self.state['items']['alpha-bot'] = [item(413, 'alpha-bot', question={
@@ -716,7 +764,7 @@ class BlockedAsksApiTests(unittest.TestCase):
     def test_answer_runner_gate_resolves_it(self):
         srv = self._start_server()
         self._get(srv)
-        request_id = 'req-' + uuid.uuid4().hex
+        request_id = str(uuid.uuid4())
         status, payload = self._call(srv, 'POST', '/api/office/blocked-asks/answer', {
             'request_id': request_id, 'kind': 'runner_gate', 'ask_id': 'runner_gate:gate_ab12',
             'gate_id': 'gate_ab12', 'selected_option': '合併', 'answer_text': '合併後記得通知',
@@ -726,7 +774,7 @@ class BlockedAsksApiTests(unittest.TestCase):
         call = self._calls('orchestration gate-resolve')[0]
         self.assertEqual(call['argv'], [
             'orchestration', 'gate-resolve', '--id', 'gate_ab12', '--resolution=合併 — 合併後記得通知',
-            '--retry-request', request_id, '--json',
+            '--retry-request', request_id, '--from', 'sys:tt', '--json',
         ])
         self.assertEqual(call['stdin'], '')
         self.assertEqual(call['session_env'], [])
@@ -815,6 +863,28 @@ class BlockedAsksApiTests(unittest.TestCase):
         status, payload = self._answer(srv, kind='tt_task', ask_id='tt_task:gamma-2', task_id='gamma-2',
                                        answer_text='寄到 ' + 'someone' + '@' + 'example.invalid')
         self.assertEqual((status, payload['code']), (400, 'sensitive'))  # stored text goes through the store's scan
+
+    def test_answer_paused_bot_item_is_refused_without_calling_runner_send(self):
+        srv = self._start_server()
+        body = self._get(srv)
+        parked = self._by_id(body)['runner_item:900']
+        self.assertTrue(parked['bot_paused'])
+        self.assertFalse(parked['can_answer'])
+        self.assertFalse(parked['approval'])
+
+        status, payload = self._answer(
+            srv,
+            kind='runner_item',
+            ask_id='runner_item:900',
+            bot_name='paused-bot',
+            item_number=900,
+            selected_option='',
+            answer_text='用推薦處理',
+        )
+        self.assertEqual(status, 409, payload)
+        self.assertEqual(payload['code'], 'bot_paused')
+        self.assertIn('暫停', payload['message'])
+        self.assertEqual(self._calls('orchestration send'), [])
 
 
 if __name__ == '__main__':

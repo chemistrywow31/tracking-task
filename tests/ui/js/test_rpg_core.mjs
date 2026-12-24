@@ -1242,7 +1242,7 @@ test('PR-R1 P0-3: ship reward, the claiming hero and the airship (with its SRE s
   const dock = getStation(world, 'airship_dock');
   const sim = createRpgSim({ world, seed: 4972, enableWildSpawner: false });
 
-  // Live SRE deploy staging keeps working on the painted dock
+  // Live SRE deploy staging (Item 497 phase 2) keeps working on the painted dock
   sim.syncTasks([
     apiTask('sre-1', 'alpha', { title: 'Alpha Prod Rollout', stage: 'deploy' }),
     apiTask('sre-2', 'sre', { title: 'Proxy Restart Blocked', stage: 'deploy', state: 'blocked', live_state: 'idle' }),

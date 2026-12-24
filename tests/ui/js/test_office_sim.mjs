@@ -308,8 +308,8 @@ test('office-sim: real-data task classification, floorplan continuity, multi-sea
 
   // Note: In v2 Open-Plan (no independent QA Lab), project-tagged pr_ci=pending task T-8 routes cleanly onto alpha's Open-Plan pod!
   assert.equal(mAlpha.activeCount, 2, 'T-1 + T-8 (project-tagged test) active in alpha Open-Plan pod');
-  assert.equal(mAlpha.queuedCount, 1, 'T-2 unblocked ready in alpha queuedTasks');
-  assert.equal(mAlpha.blockedCount, 3, 'T-3 (unmet_deps) + T-4 (waiting) + T-5 (blocked) in alpha blockedTasks');
+  assert.equal(mAlpha.queuedCount, 3, 'T-2 (ready) + T-3 (unmet_deps) + T-4 (waiting, no stall) stay queued/waiting, never red blocked');
+  assert.equal(mAlpha.blockedCount, 1, 'only T-5 (blocked) counts as true blocked');
   assert.equal(mAlpha.alertCount, 1, 'T-5 blocked counts as alert');
   assert.equal(mAlpha.isLit, true);
 

@@ -1,6 +1,6 @@
 # `tt`（tracking-task）— 不掉球的 AI 軟體工廠看板
 
-**v0.3.0** · [升級清單](UPGRADE.md) · [版本紀錄](CHANGELOG.md)
+**v0.4.0** · [升級清單](UPGRADE.md) · [版本紀錄](CHANGELOG.md)
 
 用 `tt --version` 看目前指令的版本，更新原本的 repo 後，在該目錄執行 `./bin/tt doctor` 比對上次安裝紀錄。搭配 F-Team 時，可請 `factory-setup-doctor` 進入 Upgrade Mode，逐項檢查兩邊的升級結果。
 
@@ -42,24 +42,32 @@ flowchart LR
 | | 只裝 `tt` | `F-Team` + `tt` 並裝 |
 |---|---|---|
 | **你得到什麼** | 任務帳本、實況看板、0-token 感測、決策腦、信箱、MCP | 左邊全部，再加上 `F-Team` 的工作流程與安全層 |
-| **誰負責什麼** | `tt` 一手包辦 | **`F-Team`**：Pattern B 規則、C0–C3 複雜度分級、安全閘門 Hook、日常開發 Skills、Bot 角色範本<br/>**`tt`**：即時控制面（帳本、看板、感測、決策腦、信箱、自架 Hub） |
+| **誰負責什麼** | `tt` 一手包辦 | **`F-Team`**：Pattern B 規則、C0–C3 閘門、安全 Hook、跨執行器 Skills（`task-loop`、`grill-me`、`ship-review`）與 Mode A/B/C 起步路徑<br/>**`tt`**：即時控制面（七站帳本、8-bit 看板／辦公室、0-token `tt sense`、`tt mem`/`tt mail`/`tt mcp`、動態 `pipelines.json`） |
 | **安裝入口** | [`AGENT-README.md`](AGENT-README.md) 情境 A | `F-Team` 的 `factory-setup-doctor` Skill（[`AGENT-README.md`](AGENT-README.md) 情境 B 只列雙倉銜接點） |
 | **健檢** | `tt doctor --strict` | `f-verify --strict` + `f-hooks verify --strict` + `tt doctor --strict` |
 
-想看完整設計（分層、四個子系統、動態流水線、指令總表）請讀 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)；雙倉分工與對照表在 [`docs/PAIRING-WITH-F-TEAM.md`](docs/PAIRING-WITH-F-TEAM.md)。
+**三種起步模式無縫相容**：**Mode A**（單一 Agent、不需 Orca）、**Mode B**（多執行器混搭 + 跨執行器 `ship-review`）、**Mode C**（Orca 多 Bot 工廠，從 `dispatcher` + `<project>-lead` 起步）。完整起步請讀 [`F-Team` `GETTING-STARTED.md`](https://github.com/chemistrywow31/F-Team/blob/main/docs/GETTING-STARTED.md)，專案導入見 [`docs/PROJECT-ONBOARDING.md`](docs/PROJECT-ONBOARDING.md)；完整架構與雙倉分工在 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 與 [`docs/PAIRING-WITH-F-TEAM.md`](docs/PAIRING-WITH-F-TEAM.md)。
 
 ---
 
 ## 3. 需要你親手觸發的 Skills
 
-Skill 是「你一句話叫 Agent 照表操課」的入口。搭配 `F-Team` 時你會用到：
+Skill 是「你一句話叫 Agent 照表操課」的入口。`pipeline-builder` **只裝 `tt` 即可獨立使用**；搭配 `F-Team` 時會再用到其餘三個：
 
 | Skill | 什麼時候叫它 | 住在哪裡 |
 |---|---|---|
 | **`factory-setup-doctor`** | 第一次安裝、換新機器、覺得環境怪怪的想健檢 | **`F-Team`** 的 `skills/factory-setup-doctor/SKILL.md` —— 單一真源，由 `f-bootstrap --with-skills` 安裝；`tt` **不放第二份**，避免兩邊內容漂移 |
 | **`task-loop`** | 日常開發：交辦一件事，讓 Agent 照「登記 → 凍結範圍 → 實作 → 測試 → 審查 → 收尾」跑完 | `F-Team` 的 `skills/task-loop/SKILL.md` |
 | **`product-discovery`** | 有新題目，想先做市場研究與產品規劃再動工 | `F-Team` 的 `skills/product-discovery/SKILL.md` |
-| **`pipeline-builder`** | 想把看板改成自己的 3–6 站流程（內容製作、營運……） | 本 repo 的 [`skills/pipeline-builder/SKILL.md`](skills/pipeline-builder/SKILL.md) |
+| **`pipeline-builder`** | 想把看板改成自己的 3–8 站流程（內容製作、營運……） | 本 repo 的 [`skills/pipeline-builder/SKILL.md`](skills/pipeline-builder/SKILL.md) |
+
+**獨立自訂 3–8 站動態流水線（免裝 `F-Team`）**：只裝 `tt` 就能透過 [`skills/pipeline-builder/SKILL.md`](skills/pipeline-builder/SKILL.md)（**5 題訪談**）設計專屬工作坊；寫入 `~/.config/tt/pipelines.json` 會觸發看板 **SSE 即時熱更新**（無需重啟）：
+
+```bash
+./scripts/install-cli --with-skills                                   # 連結 pipeline-builder Skill
+# 對 Agent 說：「請用 pipeline-builder 幫我設計一條自訂流水線」
+tt sync pipelines validate <file> && tt sync pipelines apply <file>   # 驗證 Schema v1 並寫入設定
+```
 
 **只裝 `tt`（沒有 `F-Team`）也能直接上手**：把下一節的提示詞貼給 Agent 即可；想自己動手，就是兩行：
 
@@ -67,6 +75,8 @@ Skill 是「你一句話叫 Agent 照表操課」的入口。搭配 `F-Team` 時
 ./scripts/install-cli --init-config --with-skills --with-hooks --doctor   # 安裝 + 接線 + 健檢；只合併、不覆蓋你既有的設定
 tt-serve --port 8764                                                       # 然後打開 http://127.0.0.1:8764/
 ```
+
+> **Windows 用戶請使用 WSL2（Ubuntu / Linux）**：原生 Windows 與 Git Bash **不支援**（依賴 POSIX `fcntl`、`O_NOFOLLOW`、`0600` 權限與 shebang）。請把 repo 與 SQLite 資料庫（`~/.local/state/tt/`）放在 **WSL2 原生 Linux ext4**（**嚴禁放 `/mnt/c/...`**，以免 9P 損壞 SQLite WAL 鎖與權限）；啟動 `tt-serve --port 8764` 後，Windows Chrome / Edge 直接開 `http://localhost:8764/` 即可存取全視圖與 SSE。完整 WSL2 指南、CRLF 防護（`.gitattributes`）與 `systemd --user` 常駐範本（[`deploy/wsl2-systemd/`](deploy/wsl2-systemd/)）見 [`AGENT-README.md`](AGENT-README.md#windows--wsl2)。
 
 ---
 
@@ -99,6 +109,7 @@ tt-serve --port 8764                                                       # 然
 | 你想做的事 | 讀這份 | 給誰看 |
 |---|---|---|
 | 安裝、健檢、排除 `WARN` / `FAIL`、30 秒煙測 | [`AGENT-README.md`](AGENT-README.md) | AI Agent |
+| 專案導入、`factory.toml`、垂直切片與 Mode A/B/C | [`docs/PROJECT-ONBOARDING.md`](docs/PROJECT-ONBOARDING.md)、[`F-Team` Getting Started](https://github.com/chemistrywow31/F-Team/blob/main/docs/GETTING-STARTED.md) | 人與 Agent |
 | 日常操作指令（帳本、感測、決策腦、信箱） | [`docs/LLM-TT-OPERATIONS.md`](docs/LLM-TT-OPERATIONS.md) | AI Agent |
 | 了解完整設計與指令總表 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 人與 Agent |
 | `F-Team` + `tt` 雙倉分工與對照 | [`docs/PAIRING-WITH-F-TEAM.md`](docs/PAIRING-WITH-F-TEAM.md) | 人與 Agent |

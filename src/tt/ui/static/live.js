@@ -473,3 +473,71 @@ export function renderLiveChrome({ pillEl, bannerEl, state, onRetry }) {
     bannerEl.hidden = true;
   }
 }
+
+// One owner-wait snapshot for the shell, the command deck and the people on the floor.
+// A heartbeat that arrives during a read queues one follow-up. A successful action
+// invalidates that read so a late response cannot put the card back.
+export function createApprovalFeed(get) {
+  let current = null, active = null, queued = false, force = false, version = 0;
+  const listeners = new Set();
+  const publish = data => {
+    current = data;
+    for (const fn of listeners) fn(data);
+  };
+  function refresh({ refresh = false } = {}) {
+    force ||= refresh;
+    if (active) {
+      queued = true;
+      return active;
+    }
+    active = (async () => {
+      do {
+        queued = false;
+        const before = version, bypass = force;
+        force = false;
+        let data;
+        try {
+          data = await get('/api/office/blocked-asks' + (bypass ? '?refresh=1' : ''));
+        } catch {
+          data = { ...current, asks: current?.asks || [], stale: true };
+        }
+        if (before === version && Array.isArray(data?.asks)) publish(data);
+      } while (queued);
+      return current;
+    })().finally(() => { active = null; });
+    return active;
+  }
+  return {
+    refresh,
+    subscribe(fn) {
+      listeners.add(fn);
+      if (current) fn(current);
+      return () => listeners.delete(fn);
+    },
+    remove(id) {
+      version += 1;
+      if (current) publish({ ...current, asks: current.asks.filter(a => a.ask_id !== id) });
+    },
+  };
+}
+
+export function approvalSource(a) {
+  return ({
+    runner_item: 'Orca Needs you', runner_gate: 'Orca 決策關卡', runner_worker: 'Orca Worker',
+    cli_session: 'CLI Session', tt_decision: 'tt 決策', tt_review: 'tt 審核', tt_owner_wait: 'tt 待回覆',
+  })[a.source || a.kind] || 'tt 任務';
+}
+
+export function approvalTarget(a) {
+  const session = a.kind === 'cli_session' ? '#' + a.ask_id.slice(-6) : '';
+  return [...new Set([a.bot_name, a.server, a.project || a.repo, a.worktree, a.harness, session,
+    a.task_id || a.runner_task_id, a.item_number && '#' + a.item_number].filter(Boolean))].join(' · ');
+}
+
+export function approvalAge(since, now) {
+  if (!(since > 0)) return '等待時間未知';
+  const s = Math.max(0, Math.floor(now - since)), m = Math.floor(s / 60), h = Math.floor(m / 60);
+  if (h >= 24) return `已等 ${Math.floor(h / 24)} 天 ${h % 24} 時`;
+  if (h) return `已等 ${h} 時 ${m % 60} 分`;
+  return m ? `已等 ${m} 分 ${s % 60} 秒` : `已等 ${s} 秒`;
+}

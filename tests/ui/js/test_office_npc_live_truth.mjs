@@ -112,7 +112,8 @@ test('stalled task (no_active_worker): alert, never a typing animation', () => {
   const m = sim.state.roomMetrics['project:dev:alpha'];
   assert.equal(dev.pose === 'sit_type', false);
   assert.equal(m.alertCount, 1);
-  assert.equal(m.activeCount, 1);
+  assert.equal(m.activeCount, 0, 'stalled task without a live worker is not counted in active working');
+  assert.equal(m.blockedCount, 1, 'stalled task without a live worker counts in blocked');
   assert.equal(m.liveCount, 0);
 });
 
@@ -579,7 +580,8 @@ test('a worker the sensor already put on a live task does not vouch for a second
     const m = sim.state.roomMetrics['project:dev:alpha'];
     assert.equal(m.liveCount, 1, `one worker, one task attended (${order})`);
     assert.equal(m.alertCount, 1, `the stalled task keeps its alert (${order})`);
-    assert.equal(m.activeCount, 2, `the ledger still counts both (${order})`);
+    assert.equal(m.activeCount, 1, `only the live task counts as active; the stalled task is blocked (${order})`);
+    assert.equal(m.blockedCount, 1, `the stalled task counts in blocked (${order})`);
     const typing = sim.state.agents.filter(isTyping);
     assert.equal(typing.length, 1, `one worker, one NPC typing (${order})`);
     assert.equal(typing[0].taskId, 'T-1', `it is the task the sensor says is live (${order})`);

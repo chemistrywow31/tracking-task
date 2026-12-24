@@ -1755,6 +1755,601 @@ class HubWebhookPusherTests(unittest.TestCase):
         with self.assertRaises(pusher.ConfigError):
             pusher.load_hub_lib("bad-mod;rm")
 
+    def _hub_mail_row(self, mail_id: str) -> dict[str, Any]:
+        conn = sqlite3.connect(str(self.hub_db))
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT * FROM mailbox WHERE id = ?", (mail_id,)).fetchone()
+            self.assertIsNotNone(row, f"missing mailbox row {mail_id}")
+            return dict(row)
+        finally:
+            conn.close()
+
+    def test_http_200_writes_back_delivered_webhook_without_mutating_status(self) -> None:
+        receiver = _MockWebhookReceiver(status_queue=[200])
+        self.addCleanup(receiver.close)
+        key_val = _synthetic_webhook_key()
+        _write_env(
+            self.env_file,
+            {
+                "WEBHOOK_ENABLED": "1",
+                "WEBHOOK_URL": receiver.url,
+                "WEBHOOK_KEY": key_val,
+                "WEBHOOK_AUTH_MODE": "bearer",
+                "WEBHOOK_RECIPIENTS": "sre:worker",
+                "WEBHOOK_BATCH_WINDOW_SEC": "0",
+                "WEBHOOK_FORBIDDEN_PATTERNS": "restricted-proj",
+            },
+            mode=0o600,
+        )
+        cfg = pusher.load_config(self.env_file, allow_insecure_http_local=True)
+
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-wb-200",
+            body=json.dumps({"op": "dispatch", "task_id": "t-wb-200", "project": "web", "summary": "Ship v1"}),
+            task_id="t-wb-200",
+            created_at=10000,
+        )
+        # Seed a prior delivery error on offline_queued row to verify writeback clears it
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-wb-off",
+            body=json.dumps({"op": "dispatch", "task_id": "t-wb-off", "project": "web", "summary": "Ship v2"}),
+            task_id="t-wb-off",
+            created_at=10001,
+        )
+        conn = sqlite3.connect(str(self.hub_db))
+        conn.execute(
+            "UPDATE mailbox SET delivery_state = 'offline_queued', last_delivery_error = 'runner offline' "
+            "WHERE id = 'm-wb-off'"
+        )
+        conn.commit()
+        conn.close()
+
+        res = pusher.run_cycle(hub_db_path=self.hub_db, state_db_path=self.state_db, cfg=cfg, now=10005, hub_lib=None)
+        self.assertTrue(res["sent"])
+        self.assertEqual(res["http_status"], 200)
+        self.assertEqual(res["hub_writeback"]["updated"], 2)
+        self.assertIsNone(res["hub_writeback"]["warning"])
+
+        for mid in ("m-wb-200", "m-wb-off"):
+            row = self._hub_mail_row(mid)
+            self.assertEqual(row["delivery_state"], "delivered_webhook")
+            self.assertIsNone(row["last_delivery_error"])
+            # MUST NEVER mutate status, claimed_by, claimed_at, or acked_at!
+            self.assertEqual(row["status"], "pending")
+            self.assertIsNone(row["claimed_by"])
+            self.assertIsNone(row["claimed_at"])
+            self.assertIsNone(row["acked_at"])
+
+    def test_http_500_does_not_write_back_delivered_webhook(self) -> None:
+        receiver = _MockWebhookReceiver(status_queue=[500])
+        self.addCleanup(receiver.close)
+        key_val = _synthetic_webhook_key()
+        _write_env(
+            self.env_file,
+            {
+                "WEBHOOK_ENABLED": "1",
+                "WEBHOOK_URL": receiver.url,
+                "WEBHOOK_KEY": key_val,
+                "WEBHOOK_AUTH_MODE": "bearer",
+                "WEBHOOK_RECIPIENTS": "sre:worker",
+                "WEBHOOK_BATCH_WINDOW_SEC": "0",
+                "WEBHOOK_FORBIDDEN_PATTERNS": "restricted-proj",
+            },
+            mode=0o600,
+        )
+        cfg = pusher.load_config(self.env_file, allow_insecure_http_local=True)
+
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-wb-500",
+            body=json.dumps({"op": "dispatch", "task_id": "t-wb-500", "project": "web", "summary": "Fail 500"}),
+            task_id="t-wb-500",
+            created_at=10100,
+        )
+
+        res = pusher.run_cycle(hub_db_path=self.hub_db, state_db_path=self.state_db, cfg=cfg, now=10105, hub_lib=None)
+        self.assertFalse(res["sent"])
+        self.assertEqual(res["http_status"], 500)
+
+        row = self._hub_mail_row("m-wb-500")
+        self.assertEqual(row["delivery_state"], "queued")
+        self.assertEqual(row["status"], "pending")
+        self.assertIsNone(row["claimed_by"])
+        self.assertIsNone(row["acked_at"])
+
+    def test_readonly_hub_db_logs_warning_and_marks_state_db_pushed_without_crashing(self) -> None:
+        receiver = _MockWebhookReceiver(status_queue=[200])
+        self.addCleanup(receiver.close)
+        key_val = _synthetic_webhook_key()
+        _write_env(
+            self.env_file,
+            {
+                "WEBHOOK_ENABLED": "1",
+                "WEBHOOK_URL": receiver.url,
+                "WEBHOOK_KEY": key_val,
+                "WEBHOOK_AUTH_MODE": "bearer",
+                "WEBHOOK_RECIPIENTS": "sre:worker",
+                "WEBHOOK_BATCH_WINDOW_SEC": "0",
+                "WEBHOOK_FORBIDDEN_PATTERNS": "restricted-proj",
+            },
+            mode=0o600,
+        )
+        cfg = pusher.load_config(self.env_file, allow_insecure_http_local=True)
+
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-wb-ro",
+            body=json.dumps({"op": "dispatch", "task_id": "t-wb-ro", "project": "web", "summary": "Readonly DB"}),
+            task_id="t-wb-ro",
+            created_at=10200,
+        )
+        # Checkpoint & switch journal_mode=DELETE before chmod 444 so read-only poll works deterministically
+        conn = sqlite3.connect(str(self.hub_db))
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.commit()
+        conn.close()
+
+        os.chmod(self.hub_db, 0o444)
+        self.addCleanup(lambda: os.chmod(self.hub_db, 0o600) if self.hub_db.exists() else None)
+
+        import io
+
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr_buf):
+            res = pusher.run_cycle(
+                hub_db_path=self.hub_db,
+                state_db_path=self.state_db,
+                cfg=cfg,
+                now=10205,
+                hub_lib=None,
+            )
+
+        self.assertTrue(res["sent"])
+        self.assertEqual(res["http_status"], 200)
+        self.assertEqual(res["hub_writeback"]["updated"], 0)
+        self.assertIsNotNone(res["hub_writeback"]["warning"])
+        self.assertIn("hub-webhook-pusher warning:", stderr_buf.getvalue())
+        self.assertNotIn(key_val, stderr_buf.getvalue())
+
+        # Webhook state DB MUST still record status='pushed' so delivery is never retried
+        state_row = self._state_rows()["t-wb-ro"]
+        self.assertEqual(state_row["status"], "pushed")
+        self.assertEqual(state_row["pushed_at"], 10205)
+
+
+class CmoPublishModeAndLayer4Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="tt-cmo-webhook-test-")
+        self.addCleanup(self.tmp.cleanup)
+        self.tmp_path = Path(self.tmp.name)
+        self.hub_db = self.tmp_path / "hub.sqlite3"
+        self.state_db = self.tmp_path / "state" / "cmo_pusher.sqlite3"
+        self.env_file = self.tmp_path / "cmo_pusher.env"
+        _init_hub_db(self.hub_db)
+        self._orig_factory_cfg = os.environ.get("TT_FACTORY_CONFIG")
+        os.environ["TT_FACTORY_CONFIG"] = str(self.tmp_path / "nonexistent-factory.toml")
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self) -> None:
+        if self._orig_factory_cfg is None:
+            os.environ.pop("TT_FACTORY_CONFIG", None)
+        else:
+            os.environ["TT_FACTORY_CONFIG"] = self._orig_factory_cfg
+
+    def _state_rows(self) -> dict[str, dict[str, Any]]:
+        conn = sqlite3.connect(str(self.state_db))
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute("SELECT * FROM webhook_deliveries").fetchall()
+            return {str(r["task_id"]): dict(r) for r in rows}
+        finally:
+            conn.close()
+
+    def _make_cmo_pkg(self, **overrides: Any) -> dict[str, Any]:
+        pkg: dict[str, Any] = {
+            "op": "dispatch",
+            "task_id": "vid-001",
+            "project": "video-studio",
+            "mode": "draft",
+            "public": False,
+            "approved_by_owner": False,
+            "channels": ["youtube_16x9", "youtube_shorts", "x"],
+            "language": "en",
+            "ai_disclosure": True,
+            "asset_transport": "google_drive",
+            "assets": {
+                "video_16x9": {"drive_file_id": "drv_16x9_demo"},
+                "thumbnail": {"drive_file_id": "drv_thumb_demo"},
+            },
+            "copy": {
+                "title": "Demo Episode 01",
+                "description": "Created with AI assistance.",
+            },
+        }
+        pkg.update(overrides)
+        return pkg
+
+    def _cmo_cfg(self, url: str, key_val: str) -> Any:
+        _write_env(
+            self.env_file,
+            {
+                "WEBHOOK_ENABLED": "1",
+                "WEBHOOK_URL": url,
+                "WEBHOOK_KEY": key_val,
+                "WEBHOOK_AUTH_MODE": "bearer",
+                "WEBHOOK_PAYLOAD_MODE": "cmo_publish_v1",
+                "WEBHOOK_RECIPIENTS": "cmo:worker",
+                "WEBHOOK_BATCH_WINDOW_SEC": "0",
+                "WEBHOOK_FORBIDDEN_PATTERNS": "restricted-proj,private-audit",
+            },
+            mode=0o600,
+        )
+        return pusher.load_config(self.env_file, allow_insecure_http_local=True)
+
+    def test_payload_mode_defaults_and_rejects_unknown_mode(self) -> None:
+        key_val = _synthetic_webhook_key()
+        # Unset defaults to sre_v1
+        _write_env(self.env_file, {"WEBHOOK_ENABLED": "0", "WEBHOOK_RECIPIENTS": "sre:worker"}, mode=0o600)
+        cfg_default = pusher.load_config(self.env_file)
+        self.assertEqual(cfg_default.payload_mode, "sre_v1")
+
+        # WEBHOOK_TO_AGENT fallback accepted when WEBHOOK_RECIPIENTS is absent
+        _write_env(
+            self.env_file,
+            {"WEBHOOK_ENABLED": "0", "WEBHOOK_PAYLOAD_MODE": "cmo_publish_v1", "WEBHOOK_TO_AGENT": "cmo:worker"},
+            mode=0o600,
+        )
+        cfg_cmo = pusher.load_config(self.env_file)
+        self.assertEqual(cfg_cmo.payload_mode, "cmo_publish_v1")
+        self.assertEqual(cfg_cmo.recipients, ("cmo:worker",))
+
+        # Unknown WEBHOOK_PAYLOAD_MODE fails closed on load_config, validate_live_config, run_cycle, and CLI
+        _write_env(
+            self.env_file,
+            {"WEBHOOK_ENABLED": "0", "WEBHOOK_PAYLOAD_MODE": "invalid_mode", "WEBHOOK_RECIPIENTS": "cmo:worker"},
+            mode=0o600,
+        )
+        with self.assertRaises(pusher.ConfigError):
+            pusher.load_config(self.env_file)
+
+        bad_cfg = pusher.PusherConfig(
+            enabled=True,
+            webhook_url="https://hooks.example.test/cmo",
+            webhook_key=key_val,
+            payload_mode="invalid_mode",
+            recipients=("cmo:worker",),
+            forbidden_patterns=("restricted-proj",),
+        )
+        with self.assertRaises(pusher.ConfigError):
+            pusher.validate_live_config(bad_cfg, hub_lib=None)
+        with self.assertRaises(pusher.ConfigError):
+            pusher.run_cycle(hub_db_path=self.hub_db, state_db_path=self.state_db, cfg=bad_cfg, now=1000, hub_lib=None)
+
+        env = dict(os.environ)
+        env["TT_FACTORY_CONFIG"] = str(self.tmp_path / "nonexistent-factory.toml")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PUSHER_SCRIPT),
+                "--db",
+                str(self.hub_db),
+                "--state-db",
+                str(self.state_db),
+                "--env-file",
+                str(self.env_file),
+                "--once",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("WEBHOOK_PAYLOAD_MODE", proc.stderr)
+
+    def test_l4_blocks_unapproved_or_non_public_publish_and_invalid_modes(self) -> None:
+        receiver = _MockWebhookReceiver()
+        self.addCleanup(receiver.close)
+        key_val = _synthetic_webhook_key()
+        cfg = self._cmo_cfg(receiver.url, key_val)
+
+        publish_blocked_cases: list[tuple[str, dict[str, Any]]] = [
+            ("t-pub-not-public", self._make_cmo_pkg(task_id="t-pub-not-public", mode="publish", public=False, approved_by_owner=True)),
+            ("t-pub-not-approved", self._make_cmo_pkg(task_id="t-pub-not-approved", mode="publish", public=True, approved_by_owner=False)),
+            ("t-pub-missing-pub", {k: v for k, v in self._make_cmo_pkg(task_id="t-pub-missing-pub", mode="publish", approved_by_owner=True).items() if k != "public"}),
+            ("t-pub-missing-app", {k: v for k, v in self._make_cmo_pkg(task_id="t-pub-missing-app", mode="publish", public=True).items() if k != "approved_by_owner"}),
+            ("t-pub-str-true", self._make_cmo_pkg(task_id="t-pub-str-true", mode="publish", public="true", approved_by_owner=True)),
+            ("t-pub-app-str-true", self._make_cmo_pkg(task_id="t-pub-app-str-true", mode="publish", public=True, approved_by_owner="true")),
+            ("t-pub-int-one", self._make_cmo_pkg(task_id="t-pub-int-one", mode="publish", public=1, approved_by_owner=1)),
+            ("t-pub-none", self._make_cmo_pkg(task_id="t-pub-none", mode="publish", public=None, approved_by_owner=True)),
+            ("t-pub-upper-evade", self._make_cmo_pkg(task_id="t-pub-upper-evade", mode="PUBLISH", public=False, approved_by_owner=True)),
+            ("t-pub-space-evade", self._make_cmo_pkg(task_id="t-pub-space-evade", mode=" publish ", public=False, approved_by_owner=True)),
+        ]
+        for idx, (tid, payload) in enumerate(publish_blocked_cases):
+            _insert_mail(
+                self.hub_db,
+                mail_id=f"m-l4-pub-{idx}",
+                to_agent="cmo:worker",
+                subject="[tt-cmo:dispatch] Publish attempt",
+                body=json.dumps(payload),
+                task_id=tid,
+                created_at=2000 + idx,
+            )
+
+        invalid_mode_cases: list[tuple[str, dict[str, Any]]] = [
+            ("t-mode-empty", self._make_cmo_pkg(task_id="t-mode-empty", mode="")),
+            ("t-mode-none", self._make_cmo_pkg(task_id="t-mode-none", mode=None)),
+            ("t-mode-missing", {k: v for k, v in self._make_cmo_pkg(task_id="t-mode-missing").items() if k != "mode"}),
+            ("t-mode-unknown", self._make_cmo_pkg(task_id="t-mode-unknown", mode="auto_post")),
+            ("t-mode-int", self._make_cmo_pkg(task_id="t-mode-int", mode=1)),
+        ]
+        for idx, (tid, payload) in enumerate(invalid_mode_cases):
+            _insert_mail(
+                self.hub_db,
+                mail_id=f"m-l4-mode-{idx}",
+                to_agent="cmo:worker",
+                subject="[tt-cmo:dispatch] Bad mode",
+                body=json.dumps(payload),
+                task_id=tid,
+                created_at=2020 + idx,
+            )
+
+        # Malformed JSON & non-JSON body in cmo_publish_v1 must fail closed (0 HTTP calls)
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-l4-badjson",
+            to_agent="cmo:worker",
+            subject="[tt-cmo:dispatch] Broken JSON",
+            body='{"op": "dispatch", "task_id": "t-badjson", ',
+            task_id="t-badjson",
+            created_at=2040,
+        )
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-l4-plain",
+            to_agent="cmo:worker",
+            subject="[cmo:dispatch] Plain text body",
+            body="Please publish this episode now",
+            task_id="t-plainbody",
+            created_at=2041,
+        )
+
+        res = pusher.run_cycle(hub_db_path=self.hub_db, state_db_path=self.state_db, cfg=cfg, now=2050, hub_lib=None)
+        self.assertEqual(len(receiver.received), 0)
+        self.assertFalse(res["sent"])
+        self.assertEqual(res["polled_new"], 0)
+
+        rows = self._state_rows()
+        for tid, _ in publish_blocked_cases:
+            self.assertEqual(rows[tid]["status"], "blocked_redline", tid)
+            self.assertEqual(rows[tid]["last_error"], "L4:cmo_publish_requires_public_and_owner_approval", tid)
+            self.assertIsNone(rows[tid]["pushed_at"], tid)
+
+        for tid, _ in invalid_mode_cases:
+            self.assertEqual(rows[tid]["status"], "blocked_redline", tid)
+            self.assertEqual(rows[tid]["last_error"], "L4:cmo_invalid_or_missing_mode", tid)
+            self.assertIsNone(rows[tid]["pushed_at"], tid)
+
+        for tid in ("t-badjson", "t-plainbody"):
+            self.assertEqual(rows[tid]["status"], "blocked_redline", tid)
+            self.assertEqual(rows[tid]["last_error"], "L4:cmo_invalid_json_body", tid)
+            self.assertIsNone(rows[tid]["pushed_at"], tid)
+
+    def test_l4_pre_post_reverification_blocks_tampered_state_row(self) -> None:
+        receiver = _MockWebhookReceiver()
+        self.addCleanup(receiver.close)
+        key_val = _synthetic_webhook_key()
+        cfg = self._cmo_cfg(receiver.url, key_val)
+
+        # Initialize state DB and inject a tampered queued row bypassing poll-time L4
+        conn = pusher.connect_state_db(self.state_db)
+        tampered = self._make_cmo_pkg(task_id="t-tampered-l4", mode="publish", public=False, approved_by_owner=True)
+        conn.execute(
+            "INSERT INTO webhook_deliveries ("
+            "  task_id, mail_id, recipient, project, op, priority, commit_sha, deploy_card_path, "
+            "  summary, payload_json, status, first_seen_at, batch_ready_at, attempt_count, updated_at"
+            ") VALUES ('t-tampered-l4', 'm-t4', 'cmo:worker', 'video-studio', 'dispatch', 'P2', '', '', "
+            "  'tampered', ?, 'queued', 3000, 3000, 0, 3000)",
+            (json.dumps(tampered),),
+        )
+        conn.commit()
+        conn.close()
+
+        res = pusher.run_cycle(hub_db_path=self.hub_db, state_db_path=self.state_db, cfg=cfg, now=3005, hub_lib=None)
+        self.assertEqual(len(receiver.received), 0)
+        self.assertFalse(res["sent"])
+        self.assertEqual(res["error"], "L4:cmo_publish_requires_public_and_owner_approval")
+        row = self._state_rows()["t-tampered-l4"]
+        self.assertEqual(row["status"], "blocked_redline")
+        self.assertEqual(row["last_error"], "L4:cmo_publish_requires_public_and_owner_approval")
+
+    def test_cmo_draft_and_approved_publish_preserve_core_fields_and_triggers(self) -> None:
+        receiver = _MockWebhookReceiver()
+        self.addCleanup(receiver.close)
+        key_val = _synthetic_webhook_key()
+        cfg = self._cmo_cfg(receiver.url, key_val)
+
+        # 1. Draft mode (public=False, approved_by_owner=False) via [tt-cmo:dispatch] subject (no op in JSON)
+        draft_pkg = {k: v for k, v in self._make_cmo_pkg(task_id="t-cmo-draft", mode="draft", public=False, approved_by_owner=False).items() if k != "op"}
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-cmo-draft",
+            to_agent="cmo:worker",
+            subject="[tt-cmo:dispatch] Upload draft package",
+            body=json.dumps(draft_pkg),
+            created_at=4000,
+        )
+        # 2. Approved publish mode via [cmo:dispatch] subject (no op in JSON)
+        pub_pkg = {k: v for k, v in self._make_cmo_pkg(task_id="t-cmo-pub", mode="publish", public=True, approved_by_owner=True).items() if k != "op"}
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-cmo-pub",
+            to_agent="cmo:worker",
+            subject="[cmo:dispatch] Go live approved episode",
+            body=json.dumps(pub_pkg),
+            created_at=4001,
+        )
+        # 3. JSON op="dispatch" without eligible subject prefix
+        op_pkg = self._make_cmo_pkg(task_id="t-cmo-op", mode="draft", public=False, approved_by_owner=False)
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-cmo-op",
+            to_agent="cmo:worker",
+            subject="Episode ready",
+            body=json.dumps(op_pkg),
+            created_at=4002,
+        )
+        # 4. Excluded op (must be skipped, not pushed)
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-cmo-done",
+            to_agent="cmo:worker",
+            subject="[tt-cmo:dispatch] Should skip excluded op",
+            body=json.dumps({"op": "done", "task_id": "t-cmo-done", "mode": "draft"}),
+            created_at=4003,
+        )
+
+        res = pusher.run_cycle(hub_db_path=self.hub_db, state_db_path=self.state_db, cfg=cfg, now=4010, hub_lib=None)
+        self.assertTrue(res["sent"])
+        self.assertEqual(res["http_status"], 200)
+        self.assertEqual(len(receiver.received), 1)
+
+        sent_tasks = {t["task_id"]: t for t in receiver.received[0]["json"]["tasks"]}
+        self.assertEqual(set(sent_tasks.keys()), {"t-cmo-draft", "t-cmo-pub", "t-cmo-op"})
+
+        core_fields = {
+            "task_id",
+            "project",
+            "mode",
+            "public",
+            "approved_by_owner",
+            "channels",
+            "language",
+            "ai_disclosure",
+            "asset_transport",
+            "assets",
+            "copy",
+        }
+        for tid in ("t-cmo-draft", "t-cmo-pub", "t-cmo-op"):
+            self.assertTrue(core_fields.issubset(set(sent_tasks[tid].keys())), tid)
+
+        self.assertEqual(sent_tasks["t-cmo-draft"]["mode"], "draft")
+        self.assertIs(sent_tasks["t-cmo-draft"]["public"], False)
+        self.assertIs(sent_tasks["t-cmo-draft"]["approved_by_owner"], False)
+        self.assertEqual(sent_tasks["t-cmo-draft"]["channels"], ["youtube_16x9", "youtube_shorts", "x"])
+        self.assertEqual(sent_tasks["t-cmo-draft"]["language"], "en")
+        self.assertIs(sent_tasks["t-cmo-draft"]["ai_disclosure"], True)
+        self.assertEqual(sent_tasks["t-cmo-draft"]["asset_transport"], "google_drive")
+        self.assertEqual(sent_tasks["t-cmo-draft"]["assets"]["video_16x9"]["drive_file_id"], "drv_16x9_demo")
+        self.assertEqual(sent_tasks["t-cmo-draft"]["copy"]["title"], "Demo Episode 01")
+
+        self.assertEqual(sent_tasks["t-cmo-pub"]["mode"], "publish")
+        self.assertIs(sent_tasks["t-cmo-pub"]["public"], True)
+        self.assertIs(sent_tasks["t-cmo-pub"]["approved_by_owner"], True)
+
+    def test_cmo_l1_confidential_and_l2_l3_secrets_hard_blocked(self) -> None:
+        receiver = _MockWebhookReceiver()
+        self.addCleanup(receiver.close)
+        key_val = _synthetic_webhook_key()
+        cfg = self._cmo_cfg(receiver.url, key_val)
+
+        class FakeCmoHubLib:
+            def is_confidential_scope(self, scope: str) -> bool:
+                return "private-bank" in scope.lower()
+
+        # L1 confidential project via WEBHOOK_FORBIDDEN_PATTERNS (both draft and approved publish)
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-conf-draft",
+            to_agent="cmo:worker",
+            subject="[tt-cmo:dispatch] Confidential draft",
+            scope="project:private-audit",
+            body=json.dumps(self._make_cmo_pkg(task_id="t-conf-draft", project="private-audit", mode="draft")),
+            created_at=5000,
+        )
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-conf-pub",
+            to_agent="cmo:worker",
+            subject="[tt-cmo:dispatch] Confidential publish",
+            scope="project:private-audit",
+            body=json.dumps(
+                self._make_cmo_pkg(
+                    task_id="t-conf-pub", project="private-audit", mode="publish", public=True, approved_by_owner=True
+                )
+            ),
+            created_at=5001,
+        )
+        # L1 confidential project via hub_lib
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-conf-hublib",
+            to_agent="cmo:worker",
+            subject="[tt-cmo:dispatch] HubLib confidential",
+            scope="project:private-bank",
+            body=json.dumps(
+                self._make_cmo_pkg(
+                    task_id="t-conf-hublib", project="private-bank", mode="publish", public=True, approved_by_owner=True
+                )
+            ),
+            created_at=5002,
+        )
+        # L2 secret leak in copy & assets
+        fake_sk = "sk" + "-" + "proj-" + ("a1B2c3D4" * 3)
+        fake_pat = "ghp" + "_" + "A1b2C3d4E5f6G7h8"
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-sec-copy",
+            to_agent="cmo:worker",
+            subject="[tt-cmo:dispatch] Secret in copy",
+            body=json.dumps(
+                self._make_cmo_pkg(
+                    task_id="t-sec-copy",
+                    mode="draft",
+                    copy={"title": "Demo", "description": f"do not ship {fake_sk}"},
+                )
+            ),
+            created_at=5003,
+        )
+        _insert_mail(
+            self.hub_db,
+            mail_id="m-sec-assets",
+            to_agent="cmo:worker",
+            subject="[tt-cmo:dispatch] Secret in assets",
+            body=json.dumps(
+                self._make_cmo_pkg(
+                    task_id="t-sec-assets",
+                    mode="draft",
+                    assets={"video_16x9": {"drive_url": f"https://example.test/{fake_pat}"}},
+                )
+            ),
+            created_at=5004,
+        )
+
+        res = pusher.run_cycle(
+            hub_db_path=self.hub_db,
+            state_db_path=self.state_db,
+            cfg=cfg,
+            now=5010,
+            hub_lib=FakeCmoHubLib(),
+        )
+        self.assertEqual(len(receiver.received), 0)
+        self.assertFalse(res["sent"])
+        self.assertEqual(res["polled_new"], 0)
+        self.assertEqual(len(res["blocked_redline"]), 5)
+
+        rows = self._state_rows()
+        for tid in ("t-conf-draft", "t-conf-pub", "t-conf-hublib"):
+            self.assertEqual(rows[tid]["status"], "blocked_redline", tid)
+            self.assertTrue(str(rows[tid]["last_error"]).startswith("L1:"), rows[tid]["last_error"])
+        for tid in ("t-sec-copy", "t-sec-assets"):
+            self.assertEqual(rows[tid]["status"], "blocked_redline", tid)
+            self.assertTrue(str(rows[tid]["last_error"]).startswith("L2:"), rows[tid]["last_error"])
+
 
 if __name__ == "__main__":
     unittest.main()

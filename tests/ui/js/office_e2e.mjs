@@ -62,16 +62,20 @@
 //     mounted; `/` and N work in the office; a task panel writes ?task= as one history entry (Back closes it, the
 //     office is not rebuilt), deep links open it, and it wears the dark shell over a night office and the guild
 //     -> 4 more screenshots (01-header-3groups-list .. 04-rpg-dark-task-drawer)
-//   - Meter slice: 48 cloud / tifa sheets and the 2 side-table props served as PNG; the picker's six cards; both
-//     characters walking the four directions and the four diagonals on their own sheets as the Boss, and cast onto the
-//     two Command Room seats from the drawer; the divergence meter table by the Boss doorway (live 0.HHMMSS tubes, the
-//     door left clear, pointer + warm frame on hover) opens a zero-radius modal by click or by E from the floor in front
-//     of it: 01 時間 / 02 世界線 with reading, 1.048596 target, error, fate index and verdict, 重新觀測世界線, 收束至
-//     1.048596, Esc / close button / backdrop, no roll under prefers-reduced-motion; the "open the site" link is absent
-//     until the Office preference divergence_meter.site_url names a site (a synthetic one here) and the office is
-//     reopened, then a new-tab link that is never requested, and gone again once the preference is cleared; Command
-//     Room wall display, both console seats (a running spec task seats the commander), 交辦 and T still work
-//     -> 8 more screenshots (meter-01-character-picker .. meter-07-commander-room-cast)
+//   - SG slice: 48 kurisu / kyouma sheets and the 2 side-table props served as PNG; both characters offered in the
+//     picker, walking the four directions and the four diagonals on their own sheets as the Boss, and cast onto the two
+//     Command Room seats from the drawer; the divergence meter table by the Boss doorway (live 0.HHMMSS tubes, the door
+//     left clear, pointer + warm frame on hover) opens a zero-radius modal by click or by E from the floor in front of
+//     it: 01 時間 / 02 世界線 with reading, 1.048596 target, error, fate index and verdict, 重新觀測世界線, 收束至 1.048596,
+//     Esc / close button / backdrop, no roll under prefers-reduced-motion, the detector site only as a new-tab link
+//     that is never requested; Command Room wall display, both console seats (a running spec task seats the
+//     commander), 交辦 and T still work
+//     -> 7 more screenshots (sg-01-character-picker-sg .. sg-07-commander-room-sg-cast)
+//   - Cast slice: 216 sheets of nine more special characters (Hunter x Hunter, Attack on Titan, Jujutsu Kaisen) served
+//     as PNG; the picker shows its 17 cards at once (equal cards, whole one-line labels, nothing under the footer, the
+//     bottom rows clickable); one prefs save casts the nine onto nine staff seats and the reopened office shows them
+//     by day and by night with no chroma-key pixel in the frame; one of them walks the floor as the Boss
+//     -> 6 more screenshots (cast-01-character-picker-16 .. cast-06-closeup-jjk)
 //   - 0 console errors, 0 page errors, 0 AudioContext autoplay warnings, 0 external network requests
 //     on default boot, 0 native <select>
 //   - Saves its 1440x900 screenshots to the directory given as argv[2] (or TT_OFFICE_E2E_SHOTS_DIR)
@@ -194,6 +198,7 @@ fs.appendFileSync(path.join(__dirname, 'calls.jsonl'), JSON.stringify({
   sessionEnv: Object.keys(process.env).filter((k) => k === 'ORCA_SESSION_ID' || k === 'ORCA_TERMINAL_HANDLE'),
 }) + '\\n');
 const out = (result) => { process.stdout.write(JSON.stringify({ ok: true, result }) + '\\n'); process.exit(0); };
+if (verb === 'worktree ps') out({ worktrees: [] });
 if (verb === 'bot list') out({ bots: state.bots || [] });
 if (verb === 'bot item list') out({ items: (state.items || {})[argv[argv.indexOf('--bot') + 1]] || [] });
 if (verb === 'orchestration gate-list') out({ gates: state.gates || [] });
@@ -231,7 +236,7 @@ async function startFixtureServer(sandbox) {
   seedCustomOfficePack(packsDir);
   const fakeRunner = seedFakeRunner(sandbox);
 
-  const proc = spawn(join(REPO, 'bin', 'serve'), ['--fixtures', '--state-root', stateRoot], {
+  const proc = spawn(join(REPO, 'bin', 'serve'), ['--fixtures', '--state-root', stateRoot, '--port', '0'], {
     cwd: REPO,
     env: {
       HOME: userHome,
@@ -344,7 +349,7 @@ async function main() {
     const packsResponses = [];
     const decisionsResponses = [];
     const prefsWriteBodies = [];
-    const httpFailures = [];
+    const httpFailures = [], failedRequests = [], navigationAborts = [];
     const botTalkBodies = [];
     const handoffFeedAsks = [];
     const botTalkAnsweredAt = [];
@@ -378,6 +383,10 @@ async function main() {
           if (req.method === 'POST') askPosts.push({ url: req.url, headers: req.headers || {}, body: req.postData || '' });
           else askGets.push(req.url.replace(/^https?:\/\/[^/]+/, ''));
         }
+      }
+      if (m.method === 'Network.loadingFailed') {
+        const { canceled, errorText } = m.params;
+        (canceled && errorText === 'net::ERR_ABORTED' ? navigationAborts : failedRequests).push(errorText);
       }
       if (m.method === 'Network.responseReceived') {
         const res = m.params.response;
@@ -710,8 +719,8 @@ async function main() {
     // =========================================================================
     const bootLayout = layoutVerdict(await evaluate(OFFICE_LAYOUT), 896);
     check(
-      'PR-3A 1440x900 toolbar: single row, command strip <= 46px and clear of the lens deck, holds exactly pipeline + scene | boss-hud + audio + palette',
-      bootLayout.toolbarOk && bootLayout.keys.join(',') === 'pipeline,scene,boss-hud,audio,palette',
+      'PR-3A 1440x900 toolbar: single row, command strip <= 46px and clear of the lens deck, holds exactly pipeline + scene + trends-report | boss-hud + audio + palette',
+      bootLayout.toolbarOk && bootLayout.keys.join(',') === 'pipeline,scene,trends-report,boss-hud,audio,palette',
       JSON.stringify(bootLayout),
     );
     check(
@@ -1810,8 +1819,8 @@ async function main() {
     check(
       'PR-3A toolbar worst case: ticker visible + Boss HUD badge still one row <= 46px and clear of the lens deck at 1440x900 and 1280x800',
       demoClicked && demoOn && tickerBack && demoSceneClosed && hudBadge === 1
-        && demoLayout1440.toolbarOk && demoLayout1440.keys.join(',') === 'pipeline,scene,ticker,boss-hud,audio,palette'
-        && demoLayout1280.toolbarOk && demoLayout1280.keys.join(',') === 'pipeline,scene,ticker,boss-hud,audio,palette',
+        && demoLayout1440.toolbarOk && demoLayout1440.keys.join(',') === 'pipeline,scene,trends-report,ticker,boss-hud,audio,palette'
+        && demoLayout1280.toolbarOk && demoLayout1280.keys.join(',') === 'pipeline,scene,trends-report,ticker,boss-hud,audio,palette',
       JSON.stringify({ demoClicked, demoOn, tickerBack, demoSceneClosed, hudBadge, demoLayout1440, demoLayout1280 }),
     );
     await clickSel('#officeView .of-demo-bar button');
@@ -1827,7 +1836,7 @@ async function main() {
     const layout1280 = layoutVerdict(await evaluate(OFFICE_LAYOUT), 796);
     check(
       'PR-3A 1280x800 toolbar: single row, command strip <= 46px and clear of the lens deck',
-      layout1280.toolbarOk && layout1280.keys.join(',') === 'pipeline,scene,boss-hud,audio,palette',
+      layout1280.toolbarOk && layout1280.keys.join(',') === 'pipeline,scene,trends-report,boss-hud,audio,palette',
       JSON.stringify(layout1280),
     );
     check(
@@ -3248,8 +3257,8 @@ async function main() {
         boardsSquare: b.lens.radius === '0px' && b.strip.radius === '0px' && b.lens.border === '2px solid' && b.strip.border === '2px solid'
           && b.lens.position === 'fixed' && /^rgba\(/.test(extra.lensBg) && /^rgba\(/.test(extra.stripBg) && extra.lensBlur === 'none',
         boardsCorner: b.lens.x <= 12 && b.lens.y <= 12 && vw - (b.strip.x + b.strip.w) <= 12 && b.strip.y <= 12 && b.lens.h === b.strip.h,
-        // Lens deck: mark + six views in three groups (two separators) + live pill; new draft, theme toggle and the site palette button are out of it
-        lensHolds: b.mark.shown && b.pill.shown && extra.navButtons.length === 6 && extra.navSeps === 2 && extra.pressed === 'navOffice'
+        // Lens deck: mark + seven views in three groups (two separators) + live pill; new draft, theme toggle and the site palette button are out of it
+        lensHolds: b.mark.shown && b.pill.shown && extra.navButtons.length === 7 && extra.navSeps === 2 && extra.pressed === 'navOffice'
           && [b.mark, b.nav, b.pill].every((x) => x.x >= b.lens.x && x.x + x.w <= b.lens.x + b.lens.w),
         lensDrops: !b.themeToggle.shown && !b.create.shown && !b.siteCommand.shown,
         // Command strip: a click-through lane with one board; every control on it takes its own click
@@ -4098,8 +4107,8 @@ async function main() {
     })`);
     const shotHeader = await captureShot('01-header-3groups-list.png');
     check(
-      'PR-5a nav and drafts: the top bar is 總覽 | 實況・辦公室・魔導公會 | 列表・看板 with two hairline separators; 草稿 is the first status chip and its badge is the number of drafts; the list keeps the light panel',
-      uxListOpen && uxListLook.shell === '' && uxHeader.shape === '總覽,|,實況,辦公室,魔導公會,|,列表,看板'
+      'PR-5a nav and drafts: the top bar is 總覽・趨勢報表 | 實況・辦公室・魔導公會 | 列表・看板 with two hairline separators; 草稿 is the first status chip and its badge is the number of drafts; the list keeps the light panel',
+      uxListOpen && uxListLook.shell === '' && uxHeader.shape === '總覽,趨勢報表,|,實況,辦公室,魔導公會,|,列表,看板'
         && uxHeader.seps.length === 2 && uxHeader.seps.every(([w, h]) => w === 1 && h >= 12) && uxHeader.current.join(',') === 'list'
         && uxHeader.chipFirst && uxHeader.chipLabel === '草稿' && uxHeader.chipCount === String(uxHeader.drafts)
         && uxHeader.badge === (uxHeader.drafts > 0 ? String(uxHeader.drafts) : null),
@@ -5224,6 +5233,49 @@ async function main() {
     await waitFor(`${SNAP}.drawer.roomId === ''`, 3000);
 
     // =========================================================================
+    // Answer one item from the Boss tab and one from the NPC. The runner keeps
+    // listing both while it catches up, so the post-answer refresh also tests replay.
+    const extra = n => askItem(n, 'clay-helper', '確認交付範圍 ' + n, '等待驗收', '是否交付？',
+      [{ label: '同意交付', recommended: true }]);
+    writeRunnerState({ 'clay-helper': [extra(701), extra(702)] });
+    await clickSel('#approvalOpen');
+    const center = '[data-role="approval-list"]';
+    const npc = '[data-role="npc-approvals"]';
+    const clayAgent = `${SNAP}.agents.find(a=>a.homeRoomId==='${CLAY}')`;
+    const inboxReady = await waitFor(`document.querySelector('${center} [data-ask-id="runner_item:701"]') && ${clayAgent}?.approvalCount>=2`, 22000);
+    const beforeCount = await evaluate(`${clayAgent}?.approvalCount`);
+    const answerItem = async (scope, id) => {
+      const sel = ASK_CARD('runner_item:' + id, scope);
+      await clickSel(sel + ' [data-ask-option="0"]');
+      await clickSel(sel + ' [data-action="ask-send"]');
+      return waitFor(`!document.querySelector('[data-approval-id="runner_item:${id}"]')`, 6000);
+    };
+    const centerSent = inboxReady && await answerItem(center, 701);
+    await clickSel('[data-action="close-boss-hud"]');
+    await blurActive();
+    const clayName = await evaluate(`${clayAgent}?.label`);
+    await sendPaletteChord(4);
+    await waitFor(PALETTE_OPEN, 3000);
+    await paletteFind('派工給');
+    await paletteRun('派工給 ' + clayName);
+    const npcReady = await waitFor(`!!document.querySelector('${npc} [data-ask-id="runner_item:702"]')
+      && !document.querySelector('${npc} [data-ask-id="runner_item:701"]') && ${clayAgent}.approvalCount === ${beforeCount} - 1`, 4000);
+    await sleep(350);
+    await captureShot('approval-npc.png');
+    const npcSent = npcReady && await answerItem(npc, 702);
+    await blurActive();
+    await clickSel('#approvalOpen');
+    const synced = await waitFor(`!!document.querySelector('${center}') && ${clayAgent}.approvalCount === ${beforeCount} - 2 &&
+      !document.querySelector('${center} [data-ask-id^="runner_item:"]') &&
+      Number(document.querySelector('[data-role="approval-count"]').textContent) === document.querySelectorAll('[data-approval-id]').length`, 5000);
+    check('Approvals: Boss reply clears NPC card and bubble, NPC reply clears Boss card and shell badge',
+      inboxReady && centerSent && npcReady && npcSent && synced && askPosts.length === 6,
+      JSON.stringify({ inboxReady, centerSent, npcReady, npcSent, synced, beforeCount }));
+    await clickSel('button[data-boss-tab="overview"]');
+    await clickSel('[data-action="close-boss-hud"]');
+    await blurActive();
+    await clearToastAndCard();
+
     // PR-D2. Dual-seat Command Room: clicking Chief Dispatcher selects the
     //        dispatcher seat, opens the Fixed Target Info Card, and opens the
     //        War Room Inspector Drawer showing both dispatcher & commander roles.
@@ -5339,22 +5391,21 @@ async function main() {
     );
 
     // =========================================================================
-    // Meter slice. Two special characters (cloud / tifa) on the floor, the side table with the divergence meter by the
-    //              Boss doorway (click or walk-up E -> modal: 01 時間 / 02 世界線, the 1.048596 convergence, the site
-    //              link only when the preferences name a site, nothing fetched), and the Command Room with the
-    //              tactical console (wall display, both seats, 交辦, drawer staff casting).
+    // SG slice. Steins;Gate characters (kurisu / kyouma), the side table with the divergence meter by the Boss doorway
+    //           (click or walk-up E -> modal: 01 時間 / 02 世界線, the 1.048596 convergence, nothing fetched), and the
+    //           Command Room with the tactical console (wall display, both seats, 交辦, drawer staff casting).
     // =========================================================================
-    const MS_IDS = ['cloud', 'tifa'];
-    const MS_STAND = ['down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b', 'right_idle', 'right_walk_a', 'right_walk_b',
+    const SG_IDS = ['kurisu', 'kyouma'];
+    const SG_STAND = ['down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b', 'right_idle', 'right_walk_a', 'right_walk_b',
       'work_right', 'work_up', 'work_down', 'coffee_left'];
-    const MS_CHAIR = ['frustrated_down', 'frustrated_up', 'happy_down', 'happy_up', 'rock_down', 'rock_up', 'rush_down', 'rush_up',
+    const SG_CHAIR = ['frustrated_down', 'frustrated_up', 'happy_down', 'happy_up', 'rock_down', 'rock_up', 'rush_down', 'rush_up',
       'think_down', 'think_up', 'work_left'];
-    const MS_FILES = [
-      ...MS_IDS.flatMap((id) => MS_STAND.map((p) => `sprites/special/${id}_${p}.png`)),
-      ...MS_IDS.flatMap((id) => MS_CHAIR.map((p) => `sprites/chair_actions/${id}_${p}.png`)),
+    const SG_FILES = [
+      ...SG_IDS.flatMap((id) => SG_STAND.map((p) => `sprites/special/${id}_${p}.png`)),
+      ...SG_IDS.flatMap((id) => SG_CHAIR.map((p) => `sprites/chair_actions/${id}_${p}.png`)),
       'props/divergence_table_day.png', 'props/divergence_table_night.png',
     ];
-    const msArtProbe = await evaluate(`Promise.all(${JSON.stringify(MS_FILES)}.map(async (rel) => {
+    const sgArtProbe = await evaluate(`Promise.all(${JSON.stringify(SG_FILES)}.map(async (rel) => {
       try {
         const res = await fetch('/assets/office/' + rel);
         const blob = await res.blob();
@@ -5368,20 +5419,20 @@ async function main() {
         return [rel, String(err)];
       }
     }))`);
-    const msArtBad = msArtProbe.filter(Boolean);
+    const sgArtBad = sgArtProbe.filter(Boolean);
     check(
-      'Meter slice art: 48 cloud / tifa sheets (26 standing + walking, 22 chair actions) and the 2 side-table props are served 200 image/png at native size',
-      MS_FILES.length === 50 && msArtProbe.length === 50 && msArtBad.length === 0,
-      JSON.stringify({ files: msArtProbe.length, bad: msArtBad }),
+      'SG slice art: 48 kurisu / kyouma sheets (26 standing + walking, 22 chair actions) and the 2 side-table props are served 200 image/png at native size',
+      SG_FILES.length === 50 && sgArtProbe.length === 50 && sgArtBad.length === 0,
+      JSON.stringify({ files: sgArtProbe.length, bad: sgArtBad }),
     );
 
     // -- Picker: both cards are offered with their loaded portraits; saving one puts that character on the floor
     await blurActive();
     for (let i = 0; i < 3; i += 1) { await sendKey('Escape', 'Escape'); await sleep(120); }
     await ensureDeck(false);
-    const msPickerOpened = (await sceneClick('#officeView [data-control="avatar"]')) && (await waitFor(AVATAR_OPEN, 3000));
+    const sgPickerOpened = (await sceneClick('#officeView [data-control="avatar"]')) && (await waitFor(AVATAR_OPEN, 3000));
     await waitFor(`[...document.querySelectorAll('${AVATAR_POP} .of-char-grid [data-boss-char-card] img')].every((img) => img.complete && img.naturalWidth > 0)`, 5000);
-    const msCards = await evaluate(`[...document.querySelectorAll('${AVATAR_POP} .of-char-grid [data-boss-char-card]')].map((card) => {
+    const sgCards = await evaluate(`[...document.querySelectorAll('${AVATAR_POP} .of-char-grid [data-boss-char-card]')].map((card) => {
       const img = card.querySelector('img');
       const r = card.getBoundingClientRect();
       return {
@@ -5389,41 +5440,40 @@ async function main() {
         w: Math.round(r.width), h: Math.round(r.height), clipped: card.scrollWidth > card.clientWidth + 1,
       };
     })`);
-    await auditShell('meter-picker');
-    await captureShot('meter-01-character-picker.png');
+    await auditShell('sg-picker');
+    await captureShot('sg-01-character-picker-sg.png');
     await sendKey('Escape', 'Escape');
     await waitFor(`!(${AVATAR_OPEN})`, 3000);
-    const msCard = (id) => msCards.find((c) => c.id === id) || null;
+    const sgCard = (id) => sgCards.find((c) => c.id === id) || null;
     check(
-      'Meter slice picker: six cards (custom + five characters); 克勞德 and Tifa (FF7) are the 2nd and 3rd, each with its own loaded portrait and unclipped label, every card the same size',
-      msPickerOpened && msCards.length === 6 && msCards[1].id === 'cloud' && msCards[2].id === 'tifa'
-        && msCards.slice(1).map((c) => c.id).join(',') === 'cloud,tifa,mj,heisenberg,saul'
-        && msCard('cloud').text === '克勞德FF7' && msCard('tifa').text === 'TifaFF7'
-        && MS_IDS.every((id) => msCard(id).loaded && msCard(id).img === `/assets/office/sprites/special/${id}_down_idle.png` && !msCard(id).clipped)
-        && msCards.every((c) => c.w === msCards[0].w && c.h === msCards[0].h),
-      JSON.stringify(msCards),
+      'SG slice picker: 牧瀨紅莉棲 and 鳳凰院凶真 (Steins;Gate) are the 7th and 8th cards, each with its own loaded portrait and unclipped label',
+      sgPickerOpened && sgCards.length === 18 && sgCards[6].id === 'kurisu' && sgCards[7].id === 'kyouma'
+        && sgCard('kurisu').text === '牧瀨紅莉棲Steins;Gate' && sgCard('kyouma').text === '鳳凰院凶真Steins;Gate'
+        && SG_IDS.every((id) => sgCard(id).loaded && sgCard(id).img === `/assets/office/sprites/special/${id}_down_idle.png` && !sgCard(id).clipped
+          && sgCard(id).w === sgCards[1].w && sgCard(id).h === sgCards[1].h),
+      JSON.stringify(sgCards.slice(5)),
     );
 
     // -- Walking: on the open concourse each character walks the four directions and the four diagonals on their own
     //    sheets (left = the right sheet mirrored), and stands on the idle sheet of the way they face
-    const MS_SPOT = { x: 1180, y: 700 };
-    const msWalkOut = async () => {
-      await focusCameraWorldAt(MS_SPOT.x, MS_SPOT.y - 60, 1.0);
-      const pt = await worldToClient(MS_SPOT.x, MS_SPOT.y);
+    const SG_SPOT = { x: 1180, y: 700 };
+    const sgWalkOut = async () => {
+      await focusCameraWorldAt(SG_SPOT.x, SG_SPOT.y - 60, 1.0);
+      const pt = await worldToClient(SG_SPOT.x, SG_SPOT.y);
       await clickCanvasPoint(pt.x, pt.y);
       await moveMouse(20, 10);
-      return waitFor(`(() => { const b = ${SNAP}.boss; return !b.inChair && b.pathLen === 0 && b.pose === 'idle' && Math.hypot(b.x - ${MS_SPOT.x}, b.y - ${MS_SPOT.y}) < 28; })()`, 25000);
+      return waitFor(`(() => { const b = ${SNAP}.boss; return !b.inChair && b.pathLen === 0 && b.pose === 'idle' && Math.hypot(b.x - ${SG_SPOT.x}, b.y - ${SG_SPOT.y}) < 28; })()`, 25000);
     };
-    const msLeg = async (keys, holdMs = 400) => {
+    const sgLeg = async (keys, holdMs = 400) => {
       const from = await evaluate(`(() => { const b = ${SNAP}.boss; return { x: b.x, y: b.y }; })()`);
       await evaluate(`(() => {
         const root = document.querySelector('#officeView .of-root');
-        clearInterval(window.__msTimer);
-        window.__msStems = [];
-        window.__msTimer = setInterval(() => {
+        clearInterval(window.__sgTimer);
+        window.__sgStems = [];
+        window.__sgTimer = setInterval(() => {
           const s = root.getOfficeViewSnapshot();
           const sp = s.frame.bossSprite || {};
-          if (s.boss.pose === 'walk') window.__msStems.push((sp.layer || '') + ':' + (sp.stem || '') + ':' + (sp.flipX ? 1 : 0));
+          if (s.boss.pose === 'walk') window.__sgStems.push((sp.layer || '') + ':' + (sp.stem || '') + ':' + (sp.flipX ? 1 : 0));
         }, 25);
       })()`);
       for (const [key, code] of keys) await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, text: key });
@@ -5432,24 +5482,24 @@ async function main() {
       await waitFor(`${SNAP}.boss.pose === 'idle'`, 3000);
       await sleep(260);
       const out = await evaluate(`(() => {
-        clearInterval(window.__msTimer);
+        clearInterval(window.__sgTimer);
         const s = ${SNAP};
         const sp = s.frame.bossSprite || {};
         return {
-          x: s.boss.x, y: s.boss.y, facing: s.boss.facing, walked: [...new Set(window.__msStems)].sort(),
+          x: s.boss.x, y: s.boss.y, facing: s.boss.facing, walked: [...new Set(window.__sgStems)].sort(),
           still: (sp.layer || '') + ':' + (sp.stem || '') + ':' + (sp.flipX ? 1 : 0),
         };
       })()`);
       return { dx: Math.round(out.x - from.x), dy: Math.round(out.y - from.y), facing: out.facing, walked: out.walked, still: out.still };
     };
-    const MS_LEGS = [
+    const SG_LEGS = [
       ['right', [['d', 'KeyD']], 1, 0], ['left', [['a', 'KeyA']], -1, 0], ['down', [['s', 'KeyS']], 0, 1], ['up', [['w', 'KeyW']], 0, -1],
       ['down-right', [['s', 'KeyS'], ['d', 'KeyD']], 1, 1], ['up-left', [['w', 'KeyW'], ['a', 'KeyA']], -1, -1],
       ['down-left', [['s', 'KeyS'], ['a', 'KeyA']], -1, 1], ['up-right', [['w', 'KeyW'], ['d', 'KeyD']], 1, -1],
     ];
     // A straight leg is painted from one direction's sheets. A diagonal has no sheet of its own: it is painted from
     // the sheets of the two directions held (the vertical one, or the horizontal one mirrored for left), never others.
-    const msLegOk = (cid, [name, , sx, sy], leg) => {
+    const sgLegOk = (cid, [name, , sx, sy], leg) => {
       const own = new RegExp(`^sprite:${cid}_(down|up|right)_(idle|walk_a|walk_b):[01]$`);
       const sheets = [];
       if (sx) sheets.push([`sprite:${cid}_right_`, `:${sx < 0 ? 1 : 0}`]);
@@ -5462,21 +5512,21 @@ async function main() {
         && (sx ? leg.dx * sx >= 20 : Math.abs(leg.dx) <= 12) && (sy ? leg.dy * sy >= 20 : Math.abs(leg.dy) <= 12)
         && (name.includes('-') || leg.facing === name);
     };
-    const msWalks = {};
-    for (const cid of MS_IDS) {
+    const sgWalks = {};
+    for (const cid of SG_IDS) {
       const set = await setBossCharacter(cid);
-      const out = await msWalkOut();
+      const out = await sgWalkOut();
       const legs = {};
-      for (const leg of MS_LEGS) legs[leg[0]] = await msLeg(leg[1]);
-      msWalks[cid] = { set, out, legs, ok: set && out && MS_LEGS.every((leg) => msLegOk(cid, leg, legs[leg[0]])) };
-      if (cid === 'tifa') await captureShot('meter-02-tifa-walking-concourse.png');
+      for (const leg of SG_LEGS) legs[leg[0]] = await sgLeg(leg[1]);
+      sgWalks[cid] = { set, out, legs, ok: set && out && SG_LEGS.every((leg) => sgLegOk(cid, leg, legs[leg[0]])) };
+      if (cid === 'kyouma') await captureShot('sg-02-kyouma-walking-concourse.png');
     }
     check(
-      'Meter slice walking: as the Boss, cloud and tifa each walk right / left / up / down and all four diagonals on their own walk sheets (left mirrored), then stand on the idle sheet of the way they face',
-      MS_IDS.every((cid) => msWalks[cid].ok),
-      JSON.stringify(Object.fromEntries(MS_IDS.map((cid) => [cid, {
-        set: msWalks[cid].set, out: msWalks[cid].out,
-        bad: MS_LEGS.filter((leg) => !msLegOk(cid, leg, msWalks[cid].legs[leg[0]])).map((leg) => [leg[0], msWalks[cid].legs[leg[0]]]),
+      'SG slice walking: as the Boss, kurisu and kyouma each walk right / left / up / down and all four diagonals on their own walk sheets (left mirrored), then stand on the idle sheet of the way they face',
+      SG_IDS.every((cid) => sgWalks[cid].ok),
+      JSON.stringify(Object.fromEntries(SG_IDS.map((cid) => [cid, {
+        set: sgWalks[cid].set, out: sgWalks[cid].out,
+        bad: SG_LEGS.filter((leg) => !sgLegOk(cid, leg, sgWalks[cid].legs[leg[0]])).map((leg) => [leg[0], sgWalks[cid].legs[leg[0]]]),
       }]))),
     );
 
@@ -5517,7 +5567,7 @@ async function main() {
     const localClock = () => evaluate("(() => { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds(); })()");
     const clockOf = (reading) => Number(reading.slice(2, 4)) * 3600 + Number(reading.slice(4, 6)) * 60 + Number(reading.slice(6, 8));
     const clockNear = (reading, now) => { const d = Math.abs(clockOf(reading) - now); return Math.min(d, 86400 - d) <= 3; };
-    const msExtBefore = requests.filter((u) => !u.startsWith(bootOrigin) && !u.startsWith('data:') && u !== 'about:blank').length;
+    const sgExtBefore = requests.filter((u) => !u.startsWith(bootOrigin) && !u.startsWith('data:') && u !== 'about:blank').length;
 
     await setLighting('night');
     await focusCameraWorldAt(1040, 610, 1.75);
@@ -5529,17 +5579,17 @@ async function main() {
     await sleep(400);
     const dmDay = await dmFrame();
     // Out of the suite through the door, round the table and back: the Boss arrives each time
-    const msWalkTo = async (wx, wy, tol = 14) => {
+    const sgWalkTo = async (wx, wy, tol = 14) => {
       const pt = await worldToClient(wx, wy);
       await clickCanvasPoint(pt.x, pt.y);
       const ok = await waitFor(`(() => { const b = ${SNAP}.boss; return b.pathLen === 0 && Math.hypot(b.x - ${wx}, b.y - ${wy}) < ${tol}; })()`, 20000);
       return ok;
     };
-    const dmDoorIn = await msWalkTo(908, 520);
-    const dmDoorOut = await msWalkTo(1010, 660);
+    const dmDoorIn = await sgWalkTo(908, 520);
+    const dmDoorOut = await sgWalkTo(1010, 660);
     const dmBossAt = await evaluate(`(() => { const b = ${SNAP}.boss; return { x: Math.round(b.x), y: Math.round(b.y), roomId: b.roomId || '' }; })()`);
     check(
-      'Meter slice side table: painted by the Boss doorway in the theme of the scene with the local time 0.HHMMSS on its eight tubes; the Boss still walks in and out of the suite past it',
+      'SG slice side table: painted by the Boss doorway in the theme of the scene with the local time 0.HHMMSS on its eight tubes; the Boss still walks in and out of the suite past it',
       !!dmNight && dmNight.key === 'divergence_table_night' && dmNight.drawn === true && /^0\.\d{6}$/.test(dmNight.reading) && clockNear(dmNight.reading, dmNightNow)
         && dmNight.mode === 'time' && dmNight.x === 982 && dmNight.y === 540 && dmNight.w === 96 && dmNight.h === 84
         && !!dmDay && dmDay.key === 'divergence_table_day' && dmDay.drawn === true
@@ -5558,7 +5608,7 @@ async function main() {
       cursor: await evaluate("document.querySelector('#officeView .of-stage canvas').style.cursor"),
       card: await evaluate("(() => { const c = document.querySelector('#officeView .of-status-card'); return !!c && !c.hidden; })()"),
     };
-    await captureShot('meter-03-boss-doorway-divergence-night.png');
+    await captureShot('sg-03-boss-doorway-divergence-night.png');
     const dmBossBeforeClick = await evaluate(`(() => { const b = ${SNAP}.boss; return [Math.round(b.x), Math.round(b.y)]; })()`);
     await clickCanvasPoint(dmPt.x, dmPt.y);
     const dmOpenedByClick = await waitFor(DM_OPEN, 3000);
@@ -5568,16 +5618,16 @@ async function main() {
     const dmTimeWorld = await dmFrame();
     await auditShell('divergence-time');
     await auditWords();
-    await captureShot('meter-04-divergence-modal-time.png');
+    await captureShot('sg-04-divergence-modal-time.png');
     // While it is open the stage keys belong to the modal: the Boss does not walk off
     await sendKey('d', 'KeyD', 260);
     await sleep(200);
     const dmBossAfterKey = await evaluate(`(() => { const b = ${SNAP}.boss; return [Math.round(b.x), Math.round(b.y)]; })()`);
     check(
-      'Meter slice hover + click: the table shows a pointer and a warm frame, a click opens the zero-radius obsidian modal on 01 時間 (clock on 8 tubes, local date and HH:MM:SS LOCAL) and the Boss stays put',
+      'SG slice hover + click: the table shows a pointer and a warm frame, a click opens the zero-radius obsidian modal on 01 時間 (clock on 8 tubes, local date and HH:MM:SS LOCAL) and the Boss stays put',
       dmHover.frame?.hovered === true && dmHover.cursor === 'pointer' && dmHover.card === false && dmOpenedByClick
         && dmTime.open && dmTime.snapOpen === true && dmTime.mode === 'time' && dmTime.gate === 'false'
-        && dmTime.brand === '世界線探測儀' && dmTime.kicker === '時序觀測 // LOCAL TIME'
+        && dmTime.brand === 'FGL // 世界線探測儀' && dmTime.kicker === '時序觀測 // El Psy Kongroo'
         && JSON.stringify(dmTime.tabs) === JSON.stringify([['time', '01 時間', 'true'], ['worldline', '02 世界線', 'false']])
         && /^0\.\d{6}$/.test(dmTime.reading) && clockNear(dmTime.reading, dmTimeNow)
         && /^\d{2}:\d{2}:\d{2} LOCAL$/.test(dmTime.clock || '') && dmTime.clock.replace(/[: ]|LOCAL/g, '') === dmTime.reading.slice(2)
@@ -5588,19 +5638,19 @@ async function main() {
         && JSON.stringify(dmBossBeforeClick) === JSON.stringify(dmBossAfterKey),
       JSON.stringify({ dmHover, dmOpenedByClick, dmTime, dmTimeNow, dmBossBeforeClick, dmBossAfterKey }),
     );
-    // -- The site link: no site is built in, so on a fresh install the modal has no link element at all
-    const dmPrefsBoot = await evaluate("fetch('/api/office/prefs').then((r) => r.json()).then((p) => p.divergence_meter)");
     check(
-      'Meter slice site link, unset: divergence_meter.site_url is empty by default and the modal has no link element',
-      JSON.stringify(dmPrefsBoot) === JSON.stringify({ site_url: '' }) && dmTime.link === null,
-      JSON.stringify({ dmPrefsBoot, link: dmTime.link }),
+      'SG slice site link: 開啟 FGL 世界線探測儀網站 is a plain link that opens the detector site in a new tab with noopener noreferrer (never followed here)',
+      !!dmTime.link && dmTime.link.tag === 'A' && dmTime.link.text === '開啟 FGL 世界線探測儀網站'
+        && dmTime.link.href === 'https://chemistry-wow.com/worldline-detector/' && dmTime.link.target === '_blank'
+        && dmTime.link.rel === 'noopener noreferrer',
+      JSON.stringify(dmTime.link),
     );
 
     // -- 02 世界線: one observation rolls onto the tubes, is rated against 1.048596, and can be taken again
     const FATE = (reading) => {
       const d = Math.abs(Number(reading) - 1.048596);
       const score = reading === '1.048596' ? 100 : Math.min(99, Math.max(0, Math.round((1 - Math.min(d, 1.048596) / 1.048596) * 100)));
-      const grade = score === 100 ? '完全收束' : score >= 85 ? '極吉' : score >= 65 ? '上吉' : score >= 45 ? '安定' : score >= 25 ? '偏移' : '大凶';
+      const grade = score === 100 ? '命運石之門' : score >= 85 ? '極吉' : score >= 65 ? '上吉' : score >= 45 ? '安定' : score >= 25 ? '偏移' : '大凶';
       return { error: d.toFixed(6), score: `${score} / 100`, grade };
     };
     const worldlineOk = (st) => {
@@ -5609,7 +5659,7 @@ async function main() {
       return st.observed === st.reading && st.target === '1.048596' && st.error === want.error && st.score === want.score
         && st.grade === want.grade && (st.verdict || '').length > 4 && st.date === null && st.clock === null
         && JSON.stringify(st.buttons) === JSON.stringify(['重新觀測世界線', '收束至 1.048596'])
-        && st.kicker === '分歧率觀測 // WORLDLINE' && st.inView && st.overflow.length === 0 && st.canvas.lit > 200;
+        && st.kicker === '分歧率觀測 // El Psy Kongroo' && st.inView && st.overflow.length === 0 && st.canvas.lit > 200;
     };
     const dmTabClicked = await mouseClickSel(`${DM_POP} [data-dm-mode="worldline"]`);
     await sleep(120);
@@ -5625,7 +5675,7 @@ async function main() {
     await sleep(200);
     const dmRescan = await dmState();
     check(
-      'Meter slice world line: 02 世界線 rolls for under a second onto one observation, shows reading / target 1.048596 / error / fate index with its 繁中 verdict, the table in the scene shows the same reading, and 重新觀測世界線 takes a new one',
+      'SG slice world line: 02 世界線 rolls for under a second onto one observation, shows reading / target 1.048596 / error / fate index with its 繁中 verdict, the table in the scene shows the same reading, and 重新觀測世界線 takes a new one',
       dmTabClicked && dmRolling.mode === 'worldline' && dmRolling.rolling === 'true' && dmRolling.observed === '觀測中…' && dmRolling.grade === '觀測中'
         && dmSettled && worldlineOk(dmWorld) && dmWorld.gate === (dmWorld.reading === '1.048596' ? 'true' : 'false')
         && dmWorldTable.mode === 'worldline' && dmWorldTable.reading === dmWorld.reading
@@ -5633,7 +5683,7 @@ async function main() {
       JSON.stringify({ dmTabClicked, rolling: [dmRolling.rolling, dmRolling.observed, dmRolling.grade], dmSettled, dmWorld, table: dmWorldTable, dmRescanClicked, dmRescan }),
     );
 
-    // -- 收束至 1.048596: the exact hit
+    // -- 收束至 1.048596: the Steins Gate
     const dmGateClicked = await mouseClickSel(`${DM_POP} [data-action="divergence-gate"]`);
     await dmWaitSettled();
     await waitFor(`document.querySelector('${DM_POP} .of-dm-card')?.dataset.reading === '1.048596'`, 3000);
@@ -5642,11 +5692,11 @@ async function main() {
     const dmGateTable = await dmFrame();
     await auditShell('divergence-gate');
     await auditWords();
-    await captureShot('meter-05-divergence-modal-worldline.png');
+    await captureShot('sg-05-divergence-modal-worldline.png');
     check(
-      'Meter slice convergence: 收束至 1.048596 lands the tubes on 1.048596 with error 0.000000, 100 / 100, 完全收束 and 觀測值抵達收束目標。 on a platinum frame',
+      'SG slice convergence: 收束至 1.048596 lands the tubes on 1.048596 with error 0.000000, 100 / 100, 命運石之門 and 境界面上的命運石之門 on a platinum frame',
       dmGateClicked && worldlineOk(dmGate) && dmGate.reading === '1.048596' && dmGate.gate === 'true' && dmGate.error === '0.000000'
-        && dmGate.score === '100 / 100' && dmGate.grade === '完全收束' && dmGate.verdict === '觀測值抵達收束目標。'
+        && dmGate.score === '100 / 100' && dmGate.grade === '命運石之門' && dmGate.verdict === '境界面上的命運石之門'
         && dmGate.border === 'rgb(255, 224, 181)' && dmGateTable.reading === '1.048596',
       JSON.stringify({ dmGateClicked, dmGate, dmGateTable }),
     );
@@ -5677,7 +5727,7 @@ async function main() {
     await sleep(250);
     const dmBossAfterBackdrop = await evaluate(`(() => { const b = ${SNAP}.boss; return [Math.round(b.x), Math.round(b.y), b.pathLen]; })()`);
     check(
-      'Meter slice open / close: 01 時間 comes back from the world line; Esc, the close button and a backdrop click each close it (nothing else opens, the Boss does not walk to the click); E on the floor in front of the table opens it',
+      'SG slice open / close: 01 時間 comes back from the world line; Esc, the close button and a backdrop click each close it (nothing else opens, the Boss does not walk to the click); E on the floor in front of the table opens it',
       dmBackToTime.mode === 'time' && /^0\.\d{6}$/.test(dmBackToTime.reading) && dmBackToTime.gate === 'false' && dmBackToTime.observed === null
         && dmClosedByEsc && dmAfterEsc.open === false && dmAfterEsc.inChair === false && dmAfterEsc.drawer === '' && dmAfterEsc.hud === false
         && dmAfterEsc.e === 'meter' && dmTableAfterClose.mode === 'time' && /^0\.\d{6}$/.test(dmTableAfterClose.reading)
@@ -5699,7 +5749,7 @@ async function main() {
     const dmClosedByDeck = (await waitHud(true)) && (await waitFor(`!(${DM_OPEN})`, 3000));
     await ensureDeck(false);
     check(
-      'Meter slice overlays: opening the meter closes an open Scene popover, and opening the Command Deck closes the meter',
+      'SG slice overlays: opening the meter closes an open Scene popover, and opening the Command Deck closes the meter',
       dmSignOpened && dmOverSign && dmClosedByDeck,
       JSON.stringify({ dmSignOpened, dmOverSign, dmClosedByDeck }),
     );
@@ -5732,61 +5782,19 @@ async function main() {
     await sendKey('Escape', 'Escape');
     await waitFor(`!(${DM_OPEN})`, 3000);
     check(
-      'Meter slice reduced motion: under prefers-reduced-motion the world line is shown at once, with no tumbling tubes',
+      'SG slice reduced motion: under prefers-reduced-motion the world line is shown at once, with no tumbling tubes',
       worldlineOk(dmStill) && dmStillRolls === 0 && dmStillTable[0] === dmStill.reading && dmStillTable[1] === dmStill.reading,
       JSON.stringify({ reading: dmStill.reading, rolling: dmStill.rolling, dmStillRolls, dmStillTable }),
     );
-    // -- The site link, configured: the owner names a site in the Office preferences (a synthetic address here). The
-    //    office reads its preferences when it opens, so it is reopened; the modal then carries a plain new-tab link, and
-    //    loses it again once the preference is cleared
-    const DM_SITE = 'https://meter.example.test/worldline/';
-    const dmReopenWithSite = async (siteUrl) => {
-      const saved = await evaluate(`fetch('/api/office/prefs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name=csrf]')?.content || '' },
-        body: ${JSON.stringify(JSON.stringify({ divergence_meter: { site_url: siteUrl } }))},
-      }).then(async (r) => ({ status: r.status, site: (await r.json().catch(() => null))?.divergence_meter?.site_url }))`);
-      const reopened = (await uxLeave()) && (await uxEnter());
-      await focusCameraWorldAt(1040, 610, 1.75);
-      const pt = await worldToClient(1030, 566);
-      await clickCanvasPoint(pt.x, pt.y);
-      const opened = await waitFor(DM_OPEN, 3000);
-      await sleep(300);
-      return { saved, reopened, opened, modal: await dmState() };
-    };
-    const dmCloseModal = async () => {
-      await sendKey('Escape', 'Escape');
-      return waitFor(`!(${DM_OPEN})`, 3000);
-    };
-    const dmWithSite = await dmReopenWithSite(DM_SITE);
-    await auditShell('divergence-site-link');
-    await captureShot('meter-05b-divergence-modal-site-link.png');
-    const dmWithSiteClosed = await dmCloseModal();
-    const dmNoSite = await dmReopenWithSite('');
-    const dmNoSiteClosed = await dmCloseModal();
-    const dmBossBack = await msWalkOut();
+    const sgExtAfter = requests.filter((u) => !u.startsWith(bootOrigin) && !u.startsWith('data:') && u !== 'about:blank');
     check(
-      'Meter slice site link, configured: once divergence_meter.site_url is saved, 開啟世界線探測儀網站 is a plain link to that address that opens in a new tab with noopener noreferrer (never followed here), inside the card; clearing the preference removes the link again',
-      dmWithSite.saved.status === 200 && dmWithSite.saved.site === DM_SITE && dmWithSite.reopened && dmWithSite.opened
-        && !!dmWithSite.modal.link && dmWithSite.modal.link.tag === 'A' && dmWithSite.modal.link.text === '開啟世界線探測儀網站'
-        && dmWithSite.modal.link.href === DM_SITE && dmWithSite.modal.link.target === '_blank' && dmWithSite.modal.link.rel === 'noopener noreferrer'
-        && dmWithSite.modal.inView && dmWithSite.modal.overflow.length === 0 && dmWithSiteClosed
-        && dmNoSite.saved.status === 200 && dmNoSite.saved.site === '' && dmNoSite.reopened && dmNoSite.opened && dmNoSite.modal.link === null
-        && dmNoSiteClosed && dmBossBack,
-      JSON.stringify({
-        set: dmWithSite.saved, reopened: dmWithSite.reopened, opened: dmWithSite.opened, link: dmWithSite.modal.link,
-        cleared: dmNoSite.saved, reopenedAgain: dmNoSite.reopened, openedAgain: dmNoSite.opened, linkAfter: dmNoSite.modal.link, dmBossBack,
-      }),
-    );
-    const msExtAfter = requests.filter((u) => !u.startsWith(bootOrigin) && !u.startsWith('data:') && u !== 'about:blank');
-    check(
-      'Meter slice offline: showing the table, opening the modal, switching its modes and configuring a site made 0 external requests (the site is only ever a link)',
-      msExtBefore === 0 && msExtAfter.length === 0 && !requests.some((u) => u.includes('meter.example.test')),
-      msExtAfter.join(', '),
+      'SG slice offline: showing the table, opening the modal and switching its modes made 0 external requests (the detector site is only ever a link)',
+      sgExtBefore === 0 && sgExtAfter.length === 0 && !requests.some((u) => u.includes('chemistry-wow.com')),
+      sgExtAfter.join(', '),
     );
 
     // -- Command Room: the wall display, the console with both named seats, 交辦 to the dispatcher across the room, and
-    //    the drawer casting both of them as special characters
+    //    the drawer casting both of them as the two lab members
     await setLighting('day');
     // A real spec task in progress calls the roaming commander back to the second seat of the console
     const cmdSpec = await evaluate(`(async () => {
@@ -5812,7 +5820,7 @@ async function main() {
       const pick = (id) => { const a = s.agents.find((x) => x.id === id); return a ? { x: Math.round(a.x), y: Math.round(a.y), inChair: a.inChair, home: a.homeRoomId, role: a.role || '', cid: a.characterId } : null; };
       return { disp: pick('agent:dept:dispatch'), cmd: pick('agent:dept:spec'), board: s.frame.warBoard, tier: s.frame.tier };
     })()`);
-    await captureShot('meter-06-commander-room-day.png');
+    await captureShot('sg-06-commander-room-day.png');
     const cmdDispPt = await worldToClient(428, 360);
     await clickCanvasPoint(cmdDispPt.x, cmdDispPt.y);
     const cmdSelected = await waitFor(`${SNAP}.selectedAgentId === 'agent:dept:dispatch'`, 3000);
@@ -5851,9 +5859,9 @@ async function main() {
       await sleep(250);
       return { opened, options, picked, applied };
     };
-    const castDisp = await castAgent('agent:dept:dispatch', 'tifa');
-    const castCmd = await castAgent('agent:dept:spec', 'cloud');
-    await auditShell('meter-command-room-drawer');
+    const castDisp = await castAgent('agent:dept:dispatch', 'kyouma');
+    const castCmd = await castAgent('agent:dept:spec', 'kurisu');
+    await auditShell('sg-command-room-drawer');
     await auditWords();
     const cmdDrawerText = await textOf(DRAWER);
     await sleep(600);
@@ -5863,9 +5871,9 @@ async function main() {
     await sendKey('Escape', 'Escape');
     await moveMouse(20, 10);
     await sleep(700);
-    await captureShot('meter-07-commander-room-cast.png');
+    await captureShot('sg-07-commander-room-sg-cast.png');
     check(
-      'Meter slice Command Room: the wall display keeps its live counts; with a spec task running 總指揮 sits at (428,400) and the commander at (504,400); 交辦 walks the Boss round the console to within 115px and T reopens the dialogue from there; the drawer casts both seats as Tifa / 克勞德 (saved to prefs)',
+      'SG slice Command Room: the wall display keeps its live counts; with a spec task running 總指揮 sits at (428,400) and the commander at (504,400); 交辦 walks the Boss round the console to within 115px and T reopens the dialogue from there; the drawer casts both seats as 鳳凰院凶真 / 牧瀨紅莉棲 (saved to prefs)',
       cmdSpec.dispatch === 201 && cmdSpec.running === 200 && cmdSeated
         && !!cmdRoom.disp && !!cmdRoom.cmd && cmdRoom.disp.inChair === true && cmdRoom.disp.x === 428 && cmdRoom.disp.y === 400
         && cmdRoom.cmd.inChair === true && cmdRoom.cmd.x === 504 && cmdRoom.cmd.y === 400
@@ -5874,9 +5882,281 @@ async function main() {
         && ['agent:dept:dispatch', 'agent:dept:spec'].includes(cmdTalkWant) && cmdTalkByKey
         && cmdDrawerOpen && (cmdDrawerText || '').includes('總指揮') && (cmdDrawerText || '').includes('指揮官')
         && castDisp.opened && castDisp.picked && castDisp.applied && castCmd.opened && castCmd.picked && castCmd.applied
-        && castDisp.options.join(',') === ',cloud,tifa,mj,heisenberg,saul'
-        && cmdSaved['agent:dept:dispatch'] === 'tifa' && cmdSaved['agent:dept:spec'] === 'cloud',
+        && castDisp.options.join(',') === ',cloud,tifa,mj,heisenberg,saul,kurisu,kyouma,gon,killua,hisoka,chrollo,eren,mikasa,levi,gojo,yuji,bikini_fish'
+        && cmdSaved['agent:dept:dispatch'] === 'kyouma' && cmdSaved['agent:dept:spec'] === 'kurisu',
       JSON.stringify({ cmdSpec, cmdSeated, cmdRoom, cmdSelected, cmdTalkClicked, cmdDialogue, cmdBossAt, cmdTalkWant, cmdTalkByKey, cmdDrawerOpen, castDisp, castCmd, cmdSaved }),
+    );
+
+    // =========================================================================
+    // Cast slice. Nine more special characters: Hunter x Hunter (gon / killua / hisoka / chrollo), Attack on Titan
+    //             (eren / mikasa / levi), Jujutsu Kaisen (gojo / yuji). 216 sheets served, the 18-card picker laid out
+    //             without a cut card, all nine cast onto staff seats through the prefs API, and one of them as the Boss.
+    // =========================================================================
+    const CAST_IDS = ['gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji'];
+    const CAST_CARD_TEXT = {
+      gon: '小傑Hunter×Hunter', killua: '奇犽Hunter×Hunter', hisoka: '西索Hunter×Hunter', chrollo: '庫洛洛Hunter×Hunter',
+      eren: '艾連Attack on Titan', mikasa: '米卡莎Attack on Titan', levi: '里維Attack on Titan',
+      gojo: '五條悟Jujutsu Kaisen', yuji: '虎杖悠仁Jujutsu Kaisen',
+    };
+    const CAST_FILES = [
+      ...CAST_IDS.flatMap((id) => SG_STAND.map((p) => `sprites/special/${id}_${p}.png`)),
+      ...CAST_IDS.flatMap((id) => SG_CHAIR.map((p) => `sprites/chair_actions/${id}_${p}.png`)),
+    ];
+    const castArtProbe = await evaluate(`Promise.all(${JSON.stringify(CAST_FILES)}.map(async (rel) => {
+      try {
+        const res = await fetch('/assets/office/' + rel);
+        const blob = await res.blob();
+        const bmp = await createImageBitmap(blob);
+        const unified = /_(down|up|right)_(idle|walk_[ab])\\.png$/.test(rel) || rel.endsWith('_work_left.png');
+        const ok = res.status === 200 && blob.type === 'image/png' && bmp.width > 0 && bmp.height > 0
+          && (!unified || (bmp.width === 128 && bmp.height === 136));
+        return ok ? null : [rel, res.status, blob.type, bmp.width, bmp.height];
+      } catch (err) {
+        return [rel, String(err)];
+      }
+    }))`);
+    const castArtBad = castArtProbe.filter(Boolean);
+    check(
+      'Cast slice art: 216 sheets of the nine characters (117 standing / walking / work / coffee, 99 chair actions) are served 200 image/png, walk frames and the side-on work sheet at 128 x 136',
+      CAST_FILES.length === 216 && castArtProbe.length === 216 && castArtBad.length === 0,
+      JSON.stringify({ files: castArtProbe.length, bad: castArtBad.slice(0, 6) }),
+    );
+
+    // -- Picker: 17 cards (the custom one + 16 characters) in one view at 1440x900: equal cards, whole labels, nothing
+    //    under the footer, and the bottom rows answer a real click
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await blurActive();
+    for (let i = 0; i < 3; i += 1) { await sendKey('Escape', 'Escape'); await sleep(120); }
+    await ensureDeck(false);
+    await setLighting('day');
+    const castBossBefore = await evaluate(`${SNAP}.boss.characterId`);
+    const castPickerOpened = (await sceneClick('#officeView [data-control="avatar"]')) && (await waitFor(AVATAR_OPEN, 3000));
+    await waitFor(`[...document.querySelectorAll('${AVATAR_POP} .of-char-grid [data-boss-char-card] img')].every((img) => img.complete && img.naturalWidth > 0)`, 8000);
+    const castPickerProbe = () => evaluate(`(() => {
+      const pop = document.querySelector('${AVATAR_POP}');
+      const pr = pop.getBoundingClientRect();
+      const fields = pop.querySelector('.of-avatar-fields');
+      const fr = fields.getBoundingClientRect();
+      const cards = [...pop.querySelectorAll('.of-char-grid [data-boss-char-card]')].map((card) => {
+        const r = card.getBoundingClientRect();
+        const img = card.querySelector('img');
+        const name = card.querySelector('.of-char-name');
+        const series = card.querySelector('.of-char-series');
+        const hit = (x, y) => { const top = document.elementFromPoint(x, y); return !!top && card.contains(top); };
+        return {
+          id: card.dataset.bossCharCard, text: card.textContent, picked: card.getAttribute('aria-checked') === 'true',
+          img: img ? new URL(img.src).pathname : '', loaded: !img || (img.complete && img.naturalWidth > 0),
+          w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10,
+          inView: r.top >= fr.top - 0.5 && r.bottom <= fr.bottom + 0.5 && r.left >= fr.left && r.right <= fr.right,
+          hit: hit(r.left + r.width / 2, r.top + 3) && hit(r.left + r.width / 2, r.bottom - 3),
+          oneLine: series.getBoundingClientRect().height < 16 && name.getBoundingClientRect().height < 18,
+          clipped: name.scrollWidth > name.clientWidth + 1 || series.scrollWidth > series.clientWidth + 1 || card.scrollWidth > card.clientWidth + 1,
+        };
+      });
+      const note = pop.querySelector('.of-char-note');
+      const nr = note ? note.getBoundingClientRect() : null;
+      return {
+        cards, scrollTop: fields.scrollTop,
+        popInView: pr.left >= 0 && pr.top >= 0 && pr.right <= innerWidth && pr.bottom <= innerHeight,
+        note: note ? note.textContent : '', noteInView: !nr || (nr.top >= fr.top && nr.bottom <= fr.bottom + 0.5),
+        boss: ${SNAP}.boss.characterId,
+      };
+    })()`);
+    const castPicker = await castPickerProbe();
+    const castCard = (id) => castPicker.cards.find((c) => c.id === id) || null;
+    // Bottom row first: a card under the footer or behind a scroller would not take the click
+    const castPicks = {};
+    for (const cid of ['bikini_fish', 'yuji', 'eren', 'gon']) {
+      const clicked = await mouseClickSel(`${AVATAR_POP} [data-boss-char-card="${cid}"]`);
+      await waitFor(`document.querySelector('${AVATAR_POP} [data-boss-char-card="${cid}"]')?.getAttribute('aria-checked') === 'true'`, 3000);
+      await waitFor(`[...document.querySelectorAll('${AVATAR_POP} .of-char-grid img')].every((img) => img.complete && img.naturalWidth > 0)`, 5000);
+      const state = await castPickerProbe();
+      castPicks[cid] = {
+        clicked, boss: state.boss, note: state.note, noteInView: state.noteInView, scrollTop: state.scrollTop,
+        picked: state.cards.filter((c) => c.picked).map((c) => c.id),
+        allInView: state.cards.every((c) => c.inView && c.hit && c.oneLine && !c.clipped),
+      };
+    }
+    await moveMouse(20, 10);
+    await sleep(250);
+    await auditShell('cast-picker');
+    await captureShot('cast-01-character-picker-16.png');
+    await sendKey('Escape', 'Escape');
+    await waitFor(`!(${AVATAR_OPEN})`, 3000);
+    await sleep(300);
+    const castBossAfter = await evaluate(`${SNAP}.boss.characterId`);
+    const castSizes = [...new Set(castPicker.cards.map((c) => `${c.w}x${c.h}`))];
+    check(
+      'Cast slice picker: 18 equal cards (custom + 17 characters incl. bikini_fish) fit the popover at 1440x900 without scrolling, each with a loaded portrait and whole one-line labels; the nine cast cards + bikini_fish follow Steins;Gate, the bottom row takes a real click, and leaving without saving keeps the saved Boss',
+      castPickerOpened && castPicker.cards.length === 18 && castPicker.popInView && castPicker.scrollTop === 0 && castSizes.length === 1
+        && castPicker.cards.every((c) => c.loaded && c.inView && c.hit && c.oneLine && !c.clipped)
+        && castPicker.cards.map((c) => c.id).slice(8, 17).join(',') === CAST_IDS.join(',')
+        && castPicker.cards[17]?.id === 'bikini_fish'
+        && castCard('bikini_fish')?.text === '比奇堡居民SpongeBob'
+        && castCard('bikini_fish')?.img === '/assets/office/sprites/special/bikini_fish_down_idle.png'
+        && CAST_IDS.every((id) => castCard(id).text === CAST_CARD_TEXT[id] && castCard(id).img === `/assets/office/sprites/special/${id}_down_idle.png`)
+        && ['bikini_fish', 'yuji', 'eren', 'gon'].every((cid) => castPicks[cid].clicked && castPicks[cid].boss === cid && castPicks[cid].picked.join(',') === cid
+          && castPicks[cid].note.includes(cid === 'bikini_fish' ? '比奇堡居民' : CAST_CARD_TEXT[cid].slice(0, 2))
+          && castPicks[cid].noteInView && castPicks[cid].scrollTop === 0 && castPicks[cid].allInView)
+        && castBossAfter === castBossBefore,
+      JSON.stringify({ sizes: castSizes, bad: castPicker.cards.filter((c) => !(c.loaded && c.inView && c.hit && c.oneLine && !c.clipped)), castPicks, castBossBefore, castBossAfter }),
+    );
+
+    // -- Staff: the nine are cast onto nine seats with one prefs save; the office shows them the next time it opens
+    const castPostPrefs = (body) => evaluate(`fetch('/api/office/prefs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name=csrf]')?.content || '' },
+      body: ${JSON.stringify(JSON.stringify(body))},
+    }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) }))`);
+    const castReopen = async () => (await uxLeave()) && (await uxEnter());
+    const castStaff = () => evaluate(`${SNAP}.agents.map((a) => ({ id: a.id, cid: a.characterId, pose: a.pose, inChair: a.inChair, facing: a.facing, x: Math.round(a.x), y: Math.round(a.y) }))`);
+    const castSeats = await castStaff();
+    const castRow = (y) => castSeats.filter((a) => a.y === y && a.id.startsWith('agent:project:dev:')).sort((a, b) => a.x - b.x).map((a) => a.id);
+    const castFront = castRow(824); // desks facing the room: the workers are seen from the front
+    const castBack = castRow(976);  // the row behind them: seen from the back
+    const CAST_A = {
+      [castFront[0]]: 'gon', [castFront[1]]: 'killua', [castFront[2]]: 'hisoka', [castFront[3]]: 'chrollo',
+      [castBack[0]]: 'eren', [castBack[1]]: 'mikasa', 'agent:dept:review': 'levi',
+      'agent:dept:dispatch': 'gojo', 'agent:dept:spec': 'yuji',
+    };
+    // Everyone else an earlier section cast goes back to the regular look, the Boss included
+    const castEarlier = await evaluate("fetch('/api/office/prefs').then((r) => r.json()).then((p) => Object.keys(p.agent_characters || {}))");
+    const castClear = Object.fromEntries(castEarlier.filter((id) => !(id in CAST_A)).map((id) => [id, '']));
+    const castSaveA = await castPostPrefs({ agent_characters: { ...castClear, ...CAST_A }, boss_avatar: { character_id: '' } });
+    const castReopenedA = await castReopen();
+    const castLiveA = await waitFor(`(() => {
+      const want = ${JSON.stringify(CAST_A)};
+      const s = ${SNAP};
+      return s.boss.characterId === '' && Object.entries(want).every(([id, cid]) => s.agents.find((a) => a.id === id)?.characterId === cid)
+        && s.agents.filter((a) => a.characterId).length === 9;
+    })()`, 8000);
+    // The running spec task (SG slice) keeps the commander at the console; the pods have work in progress
+    const castWorking = await waitFor(`(() => {
+      const s = ${SNAP};
+      const typing = (id) => { const a = s.agents.find((x) => x.id === id); return !!a && a.inChair && a.pose === 'sit_type'; };
+      return typing('agent:dept:spec') && ${JSON.stringify(castFront.slice(0, 4))}.every(typing);
+    })()`, 120000);
+    const castSavedA = await evaluate("fetch('/api/office/prefs').then((r) => r.json()).then((p) => ({ staff: p.agent_characters || {}, boss: p.boss_avatar?.character_id }))");
+    // The Boss (regular look) waits on the open floor, clear of the desks the close-ups frame
+    const castBossParked = await sgWalkOut();
+    const castShot = async (name, wx, wy, zoom, { minimap = true } = {}) => {
+      await focusCameraWorldAt(wx, wy, zoom);
+      if (!minimap && (await evaluate(`${SNAP}.minimapOpen`))) await sendKey('m', 'KeyM');
+      await moveMouse(20, 10);
+      await sleep(700);
+      const cam = await evaluate(`${SNAP}.camera`);
+      await captureShot(name);
+      if (!(await evaluate(`${SNAP}.minimapOpen`))) await sendKey('m', 'KeyM');
+      await sleep(150);
+      return cam;
+    };
+    // Who of the given staff is fully on screen (head to feet, clear of the top boards)
+    const castOnScreen = (ids) => evaluate(`(() => {
+      const s = ${SNAP};
+      const stage = document.querySelector('#officeView .of-stage').getBoundingClientRect();
+      const cam = s.camera;
+      const out = {};
+      for (const id of ${JSON.stringify(ids)}) {
+        const a = id === 'boss' ? s.boss : s.agents.find((x) => x.id === id);
+        if (!a) { out[id] = false; continue; }
+        const x = stage.left + (a.x - cam.x) * cam.zoom + cam.viewW * 0.5;
+        const feet = stage.top + (a.y - cam.y) * cam.zoom + cam.viewH * 0.5;
+        const head = feet - 116 * cam.zoom;
+        out[id] = x > 30 && x < innerWidth - 30 && head > ${PANEL_TOP} && feet < innerHeight - 4;
+      }
+      return out;
+    })()`);
+    // No pixel of the frame is a chroma-key colour left over from the art pipeline
+    const castKeyPixels = () => evaluate(`(() => {
+      const cv = document.querySelector('#officeView .of-root canvas.of-canvas');
+      const data = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data;
+      let magenta = 0;
+      let green = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i]; const g = data[i + 1]; const b = data[i + 2];
+        if (r > 225 && b > 225 && g < 60) magenta += 1;
+        if (g > 225 && r < 60 && b < 60) green += 1;
+      }
+      return { magenta, green, px: data.length / 4 };
+    })()`);
+    await castShot('cast-02-office-9-day.png', 900, 640, 0.8);
+    const castDayOn = await castOnScreen(Object.keys(CAST_A));
+    const castDayKey = await castKeyPixels();
+    await setLighting('night');
+    await sleep(600);
+    await castShot('cast-03-office-9-night.png', 900, 640, 0.8);
+    const castNightOn = await castOnScreen(Object.keys(CAST_A));
+    const castNightKey = await castKeyPixels();
+    const castNightTheme = await evaluate(`${SNAP}.renderTheme`);
+    await setLighting('day');
+    await sleep(600);
+    check(
+      'Cast slice staff: one prefs save casts the nine onto nine staff seats (front pods, back pods, review, dispatch, commander); reopening the office shows all nine at once by day and by night, the server keeps the cast, and no frame holds a chroma-key pixel',
+      castFront.length >= 4 && castBack.length >= 2 && castSaveA.status === 200 && castReopenedA && castLiveA && castWorking && castBossParked
+        && Object.entries(CAST_A).every(([id, cid]) => castSavedA.staff[id] === cid) && Object.keys(castSavedA.staff).length === 9 && castSavedA.boss === ''
+        && Object.values(castDayOn).every(Boolean) && Object.values(castNightOn).every(Boolean) && castNightTheme === 'dark'
+        && castDayKey.magenta === 0 && castDayKey.green === 0 && castNightKey.magenta === 0 && castNightKey.green === 0,
+      JSON.stringify({ castFront, castBack, save: castSaveA.status, castReopenedA, castLiveA, castWorking, castBossParked, castSavedA, castDayOn, castNightOn, castNightTheme, castDayKey, castNightKey }),
+    );
+
+    // -- Close-ups. Hunter x Hunter: the four at the front pods. Jujutsu Kaisen: the dispatcher standing by and the
+    //    commander typing at the Command Room console.
+    await castShot('cast-04-closeup-hxh.png', 673, 620, 1.66, { minimap: false });
+    const castHxhOn = await castOnScreen(castFront.slice(0, 4));
+    await castShot('cast-06-closeup-jjk.png', 466, 390, 2.0);
+    const castJjkOn = await castOnScreen(['agent:dept:dispatch', 'agent:dept:spec']);
+    const castJjk = (await castStaff()).filter((a) => a.id === 'agent:dept:dispatch' || a.id === 'agent:dept:spec');
+
+    // -- Attack on Titan: two of them take the first two front pods and the third is the Boss, who walks over from
+    //    the Boss desk on his own sheets and stands behind them
+    const CAST_B = {
+      ...Object.fromEntries(Object.keys(CAST_A).map((id) => [id, ''])),
+      [castFront[0]]: 'eren', [castFront[1]]: 'mikasa',
+    };
+    const castSaveB = await castPostPrefs({ agent_characters: CAST_B, boss_avatar: { character_id: 'levi' } });
+    const castReopenedB = await castReopen();
+    const castLiveB = await waitFor(`(() => {
+      const s = ${SNAP};
+      const cid = (id) => s.agents.find((a) => a.id === id)?.characterId;
+      return s.boss.characterId === 'levi' && cid(${JSON.stringify(castFront[0])}) === 'eren' && cid(${JSON.stringify(castFront[1])}) === 'mikasa'
+        && s.agents.filter((a) => a.characterId).length === 2;
+    })()`, 8000);
+    const CAST_SPOT = { x: 479, y: 735 };
+    await focusCameraWorldAt(CAST_SPOT.x, CAST_SPOT.y - 40, 1.0);
+    await evaluate(`(() => {
+      const root = document.querySelector('#officeView .of-root');
+      clearInterval(window.__castTimer);
+      window.__castStems = [];
+      window.__castTimer = setInterval(() => {
+        const s = root.getOfficeViewSnapshot();
+        const sp = s.frame.bossSprite || {};
+        if (s.boss.pose === 'walk') window.__castStems.push((sp.layer || '') + ':' + (sp.stem || ''));
+      }, 25);
+    })()`);
+    const castSpotPt = await worldToClient(CAST_SPOT.x, CAST_SPOT.y);
+    await clickCanvasPoint(castSpotPt.x, castSpotPt.y);
+    await moveMouse(20, 10);
+    const castArrived = await waitFor(`(() => { const b = ${SNAP}.boss; return !b.inChair && b.pathLen === 0 && b.pose === 'idle' && Math.hypot(b.x - ${CAST_SPOT.x}, b.y - ${CAST_SPOT.y}) < 28; })()`, 40000);
+    const castWalked = await evaluate('(() => { clearInterval(window.__castTimer); return [...new Set(window.__castStems)].sort(); })()');
+    // One short step towards the room, so he faces it
+    await blurActive();
+    await sendKey('s', 'KeyS', 60);
+    await waitFor(`${SNAP}.boss.pose === 'idle'`, 3000);
+    await sleep(300);
+    await castShot('cast-05-closeup-aot.png', CAST_SPOT.x, 690, 2.0);
+    const castAotOn = await castOnScreen(['boss', castFront[0], castFront[1]]);
+    const castBoss = await evaluate(`(() => { const s = ${SNAP}; return { cid: s.boss.characterId, facing: s.boss.facing, pose: s.boss.pose, sprite: s.frame.bossSprite }; })()`);
+    const castAot = (await castStaff()).filter((a) => a.id === castFront[0] || a.id === castFront[1]);
+    check(
+      'Cast slice close-ups: the four Hunter x Hunter pods, the Jujutsu Kaisen pair at the console (one standing by, one typing) and the Attack on Titan trio (two typing, the Boss walked over on his own walk sheets and standing on his idle sheet) are each whole on screen',
+      Object.values(castHxhOn).every(Boolean) && Object.values(castJjkOn).every(Boolean) && Object.values(castAotOn).every(Boolean)
+        && castJjk.length === 2 && castJjk.every((a) => a.inChair && ((a.id === 'agent:dept:spec' && a.cid === 'yuji' && a.pose === 'sit_type') || (a.id === 'agent:dept:dispatch' && a.cid === 'gojo')))
+        && castSaveB.status === 200 && castReopenedB && castLiveB && castArrived
+        && castWalked.length > 0 && castWalked.every((s) => /^sprite:levi_(down|up|right)_(idle|walk_a|walk_b)$/.test(s)) && castWalked.some((s) => /_walk_[ab]$/.test(s))
+        && castBoss.cid === 'levi' && castBoss.facing === 'down' && castBoss.pose === 'idle'
+        && !!castBoss.sprite && castBoss.sprite.layer === 'sprite' && castBoss.sprite.stem === 'levi_down_idle' && castBoss.sprite.flipX === false
+        && castAot.length === 2 && castAot.every((a) => a.inChair && a.pose === 'sit_type' && ['eren', 'mikasa'].includes(a.cid)),
+      JSON.stringify({ castHxhOn, castJjkOn, castAotOn, castJjk, save: castSaveB.status, castReopenedB, castLiveB, castArrived, castWalked, castBoss, castAot }),
     );
 
     // -- Whole-run verdict of the computed-style scans taken at every stop above
@@ -5899,6 +6179,8 @@ async function main() {
       bootExternalReqs.length === 0 && externalReqs.length === 0,
       externalReqs.join(', '),
     );
+    check('runtime hygiene: 0 HTTP >= 400 and 0 failed requests', !httpFailures.length && !failedRequests.length,
+      JSON.stringify({ httpFailures, failedRequests, navigationAborts: navigationAborts.length }));
     check(
       'runtime hygiene: 0 console errors & 0 page errors',
       errors.length === 0,

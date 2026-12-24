@@ -29,6 +29,7 @@ from urllib.parse import parse_qsl, urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
+from .. import model_dispatch
 from . import dbconn, sense as sense_module, store as store_module
 
 SCHEMA_VERSION = 1
@@ -109,10 +110,15 @@ ACCESSORIES = frozenset({
 PANTS_STYLES = frozenset({'slacks', 'jeans', 'chinos', 'shorts'})
 SHOE_STYLES = frozenset({'sneakers', 'dress', 'canvas', 'slippers'})
 SIGN_STYLES = frozenset({'neon', 'metallic', 'holo'})
-VALID_CHARACTER_IDS = ('cloud', 'tifa', 'mj', 'heisenberg', 'saul')
+VALID_CHARACTER_IDS = (
+    'cloud', 'tifa', 'mj', 'heisenberg', 'saul', 'kurisu', 'kyouma',
+    'gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji',
+    'bikini_fish',
+)
 _VALID_CHARACTER_ID_SET = frozenset(VALID_CHARACTER_IDS)
 _AGENT_ID_RE = re.compile(r'^[A-Za-z0-9:._#/-]{1,80}$')
 MAX_AGENT_CHARACTERS = 64
+MAX_HIDDEN_EMPTY_PROJECTS = 200
 _FORBIDDEN_TEXT_CATS = frozenset({'Cc', 'Cf', 'Zl', 'Zp'})
 _PATHLIKE_RE = re.compile(r'/\S|\\|\.\.')
 
@@ -138,6 +144,7 @@ DEFAULT_CAMERA = {
 DEFAULT_DISPLAY = {
     'active_projects_only': False,
     'show_path_preview': True,
+    'hidden_empty_projects': [],
 }
 DEFAULT_AUDIO = {
     'sfx_enabled': False,
@@ -172,11 +179,6 @@ DEFAULT_LOUNGE_TV = {
     'enabled': False,
     'muted': True,
 }
-# The divergence meter's "open the site" link: no built-in target, hidden until the owner names one here
-DEFAULT_DIVERGENCE_METER = {
-    'site_url': '',
-}
-MAX_SITE_URL_LEN = 512
 DEFAULT_FLOOR_PACKS = {}
 DEFAULT_PREFS = {
     'camera': DEFAULT_CAMERA,
@@ -186,14 +188,13 @@ DEFAULT_PREFS = {
     'agent_characters': DEFAULT_AGENT_CHARACTERS,
     'company_sign': DEFAULT_COMPANY_SIGN,
     'lounge_tv': DEFAULT_LOUNGE_TV,
-    'divergence_meter': DEFAULT_DIVERGENCE_METER,
     'office_type': DEFAULT_OFFICE_TYPE,
     'floor_packs': DEFAULT_FLOOR_PACKS,
 }
 
 _TOP_KEYS = frozenset({
     'camera', 'display', 'audio', 'boss_avatar',
-    'agent_characters', 'company_sign', 'lounge_tv', 'divergence_meter',
+    'agent_characters', 'company_sign', 'lounge_tv',
     'office_type', 'floor_packs', 'request_id',
 })
 _CAMERA_KEYS = frozenset(DEFAULT_CAMERA)
@@ -202,7 +203,6 @@ _AUDIO_KEYS = frozenset(DEFAULT_AUDIO)
 _AVATAR_KEYS = frozenset(DEFAULT_BOSS_AVATAR)
 _COMPANY_SIGN_KEYS = frozenset(DEFAULT_COMPANY_SIGN)
 _LOUNGE_TV_KEYS = frozenset(DEFAULT_LOUNGE_TV)
-_DIVERGENCE_METER_KEYS = frozenset(DEFAULT_DIVERGENCE_METER)
 _AVATAR_COLOR_KEYS = frozenset({'skin', 'hair_color', 'top_color', 'pants_color', 'shoe_color'})
 _AVATAR_ENUMS = {
     'hair_style': HAIR_STYLES,
@@ -307,7 +307,6 @@ def default_prefs():
         'agent_characters': {},
         'company_sign': copy.deepcopy(DEFAULT_COMPANY_SIGN),
         'lounge_tv': copy.deepcopy(DEFAULT_LOUNGE_TV),
-        'divergence_meter': copy.deepcopy(DEFAULT_DIVERGENCE_METER),
         'office_type': DEFAULT_OFFICE_TYPE,
         'floor_packs': {},
     }
@@ -624,29 +623,47 @@ def _val_sign_text(min_len, max_len, reject_pathlike=True):
     return _check
 
 
-def _val_site_url(v):
-    """'' (or None) clears; otherwise a plain https:// URL with a host and no userinfo, port, whitespace or control character."""
-    if v is None:
-        return True, ''
-    if not isinstance(v, str):
+def _is_valid_hidden_project_id(item):
+    if not isinstance(item, str):
         return False, None
-    cleaned = v.strip()
-    if cleaned == '':
-        return True, ''
-    if len(cleaned) > MAX_SITE_URL_LEN:
+    if any(unicodedata.category(ch) in _FORBIDDEN_TEXT_CATS for ch in item):
         return False, None
-    if any(ch.isspace() or unicodedata.category(ch) in _FORBIDDEN_TEXT_CATS for ch in cleaned):
+    cleaned = item.strip()
+    if not cleaned or not PROJECT_CODE_RE.fullmatch(cleaned):
         return False, None
-    try:
-        parts = urlsplit(cleaned)
-        port = parts.port
-    except ValueError:
+    if sense_module._SECRET_RE.search(cleaned):
         return False, None
-    if parts.scheme.lower() != 'https' or not parts.hostname:
+    return True, cleaned.lower()
+
+
+def _val_hidden_empty_projects(v):
+    if not isinstance(v, list) or len(v) > MAX_HIDDEN_EMPTY_PROJECTS:
         return False, None
-    if parts.username is not None or parts.password is not None or port is not None:
-        return False, None
-    return True, cleaned
+    out = []
+    seen = set()
+    for item in v:
+        ok, low = _is_valid_hidden_project_id(item)
+        if not ok:
+            return False, None
+        if low not in seen:
+            seen.add(low)
+            out.append(low)
+    return True, out
+
+
+def _normalize_loaded_hidden_empty_projects(raw_val):
+    if not isinstance(raw_val, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw_val:
+        if len(out) >= MAX_HIDDEN_EMPTY_PROJECTS:
+            break
+        ok, low = _is_valid_hidden_project_id(item)
+        if ok and low not in seen:
+            seen.add(low)
+            out.append(low)
+    return out
 
 
 _CAMERA_VALIDATORS = {
@@ -657,6 +674,7 @@ _CAMERA_VALIDATORS = {
 _DISPLAY_VALIDATORS = {
     'active_projects_only': _val_bool,
     'show_path_preview': _val_bool,
+    'hidden_empty_projects': _val_hidden_empty_projects,
 }
 _AUDIO_VALIDATORS = {
     'sfx_enabled': _val_bool,
@@ -682,9 +700,6 @@ _COMPANY_SIGN_VALIDATORS = {
     'subtitle': _val_sign_text(0, 36, reject_pathlike=True),
     'color': _val_hex,
     'style': _val_enum(SIGN_STYLES),
-}
-_DIVERGENCE_METER_VALIDATORS = {
-    'site_url': _val_site_url,
 }
 
 
@@ -771,18 +786,22 @@ def _read_prefs_file(target, packs_dir=None):
     if not isinstance(raw, dict):
         return base
     known_ids = _known_pack_ids(packs_dir)
+    raw_display = raw.get('display')
+    display_norm = _normalize_loaded_section(raw_display, DEFAULT_DISPLAY, _DISPLAY_VALIDATORS)
+    if isinstance(raw_display, dict) and 'hidden_empty_projects' in raw_display:
+        display_norm['hidden_empty_projects'] = _normalize_loaded_hidden_empty_projects(
+            raw_display.get('hidden_empty_projects'),
+        )
     return {
         'ok': True,
         'version': SCHEMA_VERSION,
         'camera': _normalize_loaded_section(raw.get('camera'), DEFAULT_CAMERA, _CAMERA_VALIDATORS),
-        'display': _normalize_loaded_section(raw.get('display'), DEFAULT_DISPLAY, _DISPLAY_VALIDATORS),
+        'display': display_norm,
         'audio': _normalize_loaded_section(raw.get('audio'), DEFAULT_AUDIO, _AUDIO_VALIDATORS),
         'boss_avatar': _normalize_loaded_section(raw.get('boss_avatar'), DEFAULT_BOSS_AVATAR, _AVATAR_VALIDATORS),
         'agent_characters': _normalize_loaded_agent_characters(raw.get('agent_characters')),
         'company_sign': _normalize_loaded_section(raw.get('company_sign'), DEFAULT_COMPANY_SIGN, _COMPANY_SIGN_VALIDATORS),
         'lounge_tv': _normalize_loaded_lounge_tv(raw.get('lounge_tv')),
-        'divergence_meter': _normalize_loaded_section(
-            raw.get('divergence_meter'), DEFAULT_DIVERGENCE_METER, _DIVERGENCE_METER_VALIDATORS),
         'office_type': _normalize_loaded_office_type(raw.get('office_type'), known_ids),
         'floor_packs': _normalize_loaded_floor_packs(raw.get('floor_packs'), known_ids),
     }
@@ -891,7 +910,6 @@ def update_prefs(path, payload, packs_dir=None):
         ('audio', _AUDIO_KEYS, _AUDIO_VALIDATORS),
         ('boss_avatar', _AVATAR_KEYS, _AVATAR_VALIDATORS),
         ('company_sign', _COMPANY_SIGN_KEYS, _COMPANY_SIGN_VALIDATORS),
-        ('divergence_meter', _DIVERGENCE_METER_KEYS, _DIVERGENCE_METER_VALIDATORS),
     )
     for sec_name, allowed_keys, validators in section_specs:
         if sec_name in payload:
@@ -973,7 +991,6 @@ def update_prefs(path, payload, packs_dir=None):
             'agent_characters': current['agent_characters'],
             'company_sign': current['company_sign'],
             'lounge_tv': current['lounge_tv'],
-            'divergence_meter': current['divergence_meter'],
             'office_type': current['office_type'],
             'floor_packs': current['floor_packs'],
         }
@@ -2406,7 +2423,7 @@ def _start_relay_thread(name, worker, *args):
     threading.Thread(target=worker, args=args, name=name, daemon=True).start()
 
 
-def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=None, relay_config_path=None):
+def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=None, relay_config_path=None, *, model_options=None):
     """Execute pluggable non-blocking 5-mode AgentRelayAdapter; never raises or blocks HTTP response.
 
     A relay that runs on a background thread answers ``queued``: nothing is known yet about the delivery.
@@ -2422,6 +2439,7 @@ def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=N
         if mode == 'none':
             return {'mode': 'none', 'status': 'task_only', 'target': ''}
 
+        resolved = model_dispatch.resolve_task_effective_model(db_path, task_id, **(model_options or {}))
         if mode == 'cw_mail_orca':
             recipient = str(route.get('recipient') or '').strip()
             if recipient and RECIPIENT_RE.fullmatch(recipient):
@@ -2435,6 +2453,7 @@ def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=N
                     return {'mode': 'cw_mail_orca', 'status': 'skipped', 'target': recipient, 'reason': 'mail_unavailable'}
                 subject = f'[tt 辦公室交辦] {task_id} ({project}): {sense_module._scrub(message, limit=60)}'
                 body = f'任務：{task_id}（{project} / {target_role}）\n交辦內容：{sense_module._scrub(message, limit=300)}'
+                body = model_dispatch.inject_model_context_into_body(body, resolved)
                 argv = [
                     str(mail_bin), 'send',
                     '--from', 'ui:tt',
@@ -2454,7 +2473,7 @@ def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=N
                 )
                 return {'mode': 'cw_mail_orca', 'status': 'queued', 'target': recipient}
 
-            res = sense_module.trigger_instant_relay(db_path, hub_path=hub_path, task_id=task_id)
+            res = sense_module.trigger_instant_relay(db_path, hub_path=hub_path, task_id=task_id, model_options=model_options)
             out = {
                 'mode': 'cw_mail_orca',
                 'status': str(res.get('relay_status') or 'skipped'),
@@ -2491,6 +2510,7 @@ def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=N
             _start_relay_thread(
                 'tt-office-relay-cli', _relay_subprocess_worker,
                 db_path, task_id, 'cli', target_label, argv, timeout,
+                dict(os.environ, TT_MODEL_CONTEXT=model_dispatch.build_relay_model_block(resolved)),
             )
             return {'mode': 'cli', 'status': 'queued', 'target': target_label}
 
@@ -2516,6 +2536,7 @@ def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=N
                 'target_role': target_role,
                 'message': message,
                 'source': 'tt-office',
+                'model_context': model_dispatch.build_relay_model_block(resolved),
             }, ensure_ascii=False).encode('utf-8')
             parsed = urlsplit(url)
             # Scheme and host only: a webhook path often carries its own secret, and this label is shown in the
@@ -2549,7 +2570,8 @@ def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=N
                 api_key = os.environ.get(api_key_env, '').strip()
 
             base_trim = base_url.rstrip('/')
-            prompt_text = f'Task {task_id} ({project}/{target_role}): {message}'
+            prompt_text = model_dispatch.inject_model_context_into_body(
+                f'Task {task_id} ({project}/{target_role}): {message}', resolved)
             if provider == 'anthropic':
                 endpoint = base_trim if base_trim.endswith('/messages') else f'{base_trim}/v1/messages'
                 if api_key:
@@ -2591,7 +2613,7 @@ def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=N
         return {'mode': 'none', 'status': 'skipped', 'target': '', 'reason': 'error'}
 
 
-def dispatch_bot_talk(db_path, data, hub_path=None, relay_config_path=None):
+def dispatch_bot_talk(db_path, data, hub_path=None, relay_config_path=None, *, model_options=None):
     """Fire-and-forget RPG dialogue task creation + pluggable 5-mode AgentRelayAdapter."""
     store_module.require(isinstance(data, dict), 400, 'invalid', '請求格式錯誤')
     extra = sorted(set(data) - _BOT_TALK_KEYS)
@@ -2705,7 +2727,7 @@ def dispatch_bot_talk(db_path, data, hub_path=None, relay_config_path=None):
         target_role=target_role,
         message=message,
         hub_path=hub_path,
-        relay_config_path=relay_config_path,
+        relay_config_path=relay_config_path, model_options=model_options,
     )
     return 201, {
         'ok': True,

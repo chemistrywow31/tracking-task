@@ -4,7 +4,8 @@ import json
 import math
 from pathlib import Path
 import re
-from .. import catalog as catalog_module, metrics, migrate, paths, task_parallel as scope_module
+from .. import catalog as catalog_module, metrics, migrate, paths, split_groups, task_parallel as scope_module
+from ..model_dispatch import ModelSnapshot
 from . import dbconn, sense
 import sqlite3
 import time
@@ -310,7 +311,162 @@ def _archived_projects(db, has_project=None):
     return _project_roster(db, (), has_project)[0]
 
 
-def read(db, key=None, view='tasks', catalog_path=None, now=None):
+def _load_formal_groups_for_ids(db, task_ids=None, group_ids=None):
+    """Read-only batch loader for req_group_task + req_group metadata."""
+    gmap = {}
+    formal_groups = {}
+    if task_ids is None and group_ids is None:
+        for r in db.execute(
+            """SELECT r.task_id, r.group_id, g.title AS group_title, g.project AS group_project,
+                      g.status AS group_status, g.priority AS group_priority, g.rev AS group_rev,
+                      g.refined_spec, g.original_quote, g.split_criteria,
+                      r.split_rationale, r.pr_order, r.role, r.attached_at
+               FROM req_group_task r JOIN req_group g ON g.id=r.group_id"""
+        ):
+            gmap[r['task_id']] = dict(r)
+        for r in db.execute(
+            """SELECT id, project, title, status, priority, rev,
+                      refined_spec, original_quote, split_criteria
+               FROM req_group"""
+        ):
+            formal_groups[r['id']] = dict(r)
+        return gmap, formal_groups
+
+    tids = sorted({str(t) for t in (task_ids or ()) if t})
+    gids = {str(g) for g in (group_ids or ()) if g}
+    if tids:
+        for i in range(0, len(tids), 500):
+            chunk = tids[i:i + 500]
+            ph = ','.join('?' * len(chunk))
+            for r in db.execute(
+                f"""SELECT r.task_id, r.group_id, g.title AS group_title, g.project AS group_project,
+                           g.status AS group_status, g.priority AS group_priority, g.rev AS group_rev,
+                           g.refined_spec, g.original_quote, g.split_criteria,
+                           r.split_rationale, r.pr_order, r.role, r.attached_at
+                    FROM req_group_task r JOIN req_group g ON g.id=r.group_id
+                    WHERE r.task_id IN ({ph})""",
+                tuple(chunk),
+            ):
+                row_d = dict(r)
+                gmap[row_d['task_id']] = row_d
+                gids.add(row_d['group_id'])
+    if gids:
+        sorted_gids = sorted(gids)
+        for i in range(0, len(sorted_gids), 500):
+            chunk = sorted_gids[i:i + 500]
+            ph = ','.join('?' * len(chunk))
+            for r in db.execute(
+                f"""SELECT r.task_id, r.group_id, g.title AS group_title, g.project AS group_project,
+                           g.status AS group_status, g.priority AS group_priority, g.rev AS group_rev,
+                           g.refined_spec, g.original_quote, g.split_criteria,
+                           r.split_rationale, r.pr_order, r.role, r.attached_at
+                    FROM req_group_task r JOIN req_group g ON g.id=r.group_id
+                    WHERE r.group_id IN ({ph})""",
+                tuple(chunk),
+            ):
+                gmap[r['task_id']] = dict(r)
+            for r in db.execute(
+                f"""SELECT id, project, title, status, priority, rev,
+                           refined_spec, original_quote, split_criteria
+                    FROM req_group WHERE id IN ({ph})""",
+                tuple(chunk),
+            ):
+                formal_groups[r['id']] = dict(r)
+    return gmap, formal_groups
+
+
+def _has_scan_issues(text, chunk=640, overlap=256):
+    """Run ``scan`` in fixed sliding windows so long single lines stay strictly O(N)."""
+    n = len(text)
+    if n <= chunk:
+        return bool(scan(text))
+    step = chunk - overlap
+    pos = 0
+    while pos < n:
+        if scan(text[pos:pos + chunk]):
+            return True
+        if pos + chunk >= n:
+            break
+        pos += step
+    return False
+
+
+def _scrub_card_block(value, limit):
+    """Scrub secrets and home paths via shared ``sense.scrub_line`` before bounding multiline card text."""
+    if not isinstance(value, str) or limit <= 0:
+        return ''
+    out = []
+    total = 0
+    for raw_ln in value.replace('\r\n', '\n').replace('\r', '\n').splitlines():
+        clean_ln = sense.scrub_line(' '.join(raw_ln.split()))
+        if not clean_ln:
+            if out and out[-1] != '':
+                out.append('')
+                total += 1
+            continue
+        rem = max(0, limit - total)
+        if rem <= 0:
+            break
+        bounded = clean_ln[:rem + 256] if len(clean_ln) > rem + 256 else clean_ln
+        if bounded and _has_scan_issues(bounded):
+            clean_ln = '[redacted]'
+        if len(clean_ln) > rem:
+            out.append(clean_ln[:rem].rstrip())
+            break
+        out.append(clean_ln)
+        total += len(clean_ln) + 1
+    return '\n'.join(out).strip()
+
+
+def _load_open_cards(db, task_id, has_card_table):
+    """Read-only loader for scrubbed open decision/confirmation cards on single-task detail."""
+    if not has_card_table or not task_id:
+        return []
+    out = []
+    for r in db.execute(
+        """SELECT id, action_scope, question, options, advice, reason, fallback, due_at, rev
+           FROM card WHERE task_id=? AND status='open' ORDER BY due_at ASC, id ASC LIMIT 20""",
+        (task_id,),
+    ):
+        advice = _scrub_card_block(r['advice'] or '', 400)
+        raw_opts = r['options']
+        parsed_opts = []
+        if isinstance(raw_opts, str) and raw_opts.strip():
+            try:
+                parsed_opts = json.loads(raw_opts)
+            except ValueError:
+                parsed_opts = []
+        elif isinstance(raw_opts, list):
+            parsed_opts = raw_opts
+        clean_opts = []
+        if isinstance(parsed_opts, list):
+            for item in parsed_opts[:12]:
+                if isinstance(item, str):
+                    lbl = _scrub_card_block(item, 160)
+                    if lbl:
+                        clean_opts.append({'label': lbl, 'detail': '', 'recommended': bool(advice and lbl == advice)})
+                elif isinstance(item, dict):
+                    lbl = _scrub_card_block(str(item.get('label') or item.get('value') or item.get('id') or item.get('title') or ''), 160)
+                    if not lbl:
+                        continue
+                    det = _scrub_card_block(str(item.get('detail') or item.get('description') or item.get('summary') or ''), 800)
+                    rec = item.get('recommended') is True or bool(advice and lbl == advice)
+                    clean_opts.append({'label': lbl, 'detail': det, 'recommended': rec})
+        out.append({
+            'id': r['id'],
+            'action_scope': r['action_scope'] or '',
+            'question': _scrub_card_block(r['question'] or '', 1600),
+            'reason': _scrub_card_block(r['reason'] or '', 1600),
+            'advice': advice,
+            'fallback': _scrub_card_block(r['fallback'] or '', 400),
+            'options': clean_opts,
+            'due_at': r['due_at'],
+            'rev': int(r['rev'] or 0),
+        })
+    return out
+
+
+def read(db, key=None, view='tasks', catalog_path=None, now=None, *, full_requirement=False, full_model=False, model_options=None):
     if view == 'drafts':
         return rows(db, """SELECT t.id,t.project,d.status,d.ready_version,d.updated_at
             FROM task_draft d JOIN task t ON t.id=d.task_id ORDER BY updated_at DESC,t.id""")
@@ -332,20 +488,91 @@ def read(db, key=None, view='tasks', catalog_path=None, now=None):
         unmet.setdefault(u['child'], []).append(dict(u))
     cat = load_catalog(catalog_path)
     live = {r['id']: r for r in db.execute(
-        'SELECT id,project,state,run_id,segment,paused,handoff_ref,parallel_mode,runner,last_at,term FROM task' + (' WHERE id=?' if key else ''),
+        'SELECT id,project,title,state,run_id,segment,paused,handoff_ref,parallel_mode,runner,last_at,sort_key,term FROM task' + (' WHERE id=?' if key else ''),
         (key,) if key else ())}
     opt_tables = {r[0] for r in db.execute(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('req_group','req_group_task','harness_session','project')"
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('req_group','req_group_task','harness_session','project','card')"
     )}
     has_groups = {'req_group', 'req_group_task'} <= opt_tables
     has_hs = 'harness_session' in opt_tables
-    gmap = ({r['task_id']: dict(r) for r in db.execute(
-        """SELECT r.task_id, r.group_id, g.title AS group_title, g.project AS group_project,
-                  g.status AS group_status, g.priority AS group_priority, g.rev AS group_rev,
-                  g.refined_spec, g.original_quote, g.split_criteria,
-                  r.split_rationale, r.pr_order, r.role, r.attached_at
-           FROM req_group_task r JOIN req_group g ON g.id=r.group_id""" + (' WHERE r.task_id=?' if key else ''),
-        (key,) if key else ())} if has_groups else {})
+    # Read-only split-PR & formal requirement index (single pass, zero DB writes).
+    if key is None:
+        gmap, formal_groups = _load_formal_groups_for_ids(db) if has_groups else ({}, {})
+        split_rows_by_id = live
+        split_rows = list(live.values())
+    else:
+        split_rows_by_id = {key: live[key]}
+        # Batch-load all split-linked tasks in one O(1) query so ancestor traversal happens purely in memory.
+        for srow in db.execute(
+            "SELECT id,project,title,state,sort_key,last_at,handoff_ref FROM task "
+            "WHERE handoff_ref IS NOT NULL AND (handoff_ref LIKE '%parent=%' OR handoff_ref LIKE '%group_id=%')"
+        ):
+            split_rows_by_id.setdefault(srow['id'], srow)
+        meta_cache = {tid: split_groups.parse_meta(r['handoff_ref']) for tid, r in split_rows_by_id.items()}
+        cand_gids = set()
+        extra_parents = set()
+        visited_anc = {key}
+        cur = key
+        while cur:
+            cmeta = meta_cache.get(cur) or {}
+            cg = (cmeta.get('group_id') or '').strip()
+            if cg:
+                cand_gids.add(cg)
+            nxt = split_groups.clean_parent_id(cmeta.get('parent'))
+            if not nxt or nxt in visited_anc:
+                break
+            visited_anc.add(nxt)
+            if nxt not in split_rows_by_id:
+                extra_parents.add(nxt)
+                break
+            cur = nxt
+        for smeta in meta_cache.values():
+            sp = split_groups.clean_parent_id(smeta.get('parent'))
+            if sp and sp not in split_rows_by_id:
+                extra_parents.add(sp)
+            sg = (smeta.get('group_id') or '').strip()
+            if sg and sg not in split_rows_by_id:
+                extra_parents.add(sg)
+        if extra_parents:
+            sorted_ep = sorted(extra_parents)
+            for i in range(0, len(sorted_ep), 500):
+                chunk = sorted_ep[i:i + 500]
+                ph = ','.join('?' * len(chunk))
+                for prow in db.execute(
+                    f'SELECT id,project,title,state,sort_key,last_at,handoff_ref FROM task WHERE id IN ({ph})',
+                    tuple(chunk),
+                ):
+                    split_rows_by_id.setdefault(prow['id'], prow)
+                    pmeta = split_groups.parse_meta(prow['handoff_ref'])
+                    pg = (pmeta.get('group_id') or '').strip()
+                    if pg and prow['id'] in visited_anc:
+                        cand_gids.add(pg)
+        if has_groups:
+            gmap, formal_groups = _load_formal_groups_for_ids(
+                db, task_ids=list(split_rows_by_id.keys()), group_ids=cand_gids,
+            )
+            missing_member_ids = [mid for mid in gmap if mid not in split_rows_by_id]
+            if missing_member_ids:
+                sorted_mm = sorted(missing_member_ids)
+                for i in range(0, len(sorted_mm), 500):
+                    chunk = sorted_mm[i:i + 500]
+                    ph = ','.join('?' * len(chunk))
+                    for mrow in db.execute(
+                        f'SELECT id,project,title,state,sort_key,last_at,handoff_ref FROM task WHERE id IN ({ph})',
+                        tuple(chunk),
+                    ):
+                        split_rows_by_id.setdefault(mrow['id'], mrow)
+        else:
+            gmap, formal_groups = {}, {}
+        split_rows = list(split_rows_by_id.values())
+    req_index = split_groups.build_requirement_index(
+        split_rows,
+        formal_group_map=gmap,
+        formal_groups=formal_groups,
+        detail_ids=(key,) if key is not None else None,
+    )
+    split_map = req_index['split_map']
+    models = ModelSnapshot(db, task_id=key, **(model_options or {}))
     ctx = _preload_task_context(db, key)
     sctx = sense.preload_sense_context(db, key, has_harness_session=has_hs)
     all_states = {r_id: r['state'] for r_id, r in live.items()} if key is None else None
@@ -353,6 +580,10 @@ def read(db, key=None, view='tasks', catalog_path=None, now=None):
         tid = t['id']
         u_list = unmet.get(tid, [])
         t['unmet'] = u_list
+        if not full_model or key is None:
+            t['effective_model_config'] = models.resolve(live[tid])
+        else:
+            t.update(models.resolve(live[tid], detail=True))
         t['routes'] = routes(db, live[tid], cat, now, history=key is not None, ctx=ctx)
         # Stage C (§5.3): new keys beside `routes`; the 12-key segment views stay unchanged.
         t['parallel'] = _parallel_effective_batch(live[tid], cat, ctx['seg_parallel'], ctx['dep_total'].get(tid, 0), len(u_list))
@@ -364,12 +595,26 @@ def read(db, key=None, view='tasks', catalog_path=None, now=None):
             task_states=all_states,
             db=None if key is None else db,
         ))
-        if has_groups:
-            g = gmap.get(tid)
-            t['group_id'] = g['group_id'] if g else None
-            t['group_title'] = g['group_title'] if g else None
-            t['split_rationale'] = g['split_rationale'] if g else ''
-            t['pr_order'] = g['pr_order'] if g else None
+        sinfo = split_map.get(tid)
+        if has_groups or (sinfo and sinfo.get('group_id')):
+            t['group_id'] = sinfo['group_id'] if sinfo else None
+            t['group_title'] = sinfo['group_title'] if sinfo else None
+            t['split_rationale'] = sinfo['split_rationale'] if sinfo else ''
+            t['pr_order'] = sinfo['pr_order'] if sinfo else None
+        if sinfo:
+            if sinfo.get('pr'):
+                t['pr'] = sinfo['pr']
+            if sinfo.get('merge_sha'):
+                t['merge_sha'] = sinfo['merge_sha']
+            if sinfo.get('group_source'):
+                t['group_source'] = sinfo['group_source']
+            if sinfo.get('split_children_count'):
+                t['split_children_count'] = sinfo['split_children_count']
+        t['requirement'] = (
+            req_index['detail_by_id'].get(tid)
+            if (key is not None and full_requirement)
+            else req_index['summary_by_id'].get(tid)
+        )
     if key is None:
         task_projects = sorted({t['project'] for t in tasks})
         archived_projects, project_meta = _project_roster(db, task_projects, 'project' in opt_tables)
@@ -382,13 +627,75 @@ def read(db, key=None, view='tasks', catalog_path=None, now=None):
     ok = isinstance(cat, dict)
     summarized = ('ui', 'track-ui', *paths.source_aliases('tt-default'), *paths.source_aliases('tt-model-fallback'))
     g = gmap.get(key) if has_groups else None
-    group_info = (dict(id=g['group_id'], project=g['group_project'], title=g['group_title'], status=g['group_status'],
-                       priority=g['group_priority'], rev=g['group_rev'], refined_spec=g['refined_spec'],
-                       original_quote=g['original_quote'], split_criteria=g['split_criteria'],
-                       split_rationale=g['split_rationale'], pr_order=g['pr_order'], role=g['role'],
-                       attached_at=g['attached_at']) if g else None)
+    s_cur = split_map.get(key)
+    req_full = req_index['detail_by_id'].get(key)
+    if g:
+        group_info = dict(
+            id=g['group_id'], project=g['group_project'], title=g['group_title'], status=g['group_status'],
+            priority=g['group_priority'], rev=g['group_rev'], refined_spec=g['refined_spec'],
+            original_quote=g['original_quote'], split_criteria=g['split_criteria'],
+            split_rationale=g['split_rationale'], pr_order=g['pr_order'], role=g['role'],
+            attached_at=g['attached_at'], source='formal',
+        )
+        if req_full:
+            group_info.update(
+                parent_id=req_full['parent_id'],
+                parent_title=req_full['parent_title'],
+                parent_exists=req_full['parent_exists'],
+                root_task_id=req_full['root_task_id'],
+                root_task_title=req_full['root_task_title'],
+                root_exists=req_full['root_exists'],
+                has_original_quote=req_full['has_original_quote'],
+                order_index=req_full['order_index'],
+                order_total=req_full['order_total'],
+                order_label=req_full['order_label'],
+                completed_count=req_full['completed_count'],
+                direct_order_index=req_full['direct_order_index'],
+                direct_order_total=req_full['direct_order_total'],
+                members=req_full['members'],
+            )
+    elif s_cur and s_cur.get('group_id'):
+        fg_meta = req_index['formal_meta_by_gid'].get(str(s_cur['group_id']))
+        root_id = req_full['root_task_id'] if req_full else (s_cur['parent'] or None)
+        parent_row = (
+            split_rows_by_id.get(root_id) if root_id else None
+        ) or split_rows_by_id.get(s_cur['parent']) or split_rows_by_id.get(s_cur['group_id'])
+        group_info = {
+            'id': s_cur['group_id'],
+            'project': (fg_meta['project'] if fg_meta and fg_meta.get('project') else None)
+            or (parent_row['project'] if parent_row else tasks[0]['project']),
+            'title': s_cur['group_title'] or s_cur['group_id'],
+            'status': (fg_meta['status'] if fg_meta and fg_meta.get('status') else None)
+            or ('done' if (parent_row and parent_row['state'] == 'closed') else 'active'),
+            'priority': (fg_meta['priority'] if fg_meta and fg_meta.get('priority') is not None else tasks[0]['priority']),
+            'rev': (fg_meta['rev'] if fg_meta and fg_meta.get('rev') is not None else 1),
+            'refined_spec': req_full['refined_spec'] if req_full else '',
+            'original_quote': req_full['original_quote'] if req_full else '',
+            'split_criteria': req_full['split_criteria'] if req_full else '',
+            'split_rationale': s_cur['split_rationale'] or '',
+            'pr_order': s_cur['pr_order'],
+            'role': None,
+            'attached_at': None,
+            'parent_id': req_full['parent_id'] if req_full else (s_cur['parent'] or None),
+            'parent_title': req_full['parent_title'] if req_full else '',
+            'parent_exists': req_full['parent_exists'] if req_full else False,
+            'root_task_id': req_full['root_task_id'] if req_full else (s_cur['parent'] or None),
+            'root_task_title': req_full['root_task_title'] if req_full else '',
+            'root_exists': req_full['root_exists'] if req_full else False,
+            'has_original_quote': req_full['has_original_quote'] if req_full else False,
+            'order_index': req_full['order_index'] if req_full else None,
+            'order_total': req_full['order_total'] if req_full else 0,
+            'order_label': req_full['order_label'] if req_full else '',
+            'completed_count': req_full['completed_count'] if req_full else 0,
+            'direct_order_index': req_full['direct_order_index'] if req_full else None,
+            'direct_order_total': req_full['direct_order_total'] if req_full else None,
+            'members': req_full['members'] if req_full else [],
+            'source': 'split',
+        }
+    else:
+        group_info = None
     task_metrics = metrics.task_metrics_view(db, dict(live[key]), now=now) if metrics.supported(db) else None
-    return dict(tasks[0], dependencies=rows(db, """SELECT d.*, m.name IS NOT NULL AS met FROM dep d
+    out = dict(tasks[0], dependencies=rows(db, """SELECT d.*, m.name IS NOT NULL AS met FROM dep d
         LEFT JOIN milestone m ON (m.task_id,m.name,m.scope)=(d.parent,d.needs,d.scope)
         WHERE d.parent=? OR d.child=?""", (key,key)), events=rows(db, """SELECT source,kind,happened_at,
         CASE WHEN source IN ("""+','.join('?'*len(summarized))+""") THEN evidence_ref END AS summary FROM event
@@ -397,7 +704,11 @@ def read(db, key=None, view='tasks', catalog_path=None, now=None):
         catalog_message=None if ok else cat.message,
         route_defaults={seg: catalog['default_view'](cat, tasks[0]['project'], seg, now) for seg in SEGMENTS} if ok else None,
         parallel_settings=parallel_settings(db, key), fallback=fallback_detail(db, live[key], cat, now),
-        group=group_info, metrics=task_metrics)
+        group=group_info, metrics=task_metrics,
+        open_cards=_load_open_cards(db, key, 'card' in opt_tables))
+    if not full_requirement:
+        out['requirement_detail'] = req_full
+    return out
 
 
 def move(db, task, priority, before, action):
@@ -920,7 +1231,7 @@ def parallel_effective(db, task_id, cat):
     return {seg: catalog['effective_parallel'](db, task_id, seg, cat if isinstance(cat, dict) else None) for seg in SEGMENTS}
 
 
-def mutate(db, key, action, data, source, now, catalog_path=None):
+def mutate(db, key, action, data, source, now, catalog_path=None, *, model_options=None):
     require(action in FIELDS and isinstance(data,dict))
     expected = {'request_id'} | FIELDS[action]
     if action=='create' and 'routes' in data:
@@ -953,7 +1264,8 @@ def mutate(db, key, action, data, source, now, catalog_path=None):
     def snapshot(snap_now=None):
         if action=='create' or action.startswith('draft/'):
             return dict(read(db,key,'draft'),id=key)
-        return read(db,key,catalog_path=catalog_path,now=now if snap_now is None else snap_now)
+        return read(db,key,catalog_path=catalog_path,now=now if snap_now is None else snap_now,
+                    model_options=model_options)
     aliases = paths.source_aliases(source)
     previous = db.execute(f"SELECT run_id, happened_at FROM event WHERE source IN ({','.join('?'*len(aliases))}) AND event_key=?",
                           (*aliases,request)).fetchone()
@@ -1014,7 +1326,7 @@ def mutate(db, key, action, data, source, now, catalog_path=None):
     return snapshot()
 
 
-def write(path, key, action, data, source='ui', catalog_path=None, after=None):
+def write(path, key, action, data, source='ui', catalog_path=None, after=None, *, model_options=None):
     """after(db, now, result) -> response: optional extra read in the same transaction (Stage E routes)."""
     for delay in (0,.05,.1,.2,.4):
         time.sleep(delay)
@@ -1022,7 +1334,7 @@ def write(path, key, action, data, source='ui', catalog_path=None, after=None):
         try:
             db.execute('BEGIN IMMEDIATE')
             now = int(time.time())
-            result = mutate(db,key,action,data,source,now,catalog_path=catalog_path)
+            result = mutate(db,key,action,data,source,now,catalog_path=catalog_path,model_options=model_options)
             if after:
                 result = after(db,now,result)
             db.commit()

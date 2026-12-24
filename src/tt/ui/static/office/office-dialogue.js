@@ -21,9 +21,14 @@ import {
 import {
   getCounterLabels,
 } from './office-packs.js';
+import { approvalAge, approvalSource, approvalTarget } from '../live.js';
 import {
   formatRelativeZh,
 } from '../dashboard.js';
+import {
+  captureFocusTarget,
+  restoreFocusTarget,
+} from '../scroll-guard.js';
 import {
   el,
   makeIcon,
@@ -39,6 +44,7 @@ import {
   STATUS_DOCK,
   resolveStatusDockRect,
   ASK_ANSWER_MAX_CHARS,
+  ASK_OPTION_MAX_CHARS,
   DECK_ASK_PREVIEW,
   BLOCKED_ASKS_STALE_MS,
   makeAskRequestId,
@@ -47,13 +53,22 @@ import {
   askAnswerSignature,
   makeBotTalkRequestId,
   groupAskOptions,
+  describeAskPickItems,
+  describeAskPicks,
+  findMatchingApprovalAsk,
   buildAskAnswerPayload,
+  buildAskDisplayModel,
   splitBlockedAsks,
+  splitStructuredParagraphs,
+  stripRecommendationPrefix,
   asksForProject,
   askSourceLabel,
   formatAskAnsweredToast,
+  formatAskErrorDetail,
   formatBotTalkToast,
   askSignature,
+  isApprovalPartial,
+  formatDetailRefHint,
   resolveTalkTarget,
   resolveBotTalkPlan,
   BRIEFING_MAX_CHARS,
@@ -65,7 +80,7 @@ export function createOfficeDialogue(ctx) {
     state, doc, win, deckFoldOpen, selectManager, sim, camera, audio, getCurrentOfficePack, readCsrfToken,
     submitBotTalkRequest, root, stageWrap, showFloorToast, switchOfficeFloor, tickerBtn, commandStrip, demoBar,
     demoBadge, demoText, roomCard, controlsHint, helpBtn, minimapBox, zoomLabel, followBtn, drawerEl, bossHudEl,
-    botDialogueEl, syncOverlayVisibility, flyCameraToRoom, roomDisplayLabel,
+    botDialogueEl, syncOverlayVisibility, flyCameraToRoom, roomDisplayLabel, updateTopHudStates,
   } = ctx;
 
   // Owned by sibling modules. The modules call each other in cycles, so these are bound by link() once all exist.
@@ -83,10 +98,14 @@ export function createOfficeDialogue(ctx) {
   let botDialogueAutoGrow = null;
   // PR-3F blocked asks: what waits on the owner, answered in place. Picked options and typed text live here, not
   // in the DOM, so a host refresh that rebuilds the deck or the drawer loses neither.
-  const blockedAsksState = { loaded: false, loading: false, runnerAvailable: false, asks: [], answered: 0 };
+  const blockedAsksState = { loaded: false, loading: false, runnerAvailable: false, asks: [], answered: 0, sourceIssues: [] };
   let blockedAsksReqSeq = 0;
   let blockedAsksLoadedAt = 0;
-  const askDrafts = new Map(); // ask_id -> { text, picks, submitting, error, open }
+  let approvalFilter = '';
+  let approvalSignature = '';
+  let approvalDiagOpen = false;
+  let pendingApprovalFocusId = '';
+  const askDrafts = new Map(); // ask_id -> { text, picks, submitting, error, open, detailOpen, techOpen }
   // A clicked character stays the status card's target until something else is picked, the floor is clicked or Esc
   let selectedAgentId = null;
   let cardLatch = null;
@@ -129,6 +148,7 @@ export function createOfficeDialogue(ctx) {
       } = ctx);
     },
     api: {
+      approvals, acceptApprovals, renderApprovals, syncApprovalBubbles,
       botDialogueDrafts, blockedAsksState, fetchBlockedAsks, ensureBlockedAsksFresh, currentAskSplit, renderDeckAsks,
       renderDrawerAsks, buildTaskReplyControls, updateDemoBar, updateTicker, updateZoomReadout, sidePanelWidth,
       refreshStageLayoutCache, resolveEAction, performEAction, seatBossAtDesk, currentTalkTarget, positionRoomCard,
@@ -152,6 +172,7 @@ export function createOfficeDialogue(ctx) {
 
   // Never awaited by a render: the deck and the drawer paint first and take the asks when they arrive
   async function fetchBlockedAsks({ refresh = false } = {}) {
+    if (state.handlers.approvalFeed) return state.handlers.approvalFeed.refresh({ refresh });
     const seq = (blockedAsksReqSeq += 1);
     blockedAsksState.loading = true;
     let data = null;
@@ -162,18 +183,64 @@ export function createOfficeDialogue(ctx) {
     }
     if (seq !== blockedAsksReqSeq || state.disposed) return;
     blockedAsksState.loading = false;
+    acceptApprovals(data);
+  }
+
+  function acceptApprovals(data) {
+    if (state.disposed) return;
     if (data && typeof data === 'object' && Array.isArray(data.asks)) {
       blockedAsksState.asks = data.asks.filter((a) => a && typeof a.ask_id === 'string');
       blockedAsksState.runnerAvailable = data.runner_available === true;
       blockedAsksState.answered = Number(data.answered_recent) || 0;
       blockedAsksState.loaded = true;
       blockedAsksLoadedAt = Date.now();
+      blockedAsksState.now = data.now;
+      blockedAsksState.stale = data.stale;
+      blockedAsksState.sourceIssues = Array.isArray(data.source_issues) ? data.source_issues : [];
+      blockedAsksState.partial = isApprovalPartial(data);
+      const sig = JSON.stringify([data.asks, data.stale, blockedAsksState.partial, blockedAsksState.sourceIssues]);
+      if (sig === approvalSignature) return;
+      approvalSignature = sig;
+      const ids = new Set(data.asks.map(a => a.ask_id));
+      const askById = new Map(data.asks.map((a) => [a.ask_id, a]));
+      for (const [id, draft] of askDrafts.entries()) {
+        if (!ids.has(id)) {
+          askDrafts.delete(id);
+          continue;
+        }
+        // Clear picks when the underlying card identity or revision changes (even if option labels match),
+        // and drop any picked label that no longer exists in the updated option list.
+        const nextAsk = askById.get(id);
+        if (nextAsk) {
+          const nextCardKey = `${nextAsk.card_id || ''}:${nextAsk.card_rev ?? ''}`;
+          if (draft.cardKey !== undefined && draft.cardKey !== nextCardKey) {
+            draft.picks = {};
+            draft.request = null;
+            draft.forceRepaint = true;
+          }
+          draft.cardKey = nextCardKey;
+          if (draft?.picks) {
+            const validByGroup = new Map(
+              groupAskOptions(nextAsk.options).map((g) => [String(g.key), new Set(g.options.map((o) => o.label))]),
+            );
+            for (const [gKey, pickedVal] of Object.entries(draft.picks)) {
+              const labels = validByGroup.get(String(gKey));
+              if (!labels || typeof pickedVal !== 'string' || !labels.has(pickedVal)) {
+                delete draft.picks[gKey];
+              }
+            }
+          }
+        }
+      }
+      for (const node of root.querySelectorAll('[data-ask-id], [data-ask-for]')) {
+        if (!ids.has(node.dataset.askId || node.dataset.askFor)) node.remove();
+      }
     }
     refreshAskSurfaces();
   }
 
   function ensureBlockedAsksFresh() {
-    if (blockedAsksState.loading || sim.state.demoMode) return;
+    if (blockedAsksState.loading || sim.state.demoMode || state.handlers.approvalFeed) return;
     if (!blockedAsksState.loaded || Date.now() - blockedAsksLoadedAt > BLOCKED_ASKS_STALE_MS) {
       fetchBlockedAsks().catch(() => {});
     }
@@ -194,7 +261,11 @@ export function createOfficeDialogue(ctx) {
     });
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(body?.message || '回覆送出失敗，請再試一次');
+      const err = new Error(formatAskErrorDetail(body, '回覆送出失敗，請再試一次'));
+      err.status = resp.status;
+      err.code = typeof body?.code === 'string' ? body.code : '';
+      err.detail = typeof body?.detail === 'string' ? body.detail.trim() : '';
+      throw err;
     }
     return body;
   }
@@ -202,10 +273,128 @@ export function createOfficeDialogue(ctx) {
   function askDraftFor(askId) {
     let draft = askDrafts.get(askId);
     if (!draft) {
-      draft = { text: '', picks: {}, submitting: false, error: '', open: false };
+      draft = {
+        text: '', picks: {}, submitting: false, error: '', open: false,
+        detailOpen: false, techOpen: false, originOpen: false, bgOpen: false,
+      };
       askDrafts.set(askId, draft);
     }
     return draft;
+  }
+
+  function renderProseBlocks(container, blocks, plainText = '') {
+    container.replaceChildren();
+    if (blocks.length === 1 && blocks[0].type === 'p') {
+      container.textContent = plainText || blocks[0].text;
+      return;
+    }
+    for (const blk of blocks) {
+      if (blk.type === 'ul') {
+        const ul = el(doc, 'ul', 'of-ask-bullets');
+        for (const item of blk.items) ul.append(el(doc, 'li', 'of-ask-bullet', item));
+        container.append(ul);
+      } else {
+        container.append(el(doc, 'p', 'of-ask-para', blk.text));
+      }
+    }
+  }
+
+  function buildTaskDetailLink(taskId, label = '看任務詳情', action = 'open-ask-task') {
+    if (!taskId || sim.state.demoMode || typeof state.handlers.onOpenTask !== 'function') return null;
+    const btn = el(doc, 'button', 'of-ask-link-btn', label);
+    btn.type = 'button';
+    btn.dataset.action = action;
+    btn.dataset.taskId = taskId;
+    btn.addEventListener('click', () => state.handlers.onOpenTask(taskId));
+    return btn;
+  }
+
+  function buildOriginalDemandStrip(ask, draft, model, card) {
+    const od = model.originalDemand;
+    if (!od) return null;
+    const wrap = el(doc, 'div', 'of-ap-demand');
+    wrap.dataset.role = 'ap-origin-demand';
+    const row = el(doc, 'div', 'of-ap-demand-row');
+    if (od.orderLabel) row.append(el(doc, 'span', 'of-ap-demand-order', od.orderLabel));
+    row.append(el(doc, 'span', 'of-ap-demand-title', `原始需求：${od.title}`));
+    const toggleBtn = el(doc, 'button', 'of-ap-demand-toggle', '');
+    toggleBtn.type = 'button';
+    toggleBtn.dataset.action = 'toggle-ap-origin';
+    row.append(toggleBtn);
+    const body = el(doc, 'div', 'of-ap-demand-body');
+    body.dataset.role = 'ap-origin-body';
+    const rootLink = od.rootTaskId && od.rootExists
+      ? buildTaskDetailLink(od.rootTaskId, '開啟父任務', 'open-ap-root-task')
+      : null;
+    if (od.hasQuote) {
+      body.append(el(doc, 'p', 'of-ap-demand-quote', od.originalQuote));
+    } else {
+      body.append(el(
+        doc,
+        'p',
+        'of-ap-demand-empty',
+        rootLink ? '此任務未保存原始需求全文，可點擊父任務或任務詳情查看背景' : '此任務未保存原始需求全文，可點擊任務詳情查看背景',
+      ));
+    }
+    if (od.splitRationale) {
+      body.append(el(doc, 'p', 'of-ap-demand-rat', `拆單理由：${od.splitRationale}`));
+    }
+    const metaRow = el(doc, 'div', 'of-ap-demand-meta');
+    if (od.orderTotal > 0) {
+      metaRow.append(el(doc, 'span', 'of-ap-demand-prog', `進度 ${od.completedCount}/${od.orderTotal} 已完成`));
+    }
+    if (rootLink) metaRow.append(rootLink);
+    if (metaRow.childNodes.length > 0) body.append(metaRow);
+    const applyOrigin = () => {
+      const open = Boolean(draft.originOpen);
+      toggleBtn.setAttribute('aria-expanded', String(open));
+      toggleBtn.textContent = open ? '收合原始需求' : '展開原始需求';
+      body.hidden = !open;
+      card.dataset.askSig = askSignature(ask, draft);
+    };
+    toggleBtn.addEventListener('click', () => {
+      draft.originOpen = !draft.originOpen;
+      applyOrigin();
+    });
+    applyOrigin();
+    wrap.append(row, body);
+    return wrap;
+  }
+
+  function buildBackgroundBox(ask, draft, model, variant, card) {
+    if (!model.background) return null;
+    const box = el(doc, 'div', 'of-ask-bg-box');
+    box.dataset.role = 'ask-bg-box';
+    box.append(el(doc, 'span', 'of-ask-sec-lbl', '前情脈絡'));
+    const body = el(doc, 'div', variant === 'drawer' ? 'of-ask-bg-body' : 'of-ask-bg-body of-ask-context');
+    body.dataset.role = 'ask-bg-body';
+    box.append(body);
+    let toggleBtn = null;
+    if (model.backgroundCollapsible) {
+      toggleBtn = el(doc, 'button', 'of-ask-bg-toggle', '');
+      toggleBtn.type = 'button';
+      toggleBtn.dataset.action = 'toggle-ask-bg';
+      box.append(toggleBtn);
+    }
+    const applyBg = () => {
+      const open = !model.backgroundCollapsible || Boolean(draft.bgOpen);
+      const raw = open ? model.background : model.backgroundPreview;
+      const blocks = open ? model.backgroundBlocks : splitStructuredParagraphs(model.backgroundPreview);
+      renderProseBlocks(body, blocks, raw);
+      if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', String(open));
+        toggleBtn.textContent = open ? '收合前情脈絡' : `展開全部前情（共 ${model.backgroundLength} 字）`;
+      }
+      card.dataset.askSig = askSignature(ask, draft);
+    };
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', () => {
+        draft.bgOpen = !draft.bgOpen;
+        applyBg();
+      });
+    }
+    applyBg();
+    return box;
   }
 
   function currentAskSplit() {
@@ -216,77 +405,212 @@ export function createOfficeDialogue(ctx) {
   // variant: 'deck' (full card), 'drawer' (no background line) or 'inline' (under the task row it belongs to)
   function buildAskCard(ask, variant = 'deck') {
     const draft = askDraftFor(ask.ask_id);
+    const cardKey = `${ask.card_id || ''}:${ask.card_rev ?? ''}`;
+    if (draft.cardKey !== undefined && draft.cardKey !== cardKey) {
+      draft.picks = {};
+      draft.request = null;
+    }
+    draft.cardKey = cardKey;
+    draft.forceRepaint = false;
     const who = askSourceLabel(ask);
-    const card = el(doc, 'article', `of-ask-card is-${variant}${ask.snoozed ? ' is-snoozed' : ''}`);
+    const isPausedBot = ask.bot_paused === true;
+    const card = el(doc, 'article', `of-ask-card is-${variant}${ask.snoozed ? ' is-snoozed' : ''}${isPausedBot ? ' is-paused' : ''}`);
     card.dataset.askId = ask.ask_id;
     card.dataset.askKind = ask.kind;
     card.dataset.askVariant = variant;
+    card.dataset.askCardKey = cardKey;
     card.dataset.askSig = askSignature(ask, draft);
 
-    if (variant !== 'inline') {
+    const model = buildAskDisplayModel(ask);
+    const groups = model.optionGroups;
+    const detailSections = Array.isArray(ask.detail_sections)
+      ? ask.detail_sections.filter((s) => s && typeof s.text === 'string' && s.text.trim())
+      : [];
+    const detailPreview = ask.detail_preview && typeof ask.detail_preview === 'object' && ask.detail_preview.content
+      ? ask.detail_preview
+      : null;
+    const techDetails = Array.isArray(ask.tech_details)
+      ? ask.tech_details.filter((t) => t && t.key && t.value)
+      : [];
+    const hasExpandableDetail = detailSections.length > 0 || Boolean(detailPreview);
+
+    if (variant === 'center' || variant === 'npc') {
+      const originBar = el(doc, 'div', 'of-ask-origin-bar');
+      originBar.dataset.role = 'ask-origin-bar';
+      const head = el(doc, 'div', 'of-ask-head');
+      const since = ask.waiting_since || ask.updated_at || 0;
+      const age = el(doc, 'span', 'of-ask-meta', approvalAge(since, blockedAsksState.now || Date.now() / 1000));
+      age.dataset.approvalSince = String(since);
+      head.append(
+        el(doc, 'span', 'of-ask-proj-chip', model.projectChip),
+        el(doc, 'span', `of-pill ${isPausedBot ? 'is-paused' : 'is-cat-owner'}`, isPausedBot ? 'Bot 已暫停' : approvalSource(ask)),
+        age,
+      );
+      originBar.append(head);
+      const originRow = el(doc, 'div', 'of-ask-origin-row');
+      originRow.append(el(doc, 'strong', 'of-approval-target', approvalTarget(ask)));
+      const taskLink = buildTaskDetailLink(model.taskId);
+      if (taskLink) originRow.append(taskLink);
+      originBar.append(originRow);
+      if (ask.title && ask.title !== ask.worktree) originBar.append(el(doc, 'strong', 'of-ask-title', ask.title));
+      if (model.taskTitle) originBar.append(el(doc, 'span', 'of-ask-task-sub', `關聯任務：${model.taskTitle}`));
+      const demandStrip = buildOriginalDemandStrip(ask, draft, model, card);
+      if (demandStrip) originBar.append(demandStrip);
+      card.append(originBar);
+    } else if (variant !== 'inline') {
       const head = el(doc, 'div', 'of-ask-head');
       const ref = ask.kind === 'runner_item' ? `#${ask.item_number}` : ask.kind === 'runner_gate' ? '決策關卡' : '';
+      const projMeta = model.projectLabel && model.projectLabel !== who
+        ? model.projectLabel
+        : (ask.project && ask.project !== who ? ask.project : '');
       const metaBits = [
-        ask.project && ask.project !== who ? ask.project : '',
+        projMeta,
         ref,
         ask.updated_at ? formatRelativeZh(ask.updated_at) : '',
       ].filter(Boolean);
+      const pillCls = isPausedBot ? 'is-paused' : 'is-cat-owner';
+      const pillTxt = isPausedBot ? 'Bot 已暫停' : (ask.snoozed ? '已延後' : '等你回覆');
       head.append(
-        el(doc, 'span', 'of-pill is-cat-owner', ask.snoozed ? '已延後' : '等你回覆'),
+        el(doc, 'span', `of-pill ${pillCls}`, pillTxt),
         el(doc, 'strong', 'of-ask-who', who),
         el(doc, 'span', 'of-ask-meta', metaBits.join(' · ')),
       );
-      card.append(head, el(doc, 'strong', 'of-ask-title', ask.title || ask.ask_id));
-      if (variant === 'deck' && ask.context && ask.context !== ask.title) {
-        card.append(el(doc, 'p', 'of-ask-context', ask.context));
-      }
+      card.append(head);
+      const titleRow = el(doc, 'div', 'of-ask-origin-row');
+      titleRow.append(el(doc, 'strong', 'of-ask-title', ask.title || ask.ask_id));
+      const taskLink = buildTaskDetailLink(model.taskId);
+      if (taskLink) titleRow.append(taskLink);
+      card.append(titleRow);
+      const demandStrip = buildOriginalDemandStrip(ask, draft, model, card);
+      if (demandStrip) card.append(demandStrip);
     }
-    if (ask.question && ask.question !== ask.title) {
-      card.append(el(doc, 'p', 'of-ask-question', ask.question));
+    const bgBox = buildBackgroundBox(ask, draft, model, variant, card);
+    if (bgBox) card.append(bgBox);
+    if (model.question) {
+      const qBox = el(doc, 'div', 'of-ask-q-box');
+      qBox.dataset.role = 'ask-q-box';
+      if (variant !== 'inline') qBox.append(el(doc, 'span', 'of-ask-sec-lbl is-q', '需要你拍板'));
+      const qEl = el(doc, 'div', 'of-ask-question');
+      qEl.dataset.role = 'ask-question';
+      renderProseBlocks(qEl, model.questionBlocks, model.question);
+      qBox.append(qEl);
+      card.append(qBox);
     }
 
-    const groups = groupAskOptions(ask.options);
+    if (isPausedBot) {
+      card.append(el(doc, 'p', 'of-ask-context', 'Bot 已暫停・請回 Orca 處理'));
+      return card;
+    }
+
+    if (ask.can_answer === false) {
+      const cli = ask.kind === 'cli_session';
+      const guide = cli ? '請回原終端機操作。清除提示不會送出批准。'
+        : '請在 Orca 的對應工作區回覆或授權。網頁無法代為批准。';
+      card.append(el(doc, 'p', 'of-ask-question', guide));
+      if (cli || ask.terminal) card.append(terminalAction(ask, draft, cli));
+      return card;
+    }
+
+    if (variant === 'center' && groups.length === 0 && !hasExpandableDetail) {
+      const hintBox = el(doc, 'div', 'of-ap-empty-hint');
+      hintBox.dataset.role = 'ap-empty-hint';
+      hintBox.append(el(doc, 'p', 'of-ap-empty-hint-main', '來源僅附簡短摘要，尚未附選項或詳細決策卡'));
+      const subHint = formatDetailRefHint(ask.detail_ref, ask.project);
+      if (subHint) hintBox.append(el(doc, 'p', 'of-ap-empty-hint-sub', subHint));
+      card.append(hintBox);
+    }
+
+    if (model.recommendationReason) {
+      const recBar = el(doc, 'div', 'of-ap-rec-bar');
+      recBar.dataset.role = 'ap-rec-bar';
+      recBar.append(
+        el(doc, 'span', 'of-ap-rec-tag', '推薦'),
+        el(doc, 'span', 'of-ap-rec-text', stripRecommendationPrefix(model.recommendationReason)),
+      );
+      card.append(recBar);
+    }
+
     const optionButtons = [];
-    for (const group of groups) {
-      const box = el(doc, 'div', 'of-ask-options');
+    const groupStateBadges = new Map();
+    const recBadgeText = variant === 'center' ? '推薦' : '建議';
+    const isMultiGroup = groups.length > 1;
+    const groupsContainer = isMultiGroup ? el(doc, 'div', 'of-ask-groups') : card;
+    if (isMultiGroup) {
+      groupsContainer.dataset.role = 'option-groups';
+      groupsContainer.dataset.groupCount = String(groups.length);
+    }
+    for (let gi = 0; gi < groups.length; gi += 1) {
+      const group = groups[gi];
+      const box = el(doc, 'div', `of-ask-options${isMultiGroup ? ' is-grouped' : ''}`);
       box.setAttribute('role', 'group');
-      box.setAttribute('aria-label', group.question || '回覆選項');
-      if (groups.length > 1 && group.question) box.append(el(doc, 'span', 'of-ask-group', group.question));
+      box.dataset.askGroupBox = String(group.key);
+      box.setAttribute('aria-label', group.question || (isMultiGroup ? `第 ${gi + 1} 題` : '回覆選項'));
+      if (isMultiGroup) {
+        const gHead = el(doc, 'div', 'of-ask-group-head');
+        const gNum = el(doc, 'span', 'of-ask-group-num', `第 ${gi + 1} / ${groups.length} 題`);
+        const gTitle = el(doc, 'span', 'of-ask-group', group.question || `子題 ${gi + 1}`);
+        const gState = el(doc, 'span', 'of-ask-group-state', '未選');
+        gState.dataset.role = 'group-state';
+        gState.dataset.askGroup = String(group.key);
+        groupStateBadges.set(String(group.key), gState);
+        gHead.append(gNum, gTitle, gState);
+        box.append(gHead);
+      }
       for (const opt of group.options) {
+        const pickedVal = draft.picks[group.key];
+        const picked = pickedVal === opt.label || pickedVal === opt.index;
         const btn = el(doc, 'button', `of-ask-opt${opt.recommended ? ' is-recommended' : ''}`);
         btn.type = 'button';
         btn.dataset.askOption = String(opt.index);
+        btn.dataset.askOptionLabel = opt.label;
         btn.dataset.askGroup = String(group.key);
-        btn.setAttribute('aria-pressed', String(draft.picks[group.key] === opt.index));
+        btn.setAttribute('aria-pressed', String(picked));
         const line = el(doc, 'span', 'of-ask-opt-line');
         line.append(el(doc, 'span', 'of-ask-opt-label', opt.label));
-        if (opt.recommended) line.append(el(doc, 'span', 'of-ask-rec', '建議'));
+        const badges = el(doc, 'span', 'of-ask-opt-badges');
+        if (opt.recommended) badges.append(el(doc, 'span', 'of-ask-rec', recBadgeText));
+        const pickedTag = el(doc, 'span', 'of-ask-opt-picked', '已選');
+        pickedTag.hidden = !picked;
+        badges.append(pickedTag);
+        line.append(badges);
         btn.append(line);
         if (opt.detail) btn.append(el(doc, 'span', 'of-ask-opt-detail', opt.detail));
         btn.addEventListener('click', () => {
           if (draft.submitting) return;
-          // A second click on the picked option lets go of it
-          if (draft.picks[group.key] === opt.index) delete draft.picks[group.key];
-          else draft.picks[group.key] = opt.index;
+          // A second click on the picked option lets go of it; store label so option reordering preserves intent
+          if (draft.picks[group.key] === opt.label || draft.picks[group.key] === opt.index) delete draft.picks[group.key];
+          else draft.picks[group.key] = opt.label;
           for (const sib of optionButtons) {
             if (sib.dataset.askGroup !== String(group.key)) continue;
-            sib.setAttribute('aria-pressed', String(draft.picks[group.key] === Number(sib.dataset.askOption)));
+            const isNowPicked = draft.picks[group.key] === sib.dataset.askOptionLabel;
+            sib.setAttribute('aria-pressed', String(isNowPicked));
+            const tag = sib.querySelector('.of-ask-opt-picked');
+            if (tag) tag.hidden = !isNowPicked;
           }
+          syncSelectedState();
           setError('');
         });
         optionButtons.push(btn);
         box.append(btn);
       }
-      card.append(box);
+      groupsContainer.append(box);
     }
+    if (isMultiGroup) card.append(groupsContainer);
+
+    const selectedBar = el(doc, 'div', 'of-ap-selected-bar');
+    selectedBar.dataset.role = 'ap-selected-bar';
+    selectedBar.hidden = true;
+    if (groups.length > 0) card.append(selectedBar);
 
     const form = el(doc, 'form', 'of-ask-form');
     form.noValidate = true;
     const input = el(doc, 'textarea', 'of-input of-ask-input');
     input.name = 'ask_answer';
-    input.rows = groups.length > 0 ? 1 : 2;
+    const baseRows = groups.length > 0 ? 1 : 2;
+    const draftLines = draft.text ? draft.text.split('\n').length : 1;
+    input.rows = Math.min(4, Math.max(baseRows, draftLines));
     input.maxLength = ASK_ANSWER_MAX_CHARS;
-    input.placeholder = groups.length > 0 ? '補充說明（可留空），Enter 送出' : '輸入你的回覆，Enter 送出';
+    input.placeholder = groups.length > 0 ? '補充附註（可留空），Enter 送出' : '輸入你的回覆，Enter 送出';
     input.setAttribute('aria-label', `回覆 ${who}`);
     input.value = draft.text;
     const sendBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-accent of-ask-send', '送出回覆並喚醒');
@@ -295,6 +619,56 @@ export function createOfficeDialogue(ctx) {
     form.append(input, sendBtn);
     const errLine = el(doc, 'p', 'of-ask-error', '');
     errLine.setAttribute('role', 'alert');
+
+    function syncSelectedState() {
+      const pickedText = describeAskPicks(ask, draft.picks);
+      const summary = describeAskPickItems(ask, draft.picks);
+      for (const group of groups) {
+        const badge = groupStateBadges.get(String(group.key));
+        if (!badge) continue;
+        const hasPick = summary.items.some((item) => String(item.key) === String(group.key));
+        badge.textContent = hasPick ? '已選' : '未選';
+        badge.classList.toggle('is-picked', hasPick);
+      }
+      if (groups.length > 0) {
+        selectedBar.hidden = !pickedText;
+        selectedBar.classList.toggle('is-truncated', Boolean(summary.truncated));
+        selectedBar.replaceChildren();
+        if (pickedText) {
+          if (summary.totalGroups > 1) {
+            const headLine = el(doc, 'div', 'of-ap-selected-head');
+            const missing = summary.totalGroups - summary.pickedCount;
+            let statusText = missing > 0
+              ? `已選回覆預覽（${summary.pickedCount}/${summary.totalGroups} 題 · 尚有 ${missing} 題未選）`
+              : `已選回覆預覽（${summary.pickedCount}/${summary.totalGroups} 題皆已選）`;
+            if (summary.truncated) {
+              statusText = `已選回覆預覽（${summary.pickedCount}/${summary.totalGroups} 題 · 超出 ${ASK_OPTION_MAX_CHARS} 字上限，部分尾端選項將截斷）`;
+            }
+            headLine.append(el(doc, 'span', 'of-ap-selected-title', statusText));
+            selectedBar.append(headLine);
+            const listEl = el(doc, 'ul', 'of-ap-selected-list');
+            for (const item of summary.items) {
+              const li = el(doc, 'li', 'of-ap-selected-item');
+              const prefix = item.question ? `${item.index + 1}. ${item.question}：` : `第 ${item.index + 1} 題：`;
+              li.append(el(doc, 'span', 'of-ap-selected-q', prefix), el(doc, 'span', 'of-ap-selected-a', item.label));
+              listEl.append(li);
+            }
+            selectedBar.append(listEl);
+            if (summary.truncated) {
+              selectedBar.append(el(doc, 'p', 'of-ap-selected-warn', `組合選項達 ${summary.fullLength} 字，送出上限為 ${ASK_OPTION_MAX_CHARS} 字；建議在下方輸入框補充簡短結論以確保完整傳達。`));
+            }
+          } else {
+            const singleMsg = summary.truncated
+              ? `已選：${pickedText}…（超出 ${ASK_OPTION_MAX_CHARS} 字上限已截斷，建議於下方補充重點）`
+              : `已選：${pickedText}（點下方按鈕即可送出，或補充附註）`;
+            selectedBar.append(el(doc, 'p', 'of-ap-selected-single', singleMsg));
+          }
+        }
+      }
+      if (!draft.submitting) {
+        sendBtn.textContent = (variant === 'center' && pickedText) ? '確認送出所選並喚醒' : '送出回覆並喚醒';
+      }
+    }
 
     function setError(msg) {
       draft.error = msg || '';
@@ -306,7 +680,8 @@ export function createOfficeDialogue(ctx) {
       card.setAttribute('aria-busy', String(draft.submitting));
       input.disabled = draft.submitting;
       sendBtn.disabled = draft.submitting;
-      sendBtn.textContent = draft.submitting ? '送出中…' : '送出回覆並喚醒';
+      if (draft.submitting) sendBtn.textContent = '送出中…';
+      else syncSelectedState();
       for (const btn of optionButtons) btn.disabled = draft.submitting;
     };
     const autoGrow = () => {
@@ -338,6 +713,13 @@ export function createOfficeDialogue(ctx) {
       } catch (err) {
         draft.submitting = false;
         draft.error = err?.message || '回覆送出失敗，請再試一次';
+        if (err?.code === 'ask_changed' || (err?.status === 409 && !err?.code)) {
+          draft.picks = {};
+          draft.forceRepaint = true;
+          draft.error = '題目已更新，已重新載入最新內容';
+          showFloorToast('題目已更新，已重新載入最新內容');
+          fetchBlockedAsks({ refresh: true }).catch(() => {});
+        }
         // The card on screen may be a rebuilt copy by now: repaint whichever one is there
         repaintAskCards(ask);
       }
@@ -361,8 +743,84 @@ export function createOfficeDialogue(ctx) {
     });
 
     card.append(form, errLine);
+
+    if ((hasExpandableDetail && variant !== 'inline') || (techDetails.length > 0 && variant === 'center')) {
+      const footerDisclosures = el(doc, 'div', 'of-ap-footer-disclosures');
+      if (hasExpandableDetail && variant !== 'inline') {
+        const detWrap = el(doc, 'div', 'of-ap-disclosure');
+        detWrap.dataset.role = 'ap-detail-disclosure';
+        const detBtn = el(doc, 'button', 'of-ap-disclosure-btn', '');
+        detBtn.type = 'button';
+        detBtn.dataset.action = 'toggle-ap-detail';
+        const detBody = el(doc, 'div', 'of-ap-disclosure-body');
+        detBody.dataset.role = 'ap-detail-body';
+        for (const sec of detailSections) {
+          const secEl = el(doc, 'div', 'of-ap-detail-sec');
+          if (sec.label) secEl.append(el(doc, 'span', 'of-ap-detail-lbl', sec.label));
+          secEl.append(el(doc, 'p', 'of-ap-detail-text', sec.text));
+          detBody.append(secEl);
+        }
+        if (detailPreview) {
+          const prevSec = el(doc, 'div', 'of-ap-detail-sec');
+          const headText = `來源預覽：${detailPreview.ref || detailPreview.title || '關聯文件'}${detailPreview.truncated ? '（已截斷）' : ''}`;
+          prevSec.append(el(doc, 'span', 'of-ap-detail-lbl', headText));
+          const pre = el(doc, 'pre', 'of-ap-preview-pre', detailPreview.content);
+          prevSec.append(pre);
+          detBody.append(prevSec);
+        }
+        const applyDet = () => {
+          const open = Boolean(draft.detailOpen);
+          detBtn.setAttribute('aria-expanded', String(open));
+          detBtn.textContent = open
+            ? '收合完整詳情'
+            : (detailPreview ? '展開完整詳情／預覽來源' : '展開完整詳情');
+          detBody.hidden = !open;
+          card.dataset.askSig = askSignature(ask, draft);
+        };
+        detBtn.addEventListener('click', () => {
+          draft.detailOpen = !draft.detailOpen;
+          applyDet();
+        });
+        applyDet();
+        detWrap.append(detBtn, detBody);
+        footerDisclosures.append(detWrap);
+      }
+
+      if (techDetails.length > 0 && variant === 'center') {
+        const techWrap = el(doc, 'div', 'of-ap-tech');
+        techWrap.dataset.role = 'ap-tech-disclosure';
+        const techBtn = el(doc, 'button', 'of-ap-tech-btn', '');
+        techBtn.type = 'button';
+        techBtn.dataset.action = 'toggle-ap-tech';
+        const techList = el(doc, 'div', 'of-ap-tech-list');
+        techList.dataset.role = 'ap-tech-body';
+        for (const item of techDetails) {
+          techList.append(el(doc, 'span', 'of-ap-tech-item', `${item.key}=${item.value}`));
+        }
+        const applyTech = () => {
+          const open = Boolean(draft.techOpen);
+          techBtn.setAttribute('aria-expanded', String(open));
+          techBtn.textContent = open ? '收合技術細節' : `技術細節／原始狀態（${techDetails.length}）`;
+          techList.hidden = !open;
+          card.dataset.askSig = askSignature(ask, draft);
+        };
+        techBtn.addEventListener('click', () => {
+          draft.techOpen = !draft.techOpen;
+          applyTech();
+        });
+        applyTech();
+        techWrap.append(techBtn, techList);
+        footerDisclosures.append(techWrap);
+      }
+      card.append(footerDisclosures);
+    }
+
     setError(draft.error);
     applyBusy();
+    if (draft.text) {
+      autoGrow();
+      Promise.resolve().then(autoGrow);
+    }
     return card;
   }
 
@@ -378,6 +836,7 @@ export function createOfficeDialogue(ctx) {
 
   function handleAskAnswered(ask, result) {
     askDrafts.delete(ask.ask_id);
+    state.handlers.approvalFeed?.remove(ask.ask_id);
     blockedAsksState.asks = blockedAsksState.asks.filter((a) => a.ask_id !== ask.ask_id);
     for (const node of findAskCards(ask.ask_id)) {
       // An Enter-submit leaves the caret in the card: let go of it so the panels may redraw
@@ -393,8 +852,15 @@ export function createOfficeDialogue(ctx) {
     }
   }
 
-  // Keeps the cards that are still wanted (a card being typed in is never rebuilt), drops the answered ones and
-  // adds the new ones in list order
+  function hasSelectionInside(node) {
+    if (!node || typeof win.getSelection !== 'function') return false;
+    const sel = win.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+    return Boolean((sel.anchorNode && node.contains(sel.anchorNode)) || (sel.focusNode && node.contains(sel.focusNode)));
+  }
+
+  // Keeps the cards that are still wanted (a card being typed in or selected is never rebuilt), drops the answered
+  // ones and adds the new ones in list order
   function reconcileAskList(listEl, asks, variant) {
     const have = new Map();
     for (const node of [...listEl.children]) {
@@ -407,8 +873,14 @@ export function createOfficeDialogue(ctx) {
     let prev = null;
     for (const ask of asks) {
       let node = have.get(ask.ask_id);
+      const draft = askDraftFor(ask.ask_id);
       const typing = Boolean(node) && node.contains(doc.activeElement);
-      if (!node || (!typing && node.dataset.askSig !== askSignature(ask, askDraftFor(ask.ask_id)))) {
+      const selecting = Boolean(node) && hasSelectionInside(node);
+      const cardKey = `${ask.card_id || ''}:${ask.card_rev ?? ''}`;
+      const cardChanged = Boolean(node) && node.dataset.askCardKey !== cardKey;
+      const typingInText = typing && doc.activeElement?.tagName === 'TEXTAREA';
+      const skipForFocus = draft.forceRepaint ? false : (cardChanged ? typingInText : (typing || selecting));
+      if (!node || (!skipForFocus && node.dataset.askSig !== askSignature(ask, draft))) {
         const fresh = buildAskCard(ask, variant);
         if (node) node.replaceWith(fresh);
         else if (prev) prev.after(fresh);
@@ -417,6 +889,171 @@ export function createOfficeDialogue(ctx) {
       }
       prev = node;
     }
+  }
+
+  function terminalAction(ask, draft, cli) {
+    const box = el(doc, 'div');
+    const action = cli ? 'dismiss' : 'locate';
+    const button = el(doc, 'button', 'of-btn of-btn-xs', cli ? '清除過期提示' : '定位終端機');
+    button.type = 'button';
+    button.dataset.action = action;
+    button.disabled = draft.submitting;
+    button.addEventListener('click', async () => {
+      if (draft.submitting) return;
+      draft.submitting = true;
+      button.disabled = true;
+      try {
+        const response = await win.fetch(`/api/office/blocked-asks/${action}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': readCsrfToken() },
+          body: JSON.stringify({ ask_id: ask.ask_id, request_id: makeAskRequestId(), wait_token: ask.wait_token }),
+        });
+        const data = await response.json();
+        if (!response.ok || !data.ok) throw new Error(data.message || '操作失敗');
+        draft.error = '';
+        if (cli) {
+          if (data.dismissed) state.handlers.approvalFeed?.remove(ask.ask_id);
+          fetchBlockedAsks().catch(() => {});
+        }
+        showFloorToast(data.message || (cli ? '已清除提示，未送出批准' : '已請 Orca 顯示終端機，請在該處操作'));
+      } catch (err) {
+        draft.error = err.message || '操作失敗，請再試一次';
+      } finally {
+        draft.submitting = false;
+        repaintAskCards(ask);
+      }
+    });
+    box.append(button);
+    if (draft.error) box.append(el(doc, 'p', 'of-ask-error', draft.error));
+    return box;
+  }
+
+  function approvals(includeInDemo = false) {
+    return sim.state.demoMode && !includeInDemo
+      ? []
+      : blockedAsksState.asks.filter(a => a && a.approval !== false && !a.snoozed && !a.bot_paused);
+  }
+
+  function renderApprovals(focusId = '') {
+    const all = approvals();
+    if (focusId) pendingApprovalFocusId = focusId;
+    const activeFocusId = focusId || pendingApprovalFocusId;
+    const matchedAsk = activeFocusId ? findMatchingApprovalAsk(all, activeFocusId) : null;
+    const resolvedFocusId = matchedAsk ? matchedAsk.ask_id : activeFocusId;
+    const badge = bossHudEl.querySelector('[data-role="approval-count"]');
+    if (badge) {
+      badge.textContent = String(all.length);
+      badge.hidden = !all.length;
+    }
+    const list = bossHudEl.querySelector('[data-role="approval-list"]');
+    if (!list) return;
+    const filters = bossHudEl.querySelector('[data-role="approval-filters"]');
+    const sources = [...new Set(all.map(approvalSource))];
+    if (focusId || (matchedAsk && approvalFilter && approvalSource(matchedAsk) !== approvalFilter) || !sources.includes(approvalFilter)) {
+      approvalFilter = '';
+    }
+    const sourcesSig = JSON.stringify(sources);
+    const expectedChips = sources.length > 1 ? sources.length + 1 : 0;
+    if (filters.dataset.sourcesSig === sourcesSig && filters.children.length === expectedChips) {
+      for (const chip of filters.children) {
+        const active = String(chip.dataset?.approvalFilter ?? '') === approvalFilter;
+        chip.classList.toggle('is-active', active);
+        chip.setAttribute('aria-pressed', String(active));
+      }
+    } else {
+      const savedFilterFocus = captureFocusTarget(filters, doc);
+      filters.replaceChildren();
+      filters.dataset.sourcesSig = sourcesSig;
+      if (sources.length > 1) {
+        for (const source of ['', ...sources]) {
+          const b = el(doc, 'button', `of-dec-chip${approvalFilter === source ? ' is-active' : ''}`, source || '全部');
+          b.type = 'button';
+          b.dataset.approvalFilter = source;
+          b.setAttribute('aria-pressed', String(approvalFilter === source));
+          b.addEventListener('click', () => {
+            approvalFilter = source;
+            renderApprovals();
+            list.parentElement.scrollTop = 0;
+          });
+          filters.append(b);
+        }
+      }
+      if (savedFilterFocus && !restoreFocusTarget(filters, savedFilterFocus)) {
+        const allBtn = filters.querySelector('button[data-approval-filter=""]');
+        if (allBtn && !filters.hidden) allBtn.focus({ preventScroll: true });
+      }
+    }
+    filters.hidden = sources.length <= 1;
+    const note = bossHudEl.querySelector('[data-role="approval-note"]');
+    note.textContent = sim.state.demoMode ? '展示期間暫停顯示真實待辦'
+      : blockedAsksState.stale ? '連線中斷，清單可能已過期'
+      : !blockedAsksState.loaded ? '讀取待批准項目中…'
+      : blockedAsksState.partial ? '部分來源暫時無法讀取，僅顯示已確認的項目'
+      : all.length ? '' : '目前沒有待批准或待審核項目';
+    note.hidden = !note.textContent;
+    const diag = bossHudEl.querySelector('[data-role="approval-diagnostics"]');
+    if (diag) {
+      const issues = !sim.state.demoMode && blockedAsksState.partial && Array.isArray(blockedAsksState.sourceIssues)
+        ? blockedAsksState.sourceIssues
+        : [];
+      const diagSig = JSON.stringify(issues);
+      diag.hidden = issues.length === 0;
+      if (diag.dataset.diagSig !== diagSig) {
+        const savedDiagFocus = captureFocusTarget(diag, doc);
+        diag.replaceChildren();
+        diag.dataset.diagSig = diagSig;
+        if (issues.length > 0) {
+          const diagBtn = el(doc, 'button', 'of-approval-diag-btn', '');
+          diagBtn.type = 'button';
+          diagBtn.dataset.action = 'toggle-approval-diag';
+          const diagList = el(doc, 'ul', 'of-approval-diag-list');
+          for (const iss of issues) {
+            diagList.append(el(doc, 'li', 'of-approval-diag-item', `${iss.label || iss.source}：${iss.reason || 'unavailable'}`));
+          }
+          const applyDiag = () => {
+            diagBtn.setAttribute('aria-expanded', String(approvalDiagOpen));
+            diagBtn.textContent = approvalDiagOpen ? '收合來源診斷摘要' : `查看來源診斷摘要（${issues.length}）`;
+            diagList.hidden = !approvalDiagOpen;
+          };
+          diagBtn.addEventListener('click', () => {
+            approvalDiagOpen = !approvalDiagOpen;
+            applyDiag();
+          });
+          applyDiag();
+          diag.append(diagBtn, diagList);
+        }
+        if (savedDiagFocus && !diag.hidden) restoreFocusTarget(diag, savedDiagFocus);
+      }
+    }
+    reconcileAskList(list, all.filter(a => !approvalFilter || approvalSource(a) === approvalFilter), 'center');
+    if (resolvedFocusId) {
+      const target = [...list.children].find(n => n.dataset.askId === resolvedFocusId);
+      if (target) {
+        pendingApprovalFocusId = '';
+        target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: 'nearest' });
+      } else if (blockedAsksState.loaded) {
+        pendingApprovalFocusId = '';
+      }
+    }
+  }
+
+  function syncApprovalBubbles() {
+    const all = approvals();
+    for (const agent of sim.state.agents) {
+      const project = sim.state.floorplan?.roomsById?.[agent.homeRoomId]?.projectId;
+      agent.approvalCount = all.filter(a => (project && a.project === project && !agent.seatIndex) ||
+        (a.bot_name && a.bot_name === agent.label)).length;
+    }
+  }
+
+  function renderNpcApprovals() {
+    const list = botDialogueEl.querySelector('[data-role="npc-approvals"]');
+    if (!list || !botDialogueTarget) return;
+    const mine = approvals().filter(a => (a.project && a.project === botDialogueTarget.project) ||
+      (a.bot_name && a.bot_name === botDialogueTarget.name));
+    reconcileAskList(list, mine, 'npc');
+    list.hidden = !mine.length;
   }
 
   // 等你決定, top of the Command Deck: one card per agent question, three until "還有 N 則" is pressed
@@ -440,6 +1077,28 @@ export function createOfficeDialogue(ctx) {
     }
     const emptyNote = bossHudEl.querySelector('[data-role="decide-empty"]');
     if (emptyNote) emptyNote.hidden = cards.length > 0;
+
+    // Paused-bot items stay strictly read-only inside a collapsed disclosure, never mixed into actionable counts.
+    const pausedZone = bossHudEl.querySelector('[data-role="deck-paused-asks"]');
+    if (pausedZone) {
+      const pausedAsks = sim.state.demoMode
+        ? []
+        : blockedAsksState.asks.filter((a) => a && a.bot_paused === true);
+      pausedZone.hidden = pausedAsks.length === 0;
+      const toggle = pausedZone.querySelector('[data-action="deck-paused-toggle"]');
+      const pausedList = pausedZone.querySelector('[data-role="paused-ask-list"]');
+      const open = Boolean(deckFoldOpen.pausedAsks);
+      if (toggle) {
+        toggle.textContent = open
+          ? `收合已暫停 Bot 項目（${pausedAsks.length}）`
+          : `已暫停 Bot 項目（${pausedAsks.length}）· 請回 Orca 處理`;
+        toggle.setAttribute('aria-expanded', String(open));
+      }
+      if (pausedList) {
+        pausedList.hidden = !open;
+        reconcileAskList(pausedList, open ? pausedAsks : [], 'deck');
+      }
+    }
   }
 
   // Top of a project's drawer: the agent questions that belong to this project
@@ -485,6 +1144,10 @@ export function createOfficeDialogue(ctx) {
   // After the asks changed: a panel nobody is typing in is redrawn whole (its task rows gain or lose their 回覆
   // key); one being typed in only has its ask cards brought up to date
   function refreshAskSurfaces() {
+    syncApprovalBubbles();
+    updateTopHudStates();
+    renderNpcApprovals();
+    if (state.bossHudOpen) renderApprovals();
     if (state.bossHudOpen && state.bossHudTab === 'overview') {
       if (panelIsBusy(bossHudEl)) renderDeckAsks();
       else renderBossHud();
@@ -896,6 +1559,7 @@ export function createOfficeDialogue(ctx) {
     const workCnt = info.roomId === 'boss' && info.summary ? info.summary.totalWorking : info.activeCount;
     const queueCnt = info.roomId === 'boss' && info.summary ? info.summary.totalQueued : info.queuedCount;
     const blockCnt = info.roomId === 'boss' && info.summary ? info.summary.totalBlocked : info.blockedCount;
+    const decisionCnt = info.roomId === 'boss' && info.summary ? (info.summary.totalDecisions || 0) : (info.decisionCount || 0);
 
     // The dot says "someone is on it right now". With sensing (fresh, or gone quiet) that is a live worker or a
     // working bot in this room; in-progress work nobody is seen on keeps its count in the pills but does not light
@@ -920,6 +1584,7 @@ export function createOfficeDialogue(ctx) {
       workCnt,
       queueCnt,
       blockCnt,
+      decisionCnt,
       roomLiveNow ? 1 : 0,
       info.dispatcherActive ? 1 : 0,
       info.dispatchTaskCount || 0,
@@ -958,7 +1623,7 @@ export function createOfficeDialogue(ctx) {
     const dot = el(
       doc,
       'span',
-      'of-rc-dot ' + (blockCnt > 0 && !isDispatcherCard ? 'is-blocked' : dotLive ? 'is-live' : 'is-idle'),
+      'of-rc-dot ' + (blockCnt > 0 && !isDispatcherCard ? 'is-blocked' : dotLive ? 'is-live' : decisionCnt > 0 && !isDispatcherCard ? 'is-decision' : 'is-idle'),
     );
     if (cardAccent) {
       dot.style.backgroundColor = cardAccent;
@@ -983,6 +1648,7 @@ export function createOfficeDialogue(ctx) {
       counts.append(
         el(doc, 'span', 'of-pill is-work', `${packLabels[0]} ${workCnt}`),
         el(doc, 'span', 'of-pill is-queue', `${packLabels[1]} ${queueCnt}`),
+        ...(decisionCnt > 0 ? [el(doc, 'span', 'of-pill is-decision', `待拍板 ${decisionCnt}`)] : []),
         el(doc, 'span', 'of-pill is-block' + (blockCnt > 0 ? ' is-hot' : ''), `${packLabels[2]} ${blockCnt}`),
       );
     }
@@ -1434,7 +2100,10 @@ export function createOfficeDialogue(ctx) {
     });
 
     form.append(prioRow, inputRow, hintLine, errLine);
-    botDialogueEl.append(head, form);
+    const inbox = el(doc, 'div', 'of-ask-list of-npc-approvals');
+    inbox.dataset.role = 'npc-approvals';
+    botDialogueEl.append(head, inbox, form);
+    renderNpcApprovals();
     botDialogueAutoGrow = autoGrow;
     autoGrow();
   }

@@ -165,19 +165,33 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_flush_offline(args: argparse.Namespace) -> int:
     cfg = _load_cfg(args)
-    res = store.mail_flush_offline(args.db, dry_run=bool(args.dry_run), config=cfg)
+    res = store.mail_flush_offline(
+        args.db,
+        dry_run=bool(args.dry_run),
+        tt_db_path=args.tt_db,
+        max_retry=args.max_retry,
+        # An explicit flush means "retry now": skip the per-mail backoff wait (attempts still count)
+        respect_backoff=False,
+        config=cfg,
+    )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         print(
             f"flush-offline: queued={res['queued_count']} delivered={res['delivered']} "
-            f"still_offline={res['still_offline']} dry_run={res['dry_run']}"
+            f"still_offline={res['still_offline']} expired_closed={res.get('expired_closed', 0)} "
+            f"expired_ttl={res.get('expired_ttl', 0)} dead_lettered={res.get('dead_lettered', 0)} "
+            f"dry_run={res['dry_run']}"
         )
     return 0
 
 
+# Program name shown in usage and error text; a wrapper installed under another name sets it before main()
+PROG = "tt mail"
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="tt mail", description="Durable Cross-Agent Mailbox CLI")
+    ap = argparse.ArgumentParser(prog=PROG, description="Durable Cross-Agent Mailbox CLI")
     ap.add_argument("--db", default=None, help="Path to hub SQLite DB (default: TT_HUB_DB or factory.toml)")
     ap.add_argument("--config", default=None, help="Path to factory.toml (default: TT_FACTORY_CONFIG)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -240,6 +254,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fl = sub.add_parser("flush-offline", help="Retry offline_queued pending messages once")
     p_fl.add_argument("--dry-run", action="store_true")
+    p_fl.add_argument("--tt-db", default=None, help="Optional tasks DB path for the closed-task expiration guard")
+    p_fl.add_argument(
+        "--max-retry",
+        type=int,
+        default=store.DEFAULT_OFFLINE_FLUSH_MAX_RETRY,
+        help="Max live retries per flush",
+    )
     p_fl.add_argument("--json", action="store_true")
     p_fl.set_defaults(func=cmd_flush_offline)
 

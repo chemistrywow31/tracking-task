@@ -49,11 +49,12 @@ import {
   createOfficeSelect,
   DIVERGENCE_TARGET,
   DIVERGENCE_ROLL_MS,
-  normalizeDivergenceSiteUrl,
+  DIVERGENCE_SITE_URL,
   formatDivergenceTime,
   sampleDivergenceReading,
   rateDivergence,
   resolveDivergenceRoll,
+  resolveHiddenProjectEntries,
 } from './office-chrome-defs.js';
 
 // The modal's tube canvas is drawn in a fixed 620 x 210 box and scaled by CSS (HiDPI backing store up to 2x)
@@ -65,14 +66,17 @@ const DM_TUBE_TOP = 16;
 const DM_TUBE_BOTTOM = 146;
 const DM_ROLL_STEP_MS = 58;
 const DM_MODE_LABELS = Object.freeze({ time: '01 時間', worldline: '02 世界線' });
-const DM_KICKERS = Object.freeze({ time: '時序觀測 // LOCAL TIME', worldline: '分歧率觀測 // WORLDLINE' });
+const DM_KICKERS = Object.freeze({ time: '時序觀測 // El Psy Kongroo', worldline: '分歧率觀測 // El Psy Kongroo' });
 
 export function createOfficePopovers(ctx) {
   const {
     state, doc, win, selectManager, sim, camera, audio, getActiveLoungeTv, persistPrefs, ytScreenEl, ytFrameSlot,
-    ytTitleEl, customizerPopEl, signPopEl, tvPopEl, audioPopEl, tvLightboxEl, divergencePopEl, updateTopHudStates,
+    ytTitleEl, customizerPopEl, signPopEl, tvPopEl, audioPopEl, scenePopEl, tvLightboxEl, divergencePopEl, updateTopHudStates,
     syncOverlayVisibility,
   } = ctx;
+
+  // Owned by sibling modules. The modules call each other in cycles, so these are bound by link() once all exist.
+  let restoreHiddenEmptyProject, restoreAllHiddenEmptyProjects;
 
   let customizerFacing = 'down';
   let customizerOpen = false;
@@ -97,7 +101,6 @@ export function createOfficePopovers(ctx) {
   let divergenceDom = null;
   let divergencePaintKey = '';
   let divergenceTextKey = '';
-  let divergenceSiteRaw = null; // the preference value the site link was last synced to
   let divergenceMotionQuery = null;
 
   // State this module owns and its siblings also use, published on the shared state object
@@ -121,14 +124,75 @@ export function createOfficePopovers(ctx) {
 
   // Public surface first: every function below is a hoisted declaration
   return {
-    link() {},
+    link() {
+      ({
+        restoreHiddenEmptyProject, restoreAllHiddenEmptyProjects,
+      } = ctx);
+    },
     api: {
       closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openSignPopover, openTvPopover,
       openTheaterLightbox, renderCustomizerPopover, unmountWallYouTubeIframe, computeLoungeTvScreenBox,
       syncLoungeTvOverlay, disableLoungeTvPlayback, renderAudioPopover, openDivergenceMeter, closeDivergenceMeter,
-      tickDivergenceMeter,
+      tickDivergenceMeter, renderSceneHiddenDesks,
     },
   };
+
+  function renderSceneHiddenDesks() {
+    const body = scenePopEl?.querySelector('.of-scene-body');
+    if (!body) return;
+    let box = body.querySelector('[data-role="scene-hidden-desks"]');
+    const hiddenEntries = sim.state.demoMode
+      ? []
+      : resolveHiddenProjectEntries(state.prefs.display.hidden_empty_projects, {
+        tasks: state.tasks,
+        options: state.options,
+      });
+    if (hiddenEntries.length === 0) {
+      if (box) box.remove();
+      return;
+    }
+    if (!box) {
+      box = el(doc, 'div', 'of-scene-group');
+      box.dataset.role = 'scene-hidden-desks';
+      box.setAttribute('role', 'group');
+      box.setAttribute('aria-label', '已隱藏空桌');
+      const viewGroup = body.querySelector('[data-scene-group="view"]');
+      if (viewGroup && typeof viewGroup.after === 'function') viewGroup.after(box);
+      else body.append(box);
+    }
+    box.replaceChildren();
+    const headRow = el(doc, 'div', 'of-scene-row');
+    headRow.append(el(doc, 'span', 'of-scene-title', `已隱藏空桌 (${hiddenEntries.length})`));
+    const allBtn = el(doc, 'button', 'of-btn of-btn-xs', '全部恢復');
+    allBtn.type = 'button';
+    allBtn.dataset.action = 'restore-all-hidden-desks';
+    allBtn.addEventListener('click', () => {
+      allBtn.disabled = true;
+      restoreAllHiddenEmptyProjects().finally(() => {
+        if (allBtn.isConnected) allBtn.disabled = false;
+      });
+    });
+    headRow.append(allBtn);
+    box.append(headRow);
+    for (const entry of hiddenEntries) {
+      const row = el(doc, 'div', 'of-scene-row');
+      row.dataset.hiddenDeskProject = entry.id;
+      const displayName = entry.label && entry.label !== entry.id ? `${entry.label} (${entry.id})` : entry.id;
+      row.append(el(doc, 'span', 'of-muted', displayName));
+      const restoreBtn = el(doc, 'button', 'of-btn of-btn-xs', '恢復顯示');
+      restoreBtn.type = 'button';
+      restoreBtn.dataset.action = 'restore-hidden-desk';
+      restoreBtn.dataset.project = entry.key;
+      restoreBtn.addEventListener('click', () => {
+        restoreBtn.disabled = true;
+        restoreHiddenEmptyProject(entry.key).finally(() => {
+          if (restoreBtn.isConnected) restoreBtn.disabled = false;
+        });
+      });
+      row.append(restoreBtn);
+      box.append(row);
+    }
+  }
 
   function closeCustomizerPopover({ revert = true } = {}) {
     if (!customizerOpen) return;
@@ -1252,10 +1316,9 @@ export function createOfficePopovers(ctx) {
       divergenceMeter = Object.freeze({ mode: divergenceMode, reading, still });
     }
     if (!divergenceOpen || !divergenceDom) return;
-    syncDivergenceSiteLink();
 
     const verdict = divergenceMode === 'worldline' && !rolling ? rateDivergence(reading) : null;
-    const gate = Boolean(verdict && verdict.isGate);
+    const gate = Boolean(verdict && verdict.isSteinsGate);
     // The filament glow breathes in twelve steps a second; a still meter repaints only when a digit changes
     const breathStep = still ? 0 : Math.floor(performance.now() / 83) % 48;
     const paintKey = `${reading}|${gate}|${breathStep}`;
@@ -1285,7 +1348,7 @@ export function createOfficePopovers(ctx) {
       closeDivergenceMeter();
       syncOverlayVisibility();
     });
-    head.append(el(doc, 'strong', 'of-dm-brand', '世界線探測儀'), kicker, closeBtn);
+    head.append(el(doc, 'strong', 'of-dm-brand', 'FGL // 世界線探測儀'), kicker, closeBtn);
 
     const tabRow = el(doc, 'div', 'of-dm-tabs');
     tabRow.setAttribute('role', 'tablist');
@@ -1344,43 +1407,23 @@ export function createOfficePopovers(ctx) {
     const gateBtn = el(doc, 'button', 'of-dm-btn of-dm-btn-gate', `收束至 ${DIVERGENCE_TARGET}`);
     gateBtn.type = 'button';
     gateBtn.dataset.action = 'divergence-gate';
-    gateBtn.title = '直達收束目標世界線';
+    gateBtn.title = '直達 Steins;Gate 世界線';
     gateBtn.addEventListener('click', () => {
       observeDivergence(DIVERGENCE_TARGET);
       tickDivergenceMeter();
     });
-    // Plain link, opened by the user only: the office itself never requests the site. It joins the action row only
-    // while the preferences name a site (syncDivergenceSiteLink)
+    // Plain link, opened by the user only: the office itself never requests the site
     const siteLink = el(doc, 'a', 'of-dm-link');
+    siteLink.href = DIVERGENCE_SITE_URL;
     siteLink.target = '_blank';
     siteLink.rel = 'noopener noreferrer';
     siteLink.dataset.action = 'divergence-site';
-    siteLink.append(el(doc, 'span', null, '開啟世界線探測儀網站'), makeIcon(doc, 'external', 13));
-    actions.append(rescanBtn, gateBtn);
+    siteLink.append(el(doc, 'span', null, '開啟 FGL 世界線探測儀網站'), makeIcon(doc, 'external', 13));
+    actions.append(rescanBtn, gateBtn, siteLink);
 
     card.append(head, tabRow, stage, readout, verdictBox, actions);
     divergencePopEl.replaceChildren(card);
-    return {
-      card, kicker, tabs, canvas, cells, verdictBox, verdictLabel, verdictTitle, verdictCopy, rescanBtn, gateBtn,
-      actions, siteLink,
-    };
-  }
-
-  // The site link exists in the modal only while `divergence_meter.site_url` holds a valid https URL
-  function syncDivergenceSiteLink() {
-    const dom = divergenceDom;
-    if (!dom) return;
-    const raw = state.prefs && state.prefs.divergence_meter ? state.prefs.divergence_meter.site_url : '';
-    if (raw === divergenceSiteRaw) return;
-    divergenceSiteRaw = raw;
-    const url = normalizeDivergenceSiteUrl(raw);
-    if (!url) {
-      dom.siteLink.remove();
-      dom.siteLink.removeAttribute('href');
-      return;
-    }
-    dom.siteLink.href = url;
-    if (dom.siteLink.parentNode !== dom.actions) dom.actions.append(dom.siteLink);
+    return { card, kicker, tabs, canvas, cells, verdictBox, verdictLabel, verdictTitle, verdictCopy, rescanBtn, gateBtn };
   }
 
   function syncDivergenceText(now, reading, rolling, verdict) {
@@ -1389,7 +1432,7 @@ export function createOfficePopovers(ctx) {
     dom.card.dataset.mode = divergenceMode;
     dom.card.dataset.reading = reading;
     dom.card.dataset.rolling = String(rolling);
-    dom.card.dataset.gate = String(Boolean(verdict && verdict.isGate));
+    dom.card.dataset.gate = String(Boolean(verdict && verdict.isSteinsGate));
     dom.kicker.textContent = DM_KICKERS[divergenceMode];
     dom.canvas.setAttribute('aria-label', isTime ? `目前時間 ${reading}` : `世界線變動率 ${reading}`);
     for (const mode of ['time', 'worldline']) {
@@ -1475,7 +1518,7 @@ export function createOfficePopovers(ctx) {
     g.fillStyle = '#77766f';
     g.fillText('DIVERGENCE METER', 34, 178);
     g.textAlign = 'right';
-    g.fillText('IN-14 x 8', DM_W - 34, 178);
+    g.fillText('FGL // IN-14 x 8', DM_W - 34, 178);
 
     const x0 = (DM_W - (DM_TUBE_W * 8 + DM_TUBE_GAP * 7)) / 2;
     const r = DM_TUBE_W / 2;

@@ -291,9 +291,13 @@ def run_gc(
     }
 
 
+# Program name shown in usage and error text; a wrapper installed under another name sets it before main()
+PROG = "tt gc"
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="tt gc",
+        prog=PROG,
         description="Safe squash-aware post-merge GC (never runs git worktree prune)",
     )
     ap.add_argument("repo", help="Path to primary git repository")

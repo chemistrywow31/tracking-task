@@ -83,7 +83,7 @@ flowchart LR
     A["Agent faces a decision"] --> B["Run tt mem match (0 tokens)"]
     B -->|"AUTO_DECIDE"| C["Apply policy directly<br/>(cite policy code in summary)"]
     B -->|"DECIDE_AND_NOTIFY"| D["Proceed without blocking<br/>(notify human; easy override)"]
-    B -->|"MUST_ASK or NO_MATCH_OR_CONFLICT"| E["Ask human with a 4-line<br/>plain-language decision card"]
+    B -->|"MUST_ASK or NO_MATCH_OR_CONFLICT"| E["Ask human with a 5-element<br/>plain-language decision card<br/>(see LLM-TT-OPERATIONS.md)"]
     E --> F["Human picks an option"]
     F --> G["Save reusable rule via tt mem put<br/>(all agents inherit immediately)"]
 ```
@@ -104,20 +104,20 @@ flowchart LR
 
 Beyond software engineering, the **8-bit Live Studio** adapts to any multi-stage workflow without modifying source code or requiring an external orchestrator.
 
-### Cross-Domain Dynamic Pipeline Blueprints (3–6 Stage Workshops)
+### Cross-Domain Dynamic Pipeline Blueprints (3–8 Stage Workshops)
 Three open-source presets ship out of the box:
 
 | Blueprint ID | Workshop | Stages | Default Flow |
 |---|---|---|---|
-| `software-factory` | Software Engineering (`軟體工程產線`) | 6 | `spec` -> `dev` -> `test` -> `review` -> `deploy` -> `done` (`dispatch`/`ready` on intake shelf) |
+| `software-factory` | Software Engineering (`軟體工程產線`) | 7 | `dispatch` -> `spec` -> `dev` -> `test` -> `review` -> `deploy` -> `done` |
 | `content-studio` | Content & Video Studio (`內容影音工作坊`) | 5 | `research` -> `draft` -> `produce` -> `approve` -> `publish` |
 | `ops-desk` | Lightweight Ops Desk (`輕量營運作業流`) | 3 | `intake` -> `execute` -> `done` |
 
-- **Externalized & hot-reloaded**: Personal 3–6 stage blueprints and project bindings live strictly outside Git in `~/.config/tt/pipelines.json` (overridable via `TT_PIPELINES_PATH`). Changes hot-reload into the Live Studio over SSE — no server restart needed.
+- **Externalized & hot-reloaded**: Personal 3–8 stage blueprints and project bindings live strictly outside Git in `~/.config/tt/pipelines.json` (overridable via `TT_PIPELINES_PATH`). Changes hot-reload into the Live Studio over SSE — no server restart needed.
 - **Edit & bind in the UI**: Click **流水線設定** (Pipeline Settings) at the top-right of the Live Studio to create or edit blueprints via the visual form or JSON import/export, or open **員工名冊** (Roster) to bind any project to a specific workshop.
 
 ### 5-Question Customizer Skill (`skills/pipeline-builder/SKILL.md`)
-- [`skills/pipeline-builder/SKILL.md`](../skills/pipeline-builder/SKILL.md) guides an AI agent through a 5-question interview (domain, 3–6 stages, staffing & room blocks, fast-tracks & sensing toggles, preview & project binding) to generate Schema v1 JSON, validate it, and apply it directly to `~/.config/tt/pipelines.json` with immediate SSE hot-reload:
+- [`skills/pipeline-builder/SKILL.md`](../skills/pipeline-builder/SKILL.md) guides an AI agent through a 5-question interview (domain, 3–8 stages, staffing & room blocks, fast-tracks & sensing toggles, preview & project binding) to generate Schema v1 JSON, validate it, and apply it directly to `~/.config/tt/pipelines.json` with immediate SSE hot-reload:
   ```sh
   # Validate Schema v1 JSON and apply to ~/.config/tt/pipelines.json (prefix PYTHONPATH=src when running from checkout)
   python3 -m tt.ui.pipelines validate <blueprint.json>
@@ -154,12 +154,12 @@ Three open-source presets ship out of the box:
 | `src/tt/ops/` | Factory operations: `sync_cli.py`, `sense_cli.py`, `hook_ping.py`, `sre_cli.py`, `verify_merge.py`, `gc_cli.py`, `onboard_cli.py` |
 | `src/tt/ui/` | Loopback Web UI server, store, dynamic pipeline blueprints (`pipelines.py`), requirement-group API, real-time sensing bridge, and 8-bit Live Studio static assets |
 | `src/tt/` | Core task register (`cli.py`, `core_ops.py`, `schema.sql`, `migrate.py`, `migrations/`, `groups.py`, `metrics.py`, `merge.py`, `deps.py`) |
-| `skills/pipeline-builder/` | 5-question interview skill (`SKILL.md`) for designing and applying custom 3–6 stage pipeline blueprints |
+| `skills/pipeline-builder/` | 5-question interview skill (`SKILL.md`) for designing and applying custom 3–8 stage pipeline blueprints |
 | `hooks/` | Portable 0-token runtime heartbeat templates (Claude Code, Gemini, Codex, Grok, Git `post-commit`) and `tt-hook-ping.sh` wrapper |
 | `deploy/selfhost-hub/` | Tailscale-only Hub LaunchAgent installer (`install-hubd.sh`) and zero-restart outbound SRE webhook pusher sidecar (`hub-webhook-pusher`, `install-webhook-pusher.sh`) |
 | `examples/` | Generic config templates (`factory.toml.example`, `local.json.example`, `pipelines.json.example`, `hub-mcp-client-configs.json`, `model-catalog.example.json`, `mcp-client-configs.json`) |
 | `README.md`, `AGENT-README.md` | Reader split at the repository root: `README.md` is the short overview for people; [`AGENT-README.md`](../AGENT-README.md) is the complete install / verify entry point for AI agents |
-| `docs/` | This reference, the two-repo pairing guide ([`docs/PAIRING-WITH-F-TEAM.md`](PAIRING-WITH-F-TEAM.md)), AI agent runbook ([`docs/LLM-TT-OPERATIONS.md`](LLM-TT-OPERATIONS.md)), module map ([`docs/CODEMAP.md`](CODEMAP.md)), and specs |
+| `docs/` | This reference, project onboarding ([`docs/PROJECT-ONBOARDING.md`](PROJECT-ONBOARDING.md)), two-repo pairing ([`docs/PAIRING-WITH-F-TEAM.md`](PAIRING-WITH-F-TEAM.md)), AI agent runbook ([`docs/LLM-TT-OPERATIONS.md`](LLM-TT-OPERATIONS.md)), module map ([`docs/CODEMAP.md`](CODEMAP.md)), and specs |
 | `tests/` | Isolated sandbox test suites (`tests/core/`, `tests/ui/`, `tests/hub/`, `tests/ops/`, `tests/ui/js/`) |
 
 ---

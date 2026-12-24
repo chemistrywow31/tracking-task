@@ -116,3 +116,15 @@ test('router: ?view=pipeline opens the factory line and the address bar is rewri
   // An unknown name is still not a view
   assert.equal(parseQuery('?view=nowhere').view, 'dashboard');
 });
+
+test('global model settings & task model tab: dual entries share one editor and SSE refreshes open model views immediately', () => {
+  const html = readFileSync(new URL('../../../src/tt/ui/static/index.html', import.meta.url), 'utf8');
+  const appJs = readFileSync(new URL('../../../src/tt/ui/static/app.js', import.meta.url), 'utf8');
+  const officePanels = readFileSync(new URL('../../../src/tt/ui/static/office/office-panels.js', import.meta.url), 'utf8');
+  assert.ok(html.includes('id="modelSettingsBtn"'), 'topbar mounts Global Model Settings entry outside <nav>');
+  assert.ok(html.includes('id="modelSettingsDialog"'), 'shared Global Model Settings dialog is mounted once');
+  assert.ok(officePanels.includes('state.options.onOpenModelSettings'), 'Office Boss Deck invokes the shared editor');
+  assert.match(appJs, /createGlobalModelSettingsController\(/, 'app.js wires shared Global Model Settings modal');
+  assert.match(appJs, /createTaskModelTabController\(/, 'app.js wires redesigned Task Models tab');
+  assert.match(appJs, /onChanged:run\(async\(\)=>\{[\s\S]*?showModels\(null,false,true\)[\s\S]*?modelSettingsModal\.reload\(\{silent:true\}\)/, 'SSE changed silently refreshes open Task Models tab and Global modal without scroll reset');
+});

@@ -53,7 +53,7 @@ import {
   normalizeCompanySignPrefs,
   normalizeLoungeTvPrefs,
   resolveBlueprint,
-  buildProjectCatalog,
+  buildProjectCatalog, reconcileHiddenProjects, resolveProjectFocusFloor, findProjectFocusRoom,
   createSelectManager,
   SEAT_PUSH_MS,
   resolveSeatCameraPose,
@@ -146,7 +146,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   let floorToastTimer = null;
   let selectedRoomId = null;
   let bossHudOpen = false;
-  const deckFoldOpen = { groups: false, load: false, attn: false, asks: false };
+  const deckFoldOpen = { groups: false, load: false, attn: false, asks: false, pausedAsks: false };
   let audioPopoverOpen = false;
   let scenePopoverOpen = false;
   let hotkeysOpen = true;
@@ -176,6 +176,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     blueprint: initialBlueprint,
     projects: initialProjects,
     activeProjectsOnly,
+    hiddenEmptyProjects: reconcileHiddenProjects(prefs.display.hidden_empty_projects, { tasks, options }).effectiveHidden,
     dispatcherLabel: options.dispatcherLabel || options.senseData?.dispatcher_label || '',
     dispatcherName: options.dispatcherName || options.senseData?.dispatcher_name || '',
   });
@@ -875,10 +876,20 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     clickSiteControl('create');
   });
 
+  const trendsHudBtn = el(doc, 'button', 'of-btn', '趨勢報表');
+  trendsHudBtn.type = 'button';
+  trendsHudBtn.dataset.control = 'trends-report';
+  trendsHudBtn.title = '開啟開發趨勢與各專案 PR 報表';
+  trendsHudBtn.addEventListener('click', () => {
+    audio.unlock();
+    if (bossHudOpen && state.bossHudTab === 'trends') closeBossHud();
+    else openBossHud('trends');
+  });
+
   // Top-right command strip: one pixel board holding both groups. The floor switcher joins hudLeft from
   // updateFloorSwitcher(), and only on multi-floor offices.
   const hudLeft = el(doc, 'div', 'of-hud-group of-hud-left');
-  hudLeft.append(pipeSelect.el, sceneBtn);
+  hudLeft.append(pipeSelect.el, sceneBtn, trendsHudBtn);
 
   const hudRight = el(doc, 'div', 'of-hud-group of-hud-right');
   hudRight.append(tickerBtn, bossHudBtn, audioBtn, paletteBtn);
@@ -1032,7 +1043,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   divergencePopEl.dataset.panel = 'divergence-pop';
   divergencePopEl.setAttribute('role', 'dialog');
   divergencePopEl.setAttribute('aria-modal', 'true');
-  divergencePopEl.setAttribute('aria-label', '世界線探測儀');
+  divergencePopEl.setAttribute('aria-label', 'FGL 世界線探測儀');
   divergencePopEl.hidden = true;
 
   const scenePopEl = el(doc, 'section', 'of-popover of-scene-pop');
@@ -1169,7 +1180,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     getCurrentOfficePack, readCsrfToken, fetchDecisions, submitBotTalkRequest, getActiveCompanySign,
     getActiveLoungeTv, resolveRenderTheme, closeScenePopover, persistPrefs, showFloorToast, switchOfficeFloor,
     toggleMinimap, setHotkeysOpen, updateTopHudStates, syncOverlayVisibility, zoomByFactor, flyCameraToRoom,
-    officeCommandVerbs, roomDisplayLabel, findRoomHoldingTaskId, startLoop, stopLoop,
+    officeCommandVerbs, roomDisplayLabel, findRoomHoldingTaskId, startLoop, stopLoop, syncSimWorld,
   };
   const dialogue = createOfficeDialogue(ctx);
   const panels = createOfficePanels(ctx);
@@ -1185,7 +1196,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   } = dialogue.api;
   const {
     closeRoomDrawer, renderRoomDrawer, openBossHud, closeBossHud, bossOnWayToSeat, pendingOwnerDecisions,
-    resolveSceneStats, toggleBossHud, updateBossDecisionResults, renderBossHud,
+    resolveSceneStats, toggleBossHud, updateBossDecisionResults, renderBossHud, syncHiddenEmptyProjects,
   } = panels.api;
   const {
     closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openSignPopover, openTvPopover,
@@ -1316,8 +1327,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     );
     demoBtn.setAttribute('aria-pressed', String(isDemo));
 
-    const dashSummary = options.dashboard?.summary;
-    const urgentCount = (Number(dashSummary?.needs_owner) || 0) + (Number(dashSummary?.blocked_total) || 0);
+    const urgentCount = dialogue.api.approvals(true).length;
     bossHudBtn.replaceChildren(makeIcon(doc, 'crown', 14), el(doc, 'span', null, '指令台 (B)'));
     if (urgentCount > 0) {
       bossHudBtn.append(el(doc, 'span', 'of-hud-badge is-alert', String(urgentCount)));
@@ -1384,9 +1394,11 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       blueprint: bp,
       projects,
       activeProjectsOnly,
+      hiddenEmptyProjects: syncHiddenEmptyProjects(),
       dispatcherLabel: options.dispatcherLabel || options.senseData?.dispatcher_label || '',
       dispatcherName: options.dispatcherName || options.senseData?.dispatcher_name || '',
     });
+    dialogue.api.syncApprovalBubbles();
     syncCameraBounds();
   }
 
@@ -1418,11 +1430,11 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   function focusProjectRoom(projectId) {
     const pid = String(projectId || '').trim();
     if (!pid) return false;
-    const onFloor = sim.state.floorplan?.projectFloorMap?.[pid];
+    const onFloor = resolveProjectFocusFloor(sim.state.floorplan, pid);
     if (Number.isInteger(onFloor) && onFloor !== (sim.state.floorIndex || 0)) {
       switchOfficeFloor(onFloor, { fromElevator: false });
     }
-    const room = (sim.state.floorplan?.rooms || []).find((r) => r.kind === 'project' && r.projectId === pid);
+    const room = findProjectFocusRoom(sim.state.floorplan, pid);
     if (!room) return false;
     return flyCameraToRoom(room.id, 1.25);
   }
@@ -1432,10 +1444,10 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   // on every live update and must not pull the camera back.
   function applyProjectFocus(projectId) {
     const pid = typeof projectId === 'string' ? projectId.trim() : '';
+    if (!pid) { lastFocusProject = null; return false; }
     if (pid === (lastFocusProject || '')) return false;
-    lastFocusProject = pid || null;
-    if (!pid) return false;
     if (!focusProjectRoom(pid)) return false;
+    lastFocusProject = pid;
     cameraClaimed = true;
     return true;
   }
@@ -1947,6 +1959,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   // Initial sync & kick off loop
   applyLightingAttr();
   syncMinimapCollapse();
+  syncHiddenEmptyProjects();
   updateTopHudStates();
   setHotkeysOpen(true);
   hotkeysAutoTimer = win.setTimeout(() => {
@@ -1966,6 +1979,12 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   registerPaletteVerbs(true);
   updateTelemetryAttrs();
   fetchOfficePacksIfNeeded();
+  const unsubscribeApprovals = handlers.approvalFeed?.subscribe(dialogue.api.acceptApprovals);
+  handlers.onApprovalReady?.((askId) => {
+    if (bossHudEl.contains(doc.activeElement)) doc.activeElement.blur();
+    openBossHud('approvals');
+    dialogue.api.renderApprovals(askId);
+  });
   startLoop();
 
   // ---------------- Live Host Sync (Zero Canvas / Camera / Boss Reset!)
@@ -2038,9 +2057,9 @@ function createOfficeController(container, initialTasks, initialOptions, initial
             bgmVolume: prefs.audio.bgm_volume,
           });
         }
-        prefs.divergence_meter = incoming.divergence_meter;
         prefs.office_type = incoming.office_type;
         prefs.floor_packs = incoming.floor_packs;
+        prefs.display.hidden_empty_projects = incoming.display.hidden_empty_projects;
       }
     }
 
@@ -2060,6 +2079,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     ) {
       renderRoomDrawer();
     }
+    dialogue.api.syncApprovalBubbles();
     if (bossHudOpen) renderBossHud();
     syncLoungeTvOverlay(true);
     updateRoomCard(true);
@@ -2069,6 +2089,8 @@ function createOfficeController(container, initialTasks, initialOptions, initial
 
   function dispose() {
     if (disposed) return;
+    unsubscribeApprovals?.();
+    handlers.onApprovalReady?.(null);
     // U5-2: remember the scene for the next visit, and take the office verbs back out of the palette
     if (!sim.state.demoMode) {
       saveSceneSnapshot(sceneStorage(), buildSceneSnapshot({

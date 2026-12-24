@@ -51,7 +51,32 @@ HOOK_EVENTS: tuple[tuple[str, str], ...] = (
     ("PostToolUse", "tool_use"),
     ("Stop", "stop"),
 )
-HOOK_NAMES = tuple(name for name, _ in HOOK_EVENTS)
+# Only explicit question tools and prompt notifications signal waits. Other tools
+# and ordinary notifications must never be interpreted as permission requests.
+WAIT_HOOKS = {
+    "claude": (
+        ("PermissionRequest", "permission_request"), ("PreToolUse", "question"),
+        ("Notification", "notification"), ("Elicitation", "elicitation"),
+        ("ElicitationResult", "elicitation_result"), ("PostToolUseFailure", "post_tool_use_failure"),
+        ("UserPromptSubmit", "user_prompt_submit"), ("StopFailure", "stop_failure"),
+        ("Interrupt", "interrupt"), ("SessionEnd", "session_end"),
+    ),
+    "codex": (
+        ("PermissionRequest", "permission_request"), ("PreToolUse", "question"),
+        ("UserPromptSubmit", "user_prompt_submit"), ("Interrupt", "interrupt"), ("SessionEnd", "session_end"),
+    ),
+    "grok": (
+        ("Notification", "notification"), ("PreToolUse", "question"),
+        ("PostToolUseFailure", "post_tool_use_failure"), ("UserPromptSubmit", "user_prompt_submit"),
+        ("StopFailure", "stop_failure"), ("StopCancelled", "stop_cancelled"), ("SessionEnd", "session_end"),
+    ),
+}
+QUESTION_MATCHERS = {
+    "claude": "^AskUserQuestion$",
+    "codex": "^request_user_input$",
+    "grok": "^(ask_user_question|AskUserQuestion)$",
+}
+HOOK_NAMES = tuple(dict.fromkeys(name for events in (HOOK_EVENTS, *WAIT_HOOKS.values()) for name, _ in events))
 NAMED_GROUP = "tt-heartbeat"
 # The paired F-Team lifecycle hook forwards each of these events to tt-hook-ping unless it carries the
 # off flag. An event it already forwards counts as wired, so one tool call is never recorded twice.
@@ -74,7 +99,7 @@ RULES_BODY = """## tt task ledger (operating rules)
   Do not register a duplicate with `tt-sync add`.
 - Move a task with `tt-sync update <id> <spec|dev|test|review|deploy|done|waiting|blocked> --runner <agent>`.
 - Serial slices: chain them with `--after <parent_id>`, or `tt-sync split <parent_id> "<title>" ...`.
-- Before asking a human, check recorded decisions: `tt-mem match "<question>" --project <project> --json`.
+- Before asking a human, check recorded decisions: `tt-mem match "<question>" --project <project> --json`. When asking (`MUST_ASK` / `NO_MATCH_OR_CONFLICT`), attach a plain-language 5-element decision card with full context, tradeoffs, and recommendation via `tt-sync update <id> decision --reason "<background>" --question "<question>" --option "A::tradeoffs" --option "B::tradeoffs" --recommend "A"` (see `docs/LLM-TT-OPERATIONS.md`).
 - Close only after `tt-verify-merge <repo> <sha>` reports `"verified": true`:
   `tt-sync update <id> done --sha <merge_sha>`.
 - Never put secrets, tokens or confidential data into `tt-sync`, `tt-mem` or `tt-mail`.
@@ -169,6 +194,12 @@ def select_harnesses(spec: str | None) -> tuple[list[Harness], list[str]]:
 # ---------------------------------------------------------------------------------------------------
 
 
+def hook_events(harness: Harness) -> tuple[tuple[str, str], ...]:
+    if harness.hooks_style == "named-group":
+        return (("PreInvocation", "session_start"), *HOOK_EVENTS[1:])
+    return HOOK_EVENTS + WAIT_HOOKS.get(harness.key, ())
+
+
 def hook_command(base: str, runtime: str, event: str) -> str:
     """The shell line a harness runs; the program path is quoted only when it needs to be."""
     return f"{shlex.quote(base)} --runtime {runtime} --event {event}"
@@ -199,12 +230,32 @@ def delivers_heartbeat(command: str, event: str) -> bool:
     if HOOK_MARK in command:
         return event in named
     if FORWARDER_MARK in command and FORWARDER_OFF_FLAG not in words:
-        return FORWARDER_EVENTS[event] in named
+        return FORWARDER_EVENTS.get(event) in named
     return False
 
 
 def _has_heartbeat(node: Any, event: str) -> bool:
     return any(delivers_heartbeat(cmd, event) for cmd in _commands_in(node))
+
+
+def _covers_event(node: Any, event: str, harness: Harness) -> bool:
+    """A question callback restricted to an unrelated tool can never detect a wait."""
+    if event != "question":
+        return _has_heartbeat(node, event)
+    expected = QUESTION_MATCHERS[harness.key]
+    # Do not execute a user's regex while inspecting hook configuration.
+    accepted = (None, "", "*", ".*", expected, expected.strip("^$"))
+    return isinstance(node, list) and any(
+        isinstance(group, dict) and group.get("matcher") in accepted and _has_heartbeat(group, event)
+        for group in node
+    )
+
+
+def _named_handlers(doc: Any, name: str) -> list[Any]:
+    """A command under another event (e.g. legacy SessionStart) cannot cover PreInvocation."""
+    if not isinstance(doc, dict):
+        return []
+    return [group[name] for group in doc.values() if isinstance(group, dict) and name in group]
 
 
 def hook_template(harness: Harness, base_command: str = HOOK_SCRIPT) -> dict[str, Any]:
@@ -227,15 +278,17 @@ def merge_hooks(data: Any, harness: Harness, base_command: str, skip: Any = ()) 
         hooks = doc.get("hooks", {})
         if not isinstance(hooks, dict):
             raise MergeError('"hooks" is not an object')
-        for name, event in HOOK_EVENTS:
+        for name, event in hook_events(harness):
             groups = hooks.get(name, [])
             if not isinstance(groups, list):
                 raise MergeError(f'"hooks.{name}" is not a list')
-            if name in skip or _has_heartbeat(groups, event):
+            if name in skip or _covers_event(groups, event, harness):
                 continue
             group: dict[str, Any] = {}
             if name == "PostToolUse":
                 group["matcher"] = harness.matcher
+            elif name == "PreToolUse":
+                group["matcher"] = QUESTION_MATCHERS[harness.key]
             group["hooks"] = [_hook_entry(hook_command(base_command, harness.runtime, event))]
             doc.setdefault("hooks", hooks).setdefault(name, groups).append(group)
             added.append(name)
@@ -245,8 +298,8 @@ def merge_hooks(data: Any, harness: Harness, base_command: str, skip: Any = ()) 
     group_doc = doc.get(NAMED_GROUP, {})
     if not isinstance(group_doc, dict):
         raise MergeError(f'"{NAMED_GROUP}" is not an object')
-    for name, event in HOOK_EVENTS:
-        if name in skip or _has_heartbeat(doc, event):
+    for name, event in hook_events(harness):
+        if name in skip or (name == "PreInvocation" and "SessionStart" in skip) or _has_heartbeat(_named_handlers(doc, name), event):
             continue
         entry = _hook_entry(hook_command(base_command, harness.runtime, event))
         slot = group_doc.get(name, [])
@@ -261,9 +314,9 @@ def merge_hooks(data: Any, harness: Harness, base_command: str, skip: Any = ()) 
 def missing_hook_events(data: Any, harness: Harness) -> list[str]:
     scope = data.get("hooks", {}) if (harness.hooks_style == "events" and isinstance(data, dict)) else data
     missing = []
-    for name, event in HOOK_EVENTS:
-        node = scope.get(name) if (harness.hooks_style == "events" and isinstance(scope, dict)) else scope
-        if not _has_heartbeat(node, event):
+    for name, event in hook_events(harness):
+        node = scope.get(name) if (harness.hooks_style == "events" and isinstance(scope, dict)) else _named_handlers(scope, name)
+        if not _covers_event(node, event, harness):
             missing.append(name)
     return missing
 
@@ -425,7 +478,7 @@ def covered_elsewhere(harness: Harness) -> dict[str, Path]:
                 missing = missing_hook_events(_load_json(path), harness)
             except MergeError:
                 continue
-            for name in HOOK_NAMES:
+            for name, _ in hook_events(harness):
                 if name not in missing:
                     covered.setdefault(name, path)
     return covered
@@ -719,19 +772,22 @@ def _doctor_harness(harness: Harness, *, requested: bool) -> list[dict[str, str]
         checks.append(_check(f"hooks:{harness.key}", FAIL, f"{hooks_path}: {exc}", "repair the JSON, then re-run " + fix))
     else:
         missing = [name for name in missing_hook_events(docs[0], harness) if name not in covered]
-        where = str(hooks_path) if len(missing_hook_events(docs[0], harness)) < len(HOOK_EVENTS) or not covered else ""
+        where = str(hooks_path) if len(missing_hook_events(docs[0], harness)) < len(hook_events(harness)) or not covered else ""
         where = ", ".join(x for x in (where, _files_of(covered)) if x)
-        if len(missing) == len(HOOK_EVENTS):
+        if len(missing) == len(hook_events(harness)):
             checks.append(_check(f"hooks:{harness.key}", WARN, f"{hooks_path}: no heartbeat hooks wired", fix))
         elif missing:
             checks.append(_check(f"hooks:{harness.key}", FAIL, f"{where}: heartbeat missing for {', '.join(missing)}", fix))
         else:
-            delivering = {c for d in docs for c in _commands_in(d) if any(delivers_heartbeat(c, event) for _, event in HOOK_EVENTS)}
+            delivering = {c for d in docs for c in _commands_in(d) if any(delivers_heartbeat(c, event) for _, event in hook_events(harness))}
             dead = sorted(c for c in delivering if not _command_resolves(c))
             if dead:
                 checks.append(_check(f"hooks:{harness.key}", FAIL, f"hook command not found: {dead[0].split(' ', 1)[0]}", "./scripts/install-cli (or put tt-hook-ping.sh on the harness PATH)"))
             else:
-                checks.append(_check(f"hooks:{harness.key}", PASS, f"{where}: SessionStart, PostToolUse, Stop"))
+                events = ", ".join(name for name, _ in hook_events(harness))
+                if harness.hooks_style == "named-group":
+                    events += " (liveness only, no native permission event)"
+                checks.append(_check(f"hooks:{harness.key}", PASS, f"{where}: {events}"))
 
     mcp_path = home / harness.mcp_file
     try:

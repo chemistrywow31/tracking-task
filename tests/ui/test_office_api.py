@@ -304,7 +304,7 @@ class OfficeApiTests(unittest.TestCase):
         self.assertEqual(snap['ok'], True)
         self.assertEqual(snap['version'], 1)
         self.assertEqual(snap['camera'], dict(follow_boss=True, default_zoom=1.15, minimap_open=True))
-        self.assertEqual(snap['display'], dict(active_projects_only=False, show_path_preview=True))
+        self.assertEqual(snap['display'], dict(active_projects_only=False, show_path_preview=True, hidden_empty_projects=[]))
         self.assertEqual(snap['audio'], dict(sfx_enabled=False, bgm_enabled=False, sfx_volume=0.6, bgm_volume=0.35))
         self.assertEqual(snap['boss_avatar']['skin'], '#f4c7a1')
         self.assertEqual(snap['boss_avatar']['hair_style'], 'part')
@@ -360,7 +360,7 @@ class OfficeApiTests(unittest.TestCase):
         st_u, _, updated = self._call(srv, 'POST', '/api/office/prefs', body, csrf=True)
         self.assertEqual(st_u, 200)
         self.assertEqual(updated['camera'], dict(follow_boss=False, default_zoom=1.5, minimap_open=True))
-        self.assertEqual(updated['display'], dict(active_projects_only=False, show_path_preview=True))
+        self.assertEqual(updated['display'], dict(active_projects_only=False, show_path_preview=True, hidden_empty_projects=[]))
         self.assertEqual(updated['boss_avatar']['hair_style'], 'side_swept')
         self.assertEqual(updated['boss_avatar']['top_style'], 'lab_coat')
         self.assertEqual(updated['boss_avatar']['top_color'], '#10b981')
@@ -405,7 +405,7 @@ class OfficeApiTests(unittest.TestCase):
         self.assertEqual(st_b, 200)
         self.assertEqual(bound['camera']['default_zoom'], 0.45)
         self.assertEqual(bound['audio'], dict(sfx_enabled=True, bgm_enabled=True, sfx_volume=0.0, bgm_volume=1.0))
-        self.assertEqual(bound['display'], dict(active_projects_only=True, show_path_preview=False))
+        self.assertEqual(bound['display'], dict(active_projects_only=True, show_path_preview=False, hidden_empty_projects=[]))
 
         # Validation failures -> 400
         bad_cases = [
@@ -1096,7 +1096,14 @@ class OfficeApiTests(unittest.TestCase):
             self.assertEqual(body_bp['code'], 'invalid_lounge_tv')
 
     def test_special_characters_prefs_merge_validation_and_asset_serving(self):
-        self.assertEqual(office_mod.VALID_CHARACTER_IDS, ('cloud', 'tifa', 'mj', 'heisenberg', 'saul'))
+        self.assertEqual(
+            office_mod.VALID_CHARACTER_IDS,
+            (
+                'cloud', 'tifa', 'mj', 'heisenberg', 'saul', 'kurisu', 'kyouma',
+                'gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji',
+                'bikini_fish',
+            ),
+        )
         srv = self._start_server()
 
         # 1) Defaults include empty boss_avatar.character_id and empty agent_characters dict
@@ -1105,7 +1112,7 @@ class OfficeApiTests(unittest.TestCase):
         self.assertEqual(snap['boss_avatar']['character_id'], '')
         self.assertEqual(snap['agent_characters'], {})
 
-        # 2) boss_avatar.character_id accepts all 5 valid IDs and clears with "" / None
+        # 2) boss_avatar.character_id accepts all 16 valid IDs and clears with "" / None
         for cid in office_mod.VALID_CHARACTER_IDS:
             st_c, _, res_c = self._call(
                 srv, 'POST', '/api/office/prefs',
@@ -1280,7 +1287,7 @@ class OfficeApiTests(unittest.TestCase):
         ):
             for theme_suffix in ('night', 'day'):
                 special_urls.append(f'/assets/office/diorama/masks/{v2_mask}_{theme_suffix}.png')
-        self.assertEqual(len(special_urls), 114)
+        self.assertEqual(len(special_urls), 270)
         for url in special_urls:
             st_sp, hdrs_sp, raw_sp = self._raw_request(srv_real, 'GET', url)
             self.assertEqual(st_sp, 200, url)
@@ -1288,99 +1295,204 @@ class OfficeApiTests(unittest.TestCase):
             self.assertEqual(hdrs_sp.get('content-security-policy'), SERVER['CSP'], url)
             self.assertTrue(raw_sp.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
 
-    def test_divergence_table_assets_are_served(self):
-        # The two side-table props are served as PNG with the page CSP, at the delivered size
+    def test_steins_gate_characters_and_divergence_table_assets(self):
+        # Both characters are selectable for the Boss and assignable to staff
+        srv = self._start_server()
+        for cid in ('kurisu', 'kyouma'):
+            self.assertIn(cid, office_mod.VALID_CHARACTER_IDS)
+            st, _, res = self._call(
+                srv, 'POST', '/api/office/prefs', {'boss_avatar': {'character_id': cid}}, csrf=True,
+            )
+            self.assertEqual(st, 200, cid)
+            self.assertEqual(res['boss_avatar']['character_id'], cid)
+        st_a, _, res_a = self._call(
+            srv, 'POST', '/api/office/prefs',
+            {'agent_characters': {'agent:dept:spec': 'kyouma', 'agent:project:dev:alpha': 'kurisu'}},
+            csrf=True,
+        )
+        self.assertEqual(st_a, 200)
+        self.assertEqual(res_a['agent_characters'], {
+            'agent:dept:spec': 'kyouma',
+            'agent:project:dev:alpha': 'kurisu',
+        })
+        disk_obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
+        self.assertEqual(disk_obj['boss_avatar']['character_id'], 'kyouma')
+        self.assertEqual(disk_obj['agent_characters']['agent:project:dev:alpha'], 'kurisu')
+
+        # All 48 character sheets (13 stand / walk / work / coffee + 11 chair actions each) and the two side-table
+        # props are served as PNG with the page CSP, at the delivered size
+        special_poses = (
+            'down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b',
+            'right_idle', 'right_walk_a', 'right_walk_b', 'work_right', 'work_up', 'work_down', 'coffee_left',
+        )
+        chair_poses = tuple(
+            f'{emotion}_{facing}'
+            for emotion in ('rock', 'rush', 'think', 'frustrated', 'happy')
+            for facing in ('down', 'up')
+        ) + ('work_left',)
+        sized = {}
+        for cid in ('kurisu', 'kyouma'):
+            for pose in special_poses:
+                walk = pose.split('_')[0] in ('down', 'up', 'right')
+                sized[f'/assets/office/sprites/special/{cid}_{pose}.png'] = (128, 136) if walk else None
+            for pose in chair_poses:
+                size = (128, 136) if pose == 'work_left' else None
+                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = size
+        self.assertEqual(len(sized), 48)
+        sized['/assets/office/props/divergence_table_day.png'] = (96, 84)
+        sized['/assets/office/props/divergence_table_night.png'] = (96, 84)
+
         srv_real = self._start_server(static_dir=SERVER['STATIC'])
-        for theme in ('day', 'night'):
-            url = f'/assets/office/props/divergence_table_{theme}.png'
+        for url, size in sized.items():
             st_png, hdrs, raw = self._raw_request(srv_real, 'GET', url)
             self.assertEqual(st_png, 200, url)
             self.assertEqual(hdrs.get('content-type'), 'image/png', url)
             self.assertEqual(hdrs.get('content-security-policy'), SERVER['CSP'], url)
             self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
-            self.assertEqual(struct.unpack('>II', raw[16:24]), (96, 84), url)
+            if size:
+                self.assertEqual(struct.unpack('>II', raw[16:24]), size, url)
 
-    def test_divergence_meter_site_url_is_a_preference_with_no_default(self):
-        site = 'https://meter.example.test/worldline/'
+    def test_hunter_titan_jujutsu_cast_prefs_and_assets(self):
+        cast = ('gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji')
+        self.assertEqual(office_mod.VALID_CHARACTER_IDS[7:16], cast)
+
+        # Each of the nine is selectable for the Boss
         srv = self._start_server()
-
-        # No site until the owner names one: the meter's link has nothing to point at
-        self.assertEqual(office_mod.DEFAULT_DIVERGENCE_METER, {'site_url': ''})
-        self.assertEqual(office_mod.default_prefs()['divergence_meter'], {'site_url': ''})
-        st, _, snap = self._call(srv, 'GET', '/api/office/prefs')
-        self.assertEqual(st, 200)
-        self.assertEqual(snap['divergence_meter'], {'site_url': ''})
-
-        # A plain https address is saved (trimmed), written to the file and returned by a later read
-        st, _, res = self._call(
-            srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': f'  {site} '}}, csrf=True,
-        )
-        self.assertEqual(st, 200)
-        self.assertEqual(res['divergence_meter'], {'site_url': site})
-        self.assertEqual(json.loads(self.prefs_path.read_text(encoding='utf-8'))['divergence_meter'], {'site_url': site})
-        st, _, snap = self._call(srv, 'GET', '/api/office/prefs')
-        self.assertEqual(snap['divergence_meter'], {'site_url': site})
-
-        # Saving another section leaves it alone
-        st, _, res = self._call(srv, 'POST', '/api/office/prefs', {'camera': {'minimap_open': False}}, csrf=True)
-        self.assertEqual(st, 200)
-        self.assertEqual(res['divergence_meter'], {'site_url': site})
-
-        # Anything that is not a plain https address with a host is refused and the saved value stays
-        refused = (
-            'http://meter.example.test/', 'meter.example.test', '/worldline/', 'javascript:alert(1)',
-            'data:text/html,x', 'ftp://meter.example.test/', 'https://', 'https:///worldline',
-            'https://meter.example.test:8443/', 'https://meter.example.test:443/',
-            'https://meter.example.test/a b', 'https://meter.example.test/a\nb',
-            'https://meter.example.test/' + 'a' * office_mod.MAX_SITE_URL_LEN, 42, True, ['x'], {'url': site},
-        )
-        for bad in refused:
-            st, _, body = self._call(
-                srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': bad}}, csrf=True,
-            )
-            self.assertEqual(st, 400, repr(bad)[:60])
-            self.assertEqual(body['code'], 'invalid', repr(bad)[:60])
-        for bad_section in ('x', ['x'], {'site_url': site, 'href': site}):
-            st, _, body = self._call(srv, 'POST', '/api/office/prefs', {'divergence_meter': bad_section}, csrf=True)
-            self.assertEqual(st, 400, repr(bad_section)[:60])
-        # An address that carries a credential (userinfo or a token parameter) is refused as sensitive, never stored
-        # (both addresses are put together here, so the source holds nothing shaped like a mail address or a key)
-        account = 'user'
-        userinfo_url = f'https://{account}@meter.example.test/'
-        token_url = 'https://meter.example.test/?' + '='.join(('token', 'x' * 16))
-        for bad in (userinfo_url, token_url):
-            st, _, body = self._call(
-                srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': bad}}, csrf=True,
-            )
-            self.assertEqual(st, 422, bad)
-            self.assertEqual(body['code'], 'sensitive', bad)
-        # The validator itself refuses userinfo as well, should the scan ever change
-        self.assertEqual(office_mod._val_site_url(userinfo_url), (False, None))
-        self.assertEqual(office_mod._val_site_url(userinfo_url.replace(account, account + ':pw')), (False, None))
-        self.assertEqual(json.loads(self.prefs_path.read_text(encoding='utf-8'))['divergence_meter'], {'site_url': site})
-
-        # '' or null clears it again
-        for empty in ('', '   ', None):
-            self._call(srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': site}}, csrf=True)
+        for cid in cast:
             st, _, res = self._call(
-                srv, 'POST', '/api/office/prefs', {'divergence_meter': {'site_url': empty}}, csrf=True,
+                srv, 'POST', '/api/office/prefs', {'boss_avatar': {'character_id': cid}}, csrf=True,
             )
-            self.assertEqual(st, 200, repr(empty))
-            self.assertEqual(res['divergence_meter'], {'site_url': ''}, repr(empty))
+            self.assertEqual(st, 200, cid)
+            self.assertEqual(res['boss_avatar']['character_id'], cid)
 
-        # A hand-edited file with an address the validator would refuse reads as unset
-        for raw in ('http://meter.example.test/', 'javascript:alert(1)', 7, None, {'x': 1}):
-            obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
-            obj['divergence_meter'] = {'site_url': raw}
-            self.prefs_path.write_text(json.dumps(obj), encoding='utf-8')
-            self.assertEqual(office_mod.load_prefs(self.prefs_path)['divergence_meter'], {'site_url': ''}, repr(raw))
-        obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
-        obj['divergence_meter'] = 'https://meter.example.test/'
-        self.prefs_path.write_text(json.dumps(obj), encoding='utf-8')
-        self.assertEqual(office_mod.load_prefs(self.prefs_path)['divergence_meter'], {'site_url': ''})
-        obj['divergence_meter'] = {'site_url': site}
-        self.prefs_path.write_text(json.dumps(obj), encoding='utf-8')
-        self.assertEqual(office_mod.load_prefs(self.prefs_path)['divergence_meter'], {'site_url': site})
+        # All nine cast onto nine staff seats in one save; the file on disk and a later read agree
+        seats = {f'agent:project:dev:seat{i}': cid for i, cid in enumerate(cast)}
+        st_a, _, res_a = self._call(srv, 'POST', '/api/office/prefs', {'agent_characters': seats}, csrf=True)
+        self.assertEqual(st_a, 200)
+        self.assertEqual(res_a['agent_characters'], seats)
+        disk_obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
+        self.assertEqual(disk_obj['agent_characters'], seats)
+        self.assertEqual(disk_obj['boss_avatar']['character_id'], 'yuji')
+        st_g, _, snap = self._call(srv, 'GET', '/api/office/prefs')
+        self.assertEqual(st_g, 200)
+        self.assertEqual(snap['agent_characters'], seats)
+        self.assertEqual(snap['boss_avatar']['character_id'], 'yuji')
+
+        # A near-miss id is refused and leaves the saved cast alone
+        st_bad, _, body_bad = self._call(
+            srv, 'POST', '/api/office/prefs', {'agent_characters': {'agent:project:dev:seat0': 'Gon'}}, csrf=True,
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(body_bad['code'], 'invalid')
+        self.assertEqual(json.loads(self.prefs_path.read_text(encoding='utf-8'))['agent_characters'], seats)
+
+        # All 216 sheets (13 stand / walk / work / coffee + 11 chair actions each) are served as PNG with the page
+        # CSP, byte for byte as bundled; walk frames and the side-on work sheet at the unified 128 x 136
+        special_poses = (
+            'down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b',
+            'right_idle', 'right_walk_a', 'right_walk_b', 'work_right', 'work_up', 'work_down', 'coffee_left',
+        )
+        chair_poses = tuple(
+            f'{emotion}_{facing}'
+            for emotion in ('rock', 'rush', 'think', 'frustrated', 'happy')
+            for facing in ('down', 'up')
+        ) + ('work_left',)
+        sized = {}
+        for cid in cast:
+            for pose in special_poses:
+                walk = pose.split('_')[0] in ('down', 'up', 'right')
+                sized[f'/assets/office/sprites/special/{cid}_{pose}.png'] = (128, 136) if walk else None
+            for pose in chair_poses:
+                size = (128, 136) if pose == 'work_left' else None
+                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = size
+        self.assertEqual(len(sized), 216)
+
+        srv_real = self._start_server(static_dir=SERVER['STATIC'])
+        for url, size in sized.items():
+            st_png, hdrs, raw = self._raw_request(srv_real, 'GET', url)
+            self.assertEqual(st_png, 200, url)
+            self.assertEqual(hdrs.get('content-type'), 'image/png', url)
+            self.assertEqual(hdrs.get('content-security-policy'), SERVER['CSP'], url)
+            self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
+            self.assertEqual(raw, (Path(SERVER['STATIC'])/url.lstrip('/')).read_bytes(), url)
+            if size:
+                self.assertEqual(struct.unpack('>II', raw[16:24]), size, url)
+
+    def test_bikini_fish_prefs_and_assets(self):
+        cid = 'bikini_fish'
+        self.assertEqual(office_mod.VALID_CHARACTER_IDS[-1], cid)
+
+        # Selectable for both Boss and staff seats, persisted to disk and survives reload
+        srv = self._start_server()
+        st_b, _, res_b = self._call(
+            srv, 'POST', '/api/office/prefs', {'boss_avatar': {'character_id': cid}}, csrf=True,
+        )
+        self.assertEqual(st_b, 200)
+        self.assertEqual(res_b['boss_avatar']['character_id'], cid)
+
+        seats = {
+            'agent:project:dev:north_seat': cid,
+            'agent:project:dev:south_seat': cid,
+            'agent:dept:spec': cid,
+        }
+        st_a, _, res_a = self._call(srv, 'POST', '/api/office/prefs', {'agent_characters': seats}, csrf=True)
+        self.assertEqual(st_a, 200)
+        self.assertEqual(res_a['agent_characters'], seats)
+
+        disk_obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
+        self.assertEqual(disk_obj['boss_avatar']['character_id'], cid)
+        self.assertEqual(disk_obj['agent_characters'], seats)
+
+        st_g, _, snap = self._call(srv, 'GET', '/api/office/prefs')
+        self.assertEqual(st_g, 200)
+        self.assertEqual(snap['boss_avatar']['character_id'], cid)
+        self.assertEqual(snap['agent_characters'], seats)
+
+        # Near-miss IDs rejected cleanly without clobbering saved prefs
+        for bad in ('Bikini_Fish', 'bikini-fish', 'bikinifish'):
+            st_bad, _, body_bad = self._call(
+                srv, 'POST', '/api/office/prefs', {'boss_avatar': {'character_id': bad}}, csrf=True,
+            )
+            self.assertEqual(st_bad, 400, bad)
+            self.assertEqual(body_bad['code'], 'invalid')
+        self.assertEqual(json.loads(self.prefs_path.read_text(encoding='utf-8'))['boss_avatar']['character_id'], cid)
+
+        # All 24 sheets served 200 image/png with page CSP, exact bytes & expected heights
+        special_poses = (
+            'down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b',
+            'right_idle', 'right_walk_a', 'right_walk_b', 'work_right', 'work_up', 'work_down', 'coffee_left',
+        )
+        chair_poses = tuple(
+            f'{emotion}_{facing}'
+            for emotion in ('rock', 'rush', 'think', 'frustrated', 'happy')
+            for facing in ('down', 'up')
+        ) + ('work_left',)
+        sized = {}
+        for pose in special_poses:
+            walk = pose.split('_')[0] in ('down', 'up', 'right')
+            sized[f'/assets/office/sprites/special/{cid}_{pose}.png'] = (128, 136) if walk else ('h', 116)
+        for pose in chair_poses:
+            if pose == 'work_left':
+                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = (128, 136)
+            elif pose.startswith('happy_'):
+                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = ('h', 128)
+            else:
+                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = ('h', 126)
+        self.assertEqual(len(sized), 24)
+
+        srv_real = self._start_server(static_dir=SERVER['STATIC'])
+        for url, spec in sized.items():
+            st_png, hdrs, raw = self._raw_request(srv_real, 'GET', url)
+            self.assertEqual(st_png, 200, url)
+            self.assertEqual(hdrs.get('content-type'), 'image/png', url)
+            self.assertEqual(hdrs.get('content-security-policy'), SERVER['CSP'], url)
+            self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
+            self.assertEqual(raw, (Path(SERVER['STATIC']) / url.lstrip('/')).read_bytes(), url)
+            w, h = struct.unpack('>II', raw[16:24])
+            if spec[0] == 'h':
+                self.assertEqual(h, spec[1], f'{url} height {h} != {spec[1]}')
+            else:
+                self.assertEqual((w, h), spec, url)
 
     def test_wave_b_office_packs_discovery_validation_and_prefs(self):
         srv = self._start_server()

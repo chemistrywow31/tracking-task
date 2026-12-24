@@ -3,16 +3,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
 import hmac
 import json
-import re
 from pathlib import Path
-import runpy
 import sys
 import threading
 import unittest
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from stagec_helpers import (EXAMPLE, FALLBACK_COLUMNS, FIXTURE, HERE, StageCBase, T0, T_AFTER, core, store)  # noqa: E402
+from stagec_helpers import (EXAMPLE, FIXTURE, StageCBase, T0, T_AFTER, core, store)  # noqa: E402
 from ttenv import BIN, EXAMPLES, FIXTURES, load  # noqa: E402,F401
 
 STAGE_B_ROUTE = ['mode', 'segment', 'status', 'harness', 'model', 'effort', 'label', 'resolved_model', 'cli_model',
@@ -214,7 +212,7 @@ class FallbackTests(StageCBase):
         self.assertEqual(self.fallback_events(), [])
         shown = self.ok('model', 'chain', 'show', key)['chains']
         self.assertEqual(shown['dev']['chain_source'], 'project')
-        self.assertEqual([(l['harness'], l['model'], l['effort']) for l in shown['spec']['links']], [('agy', None, None)])
+        self.assertEqual([(lnk['harness'], lnk['model'], lnk['effort']) for lnk in shown['spec']['links']], [('agy', None, None)])
         self.assertEqual((shown['dev']['links'], shown['ship']['links']), ([], []))
 
     def test_f12_expired_quota_is_unknown(self):
@@ -496,13 +494,16 @@ class FallbackTests(StageCBase):
     def test_retarget_keeps_default_origin(self):
         """PR-1B fix1: a retarget moves the model but a default row stays default, so rule 3 still ignores it."""
         a = self.registered('demo')
-        spec = lambda: self.db.execute("SELECT model,origin,default_rule FROM task_model WHERE task_id=? AND segment='spec'",
-                                       (a,)).fetchone()
+        def spec():
+            return self.db.execute(
+                "SELECT model,origin,default_rule FROM task_model WHERE task_id=? AND segment='spec'",
+                (a,),
+            ).fetchone()
         before = spec()
         self.assertEqual((before['model'], before['origin']), ('opus', 'default'))
         self.ok('model', 'retarget', 'claude-code', 'opus', '--to', 'sonnet')
         self.assertEqual(tuple(spec()), ('sonnet', 'default', 'retarget:'+before['default_rule']))
-        import tt.deps as deps
+        from tt import deps
         self.db.execute('UPDATE task SET segment=NULL WHERE id=?', (a,))
         row = self.db.execute('SELECT * FROM task WHERE id=?', (a,)).fetchone()
         self.assertEqual(deps.derive(self.db, row, {}), ('MERGED', 'default-null-segment'))
@@ -544,24 +545,48 @@ class FallbackTests(StageCBase):
         self.assertEqual(tuple(row), ('sonnet', 'retarget-pin-v2', at))
 
     def test_ui_undo_after_retarget_restores_default(self):
-        """Review follow-up: 復原 after a UI edit of a retargeted default row goes through model/reset (app.js reads
-        the view's default_rule, set only on stored-default rows), so the row is a plain default again and rule 3
-        still ignores it; model/set(before) would leave origin='ui' and make the parent SPEC-READY."""
+        """Review follow-up: restoring default after a retargeted row preserves default_rule on legacy model/reset
+        so rule 3 ignores it, and the refactored Task model tab (model-settings.js) restores via model/inherit
+        so external resolution suppresses any legacy manual row and follows Global."""
         a = self.registered('demo')
         rule = self.db.execute("SELECT default_rule FROM task_model WHERE task_id=? AND segment='spec'", (a,)).fetchone()[0]
         self.ok('model', 'retarget', 'claude-code', 'opus', '--to', 'sonnet')
         before = store['read'](self.db, a, catalog_path=self.catalog)['routes']['spec']
+        self.assertEqual((before.get('origin'), before.get('default_rule')), ('cli', 'retarget:' + rule))
         self.mut(a, 'model/set', dict(segment='spec', harness=before['harness'], model='opus', effort=before['effort']))
-        # The undo choice at app.js `const undo=<condition>?['model/reset',…]:['model/set',…]`, evaluated on the real view.
-        js = (Path(core['__file__']).resolve().parent/'ui'/'static'/'app.js').read_text(encoding='utf-8')
-        cond = re.search(r"const undo=(.+?)\?\['model/reset'", js).group(1)
-        expr = re.sub(r'before\.(\w+)', r"before.get('\1')", cond.replace('===', '==').replace('||', ' or '))
-        expr = re.sub(r'!(?!=)', 'not ', expr)
-        self.assertTrue(eval(expr, {}, dict(before=before)), cond)
+
+        # Verify the refactored frontend Task model tab mounts createTaskModelTabController and restores via model/inherit.
+        static_dir = Path(core['__file__']).resolve().parent / 'ui' / 'static'
+        app_js = (static_dir / 'app.js').read_text(encoding='utf-8')
+        model_js = (static_dir / 'model-settings.js').read_text(encoding='utf-8')
+        self.assertIn('createTaskModelTabController', app_js)
+        self.assertIn('/model/inherit', model_js)
+        self.assertIn("effective_model_config?.source === 'task_override'", model_js)
+
+        # Verify model_config resolution with explicit inherit suppresses a legacy retarget/ui row cleanly.
+        from tt import deps, model_config
+        from tt.ui import pipelines as ui_pipelines
+        builtin_pipes = {'pipelines': ui_pipelines.BUILTIN_PIPELINES}
+        resolved_before = model_config.resolve_effective_model_config(
+            model_config.default_model_config(),
+            pipelines=builtin_pipes,
+            stage_key='spec',
+            legacy_model={'origin': 'ui', 'harness': before['harness'], 'model': 'opus', 'effort': before['effort']},
+        )
+        self.assertEqual(resolved_before['source'], 'task_override')
+        resolved_inherited = model_config.resolve_effective_model_config(
+            model_config.default_model_config(),
+            pipelines=builtin_pipes,
+            stage_key='spec',
+            task_override={'mode': 'inherit'},
+            legacy_model={'origin': 'ui', 'harness': before['harness'], 'model': 'opus', 'effort': before['effort']},
+        )
+        self.assertEqual(resolved_inherited['source'], 'global')
+
+        # Verify legacy backend model/reset still restores origin='default' and rule 3 still ignores it.
         self.mut(a, 'model/reset', dict(segment='spec'))
         self.assertEqual(self.db.execute("SELECT origin,default_rule FROM task_model WHERE task_id=? AND segment='spec'",
                                          (a,)).fetchone()[:], ('default', rule))
-        import tt.deps as deps
         self.db.execute('UPDATE task SET segment=NULL WHERE id=?', (a,))
         row = self.db.execute('SELECT * FROM task WHERE id=?', (a,)).fetchone()
         self.assertEqual(deps.derive(self.db, row, {}), ('MERGED', 'default-null-segment'))

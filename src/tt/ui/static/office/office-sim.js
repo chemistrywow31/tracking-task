@@ -315,7 +315,7 @@ function normalizeBossOverrides(overrides) {
 
 function normalizeProjectList(projects) {
   if (!Array.isArray(projects)) return [];
-  const seen = new Set();
+  const byLower = new Map();
   const out = [];
   for (const item of projects) {
     if (!item) continue;
@@ -330,9 +330,19 @@ function normalizeProjectList(projects) {
       id = String(item.id || item.project || '').trim();
       label = String(item.label || item.name || id).trim();
     }
-    if (!id || archived || seen.has(id)) continue;
-    seen.add(id);
-    out.push({ id, label: label || id });
+    if (!id || archived) continue;
+    const lower = id.toLowerCase();
+    const existing = byLower.get(lower);
+    if (existing) {
+      // Keep one canonical project entry per case-insensitive id; upgrade label if newly supplied.
+      if ((!existing.label || existing.label === existing.id) && label && label !== id) {
+        existing.label = label;
+      }
+      continue;
+    }
+    const entry = { id, label: label || id };
+    byLower.set(lower, entry);
+    out.push(entry);
   }
   return out;
 }
@@ -464,13 +474,82 @@ function hasUnmetDeps(task) {
   return false;
 }
 
+export function isTaskTrueStuck(task) {
+  if (!task || typeof task !== 'object') return false;
+  const st = String(task.state || '').trim().toLowerCase();
+  if (st === 'closed') return false;
+  if (st === 'blocked') return true;
+  const liveState = String(task.live_state || '').trim().toLowerCase();
+  if (liveState !== 'stalled') return false;
+  const stall = String(task.stall_reason || '').trim().toLowerCase();
+  const noWorkerStall = !stall || stall === 'none' || stall === 'no_active_worker';
+  if (task._workerLive && noWorkerStall) return false;
+  return true;
+}
+
+export function classifyTaskStatus(task) {
+  if (!task || typeof task !== 'object') return null;
+  const st = String(task.state || '').trim().toLowerCase();
+  if (st === 'closed') return null;
+  if (isTaskTrueStuck(task)) {
+    return {
+      tier: 'stuck',
+      bucket: 'blocked',
+      label: '卡住',
+      tone: 'is-block',
+    };
+  }
+  if (st === 'decision') {
+    return {
+      tier: 'decision',
+      bucket: 'decision',
+      label: '待拍板',
+      tone: 'is-decision',
+    };
+  }
+  if (st === 'running' || st === 'claiming' || st === 'saved' || st === 'review') {
+    const workLabels = { running: '進行', claiming: '接手', saved: '交接', review: '審查' };
+    return {
+      tier: 'working',
+      bucket: 'working',
+      label: workLabels[st] || '進行',
+      tone: 'is-work',
+    };
+  }
+  const liveState = String(task.live_state || '').trim().toLowerCase();
+  const stall = String(task.stall_reason || '').trim().toLowerCase();
+  const noStall = !stall || stall === 'none';
+  if (Boolean(task.paused)) {
+    return {
+      tier: 'waiting',
+      bucket: 'queued',
+      label: '已暫停',
+      tone: 'is-wait',
+    };
+  }
+  if ((st === 'waiting' || liveState === 'queued' || hasUnmetDeps(task)) && noStall) {
+    return {
+      tier: 'waiting',
+      bucket: 'queued',
+      label: hasUnmetDeps(task) ? '排隊中' : '等待中',
+      tone: 'is-wait',
+    };
+  }
+  return {
+    tier: 'queued',
+    bucket: 'queued',
+    label: st === 'draft' ? '草稿' : '排隊',
+    tone: 'is-queue',
+  };
+}
+
 function isAlertTask(task) {
   if (!task || typeof task !== 'object') return false;
   const st = String(task.state || '').trim().toLowerCase();
   const liveState = String(task.live_state || '').trim().toLowerCase();
   const prCi = String(task.pr_ci || '').trim().toLowerCase();
   const stall = String(task.stall_reason || '').trim().toLowerCase();
-  if (st === 'blocked' || st === 'decision') return true;
+  if (st === 'blocked') return true;
   if (prCi === 'fail' || prCi === 'conflict') return true;
   // A worker seen on the task right now takes back exactly one alert: "stalled, nobody on it"
   const noWorkerStall = !stall || stall === 'none' || stall === 'no_active_worker';
@@ -550,18 +629,21 @@ function describeWorkingBots(bots, verb) {
   };
 }
 
-function classifyTaskBucket(task) {
+export function classifyTaskBucket(task) {
   if (!task || typeof task !== 'object') return null;
   const st = String(task.state || '').trim().toLowerCase();
   if (st === 'closed') return null;
-  if (hasUnmetDeps(task) || st === 'blocked' || st === 'waiting' || st === 'decision') {
+  if (st === 'blocked' || isTaskTrueStuck(task)) {
     return 'blocked';
-  }
-  if (st === 'ready' || st === 'draft' || Boolean(task.paused)) {
-    return 'queued';
   }
   if (st === 'running' || st === 'claiming' || st === 'saved' || st === 'review') {
     return 'working';
+  }
+  if (st === 'decision') {
+    return 'decision';
+  }
+  if (st === 'ready' || st === 'draft' || st === 'waiting' || Boolean(task.paused)) {
+    return 'queued';
   }
   return 'queued';
 }
@@ -1231,6 +1313,9 @@ export function createOfficeSim(options = {}) {
     blueprint: currentBlueprint,
     projects: (rawInitialProjects.length > 0 ? rawInitialProjects : currentProjects).map((p) => ({ ...p })),
     activeProjectsOnly: false,
+    hiddenEmptyProjects: [],
+    focusProject: '',
+    hasTasksSignal: true,
     dispatcherLabel: explicitDispatcherLabel,
     dispatcherName: explicitDispatcherName,
   };
@@ -1397,6 +1482,9 @@ export function createOfficeSim(options = {}) {
         activeCount: 0,
         queuedCount: 0,
         blockedCount: 0,
+        decisionCount: 0,
+        waitingCount: 0,
+        stalledCount: 0,
         alertCount: 0,
         isLit: isAlwaysLit || deployFlash > 0,
         deployFlash,
@@ -1407,14 +1495,17 @@ export function createOfficeSim(options = {}) {
         liveTasks: [], // in-progress tasks somebody is really on: these, and only these, animate an NPC
         parkedTasks: [], // in-progress in the ledger, nobody on them right now
         queuedTasks: [],
+        decisionTasks: [],
         blockedTasks: [],
         dispatchWorkingTasks: [],
         dispatchLiveTasks: [],
         specLiveTasks: [],
         dispatchQueuedTasks: [],
+        dispatchDecisionTasks: [],
         dispatchBlockedTasks: [],
         specWorkingTasks: [],
         specQueuedTasks: [],
+        specDecisionTasks: [],
         specBlockedTasks: [],
         accentColor: roomAccentColor(room),
       };
@@ -2312,13 +2403,21 @@ export function createOfficeSim(options = {}) {
       return;
     }
 
-    if (agent.mode === 'work' && (!agent.path || agent.path.length === 0)) {
-      agent.x = seat.wx;
-      agent.y = seat.wy;
-      agent.facing = seat.facing || agent.facing;
-      agent.interactPhase = 'PERFORMING';
-      agent.interactStationId = seat.id;
-      if (meta) meta.interact = null;
+    if (agent.mode === 'work') {
+      const staleInteract = Boolean(
+        meta?.interact &&
+        (!meta.interact.station || meta.interact.station.id !== seat.id ||
+          meta.interact.endX !== seat.wx || meta.interact.endY !== seat.wy),
+      );
+      if (staleInteract || !agent.path || agent.path.length === 0) {
+        agent.x = seat.wx;
+        agent.y = seat.wy;
+        agent.facing = seat.facing || agent.facing;
+        agent.interactPhase = 'PERFORMING';
+        agent.interactStationId = seat.id;
+        agent.path = [];
+        if (meta) meta.interact = null;
+      }
     } else if (agent.mode === 'lounge' || agent.mode === 'to_lounge') {
       const spot = meta?.loungeSpotId
         ? fplan.loungeSpots.find((s) => s.id === meta.loungeSpotId)
@@ -2328,9 +2427,11 @@ export function createOfficeSim(options = {}) {
         agent.mode = 'work';
         agent.x = seat.wx;
         agent.y = seat.wy;
+        agent.facing = seat.facing || agent.facing;
         agent.interactPhase = 'PERFORMING';
         agent.interactStationId = seat.id;
         agent.path = [];
+        if (meta) meta.interact = null;
       } else if (agent.mode === 'lounge') {
         const sp = getStationSeat(spot);
         agent.x = sp.wx;
@@ -2341,13 +2442,31 @@ export function createOfficeSim(options = {}) {
         const ep = getStationEntry(spot);
         agent.path = buildStrictWorldPath(fplan, agent.x, agent.y, ep.wx, ep.wy);
       }
-    } else if (agent.mode === 'to_tray' && !isTransitioning) {
-      const homeRoom = fplan.roomsById[agent.homeRoomId];
-      const tray = homeRoom?.trayTile || seat;
-      agent.path = buildStrictWorldPath(fplan, agent.x, agent.y, tray.wx, tray.wy);
-    } else if (agent.mode === 'to_desk' && !isTransitioning) {
-      const ep = getStationEntry(seat);
-      agent.path = buildStrictWorldPath(fplan, agent.x, agent.y, ep.wx, ep.wy);
+    } else if (agent.mode === 'to_tray') {
+      if (isTransitioning && meta?.interact && meta.interact.station && !fplan.stationsById?.[meta.interact.station.id]) {
+        meta.interact = null;
+        agent.interactPhase = 'NONE';
+        agent.interactStationId = null;
+      }
+      if (agent.interactPhase !== 'ENTERING' && agent.interactPhase !== 'EXITING') {
+        const homeRoom = fplan.roomsById[agent.homeRoomId];
+        const tray = homeRoom?.trayTile || seat;
+        agent.path = buildStrictWorldPath(fplan, agent.x, agent.y, tray.wx, tray.wy);
+      }
+    } else if (agent.mode === 'to_desk') {
+      if (isTransitioning && meta?.interact) {
+        const st = meta.interact.station;
+        const sameSeat = Boolean(st && st.id === seat.id && meta.interact.endX === seat.wx && meta.interact.endY === seat.wy);
+        if (!sameSeat) {
+          meta.interact = null;
+          agent.interactPhase = 'NONE';
+          agent.interactStationId = null;
+        }
+      }
+      if (agent.interactPhase !== 'ENTERING' && agent.interactPhase !== 'EXITING') {
+        const ep = getStationEntry(seat);
+        agent.path = buildStrictWorldPath(fplan, agent.x, agent.y, ep.wx, ep.wy);
+      }
     }
   }
 
@@ -2863,10 +2982,31 @@ export function createOfficeSim(options = {}) {
     const activeWorkers = senseFresh && Array.isArray(senseData.active_workers) ? senseData.active_workers : [];
 
     // 1. Build merged project catalog from explicit projects + open tasks + active workers.
+    // Merge project ids case-insensitively so casing variants (e.g. mixed vs lower case) share one desk and total.
     const explicitProjects = Array.isArray(data.projects)
       ? normalizeProjectList(data.projects)
       : currentProjects.map((p) => ({ ...p }));
-    const projectMap = new Map(explicitProjects.map((p) => [p.id, p]));
+    const projectMap = new Map();
+    const canonicalByLower = new Map();
+    const registerProjectEntry = (rawId, rawLabel = '') => {
+      const id = String(rawId || '').trim();
+      if (!id) return '';
+      const lower = id.toLowerCase();
+      const existingId = canonicalByLower.get(lower);
+      if (existingId) {
+        const cur = projectMap.get(existingId);
+        if (cur && (!cur.label || cur.label === cur.id) && rawLabel && rawLabel !== id) {
+          cur.label = rawLabel;
+        }
+        return existingId;
+      }
+      canonicalByLower.set(lower, id);
+      projectMap.set(id, { id, label: rawLabel || id });
+      return id;
+    };
+    for (const p of explicitProjects) {
+      registerProjectEntry(p.id, p.label);
+    }
     const activeProjectSet = new Set();
 
     // First pass: inspect open tasks & live workers to discover project ids and active counts.
@@ -2877,7 +3017,11 @@ export function createOfficeSim(options = {}) {
     const classifiedTasks = [];
     const matchedWorkerKeys = new Set();
     const matchedTaskIds = new Set();
-    const workingTasks = rawTasks.filter((raw) => raw && typeof raw === 'object' && classifyTaskBucket(raw) === 'working');
+    const isWorkingState = (raw) => {
+      const st = String(raw?.state || '').trim().toLowerCase();
+      return st === 'running' || st === 'claiming' || st === 'saved' || st === 'review';
+    };
+    const workingTasks = rawTasks.filter((raw) => raw && typeof raw === 'object' && isWorkingState(raw));
     const workerBoundTo = buildWorkerBinding(activeWorkers, workingTasks);
     // One worker, one task: the workers (project::worktree) the sensor itself already put on a live task. Such
     // a worker cannot vouch for another task that merely still carries its name (a left-over or guessed
@@ -2894,18 +3038,16 @@ export function createOfficeSim(options = {}) {
 
     for (const raw of rawTasks) {
       if (!raw || typeof raw !== 'object') continue;
-      const bucket = classifyTaskBucket(raw);
-      const proj = String(raw.project || '').trim();
+      let bucket = classifyTaskBucket(raw);
+      const rawProj = String(raw.project || '').trim();
       if (!bucket) {
         // Closed task: keep record for transition diffing only.
         continue;
       }
+      const proj = rawProj ? registerProjectEntry(rawProj) : '';
       const stageKey = resolveTaskStageKey(raw, bpInfo, isSoftware, activeWorkers);
       if (proj) {
         activeProjectSet.add(proj);
-        if (!projectMap.has(proj)) {
-          projectMap.set(proj, { id: proj, label: proj });
-        }
         if (perProjectStageKeys.has(stageKey)) {
           projectsWithDevTask.add(proj.toLowerCase());
         }
@@ -2916,7 +3058,7 @@ export function createOfficeSim(options = {}) {
       // on takes its worker out of the list below: a task nobody is on must never swallow an active worker.
       let task = raw;
       let live = false;
-      if (bucket === 'working') {
+      if (isWorkingState(raw)) {
         live = isTaskLiveNow(raw, senseFresh, quietSince);
         const boundWorker = live ? sensorHeld.get(raw) : workerBoundTo(raw, takenWorkers);
         if (!live && boundWorker) {
@@ -2925,8 +3067,12 @@ export function createOfficeSim(options = {}) {
           takenWorkers.add(boundWorker.key); // and that worker is used up for the tasks after this one
         }
         if (live) {
+          bucket = 'working';
           if (raw.id) matchedTaskIds.add(String(raw.id));
           if (boundWorker) matchedWorkerKeys.add(boundWorker.key);
+        } else if (isTaskTrueStuck(task)) {
+          // A stalled task with no live worker belongs solely to blocked/stuck (never double-counted into working).
+          bucket = 'blocked';
         }
       }
       classifiedTasks.push({ task, bucket, stageKey, project: proj, live });
@@ -2946,8 +3092,8 @@ export function createOfficeSim(options = {}) {
       for (const w of activeWorkers) {
         if (!w) continue;
         const wt = workerNameOf(w);
-        const wProj = typeof w === 'object' && w.project ? String(w.project).trim() : '';
-        const wKey = workerKeyOf(wProj, wt);
+        const rawWProj = typeof w === 'object' && w.project ? String(w.project).trim() : '';
+        const wKey = workerKeyOf(rawWProj, wt);
         if (!wt || seenWorkers.has(wKey) || matchedWorkerKeys.has(wKey)) continue;
         const wTid = typeof w === 'object' && w.task_id ? String(w.task_id).trim() : '';
         if (wTid && matchedTaskIds.has(wTid)) continue;
@@ -2967,11 +3113,9 @@ export function createOfficeSim(options = {}) {
               ? bpInfo.specStage.key
               : (bpInfo.perProjectStage?.key || bpInfo.workStages[0]?.key || 'dev'));
 
+        const wProj = rawWProj ? registerProjectEntry(rawWProj) : '';
         if (wProj) {
           activeProjectSet.add(wProj);
-          if (!projectMap.has(wProj)) {
-            projectMap.set(wProj, { id: wProj, label: wProj });
-          }
           if (perProjectStageKeys.has(stageKey)) {
             projectsWithDevTask.add(wProj.toLowerCase());
           }
@@ -2993,13 +3137,40 @@ export function createOfficeSim(options = {}) {
     }
 
     const allOpenClassified = [...classifiedTasks, ...untrackedLiveTasks];
+    const hasTasksSignal = data.hasTasksSignal !== undefined
+      ? Boolean(data.hasTasksSignal)
+      : (Array.isArray(data.tasks) && data.tasksLoaded !== false);
+    const focusProjectLower = String(data.focusProject || '').trim().toLowerCase();
+    const hiddenEmptySet = new Set(
+      (Array.isArray(data.hiddenEmptyProjects) ? data.hiddenEmptyProjects : [])
+        .map((id) => String(id || '').trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const activeProjectLower = new Set();
+    for (const pid of activeProjectSet) {
+      activeProjectLower.add(String(pid || '').trim().toLowerCase());
+    }
+    if (senseFresh) {
+      for (const w of activeWorkers) {
+        const pid = typeof w === 'object' && w?.project ? String(w.project).trim().toLowerCase() : '';
+        if (pid) activeProjectLower.add(pid);
+      }
+      if (Array.isArray(senseData?.active_bots)) {
+        for (const b of senseData.active_bots) {
+          const pid = typeof b === 'object' && b?.project ? String(b.project).trim().toLowerCase() : '';
+          if (pid) activeProjectLower.add(pid);
+        }
+      }
+    }
 
     // Assemble final project list (preserving explicit order first, then newly discovered).
     // Exclude standalone infra/ops-only projects ("ops", "sre") from Open-Plan dev pods unless they have a dev-stage task.
     let nextProjects = [];
     for (const p of projectMap.values()) {
-      if (activeProjectsOnly && !activeProjectSet.has(p.id)) continue;
       const lowerId = p.id.toLowerCase();
+      const hasActivity = activeProjectSet.has(p.id) || activeProjectLower.has(lowerId);
+      if (activeProjectsOnly && !hasActivity) continue;
+      if (hasTasksSignal && hiddenEmptySet.has(lowerId) && !hasActivity && lowerId !== focusProjectLower) continue;
       if (isSoftware && NON_DEV_LINE_PROJECTS.has(lowerId) && !projectsWithDevTask.has(lowerId)) {
         continue;
       }
@@ -3129,15 +3300,16 @@ export function createOfficeSim(options = {}) {
       if (!m) continue;
 
       if (item.bucket === 'working') {
-        // Counters and room lighting follow the ledger (the task is in progress); who animates follows liveness.
+        // Counters follow the ledger; project desk lighting and NPC animation follow real liveness.
         m.workingTasks.push(item.task);
         m.activeCount = m.workingTasks.length;
-        m.isLit = true;
         if (item.live) {
           m.liveTasks.push(item.task);
           m.liveCount = m.liveTasks.length;
+          m.isLit = true;
         } else {
           m.parkedTasks.push(item.task);
+          if (room.kind !== 'project') m.isLit = true;
         }
         if (room.wing === 'top_left') {
           if (isDispatchStageKey(item.stageKey)) {
@@ -3150,15 +3322,32 @@ export function createOfficeSim(options = {}) {
         }
       } else if (item.bucket === 'blocked') {
         m.blockedTasks.push(item.task);
-        m.blockedCount = m.blockedTasks.length;
-        m.isLit = true;
+        m.blockedCount += 1;
+        const lvLower = String(item.task.live_state || '').trim().toLowerCase();
+        const stLower = String(item.task.state || '').trim().toLowerCase();
+        if (lvLower === 'stalled' && stLower !== 'blocked') {
+          m.stalledCount += 1;
+        }
+        if (room.kind !== 'project') m.isLit = true;
         if (room.wing === 'top_left') {
           if (isDispatchStageKey(item.stageKey)) m.dispatchBlockedTasks.push(item.task);
           else m.specBlockedTasks.push(item.task);
         }
+      } else if (item.bucket === 'decision') {
+        m.decisionTasks.push(item.task);
+        m.decisionCount = m.decisionTasks.length;
+        if (room.wing === 'top_left') {
+          if (isDispatchStageKey(item.stageKey)) m.dispatchDecisionTasks.push(item.task);
+          else m.specDecisionTasks.push(item.task);
+        }
       } else {
         m.queuedTasks.push(item.task);
         m.queuedCount = m.queuedTasks.length;
+        const stLower = String(item.task.state || '').trim().toLowerCase();
+        const lvLower = String(item.task.live_state || '').trim().toLowerCase();
+        if (stLower === 'waiting' || lvLower === 'queued') {
+          m.waitingCount += 1;
+        }
         if (room.wing === 'top_left') {
           if (isDispatchStageKey(item.stageKey)) m.dispatchQueuedTasks.push(item.task);
           else m.specQueuedTasks.push(item.task);
@@ -3479,6 +3668,13 @@ export function createOfficeSim(options = {}) {
             workGraceTicks: WORK_GRACE_TICKS,
           });
         } else if (agent.mode === 'work') {
+          if (seat && (!agent.path || agent.path.length === 0) && !meta.interact) {
+            agent.x = seat.wx;
+            agent.y = seat.wy;
+            agent.facing = seat.facing || agent.facing;
+            agent.interactPhase = 'PERFORMING';
+            agent.interactStationId = seat.id;
+          }
           agent.pose = seat?.pose === 'idle' ? 'idle' : 'sit_type';
           agent.activity = 'work';
           agent.activityLabel = status.activityLabel;
@@ -4419,7 +4615,7 @@ export function createOfficeSim(options = {}) {
           if (agent.mode === 'to_lounge' && st) {
             settleAgentAtLoungeSpot(agent, st);
           } else {
-            seatAgentAtDesk(agent, st || seat, room, metrics);
+            seatAgentAtDesk(agent, seat || st, room, metrics);
           }
         }
         continue;
@@ -4696,7 +4892,9 @@ export function createOfficeSim(options = {}) {
           const hasGrace = state.agents.some(
             (a) => a.homeRoomId === room.id && (agentMeta.get(a.id)?.workGraceTicks || 0) > 0,
           );
-          m.isLit = m.activeCount > 0 || m.blockedCount > 0 || hasGrace;
+          m.isLit = room.kind === 'project'
+            ? (m.liveCount > 0 || hasGrace)
+            : (m.activeCount > 0 || m.blockedCount > 0 || hasGrace);
         }
       }
     }
@@ -4718,6 +4916,11 @@ export function createOfficeSim(options = {}) {
       blueprint: payload?.blueprint ? normalizeBlueprint(payload.blueprint) : realWorldSnapshot.blueprint,
       projects: Array.isArray(payload?.projects) ? normalizeProjectList(payload.projects) : realWorldSnapshot.projects,
       activeProjectsOnly: Boolean(payload?.activeProjectsOnly),
+      hiddenEmptyProjects: Array.isArray(payload?.hiddenEmptyProjects)
+        ? payload.hiddenEmptyProjects.map((id) => String(id || '').trim().toLowerCase()).filter(Boolean)
+        : (Array.isArray(realWorldSnapshot.hiddenEmptyProjects) ? [...realWorldSnapshot.hiddenEmptyProjects] : []),
+      focusProject: typeof payload?.focusProject === 'string' ? payload.focusProject.trim() : realWorldSnapshot.focusProject,
+      hasTasksSignal: Array.isArray(payload?.tasks) && payload?.tasksLoaded !== false,
       dispatcherLabel: typeof payload?.dispatcherLabel === 'string' ? payload.dispatcherLabel : realWorldSnapshot.dispatcherLabel,
       dispatcherName: typeof payload?.dispatcherName === 'string' ? payload.dispatcherName : realWorldSnapshot.dispatcherName,
     };
@@ -5084,7 +5287,8 @@ export function createOfficeSim(options = {}) {
       } else if (
         room?.stageKey === 'review' ||
         taskState === 'review' ||
-        taskState === 'waiting'
+        taskState === 'waiting' ||
+        (metrics && (metrics.decisionCount || 0) > 0 && metrics.activeCount === 0 && metrics.blockedCount === 0)
       ) {
         agent.seatEmotion = 'think';
       } else if (
@@ -5299,11 +5503,15 @@ export function createOfficeSim(options = {}) {
       activeCount: 0,
       queuedCount: 0,
       blockedCount: 0,
+      decisionCount: 0,
+      waitingCount: 0,
+      stalledCount: 0,
       alertCount: 0,
       isLit: false,
       deployFlash: 0,
       workingTasks: [],
       queuedTasks: [],
+      decisionTasks: [],
       blockedTasks: [],
       accentColor: roomAccentColor(room),
     };
@@ -5391,9 +5599,13 @@ export function createOfficeSim(options = {}) {
       ).map((b) => b.name),
       queuedCount: m.queuedCount,
       blockedCount: m.blockedCount,
+      decisionCount: m.decisionCount || 0,
+      waitingCount: m.waitingCount || 0,
+      stalledCount: m.stalledCount || 0,
       alertCount: m.alertCount,
       workingTasks: m.workingTasks.slice(),
       queuedTasks: m.queuedTasks.slice(),
+      decisionTasks: Array.isArray(m.decisionTasks) ? m.decisionTasks.slice() : [],
       blockedTasks: m.blockedTasks.slice(),
       agents: roomAgents,
       presentAgents,
@@ -5405,6 +5617,7 @@ export function createOfficeSim(options = {}) {
       let totalWorking = 0;
       let totalQueued = 0;
       let totalBlocked = 0;
+      let totalDecisions = 0;
       let totalAlerts = 0;
       let litRooms = 0;
       for (const r of fplan.rooms) {
@@ -5413,6 +5626,7 @@ export function createOfficeSim(options = {}) {
         totalWorking += rm.activeCount;
         totalQueued += rm.queuedCount;
         totalBlocked += rm.blockedCount;
+        totalDecisions += rm.decisionCount || 0;
         totalAlerts += rm.alertCount;
         if (rm.isLit && r.kind !== 'boss' && r.kind !== 'lounge') litRooms += 1;
       }
@@ -5420,6 +5634,7 @@ export function createOfficeSim(options = {}) {
         totalWorking,
         totalQueued,
         totalBlocked,
+        totalDecisions,
         totalAlerts,
         litRooms,
         loungeCount: state.agents.filter((a) => a.mode === 'lounge' || a.mode === 'to_lounge').length,

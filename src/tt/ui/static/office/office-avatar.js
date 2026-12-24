@@ -43,6 +43,100 @@ export const SPECIAL_CHARACTERS = Object.freeze([
     subtitle: 'Better Call',
     preview: '/assets/office/sprites/special/saul_down_idle.png',
   }),
+  Object.freeze({
+    id: 'kurisu',
+    label: '牧瀨紅莉棲',
+    series: 'Steins;Gate',
+    subtitle: 'Makise Kurisu',
+    preview: '/assets/office/sprites/special/kurisu_down_idle.png',
+  }),
+  Object.freeze({
+    id: 'kyouma',
+    label: '鳳凰院凶真',
+    series: 'Steins;Gate',
+    subtitle: '岡部倫太郎',
+    preview: '/assets/office/sprites/special/kyouma_down_idle.png',
+  }),
+  Object.freeze({
+    id: 'gon',
+    label: '小傑',
+    series: 'Hunter×Hunter',
+    subtitle: 'Gon Freecss',
+    preview: '/assets/office/sprites/special/gon_down_idle.png',
+    palette: Object.freeze({ hair: '#1d3324', top: '#2d9a4a', accent: '#e86a24', bottom: '#268440' }),
+  }),
+  Object.freeze({
+    id: 'killua',
+    label: '奇犽',
+    series: 'Hunter×Hunter',
+    subtitle: 'Killua Zoldyck',
+    preview: '/assets/office/sprites/special/killua_down_idle.png',
+    palette: Object.freeze({ hair: '#dfe6f2', top: '#f0f4fa', accent: '#273a6e', bottom: '#2c3445' }),
+  }),
+  Object.freeze({
+    id: 'hisoka',
+    label: '西索',
+    series: 'Hunter×Hunter',
+    subtitle: 'Hisoka Morow',
+    preview: '/assets/office/sprites/special/hisoka_down_idle.png',
+    palette: Object.freeze({ hair: '#d94638', top: '#f2ecdc', accent: '#2d4570', bottom: '#e5ddc8' }),
+  }),
+  Object.freeze({
+    id: 'chrollo',
+    label: '庫洛洛',
+    series: 'Hunter×Hunter',
+    subtitle: '幻影旅團團長',
+    preview: '/assets/office/sprites/special/chrollo_down_idle.png',
+    palette: Object.freeze({ hair: '#1f232c', top: '#24263a', accent: '#e8eef5', bottom: '#282c36' }),
+  }),
+  Object.freeze({
+    id: 'eren',
+    label: '艾連',
+    series: 'Attack on Titan',
+    subtitle: 'Eren Yeager',
+    preview: '/assets/office/sprites/special/eren_down_idle.png',
+    palette: Object.freeze({ hair: '#4a3529', top: '#b69166', accent: '#2d9b7e', bottom: '#e6e2d8' }),
+  }),
+  Object.freeze({
+    id: 'mikasa',
+    label: '米卡莎',
+    series: 'Attack on Titan',
+    subtitle: 'Mikasa Ackerman',
+    preview: '/assets/office/sprites/special/mikasa_down_idle.png',
+    palette: Object.freeze({ hair: '#232730', top: '#b69166', accent: '#b8262e', bottom: '#e6e2d8' }),
+  }),
+  Object.freeze({
+    id: 'levi',
+    label: '里維',
+    series: 'Attack on Titan',
+    subtitle: '兵長',
+    preview: '/assets/office/sprites/special/levi_down_idle.png',
+    palette: Object.freeze({ hair: '#1e2128', top: '#b69166', accent: '#f0f2f6', bottom: '#e6e2d8' }),
+  }),
+  Object.freeze({
+    id: 'gojo',
+    label: '五條悟',
+    series: 'Jujutsu Kaisen',
+    subtitle: 'Gojo Satoru',
+    preview: '/assets/office/sprites/special/gojo_down_idle.png',
+    palette: Object.freeze({ hair: '#edf1fa', top: '#1f2436', accent: '#14171f', bottom: '#1c2030' }),
+  }),
+  Object.freeze({
+    id: 'yuji',
+    label: '虎杖悠仁',
+    series: 'Jujutsu Kaisen',
+    subtitle: 'Yuji Itadori',
+    preview: '/assets/office/sprites/special/yuji_down_idle.png',
+    palette: Object.freeze({ hair: '#eb8d8c', top: '#20263a', accent: '#c9343c', bottom: '#1e2334' }),
+  }),
+  Object.freeze({
+    id: 'bikini_fish',
+    label: '比奇堡居民',
+    series: 'SpongeBob',
+    subtitle: 'Bikini Bottom',
+    preview: '/assets/office/sprites/special/bikini_fish_down_idle.png',
+    palette: Object.freeze({ hair: '#4a8576', top: '#6ea66c', accent: '#e3b84c', bottom: '#8c603a' }),
+  }),
 ]);
 
 export const VALID_CHARACTER_IDS = Object.freeze(SPECIAL_CHARACTERS.map((c) => c.id));
@@ -439,7 +533,7 @@ function tintColor(hex, ambientTint, scale = 1.0) {
 
 function normalizePose(rawPose) {
   const p = String(rawPose || 'idle').trim();
-  if (p === 'work') return 'sit_type';
+  if (p === 'work' || p === 'sit_idle') return 'sit_type';
   if (p === 'carry') return 'carry_doc';
   return p || 'idle';
 }

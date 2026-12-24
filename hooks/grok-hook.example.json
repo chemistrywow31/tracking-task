@@ -33,6 +33,84 @@
           }
         ]
       }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tt-hook-ping.sh --runtime grok --event notification",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(ask_user_question|AskUserQuestion)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tt-hook-ping.sh --runtime grok --event question",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tt-hook-ping.sh --runtime grok --event post_tool_use_failure",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tt-hook-ping.sh --runtime grok --event user_prompt_submit",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tt-hook-ping.sh --runtime grok --event stop_failure",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "StopCancelled": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tt-hook-ping.sh --runtime grok --event stop_cancelled",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tt-hook-ping.sh --runtime grok --event session_end",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

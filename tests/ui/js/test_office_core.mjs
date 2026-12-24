@@ -874,8 +874,12 @@ test('office-core v2 Wave A: frameless glass behind-walk, exact 4px walkmask, 15
       assert.equal(readFileSync(fpath).subarray(0, 8).equals(PNG_SIG), true, `invalid PNG header ${fpath}`);
     }
   }
-  assert.deepEqual([...VALID_CHARACTER_IDS], ['cloud', 'tifa', 'mj', 'heisenberg', 'saul']);
-  assert.equal(SPECIAL_CHARACTERS.length, 5);
+  assert.deepEqual([...VALID_CHARACTER_IDS], [
+    'cloud', 'tifa', 'mj', 'heisenberg', 'saul', 'kurisu', 'kyouma',
+    'gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji',
+    'bikini_fish',
+  ]);
+  assert.equal(SPECIAL_CHARACTERS.length, 17);
   assert.equal(SPECIAL_SPRITE_POSES.length, 13);
   const unifiedWalkPoses = ['down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b', 'right_idle', 'right_walk_a', 'right_walk_b'];
   for (const sp of SPECIAL_CHARACTERS) {

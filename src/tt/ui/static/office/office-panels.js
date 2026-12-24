@@ -22,6 +22,21 @@ import {
   formatRelativeZh,
 } from '../dashboard.js';
 import {
+  createTrendsController,
+} from '../trends-report.js';
+import {
+  renderRequirementBadge,
+} from '../requirement-view.js';
+import {
+  captureFocusTarget,
+  captureScrollState,
+  isEditingInside,
+  restoreFocusTarget,
+} from '../scroll-guard.js';
+import {
+  isTaskTrueStuck,
+} from './office-sim.js';
+import {
   DECISION_CAT_ZH,
   DECISION_AUTH_ZH,
   VALID_CHARACTER_ID_SET,
@@ -34,6 +49,8 @@ import {
   isTypingTarget,
   resolveBlueprint,
   buildProjectCatalog,
+  filterDeckAttention,
+  buildDeckProjectHealthList,
   extractUnmetParents,
   nextStageActionFor,
   buildAgentPortraitEl,
@@ -42,25 +59,53 @@ import {
   formatDecisionSummary,
   resolveBossHudToggle,
   createOfficeSelect,
+  MAX_HIDDEN_EMPTY_PROJECTS,
+  normalizeHiddenEmptyProjects,
+  canHideEmptyProject,
+  reconcileHiddenProjects,
+  resolveHiddenProjectEntries,
 } from './office-chrome-defs.js';
 
 export function createOfficePanels(ctx) {
   const {
     state, doc, win, decisionsState, deckFoldOpen, selectManager, sim, camera, audio, getCurrentOfficePack,
     fetchDecisions, persistPrefs, showFloorToast, drawerEl, bossHudEl, syncOverlayVisibility, flyCameraToRoom,
-    roomDisplayLabel, findRoomHoldingTaskId,
+    roomDisplayLabel, findRoomHoldingTaskId, syncSimWorld,
   } = ctx;
 
   // Owned by sibling modules. The modules call each other in cycles, so these are bound by link() once all exist.
-  let fetchBlockedAsks, ensureBlockedAsksFresh, renderDeckAsks, renderDrawerAsks, buildTaskReplyControls,
+  let fetchBlockedAsks, ensureBlockedAsksFresh, approvals, currentAskSplit, renderApprovals, renderDeckAsks, renderDrawerAsks, buildTaskReplyControls,
     closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openTvPopover, seatBossAtDesk,
-    closeBotDialogue, openBotDialogue, cancelPendingTalk, closeDivergenceMeter;
+    closeBotDialogue, openBotDialogue, cancelPendingTalk, closeDivergenceMeter, renderSceneHiddenDesks;
 
   let bossHudTab = 'overview';
   let drawerRoomId = null;
   let drawerTab = 'working'; // 'working' | 'queued' | 'blocked'
-  const bossDispatchDraft = { project: '', priority: '1', stage: 'spec' };
+  const bossDispatchDraft = { project: '', priority: '1', stage: 'spec', title: '' };
+  const roomDispatchDrafts = new Map();
   let bossHudAutoOpened = false;
+  const drawerSplitGroupsOpen = new Set();
+  const drawerTaskReqsOpen = new Set();
+  let bossTrendsHost = null;
+  let bossTrendsCtrl = null;
+  let lastBossTrendsSig = '';
+  let bossTrendsLoadPending = false;
+  let bossTrendsNeedsReopenRefresh = false;
+  let autoPruneInFlightSig = '';
+
+  function computeBossTrendsSig() {
+    const now = new Date();
+    const localDay = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const utcDay = now.toISOString().slice(0, 10);
+    const tasksSummary = Array.isArray(state.tasks)
+      ? state.tasks.map((t) => [
+        t.id, t.state, t.stage, t.priority, t.pr || '', t.title || '', t.last_at ?? '', t.ui_rev ?? '',
+      ])
+      : [];
+    const dashSummary = state.options.dashboard?.summary || null;
+    const dashDataRev = state.options.dashboard?.data_rev ?? '';
+    return JSON.stringify([localDay, utcDay, state.dashboardDays, dashDataRev, tasksSummary, dashSummary]);
+  }
 
   // State this module owns and its siblings also use, published on the shared state object
   Object.defineProperties(state, {
@@ -74,17 +119,123 @@ export function createOfficePanels(ctx) {
   return {
     link() {
       ({
-        fetchBlockedAsks, ensureBlockedAsksFresh, renderDeckAsks, renderDrawerAsks, buildTaskReplyControls,
+        fetchBlockedAsks, ensureBlockedAsksFresh, approvals, currentAskSplit, renderApprovals, renderDeckAsks, renderDrawerAsks, buildTaskReplyControls,
         closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openTvPopover, seatBossAtDesk,
-        closeBotDialogue, openBotDialogue, cancelPendingTalk, closeDivergenceMeter,
+        closeBotDialogue, openBotDialogue, cancelPendingTalk, closeDivergenceMeter, renderSceneHiddenDesks,
       } = ctx);
     },
     api: {
       openRoomDrawer, closeRoomDrawer, renderRoomDrawer, openBossHud, closeBossHud, bossOnWayToSeat,
       pendingOwnerDecisions, resolveSceneStats, toggleBossHud, decisionSummaryText, updateBossDecisionResults,
-      renderBossHud,
+      renderBossHud, syncHiddenEmptyProjects, hideEmptyProject, restoreHiddenEmptyProject, restoreAllHiddenEmptyProjects,
     },
   };
+
+  // ---------------- Reversible Empty Desk Hide / Restore
+
+  function syncHiddenEmptyProjects() {
+    const res = reconcileHiddenProjects(state.prefs.display.hidden_empty_projects, {
+      tasks: state.tasks,
+      options: state.options,
+    });
+    if (!sim.state.demoMode && res.changed) {
+      state.prefs.display.hidden_empty_projects = res.persistedHidden;
+      const sig = `${res.revived.join(',')}->${res.persistedHidden.join(',')}`;
+      if (sig !== autoPruneInFlightSig) {
+        autoPruneInFlightSig = sig;
+        Promise.resolve(persistPrefs({ display: { hidden_empty_projects: res.persistedHidden } })).finally(() => {
+          if (autoPruneInFlightSig === sig) autoPruneInFlightSig = '';
+        });
+      }
+    }
+    if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
+    return res.effectiveHidden;
+  }
+
+  async function hideEmptyProject(projectId, { roomInfo = null } = {}) {
+    if (sim.state.demoMode) return false;
+    const check = canHideEmptyProject(projectId, {
+      tasks: state.tasks,
+      options: state.options,
+      roomInfo,
+    });
+    const entry = resolveHiddenProjectEntries([projectId], { tasks: state.tasks, options: state.options })[0];
+    const label = entry?.label || String(projectId || '').trim();
+    if (!check.eligible) {
+      showFloorToast(`「${label}」仍有未結任務或活躍工作者，目前不可隱藏空桌`);
+      if (drawerRoomId) renderRoomDrawer();
+      return false;
+    }
+    const prevHidden = normalizeHiddenEmptyProjects(state.prefs.display.hidden_empty_projects);
+    if (!prevHidden.includes(check.id) && prevHidden.length >= MAX_HIDDEN_EMPTY_PROJECTS) {
+      showFloorToast(`已達隱藏空桌上限（最多 ${MAX_HIDDEN_EMPTY_PROJECTS} 個），請先恢復部分空桌後再操作`);
+      return false;
+    }
+    const nextHidden = normalizeHiddenEmptyProjects([...prevHidden, check.id]);
+    state.prefs.display.hidden_empty_projects = nextHidden;
+    const openRoom = drawerRoomId ? sim.state.floorplan?.roomsById?.[drawerRoomId] : null;
+    if (openRoom && openRoom.kind === 'project' && String(openRoom.projectId || '').trim().toLowerCase() === check.id) {
+      closeRoomDrawer();
+    }
+    syncSimWorld();
+    if (state.bossHudOpen) renderBossHud();
+    if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
+    const saved = await persistPrefs({ display: { hidden_empty_projects: nextHidden } });
+    if (typeof state.handlers.onSavePrefs === 'function' && !saved) {
+      state.prefs.display.hidden_empty_projects = prevHidden;
+      syncSimWorld();
+      if (state.bossHudOpen) renderBossHud();
+      if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
+      return false;
+    }
+    showFloorToast(`已隱藏「${label}」空桌（保留歷史與派工設定，有新工作自動重現）`);
+    return true;
+  }
+
+  async function restoreHiddenEmptyProject(projectId) {
+    if (sim.state.demoMode) return false;
+    const low = String(projectId || '').trim().toLowerCase();
+    if (!low) return false;
+    const prevHidden = normalizeHiddenEmptyProjects(state.prefs.display.hidden_empty_projects);
+    const nextHidden = prevHidden.filter((id) => id !== low);
+    if (nextHidden.length === prevHidden.length) return false;
+    const entry = resolveHiddenProjectEntries([low], { tasks: state.tasks, options: state.options })[0];
+    const label = entry?.label || low;
+    state.prefs.display.hidden_empty_projects = nextHidden;
+    syncSimWorld();
+    if (state.bossHudOpen) renderBossHud();
+    if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
+    const saved = await persistPrefs({ display: { hidden_empty_projects: nextHidden } });
+    if (typeof state.handlers.onSavePrefs === 'function' && !saved) {
+      state.prefs.display.hidden_empty_projects = prevHidden;
+      syncSimWorld();
+      if (state.bossHudOpen) renderBossHud();
+      if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
+      return false;
+    }
+    showFloorToast(`已恢復顯示「${label}」桌位`);
+    return true;
+  }
+
+  async function restoreAllHiddenEmptyProjects() {
+    if (sim.state.demoMode) return false;
+    const prevHidden = normalizeHiddenEmptyProjects(state.prefs.display.hidden_empty_projects);
+    if (prevHidden.length === 0) return false;
+    state.prefs.display.hidden_empty_projects = [];
+    syncSimWorld();
+    if (state.bossHudOpen) renderBossHud();
+    if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
+    const saved = await persistPrefs({ display: { hidden_empty_projects: [] } });
+    if (typeof state.handlers.onSavePrefs === 'function' && !saved) {
+      state.prefs.display.hidden_empty_projects = prevHidden;
+      syncSimWorld();
+      if (state.bossHudOpen) renderBossHud();
+      if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
+      return false;
+    }
+    showFloorToast(`已恢復顯示全部 ${prevHidden.length} 個空桌`);
+    return true;
+  }
 
   // ---------------- Room & Document Stack Inspector Drawer
 
@@ -156,6 +307,15 @@ export function createOfficePanels(ctx) {
     const roomMeta = getRoomPackMeta(activePack, roomObj || { roomId: info.roomId, kind: info.kind, wing: info.wing, roomType: info.roomType });
     const drawerTitle = info.kind === 'project' ? info.label : (roomMeta.label || info.label);
 
+    if (drawerEl.dataset.roomId === info.roomId && isEditingInside(drawerEl)) {
+      return;
+    }
+    const sameRoom = drawerEl.dataset.roomId === info.roomId;
+    const restoreDrawerScroll = sameRoom
+      ? captureScrollState([drawerEl, '.of-drawer-mcards', '.of-drawer-roster', '.of-drawer-asks'], { scope: drawerEl, includeDetails: true })
+      : null;
+    const savedDrawerFocus = sameRoom ? captureFocusTarget(drawerEl, doc) : null;
+
     drawerEl.replaceChildren();
     drawerEl.dataset.roomId = info.roomId;
     drawerEl.dataset.officeType = activePack.id;
@@ -164,9 +324,26 @@ export function createOfficePanels(ctx) {
     // Header
     const head = el(doc, 'div', 'of-drawer-head');
     const titleWrap = el(doc, 'div', 'of-drawer-title-wrap');
-    const isLiveWorking = info.activeCount > 0 || (info.wing === 'top_left' && info.dispatcherActive);
-    const badgeText = info.blockedCount > 0 ? '有卡住' : isLiveWorking ? '運作中' : info.isLit ? '亮燈待命' : '暗燈閒置';
-    const badgeCls = info.blockedCount > 0 ? 'is-block' : isLiveWorking ? 'is-work' : 'is-idle';
+    const isLiveWorking = (info.senseFresh || info.senseQuiet)
+      ? ((info.liveCount || 0) > 0 || (info.wing === 'top_left' && info.dispatcherActive) || (info.workingBots || []).length > 0)
+      : (info.activeCount > 0 || (info.wing === 'top_left' && info.dispatcherActive));
+    const hasDecision = (info.decisionCount || 0) > 0;
+    const badgeText = info.blockedCount > 0
+      ? '有卡住'
+      : isLiveWorking
+        ? '運作中'
+        : hasDecision
+          ? '待拍板'
+          : info.isLit
+            ? '亮燈待命'
+            : '暗燈閒置';
+    const badgeCls = info.blockedCount > 0
+      ? 'is-block'
+      : isLiveWorking
+        ? 'is-work'
+        : hasDecision
+          ? 'is-decision'
+          : 'is-idle';
     titleWrap.append(
       el(doc, 'h2', 'of-drawer-title', drawerTitle),
       el(doc, 'span', `of-pill ${badgeCls}`, badgeText),
@@ -198,11 +375,47 @@ export function createOfficePanels(ctx) {
     });
     quickBar.append(focusCamBtn, walkHereBtn);
 
+    let emptyDeskHint = null;
+    if (info.kind === 'project' && info.projectId && !isDemo) {
+      const hideCheck = canHideEmptyProject(info.projectId, {
+        tasks: state.tasks,
+        options: state.options,
+        roomInfo: info,
+      });
+      if (hideCheck.eligible) {
+        const hideDeskBtn = el(doc, 'button', 'of-btn of-btn-xs', '隱藏空桌');
+        hideDeskBtn.type = 'button';
+        hideDeskBtn.dataset.action = 'hide-empty-desk';
+        hideDeskBtn.dataset.project = info.projectId;
+        hideDeskBtn.title = '保留歷史與派工設定，有新工作自動重現';
+        hideDeskBtn.addEventListener('click', () => {
+          hideDeskBtn.disabled = true;
+          hideEmptyProject(info.projectId, { roomInfo: info }).finally(() => {
+            if (hideDeskBtn.isConnected) hideDeskBtn.disabled = false;
+          });
+        });
+        quickBar.append(hideDeskBtn);
+        emptyDeskHint = el(doc, 'div', 'of-drawer-quick of-muted', '0 未結且無活躍工作者 · 隱藏空桌僅暫離畫面，保留歷史與派工設定，有新工作自動重現。');
+        emptyDeskHint.dataset.role = 'empty-desk-hint';
+      }
+    }
+
     if (info.roomId === 'boss') {
       const openExecBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '開啟老闆指令台');
       openExecBtn.type = 'button';
       openExecBtn.addEventListener('click', () => openBossHud());
-      quickBar.append(openExecBtn);
+      const openTrendsBtn = el(doc, 'button', 'of-btn of-btn-xs', '趨勢報表');
+      openTrendsBtn.type = 'button';
+      openTrendsBtn.dataset.action = 'open-boss-trends';
+      openTrendsBtn.addEventListener('click', () => openBossHud('trends'));
+      quickBar.append(openExecBtn, openTrendsBtn);
+      if (typeof state.options.onOpenModelSettings === 'function') {
+        const openModelBtn = el(doc, 'button', 'of-btn of-btn-xs', '全域模型');
+        openModelBtn.type = 'button';
+        openModelBtn.dataset.action = 'open-model-settings';
+        openModelBtn.addEventListener('click', () => state.options.onOpenModelSettings({ pipelineId: state.options.pipelineId, trigger: openModelBtn }));
+        quickBar.append(openModelBtn);
+      }
     }
 
     // Paper-Doll Portrait(s) + RPG real-status quote + Special Character Picker
@@ -293,8 +506,34 @@ export function createOfficePanels(ctx) {
             el(doc, 'strong', null, roleLine ? `${a.label}（${a.role === 'dispatcher' ? '受理派工' : '規劃切 PR'}）` : a.label),
             el(doc, 'span', 'of-agent-loc', `${roleLine ? roleLine + ' · ' : loc + ' · '}${a.activityLabel || '待命中'}`),
             el(doc, 'p', 'of-agent-quote', quote),
-            charRow,
           );
+          const boundTaskId = a.taskId || liveEntity?.taskId || null;
+          if (boundTaskId) {
+            const boundTask = state.tasks.find((x) => x.id === boundTaskId)
+              || (info.workingTasks || []).find((x) => x.id === boundTaskId)
+              || (info.blockedTasks || []).find((x) => x.id === boundTaskId)
+              || (info.queuedTasks || []).find((x) => x.id === boundTaskId)
+              || null;
+            if (boundTask) {
+              const agentReq = renderRequirementBadge(doc, boundTask, {
+                allTasks: state.tasks,
+                compact: true,
+                showProgress: true,
+                className: 'of-agent-req',
+              });
+              if (agentReq) {
+                agentReq.dataset.boundTaskId = String(boundTask.id || '');
+                if (!isDemo && typeof state.handlers.onOpenTask === 'function') {
+                  const openReqBtn = el(doc, 'button', 'of-btn of-btn-xs', '詳情');
+                  openReqBtn.type = 'button';
+                  openReqBtn.addEventListener('click', () => state.handlers.onOpenTask(boundTask.id));
+                  agentReq.append(openReqBtn);
+                }
+                meta.append(agentReq);
+              }
+            }
+          }
+          meta.append(charRow);
           card.append(meta);
           rosterBox.append(card);
         }
@@ -343,6 +582,10 @@ export function createOfficePanels(ctx) {
     renderRoomModularCards(mcardsWrap, roomObj || { id: info.roomId, kind: info.kind, wing: info.wing, roomType: info.roomType, projectId: info.projectId }, activePack, {
       doc,
       inspectData: info,
+      allTasks: state.tasks,
+      quickDispatchDrafts: roomDispatchDrafts,
+      expandedSplitGroups: drawerSplitGroupsOpen,
+      expandedTaskReqs: drawerTaskReqsOpen,
       focusBucket: drawerTab,
       companySummary: sim.getRoomInspectData('boss')?.summary || {},
       activeCouriers: sim.state.couriers.filter((c) => c.phase !== 'idle').length,
@@ -364,9 +607,21 @@ export function createOfficePanels(ctx) {
         audio.unlock();
         audio.playSfx('stamp');
         if (typeof state.handlers.onDispatch === 'function') {
-          await state.handlers.onDispatch({ project, title, priority, stage });
-        } else {
-          triggerInstantDispatchCourier(project, stage, title, priority, null);
+          return await state.handlers.onDispatch({ project, title, priority, stage });
+        }
+        triggerInstantDispatchCourier(project, stage, title, priority, null);
+        return { ok: true };
+      },
+      onDispatchFailed({ draftKey, draft, error, restoreFields }) {
+        if (drawerRoomId !== info.roomId) return;
+        const forms = drawerEl.querySelectorAll('[data-card-form="quick_dispatch"]');
+        const liveForm = [...forms].find((f) => f.dataset?.draftKey === draftKey) || null;
+        if (liveForm && typeof liveForm._applyQuickDispatchRestore === 'function') {
+          liveForm._applyQuickDispatchRestore({ draft, error, restoreFields });
+          return;
+        }
+        if (restoreFields && !isEditingInside(drawerEl)) {
+          renderRoomDrawer();
         }
       },
       onOpenTask: typeof state.handlers.onOpenTask === 'function' ? state.handlers.onOpenTask : null,
@@ -387,6 +642,8 @@ export function createOfficePanels(ctx) {
           camera.followBoss = true;
         } else if (actionId === 'open_boss_hud') {
           openBossHud('overview');
+        } else if (actionId === 'open_trends') {
+          openBossHud('trends');
         } else if (actionId === 'open_decisions') {
           openBossHud('decisions');
         } else if (actionId === 'open_tv') {
@@ -409,8 +666,14 @@ export function createOfficePanels(ctx) {
     drawerAskList.dataset.role = 'ask-list';
     drawerAsks.append(drawerAsksHead, drawerAskList);
 
-    drawerEl.append(head, quickBar, drawerAsks, rosterBox, mcardsWrap);
+    if (emptyDeskHint) {
+      drawerEl.append(head, quickBar, emptyDeskHint, drawerAsks, rosterBox, mcardsWrap);
+    } else {
+      drawerEl.append(head, quickBar, drawerAsks, rosterBox, mcardsWrap);
+    }
     renderDrawerAsks();
+    if (restoreDrawerScroll) restoreDrawerScroll(drawerEl);
+    if (savedDrawerFocus) restoreFocusTarget(drawerEl, savedDrawerFocus);
   }
 
   function buildDrawerTaskItem(t, bucket, blueprint, isDemo) {
@@ -522,9 +785,94 @@ export function createOfficePanels(ctx) {
 
   // ---------------- Boss Command Deck: right-docked, full-height, same shell as the room drawer
 
+  async function fetchOfficeTrends({ days = 14, project = null } = {}) {
+    if (typeof state.handlers.onLoadTrends === 'function') {
+      return state.handlers.onLoadTrends({ days, project });
+    }
+    if (typeof win.fetch !== 'function') {
+      return {
+        window: days,
+        granularity: 'day',
+        project,
+        summary: { pr_count: 0, delivered_tasks: 0, local_delivered_tasks: 0, active_projects: 0, delivered_projects: 0, daily_delivered_avg: 0, daily_pr_avg: 0, in_progress_count: 0, decision_count: 0, blocked_count: 0, open_tasks: 0 },
+        comparison: null,
+        series: [],
+        projects: [],
+        available_projects: [],
+      };
+    }
+    const qs = new URLSearchParams();
+    if (days != null && String(days) !== '') qs.set('days', String(days));
+    if (project) qs.set('project', String(project));
+    const resp = await win.fetch(`/api/trends${qs.toString() ? `?${qs.toString()}` : ''}`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!resp.ok) throw new Error('無法讀取趨勢報表資料');
+    return resp.json();
+  }
+
+  function ensureBossTrendsController() {
+    if (!bossTrendsHost) {
+      bossTrendsHost = el(doc, 'div', 'of-trends-wrap');
+      bossTrendsHost.dataset.role = 'boss-trends-wrap';
+    }
+    if (!bossTrendsCtrl) {
+      bossTrendsCtrl = createTrendsController({
+        container: bossTrendsHost,
+        fetchTrends: fetchOfficeTrends,
+        onOpenTask: typeof state.handlers.onOpenTask === 'function' ? state.handlers.onOpenTask : null,
+        compact: true,
+        initialDays: 14,
+        initialProject: null,
+      });
+    }
+    return bossTrendsCtrl;
+  }
+
+  function syncBossTrendsLoad({ force = false, silent = false } = {}) {
+    const ctrl = ensureBossTrendsController();
+    const curSig = computeBossTrendsSig();
+    const hasData = Boolean(ctrl.getState().data);
+    const needsReopen = bossTrendsNeedsReopenRefresh;
+    if (!force && !needsReopen && curSig === lastBossTrendsSig && (hasData || bossTrendsLoadPending)) {
+      return false;
+    }
+    if (!force && bossTrendsLoadPending) {
+      return false;
+    }
+    bossTrendsNeedsReopenRefresh = false;
+    lastBossTrendsSig = curSig;
+    bossTrendsLoadPending = true;
+    const useSilent = silent || (!force && hasData);
+    let loadedOk = false;
+    ctrl.load({ silent: useSilent })
+      .then((res) => {
+        if (res) {
+          loadedOk = true;
+        } else if (lastBossTrendsSig === curSig) {
+          lastBossTrendsSig = '';
+        }
+      })
+      .catch(() => {
+        if (lastBossTrendsSig === curSig) lastBossTrendsSig = '';
+      })
+      .finally(() => {
+        bossTrendsLoadPending = false;
+        if (loadedOk && state.bossHudOpen && bossHudTab === 'trends'
+          && (bossTrendsNeedsReopenRefresh || computeBossTrendsSig() !== lastBossTrendsSig)) {
+          syncBossTrendsLoad({ silent: true });
+        }
+      });
+    return true;
+  }
+
   function openBossHud(initialTab = null, { auto = false } = {}) {
-    if (initialTab === 'overview' || initialTab === 'decisions') {
+    const wasClosed = !state.bossHudOpen;
+    if (initialTab === 'overview' || initialTab === 'decisions' || initialTab === 'approvals' || initialTab === 'trends') {
       bossHudTab = initialTab;
+    }
+    if (wasClosed && bossTrendsCtrl && bossTrendsCtrl.getState().data) {
+      bossTrendsNeedsReopenRefresh = true;
     }
     state.bossHudOpen = true;
     bossHudAutoOpened = auto;
@@ -555,6 +903,13 @@ export function createOfficePanels(ctx) {
   function closeBossHud() {
     state.bossHudOpen = false;
     bossHudAutoOpened = false;
+    bossHudEl.classList.remove('is-trends-wide');
+    if (bossTrendsCtrl) {
+      bossTrendsCtrl.closeMenus();
+      if (bossTrendsCtrl.getState().data) {
+        bossTrendsNeedsReopenRefresh = true;
+      }
+    }
     state.hudDismissedOnWayToSeat = bossOnWayToSeat();
     syncOverlayVisibility();
   }
@@ -693,7 +1048,10 @@ export function createOfficePanels(ctx) {
 
   // Fly to a project from the deck. The deck stays open: it is the place the Boss keeps issuing from.
   function flyToProjectFromDeck(projectId, label) {
-    const targetRoom = sim.state.floorplan.rooms.find((r) => r.kind === 'project' && r.projectId === projectId);
+    const want = String(projectId || '').trim().toLowerCase();
+    const targetRoom = sim.state.floorplan.rooms.find(
+      (r) => r.kind === 'project' && String(r.projectId || '').trim().toLowerCase() === want,
+    );
     if (targetRoom) {
       flyCameraToRoom(targetRoom.id, 1.25);
       return true;
@@ -715,8 +1073,23 @@ export function createOfficePanels(ctx) {
     const dash = state.options.dashboard;
     const summary = dash?.summary || {};
     const throughput = dash?.throughput || {};
-    const dashProjects = Array.isArray(dash?.projects) ? dash.projects : [];
-    const attention = Array.isArray(dash?.attention) ? dash.attention : [];
+    const dashProjects = buildDeckProjectHealthList(
+      Array.isArray(dash?.projects) ? dash.projects : [],
+      state.tasks,
+      { ...state.options, hiddenEmptyProjects: state.prefs.display.hidden_empty_projects },
+    );
+    const rawAttention = Array.isArray(dash?.attention) ? dash.attention : [];
+    const attention = filterDeckAttention(rawAttention, state.tasks);
+    const hiddenAttention = Math.max(0, (Number(dash?.attention_total) || 0) - rawAttention.length);
+    const actionableCards = typeof currentAskSplit === 'function' ? currentAskSplit().cards : [];
+    const liveApprovalsCount = typeof approvals === 'function' ? approvals().length : 0;
+    const localNeedsOwner = Number(summary.needs_owner) || 0;
+    const effectiveNeedsOwner = Math.max(liveApprovalsCount, localNeedsOwner + actionableCards.length);
+    const apiTrueBlocked = Math.max(0, (Number(summary.blocked_total) || 0) - (Number(summary.waiting_dep) || 0));
+    const trueStuckCount = Array.isArray(state.tasks)
+      ? state.tasks.filter((t) => t && String(t.state || '').trim().toLowerCase() !== 'closed' && !t.paused && isTaskTrueStuck(t)).length
+      : 0;
+    const effectiveBlocked = Math.max(apiTrueBlocked, trueStuckCount);
     const activeGroups = Array.isArray(dash?.active_groups_preview) && dash.active_groups_preview.length > 0
       ? dash.active_groups_preview
       : (Array.isArray(state.options.groupsData?.groups) ? state.options.groupsData.groups.slice(0, 6) : []);
@@ -724,21 +1097,49 @@ export function createOfficePanels(ctx) {
     const activePack = getCurrentOfficePack();
     const packLabels = getCounterLabels(activePack);
 
+    bossHudEl.classList.toggle('is-trends-wide', bossHudTab === 'trends');
+    if (bossHudTab === 'trends' && bossHudEl.dataset.bossTab === 'trends' && bossTrendsHost && bossTrendsHost.parentNode === bossHudEl) {
+      renderApprovals();
+      syncDecisionCounters();
+      syncBossTrendsLoad({ silent: true });
+      return;
+    }
+    if (bossHudTab === 'approvals' && bossHudEl.dataset.bossTab === 'approvals' && bossHudEl.querySelector('[data-role="approval-list"]')) {
+      const restoreApprovalScroll = captureScrollState(['.of-exec-grid'], { scope: bossHudEl });
+      renderApprovals();
+      syncDecisionCounters();
+      restoreApprovalScroll(bossHudEl);
+      return;
+    }
+    if (bossHudEl.dataset.bossTab === bossHudTab && isEditingInside(bossHudEl)) {
+      syncDecisionCounters();
+      return;
+    }
+
     // Host refreshes re-render the deck: keep the reader's place in the scrolling middle
-    const prevScroll = bossHudEl.querySelector('.of-exec-grid, .of-dec-list-wrap');
+    const prevScroll = bossHudEl.querySelector('.of-exec-grid, .of-dec-list-wrap, .of-trends-wrap');
     const keepScrollTop = prevScroll ? prevScroll.scrollTop : 0;
+    const sameHudTab = bossHudEl.dataset.bossTab === bossHudTab;
+    const restoreHudDetails = sameHudTab
+      ? captureScrollState(['.of-exec-grid', '.of-dec-list-wrap', '.of-trends-wrap'], { scope: bossHudEl, includeDetails: true })
+      : null;
+    const savedHudFocus = sameHudTab ? captureFocusTarget(bossHudEl, doc) : null;
 
     bossHudEl.replaceChildren();
     bossHudEl.dataset.bossTab = bossHudTab;
+    bossHudEl.classList.toggle('is-trends-wide', bossHudTab === 'trends');
 
-    // Header
+    // Header (Row 1: full title + refresh/close so 420px width never clips 老闆指令台; Row 2: window & model controls)
     const head = el(doc, 'div', 'of-exec-head');
+    const headTop = el(doc, 'div', 'of-exec-head-top');
     const titleBox = el(doc, 'div', 'of-exec-title-box');
     const h2 = el(doc, 'h2', 'of-exec-title');
     h2.append(makeIcon(doc, 'crown', 16), el(doc, 'span', null, '老闆指令台'));
     titleBox.append(h2);
 
     const controls = el(doc, 'div', 'of-exec-controls');
+    const subControls = el(doc, 'div', 'of-exec-head-sub');
+    let hasSubControls = false;
     if (bossHudTab === 'overview') {
       const winSeg = el(doc, 'div', 'of-seg');
       winSeg.setAttribute('role', 'group');
@@ -758,16 +1159,23 @@ export function createOfficePanels(ctx) {
         });
         winSeg.append(b);
       }
-      controls.append(winSeg);
+      subControls.append(winSeg);
+      hasSubControls = true;
     }
 
     const refBtn = el(doc, 'button', 'of-btn of-btn-xs');
     refBtn.type = 'button';
-    refBtn.title = bossHudTab === 'decisions' ? '重新整理決策記憶庫' : '重新整理指令台';
+    refBtn.title = bossHudTab === 'decisions'
+      ? '重新整理決策記憶庫'
+      : bossHudTab === 'trends'
+        ? '重新整理趨勢報表'
+        : '重新整理指令台';
     refBtn.append(makeIcon(doc, 'refresh', 12), el(doc, 'span', null, '重整'));
     refBtn.addEventListener('click', () => {
       if (bossHudTab === 'decisions') {
         fetchDecisions().catch(() => {});
+      } else if (bossHudTab === 'trends') {
+        syncBossTrendsLoad({ force: true, silent: false });
       } else {
         if (typeof state.handlers.onLoadDashboard === 'function') state.handlers.onLoadDashboard(state.dashboardDays);
         if (typeof state.handlers.onRefresh === 'function') state.handlers.onRefresh();
@@ -782,10 +1190,22 @@ export function createOfficePanels(ctx) {
     closeBtn.append(makeIcon(doc, 'close', 14));
     closeBtn.addEventListener('click', closeBossHud);
 
+    if (typeof state.options.onOpenModelSettings === 'function') {
+      const modelBtn = el(doc, 'button', 'of-btn of-btn-xs');
+      modelBtn.type = 'button';
+      modelBtn.dataset.action = 'open-model-settings';
+      modelBtn.title = '開啟全域流水線模型與備援設定';
+      modelBtn.append(makeIcon(doc, 'scene', 12), el(doc, 'span', null, '全域模型'));
+      modelBtn.addEventListener('click', () => state.options.onOpenModelSettings({ pipelineId: state.options.pipelineId, trigger: modelBtn }));
+      subControls.append(modelBtn);
+      hasSubControls = true;
+    }
     controls.append(refBtn, closeBtn);
-    head.append(titleBox, controls);
+    headTop.append(titleBox, controls);
+    head.append(headTop);
+    if (hasSubControls) head.append(subControls);
 
-    // 2-Tab Navigation Bar: 指令台 | 決策記憶庫
+    // 指令台 | 待批准 | 決策記憶庫
     const tabBar = el(doc, 'div', 'of-exec-tabs');
     tabBar.setAttribute('role', 'tablist');
 
@@ -809,13 +1229,61 @@ export function createOfficePanels(ctx) {
     decTabBtn.type = 'button';
     decTabBtn.dataset.bossTab = 'decisions';
     decTabBtn.setAttribute('aria-pressed', String(bossHudTab === 'decisions'));
-    const decBadge = el(doc, 'span', 'of-exec-tab-badge', '0');
+    const decTotalAll = decisionsState.totalAll ?? decisionsState.total;
+    const decBadge = el(doc, 'span', 'of-exec-tab-badge', decisionsState.loaded ? String(decTotalAll) : '…');
     decBadge.dataset.role = 'decisions-badge';
     decTabBtn.append(el(doc, 'span', null, '決策記憶庫'), decBadge);
     decTabBtn.addEventListener('click', openDecisionsTab);
 
-    tabBar.append(overviewTabBtn, decTabBtn);
-
+    const approvalsTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'approvals' ? ' is-active' : ''}`, '待批准');
+    approvalsTabBtn.type = 'button';
+    approvalsTabBtn.dataset.bossTab = 'approvals';
+    approvalsTabBtn.setAttribute('aria-pressed', String(bossHudTab === 'approvals'));
+    const badge = el(doc, 'span', 'of-exec-tab-badge');
+    badge.dataset.role = 'approval-count';
+    approvalsTabBtn.append(badge);
+    approvalsTabBtn.addEventListener('click', () => openBossHud('approvals'));
+    const trendsTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'trends' ? ' is-active' : ''}`, '趨勢報表');
+    trendsTabBtn.type = 'button';
+    trendsTabBtn.dataset.bossTab = 'trends';
+    trendsTabBtn.setAttribute('aria-pressed', String(bossHudTab === 'trends'));
+    trendsTabBtn.addEventListener('click', () => {
+      if (bossHudTab === 'trends') return;
+      bossHudTab = 'trends';
+      renderBossHud();
+    });
+    tabBar.append(overviewTabBtn, approvalsTabBtn, decTabBtn, trendsTabBtn);
+    if (bossHudTab === 'trends') {
+      const ctrl = ensureBossTrendsController();
+      bossHudEl.append(head, tabBar, bossTrendsHost);
+      renderApprovals();
+      syncDecisionCounters();
+      const loaded = syncBossTrendsLoad({ silent: Boolean(ctrl.getState().data) });
+      if (!loaded && ctrl.getState().data) {
+        ctrl.draw();
+      }
+      bossTrendsHost.scrollTop = keepScrollTop;
+      return;
+    }
+    if (bossHudTab === 'approvals') {
+      const grid = el(doc, 'div', 'of-exec-grid of-approvals');
+      const filters = el(doc, 'div', 'of-dec-chips');
+      filters.dataset.role = 'approval-filters';
+      const note = el(doc, 'p', 'of-ask-context');
+      note.dataset.role = 'approval-note';
+      note.setAttribute('role', 'status');
+      const diag = el(doc, 'div', 'of-approval-diag');
+      diag.dataset.role = 'approval-diagnostics';
+      diag.hidden = true;
+      const list = el(doc, 'div', 'of-ask-list');
+      list.dataset.role = 'approval-list';
+      grid.append(filters, note, diag, list);
+      bossHudEl.append(head, tabBar, grid);
+      renderApprovals();
+      syncDecisionCounters();
+      grid.scrollTop = keepScrollTop;
+      return;
+    }
     if (bossHudTab === 'decisions') {
       const decBody = el(doc, 'div', 'of-dec-panel');
       const searchRow = el(doc, 'div', 'of-dec-search-row');
@@ -867,6 +1335,7 @@ export function createOfficePanels(ctx) {
       listWrap.dataset.role = 'decisions-list';
       decBody.append(searchRow, chipRow, listWrap);
       bossHudEl.append(head, tabBar, decBody);
+      renderApprovals();
       updateBossDecisionResults();
       listWrap.scrollTop = keepScrollTop;
       return;
@@ -878,20 +1347,20 @@ export function createOfficePanels(ctx) {
       {
         key: 'needs_owner',
         label: '等你決定',
-        val: String(summary.needs_owner ?? 0),
-        hint: (summary.needs_owner || 0) > 0
-          ? (summary.overdue_cards ? `${summary.overdue_cards} 卡逾期` : `${summary.needs_owner} 項待決定`)
+        val: String(effectiveNeedsOwner),
+        hint: effectiveNeedsOwner > 0
+          ? (summary.overdue_cards ? `${summary.overdue_cards} 卡逾期` : `${effectiveNeedsOwner} 項待決定`)
           : '沒有待決定',
-        tone: (summary.needs_owner || 0) > 0 ? 'is-gold' : '',
+        tone: effectiveNeedsOwner > 0 ? 'is-gold' : '',
       },
       {
         key: 'blocked_total',
         label: '卡住',
-        val: String(summary.blocked_total ?? 0),
-        hint: (summary.blocked_total || 0) > 0
-          ? `卡住 ${summary.blocked ?? 0} · 等前置 ${summary.waiting_dep ?? 0}`
+        val: String(effectiveBlocked),
+        hint: effectiveBlocked > 0
+          ? `卡住 ${effectiveBlocked} 項`
           : '流程皆暢通',
-        tone: (summary.blocked_total || 0) > 0 ? 'is-danger' : '',
+        tone: effectiveBlocked > 0 ? 'is-danger' : '',
       },
       {
         key: 'open_tasks',
@@ -943,8 +1412,9 @@ export function createOfficePanels(ctx) {
     };
 
     // Section 1: 等你決定 (nudge or open details right here)
-    const attnTotal = Number(dash?.attention_total ?? attention.length) || 0;
-    const decide = makeSection('decide', '等你決定', `待處理 ${attnTotal} 項`);
+    const attnTotal = attention.length + hiddenAttention;
+    const decideTotal = actionableCards.length + attnTotal;
+    const decide = makeSection('decide', '等你決定', `待處理 ${decideTotal} 項`);
     const digestBtn = el(doc, 'button', 'of-exec-digest', '');
     digestBtn.type = 'button';
     digestBtn.dataset.role = 'decisions-digest';
@@ -970,6 +1440,24 @@ export function createOfficePanels(ctx) {
     });
     askZone.append(askList, askMoreBtn);
     decide.panel.append(askZone);
+
+    // Paused bots' historical items stay out of actionable counts and submit buttons: collapsed read-only disclosure.
+    const pausedZone = el(doc, 'div', 'of-paused-asks');
+    pausedZone.dataset.role = 'deck-paused-asks';
+    pausedZone.hidden = true;
+    const pausedToggle = el(doc, 'button', 'of-exec-more', '');
+    pausedToggle.type = 'button';
+    pausedToggle.dataset.action = 'deck-paused-toggle';
+    pausedToggle.setAttribute('aria-expanded', String(Boolean(deckFoldOpen.pausedAsks)));
+    pausedToggle.addEventListener('click', () => {
+      deckFoldOpen.pausedAsks = !deckFoldOpen.pausedAsks;
+      renderDeckAsks();
+    });
+    const pausedList = el(doc, 'div', 'of-ask-list');
+    pausedList.dataset.role = 'paused-ask-list';
+    pausedList.hidden = !deckFoldOpen.pausedAsks;
+    pausedZone.append(pausedToggle, pausedList);
+    decide.panel.append(pausedZone);
     if (attention.length === 0) {
       const emptyNote = el(doc, 'p', 'of-muted', dash ? '目前沒有需要你決定的事。' : '正在同步資料…');
       emptyNote.dataset.role = 'decide-empty';
@@ -987,11 +1475,19 @@ export function createOfficePanels(ctx) {
           el(doc, 'span', `of-pill is-cat-${a.category || 'owner'}`, ATTN_CAT_ZH[a.category] || '關注'),
           el(doc, 'strong', 'of-attn-title', a.title || a.task_id),
         );
+        const taskObj = state.tasks.find((x) => x.id === a.task_id) || { id: a.task_id, state: a.state };
+        const attnReq = renderRequirementBadge(doc, taskObj, {
+          allTasks: state.tasks,
+          compact: true,
+          showProgress: true,
+          className: 'of-attn-req',
+        });
         const metaBits = [a.project, unifyStatusTerms(a.reason || ''), formatRelativeZh(a.since_at)].filter(Boolean);
-        info.append(top, el(doc, 'span', 'of-attn-meta', metaBits.join(' · ')));
+        info.append(top);
+        if (attnReq) info.append(attnReq);
+        info.append(el(doc, 'span', 'of-attn-meta', metaBits.join(' · ')));
         const acts = el(doc, 'div', 'of-attn-actions');
         if (!isDemo && typeof state.handlers.onNudge === 'function') {
-          const taskObj = state.tasks.find((x) => x.id === a.task_id) || { id: a.task_id, state: a.state };
           const nudged = state.options.nudgedIds && state.options.nudgedIds.has(a.task_id);
           const nBtn = el(doc, 'button', 'of-btn of-btn-xs', nudged ? '已催辦' : '催辦');
           nBtn.type = 'button';
@@ -1032,9 +1528,22 @@ export function createOfficePanels(ctx) {
     }
 
     // Section 2: 專案健康 (click = fly there and select; the deck stays open)
+    const hiddenEntries = isDemo
+      ? []
+      : resolveHiddenProjectEntries(state.prefs.display.hidden_empty_projects, {
+        tasks: state.tasks,
+        options: state.options,
+      });
     const health = makeSection('health', '專案健康', dashProjects.length > 0 ? `${dashProjects.length} 個` : '');
     if (dashProjects.length === 0) {
-      health.panel.append(el(doc, 'p', 'of-muted', '目前尚無專案統計資料。'));
+      health.panel.append(el(
+        doc,
+        'p',
+        'of-muted',
+        hiddenEntries.length > 0
+          ? '目前空桌皆已隱藏，可於下方恢復顯示或直接快速開單自動重現。'
+          : '目前尚無專案統計資料。',
+      ));
     } else {
       const matrixGrid = el(doc, 'div', 'of-proj-matrix');
       for (const p of dashProjects) {
@@ -1063,6 +1572,47 @@ export function createOfficePanels(ctx) {
         matrixGrid.append(btn);
       }
       health.panel.append(matrixGrid);
+    }
+    if (hiddenEntries.length > 0) {
+      const hiddenBox = el(doc, 'div', 'of-scene-group');
+      hiddenBox.dataset.role = 'deck-hidden-desks';
+      const hiddenHead = el(doc, 'div', 'of-exec-sec-head');
+      hiddenHead.append(el(doc, 'strong', 'of-scene-title', `已隱藏空桌 (${hiddenEntries.length})`));
+      const restoreAllBtn = el(doc, 'button', 'of-btn of-btn-xs', '全部恢復');
+      restoreAllBtn.type = 'button';
+      restoreAllBtn.dataset.action = 'restore-all-hidden-desks';
+      restoreAllBtn.addEventListener('click', () => {
+        restoreAllBtn.disabled = true;
+        restoreAllHiddenEmptyProjects().finally(() => {
+          if (restoreAllBtn.isConnected) restoreAllBtn.disabled = false;
+        });
+      });
+      hiddenHead.append(restoreAllBtn);
+      const hiddenHint = el(doc, 'p', 'of-muted', '保留歷史與派工設定，有新工作自動重現。');
+      const hiddenList = el(doc, 'ul', 'of-attn-list');
+      for (const entry of hiddenEntries) {
+        const li = el(doc, 'li', 'of-attn-item');
+        li.dataset.hiddenDeskProject = entry.id;
+        const infoBox = el(doc, 'div', 'of-attn-info');
+        const displayName = entry.label && entry.label !== entry.id ? `${entry.label} (${entry.id})` : entry.id;
+        infoBox.append(el(doc, 'strong', 'of-attn-title', displayName));
+        const acts = el(doc, 'div', 'of-attn-actions');
+        const restoreBtn = el(doc, 'button', 'of-btn of-btn-xs', '恢復顯示');
+        restoreBtn.type = 'button';
+        restoreBtn.dataset.action = 'restore-hidden-desk';
+        restoreBtn.dataset.project = entry.key;
+        restoreBtn.addEventListener('click', () => {
+          restoreBtn.disabled = true;
+          restoreHiddenEmptyProject(entry.key).finally(() => {
+            if (restoreBtn.isConnected) restoreBtn.disabled = false;
+          });
+        });
+        acts.append(restoreBtn);
+        li.append(infoBox, acts);
+        hiddenList.append(li);
+      }
+      hiddenBox.append(hiddenHead, hiddenHint, hiddenList);
+      health.panel.append(hiddenBox);
     }
 
     // Fold-away rows: closed they are one line each, so the three main blocks keep the room
@@ -1259,6 +1809,7 @@ export function createOfficePanels(ctx) {
     titleInp.name = 'title';
     titleInp.type = 'text';
     titleInp.maxLength = 120;
+    titleInp.value = bossDispatchDraft.title || '';
     titleInp.placeholder = '任務標題…';
     titleInp.setAttribute('aria-label', '任務標題');
 
@@ -1273,6 +1824,7 @@ export function createOfficePanels(ctx) {
     dispErr.setAttribute('role', 'alert');
     dispErr.hidden = true;
     titleInp.addEventListener('input', () => {
+      bossDispatchDraft.title = titleInp.value;
       dispErr.hidden = true;
     });
 
@@ -1280,7 +1832,8 @@ export function createOfficePanels(ctx) {
     dispatchForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       if (isDemo) return;
-      const title = titleInp.value.trim();
+      const rawTitle = titleInp.value;
+      const title = rawTitle.trim();
       const project = pSel.getValue().trim();
       const priority = Number(prioSel.getValue());
       const stage = destSel.getValue() || 'spec';
@@ -1291,29 +1844,43 @@ export function createOfficePanels(ctx) {
         return;
       }
       sendBtn.disabled = true;
+      // Clear draft & input BEFORE awaiting onDispatch because onDispatch triggers refresh()/redraw before resolving (H5).
+      bossDispatchDraft.title = '';
+      titleInp.value = '';
       try {
         audio.unlock();
         audio.playSfx('stamp');
         if (typeof state.handlers.onDispatch === 'function') {
-          await state.handlers.onDispatch({ project, title, priority, stage });
+          const res = await state.handlers.onDispatch({ project, title, priority, stage });
+          if (res && res.ok === false) {
+            throw new Error(res.message || '開單失敗，請再試一次');
+          }
         } else {
           triggerInstantDispatchCourier(project, stage, title, priority, null);
         }
         sim.celebrateBossSuccess();
-        titleInp.value = '';
         // The deck stays open after a sign-off: the next order is one line away
         showFloorToast(`已簽核派發：${title}`);
       } catch (err) {
-        dispErr.textContent = err?.message || '開單失敗，請再試一次';
-        dispErr.hidden = false;
+        if (!bossDispatchDraft.title) bossDispatchDraft.title = rawTitle;
+        const liveInp = titleInp.isConnected !== false ? titleInp : bossHudEl.querySelector('.of-exec-dispatch input');
+        if (liveInp && !liveInp.value) liveInp.value = rawTitle;
+        const liveErr = dispErr.isConnected !== false ? dispErr : bossHudEl.querySelector('[data-role="boss-dispatch-error"]');
+        if (liveErr) {
+          liveErr.textContent = err?.message || '開單失敗，請再試一次';
+          liveErr.hidden = false;
+        }
       } finally {
-        if (sendBtn.isConnected) sendBtn.disabled = false;
+        if (sendBtn.isConnected !== false) sendBtn.disabled = false;
       }
     });
 
     bossHudEl.append(head, tabBar, kpiStrip, scrollWrap, dispatchForm);
+    renderApprovals();
     syncDecisionCounters();
     renderDeckAsks();
     grid.scrollTop = keepScrollTop;
+    if (restoreHudDetails) restoreHudDetails(bossHudEl);
+    if (savedHudFocus) restoreFocusTarget(bossHudEl, savedHudFocus);
   }
 }

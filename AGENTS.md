@@ -10,6 +10,7 @@
   - Register a task: `tt-sync add <project> "<title>" --complexity <C0|C1|C2|C3>`
   - Amend a task that has not started (`waiting`/`ready`/`todo`), in place instead of adding a duplicate: `tt-sync update <id> --append-note "<more requirements>"`
   - Update stage/state: `tt-sync update <id> <spec|dev|test|review|deploy|done|blocked> --runner <agent>`
+  - Ask a human with a plain-language 5-element decision card (zero bare IDs; full standard in [`docs/LLM-TT-OPERATIONS.md`](docs/LLM-TT-OPERATIONS.md)): `tt-sync update <id> decision --reason "<background & status>" --question "<plain question>" --option "A::tradeoffs" --option "B::tradeoffs" --recommend "A" --fallback "<default>" [--detail-file "<path>"]`
   - Reconcile merged PRs: `tt-sync reconcile`
 - **Active core modules**: `bin/` (`tt`, `track`, `serve`, `reconcile`, `import-existing`, `event-source`), `src/tt/` (`cli.py`, `config.py`, `core_ops.py`, `deps.py`, `merge.py`, `paths.py`, `schema.sql`, `migrate.py`, `migrations/`), `src/tt/ops/`, `src/tt/hub/`, `src/tt/ui/` (`server.py`, `store.py`, `dashboard.py`, `projects.py`, `events.py`, `sense.py`, `pipelines.py`, `office.py`, `blocked_asks.py`, `static/`), `deploy/selfhost-hub/`, `scripts/`, `launchd/`, `tests/`.
 - **Externalized state (never commit to Git)**: `~/.config/tt/factory.toml`, `~/.config/tt/local.json`, `~/.config/tt/pipelines.json`, `~/.config/tt/webhook.env`, `~/.local/state/tt/tasks.sqlite3`, `~/.local/state/tt/hub.sqlite3` (override via CLI flags, `TT_FACTORY_CONFIG`, `TT_DB_PATH`, `TT_STATE_ROOT`, or `TT_HUB_DB`).

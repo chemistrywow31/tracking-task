@@ -223,7 +223,7 @@ test('PR-4a F7: the office asset bundle is exactly the set of PNGs a loader can 
   assert.ok(onDisk.every((f) => f.endsWith('.png')), 'the office bundle holds PNGs only');
   assert.deepEqual(onDisk.filter((f) => !live.has(f)), [], 'no file on disk that no loader can request');
   assert.deepEqual([...live].filter((f) => !onDisk.includes(f)).sort(), [], 'no loader URL without a file');
-  assert.equal(onDisk.length, 280);
+  assert.equal(onDisk.length, 568);
 
   // No office source spells out an asset path outside that set
   const officeSrcDir = resolve(STATIC_DIR, 'office');

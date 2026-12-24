@@ -20,6 +20,11 @@ WEBHOOK_KEY=
 #   hmac-sha256 -> X-Hub-Signature-256: sha256=<hmac_sha256_hex>
 WEBHOOK_AUTH_MODE=bearer
 
+# Outbound payload schema mode:
+#   sre_v1         -> SRE deploy dispatch envelope (default)
+#   cmo_publish_v1 -> CMO publish package envelope with fail-closed L4 public+owner approval gate
+WEBHOOK_PAYLOAD_MODE=sre_v1
+
 # Comma-separated Hub mailbox recipients eligible for outbound dispatch (fail-closed if empty).
 # Example: WEBHOOK_RECIPIENTS=sre:worker,sre:primary
 WEBHOOK_RECIPIENTS=

@@ -818,6 +818,68 @@
   padding: 8px 12px;
   border-left: 4px solid var(--accent);
   background: var(--bg-surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.req-detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.req-detail-quote-wrap {
+  margin-top: 2px;
+}
+
+.req-quote-missing {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  background: var(--bg-surface);
+  border: 1.5px dashed var(--border-soft);
+  font-size: 12.5px;
+}
+
+.req-quote-missing-text {
+  color: var(--text-muted);
+  font-family: var(--font-pix);
+}
+
+.req-detail-spec,
+.req-detail-members {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.req-detail-members-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.req-section-sub {
+  margin: 0;
+  font-family: var(--font-pix);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.req-spec-body {
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 13px;
+  line-height: 1.55;
 }
 
 .grp-quality {

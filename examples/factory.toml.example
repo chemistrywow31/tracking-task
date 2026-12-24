@@ -6,6 +6,9 @@
 tasks_db = "~/.local/state/tt/tasks.sqlite3"
 hub_db = "~/.local/state/tt/hub.sqlite3"
 alerts_dir = "~/.local/state/tt/alerts"
+# Optional whitelisted directories for read-only decision card / contract preview in Web UI
+# (can also be set via TT_DETAIL_ROOTS env var).
+# detail_roots = ["~/projects"]
 
 [defaults]
 owner_bot = "bot:Lead"
@@ -23,6 +26,7 @@ remote_host = "hub-host"
 
 [projects.my-web-app]
 repo = "acme-dev/my-web-app"
+# local_path = "~/projects/my-web-app"
 owner_bot = "bot:WebLead"
 aliases = ["webapp", "web"]
 confidential = false
@@ -61,3 +65,7 @@ stop_after_escalation = true
 # Point to your always-on LAN/Tailscale self-hosted tt hubd instance.
 url = "http://100.64.0.10:8780"
 token_file = "~/.config/tt-hub/token"
+# Mixed-version bridge: while the hub above still runs a release that only knows the `permanent` and
+# `seasonal` TTL classes, send `evergreen` as `permanent` and `temporary` as `seasonal` (local rows keep
+# their class). Remove once the hub is upgraded.
+# legacy_ttl_compat = true

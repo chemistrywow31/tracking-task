@@ -121,7 +121,10 @@ test('W2 P0-7: special characters stand within 3% of regular staff height, measu
   const regularWorldH = regular.bodyH * regularSel.spriteScale;
   assert.ok(regularWorldH > 90 && regularWorldH < 110, `regular staff world height ${regularWorldH}`);
 
-  assert.deepEqual([...VALID_CHARACTER_IDS].sort(), ['cloud', 'heisenberg', 'mj', 'saul', 'tifa']);
+  assert.deepEqual(
+    [...VALID_CHARACTER_IDS].sort(),
+    ['bikini_fish', 'chrollo', 'cloud', 'eren', 'gojo', 'gon', 'heisenberg', 'hisoka', 'killua', 'kurisu', 'kyouma', 'levi', 'mikasa', 'mj', 'saul', 'tifa', 'yuji'],
+  );
   for (const cid of VALID_CHARACTER_IDS) {
     const sel = selectSpecialSpritePose(cid, { facing: 'down', pose: 'idle' });
     assert.equal(sel.poseKey, 'down_idle');

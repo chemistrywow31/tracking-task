@@ -2,7 +2,7 @@
 
 > **Audience**: Developers who already have **Orca** installed and want to clone **`F-Team`** + **`tracking-task` (`tt`)** side-by-side to run the full Personal AI Software Factory end-to-end — with **zero third-party pip dependencies**, **zero "command not found" gaps**, and **zero personal paths or secrets in Git**.
 >
-> **Installing with an AI agent?** The integrated install-and-doctor procedure for the pair has one source of truth, owned by `F-Team`: its `AGENT-README.md` and its `skills/factory-setup-doctor/SKILL.md` (the `factory-setup-doctor` skill, linked by `f-bootstrap --with-skills`). `tt` ships no copy of that skill. The `tt` side of the procedure — standalone install, the joints between the two repositories, `WARN` / `FAIL` triage and the smoke test — is [`AGENT-README.md`](../AGENT-README.md). This guide is the reference behind both: ownership map, stage mapping, complete hook snippets and the self-hosted Hub.
+> **Installing with an AI agent?** The integrated install-and-doctor procedure for the pair has one source of truth, owned by `F-Team`: its `AGENT-README.md` and its `skills/factory-setup-doctor/SKILL.md` (the `factory-setup-doctor` skill, linked by `f-bootstrap --with-skills`). `tt` ships no copy of that skill. The `tt` side of the procedure — standalone install, the joints between the two repositories, `WARN` / `FAIL` triage and the smoke test — is [`AGENT-README.md`](../AGENT-README.md). For first-project registration, vertical slicing, and Mode A/B/C onboarding after install, read [`docs/PROJECT-ONBOARDING.md`](PROJECT-ONBOARDING.md) and [`F-Team` `docs/GETTING-STARTED.md`](https://github.com/chemistrywow31/F-Team/blob/main/docs/GETTING-STARTED.md). This guide is the reference behind both: ownership map, stage mapping, complete hook snippets and the self-hosted Hub.
 
 ---
 
@@ -14,9 +14,9 @@
 flowchart LR
     subgraph FT["F-Team (Workflow, Safety & Bot Operating System)"]
         RULES["Pattern B Rules & C0–C3 Matrix<br/>AGENTS.md / CLAUDE.md"]
-        SKILLS["Portable Skills<br/>task-loop | grill-me | product-discovery"]
+        SKILLS["Portable Skills<br/>task-loop | grill-me | ship-review | product-discovery"]
         BOTS["6-Role Orca Bot Roster<br/>Dispatcher | Project-Lead | Architect<br/>UI-Director | Helpdesk | SRE"]
-        GATES["0-Token L1 + L2 Gates<br/>f-guard-safety.py | f-pre-commit | f-check"]
+        GATES["0-Token L1 + L2 Gates<br/>f-guard-safety.py | f-pre-commit | f-check | f-ship-preflight"]
     end
 
     subgraph TT["tracking-task / tt (Live Control Plane, Sensing & Hub)"]
@@ -41,8 +41,8 @@ flowchart LR
 
 | Capability | `F-Team` Standalone | `F-Team` + `tracking-task` (`tt`) Paired |
 |---|---|---|
-| **Workflow & Governance** | C0–C3 complexity matrix, Pattern B rules, `task-loop`, `grill-me`, `product-discovery`, 6-role Orca Bot `SOUL.md` templates | Same (owned by `F-Team`) |
-| **L1 Safety & L2 Quality** | `f-guard-safety.py` (`PreToolUse`), `f-pre-commit`, `f-check`, `f-codemap`, `f-new-project` | Same + coexists cleanly with `tt-hook-ping.sh` (`SessionStart`/`PostToolUse`/`Stop`) |
+| **Workflow & Governance** | C0–C3 complexity matrix, Pattern B rules, `task-loop`, `grill-me`, `ship-review`, `product-discovery`, Mode A/B/C [`GETTING-STARTED.md`](https://github.com/chemistrywow31/F-Team/blob/main/docs/GETTING-STARTED.md), 6-role Orca Bot `SOUL.md` templates | Same (owned by `F-Team`) |
+| **L1 Safety & L2 Quality** | `f-guard-safety.py` (`PreToolUse`), `f-pre-commit`, `f-check`, `f-ship-preflight` (incl. `--local-only`), `f-codemap`, `f-new-project` | Same + coexists cleanly with `tt-hook-ping.sh` (`SessionStart`/`PostToolUse`/`Stop`) |
 | **Task Tracking & UI** | CLI-only 7-stage SQLite ledger (`f-task-sync`) | **Upgrades to** live loopback Web UI (`127.0.0.1:8764`), Requirement Groups Kanban, **8-bit Live Studio**, **Office World**, `--after` dependency chains & auto-relay (`tt sync` / `tt-sync`) |
 | **Live Worker Sensing** | Manual check or optional `f-task-sync` note | **Upgrades to** 0-token background stall/CI/dependency sensor (`tt sense`) + `<30ms` non-blocking multi-runner heartbeats (`tt-hook-ping`) |
 | **Decision Brain & Mailbox** | Local CLI policies (`f-decide`) & alert inbox (`f-notify`) | **Upgrades to** 6-step context-rot-proof `tt mem`, durable `pending -> claimed -> acked` `tt mail`, and 9-tool stdio/HTTP **MCP server** (`tt mcp`) |
@@ -96,7 +96,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ### Step 2: Install `F-Team` and `tt` CLIs, Skills & 0600 Config Templates
 
 ```bash
-# 1. Install F-Team (14 f-* CLIs, skills, Pattern B pointer, runner hooks, Decision Brain red lines, read-only doctor)
+# 1. Install F-Team (17 f-* CLIs, skills, Pattern B pointer, runner hooks, Decision Brain red lines, read-only doctor)
 cd "$HOME/workspaces/F-Team"
 ./bin/f-bootstrap --dry-run --with-skills --init-pointer --init-decisions
 ./bin/f-bootstrap --with-skills --init-pointer --init-decisions --verify
@@ -417,10 +417,22 @@ tt-sync board
 tt-serve --port 8764
 # Open http://127.0.0.1:8764/ (Kanban + 8-bit Live Studio) or http://127.0.0.1:8764/?view=office
 
-# Option B (macOS): Install as a persistent LaunchAgent
+# Option B (macOS only): Install as a persistent LaunchAgent (`scripts/install-ui` / `scripts/install-poll` are macOS-only)
 cd "$HOME/workspaces/tracking-task"
 ./scripts/install-ui --python "$(which python3)" --port 8764
+
+# Option C (Windows 11 WSL2 with systemd=true, or Linux): Install `systemd --user` units
+# Keep repo & ~/.local/state/tt/ on WSL2 native Linux ext4 (never /mnt/c/...); open http://localhost:8764/ from Windows Chrome / Edge.
+mkdir -p "$HOME/.config/systemd/user"
+cp "$HOME/workspaces/tracking-task/deploy/wsl2-systemd/tt-serve.service.example" "$HOME/.config/systemd/user/tt-serve.service"
+# Optional 0-token periodic sensing:
+cp "$HOME/workspaces/tracking-task/deploy/wsl2-systemd/tt-sense.service.example" "$HOME/.config/systemd/user/tt-sense.service"
+cp "$HOME/workspaces/tracking-task/deploy/wsl2-systemd/tt-sense.timer.example" "$HOME/.config/systemd/user/tt-sense.timer"
+systemctl --user daemon-reload && systemctl --user enable --now tt-serve.service
+# Optional: systemctl --user enable --now tt-sense.timer
 ```
+
+> **Windows (WSL2)**: Native Windows and Git Bash are not supported; see [`AGENT-README.md`](../AGENT-README.md#windows--wsl2) for the Linux ext4 rule, CRLF guard (`.gitattributes` + `core.autocrlf input`), and technical rationale.
 
 Optional always-on self-hosted Hub & SRE webhook sidecar (on your LAN/Tailscale host):
 
@@ -478,7 +490,7 @@ tt-sync board acme-shop      # same task, still `ready`, new title; the note his
 tt-sync update pairing-demo-2 done --note "pairing demo cleanup" --no-wake   # tt sync has no delete: close the demo task
 ```
 
-The install acceptance smoke test (dedicated `factory-smoke` project, closes its own task) is in [`AGENT-README.md`](../AGENT-README.md) §4.
+The install acceptance smoke test (dedicated `factory-smoke` project, closes its own task) is in [`AGENT-README.md`](../AGENT-README.md) §4. After the smoke test passes, onboard your first project with [`docs/PROJECT-ONBOARDING.md`](PROJECT-ONBOARDING.md) and [`F-Team` `docs/GETTING-STARTED.md`](https://github.com/chemistrywow31/F-Team/blob/main/docs/GETTING-STARTED.md).
 
 > **Rule**: When appending requirements to an unstarted/queued task (`waiting`/`ready`/`todo`) on the same topic, prefer `tt-sync update` in-place rather than creating duplicate `tt-sync add` tasks. `state` is optional on `tt-sync update`; without it the task keeps its state and nobody is woken.
 
@@ -519,5 +531,7 @@ All commands below are exposed in `~/.local/bin` by `./scripts/install-cli` and 
 | [`deploy/selfhost-hub/webhook-pusher-env.example`](../deploy/selfhost-hub/webhook-pusher-env.example) | `~/.config/tt-hub/webhook-pusher.env` | `chmod 600` (enforced by pusher) |
 | [`scripts/install-cli`](../scripts/install-cli) | Idempotent CLI, config & skill installer (`--dry-run`, `--init-config`, `--with-skills`, `--with-hooks`, `--harness`, `--rules-file`, `--doctor`) | `0755` |
 | [`scripts/install-ui`](../scripts/install-ui) | macOS LaunchAgent installer for `127.0.0.1:8764` Web UI | `0755` |
+| [`deploy/wsl2-systemd/tt-serve.service.example`](../deploy/wsl2-systemd/tt-serve.service.example) | `~/.config/systemd/user/tt-serve.service` (WSL2 / Linux `systemd --user` Web UI) | `0644` |
+| [`deploy/wsl2-systemd/tt-sense.service.example`](../deploy/wsl2-systemd/tt-sense.service.example) + [`tt-sense.timer.example`](../deploy/wsl2-systemd/tt-sense.timer.example) | `~/.config/systemd/user/tt-sense.{service,timer}` (optional WSL2 / Linux 0-token sensing) | `0644` |
 | [`deploy/selfhost-hub/install-hubd.sh`](../deploy/selfhost-hub/install-hubd.sh) | Tailscale-only macOS LaunchAgent installer for `tt hubd` | `0755` |
 | [`deploy/selfhost-hub/install-webhook-pusher.sh`](../deploy/selfhost-hub/install-webhook-pusher.sh) | Zero-restart macOS LaunchAgent installer for `hub-webhook-pusher` | `0755` |

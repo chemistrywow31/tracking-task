@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 
+from ..model_config_store import get_model_config_signature
 from . import dbconn, office, pipelines, sense
 
 BIND_HOST = '127.0.0.1'
@@ -91,15 +92,17 @@ def data_rev(db, tables=None):
 
 
 def sense_rev(db, tables=None):
-    """Liveness revision: moves on every agent heartbeat (harness_session.last_seen_at, a hook_delivery row)
-    and on nothing else. '' when neither table exists. Only /api/sense depends on it."""
+    """Liveness revision: moves on every agent heartbeat (harness_session.last_seen_at, a hook_delivery row),
+    when a session parks on its owner or leaves that wait (the owner_wait.* rows), and on nothing else.
+    '' when neither table exists. /api/sense and the list of what waits on the owner depend on it."""
     if tables is None:
         tables = table_names(db)
     subs = []
     if 'harness_session' in tables:
         subs.append('(SELECT coalesce(max(last_seen_at),0) hs1, coalesce(sum(last_seen_at),0) hs4 FROM harness_session)')
     if 'hook_delivery' in tables:
-        subs.append('(SELECT count(*) hd0, coalesce(max(seen_at),0) hd1, coalesce(max(rowid),0) hd2 FROM hook_delivery)')
+        subs.append("(SELECT count(*) hd0, coalesce(max(seen_at),0) hd1, coalesce(max(rowid),0) hd2, "
+                    "coalesce(sum(canonical_event LIKE 'owner_wait.%'),0) hd3 FROM hook_delivery)")
     if not subs:
         return ''
     parts = db.execute('SELECT * FROM ' + ', '.join(subs)).fetchone()
@@ -150,11 +153,12 @@ class Watcher:
     """Single background revision detector for one database file."""
 
     def __init__(self, path, stop_event=None, tick=TICK, clock=time.time, hub_db=None, asset_ver=None,
-                 pipelines_path=None, office_prefs_path=None):
+                 pipelines_path=None, office_prefs_path=None, config_dir=None):
         self.path = path
         self.hub_db = hub_db
         self.pipelines_path = pipelines_path
         self.office_prefs_path = office_prefs_path
+        self.config_dir = config_dir
         self.asset_ver = asset_ver
         self.stop_event = stop_event or threading.Event()
         self.tick = tick
@@ -182,6 +186,7 @@ class Watcher:
         hub_rev = ''
         pipe_sig = None
         pipe_rev = ''
+        model_sig = None
         office_sig = None
         office_rev = ''
         try:
@@ -227,8 +232,12 @@ class Watcher:
                             if new_office_rev != office_rev:
                                 office_rev = new_office_rev
                                 office_changed = True
-                    if task_changed or hub_changed or pipe_changed or office_changed or self.rev is None:
+                    signature = get_model_config_signature(self.config_dir)
+                    if task_changed or hub_changed or pipe_changed or office_changed or signature != model_sig:
+                        model_sig = signature
                         combined = task_rev
+                        if model_sig != '-|-':
+                            combined = f'{combined}|models:{model_sig}'
                         if hub_rev:
                             combined = f'{combined}|sense:{hub_rev}'
                         if pipe_rev:
@@ -390,11 +399,11 @@ class Hub:
 
     def __init__(self, path, stop_event=None, limit=MAX_STREAMS, tick=TICK, heartbeat=HEARTBEAT,
                  lifetime=LIFETIME, hub_db=None, asset_ver=None, pipelines_path=None,
-                 office_prefs_path=None):
+                 office_prefs_path=None, config_dir=None):
         self.stop_event = stop_event or threading.Event()
         self.watcher = Watcher(path, self.stop_event, tick=tick, hub_db=hub_db,
                                asset_ver=asset_ver, pipelines_path=pipelines_path,
-                               office_prefs_path=office_prefs_path)
+                               office_prefs_path=office_prefs_path, config_dir=config_dir)
         self.limiter = Limiter(limit)
         self.tick, self.heartbeat, self.lifetime = tick, heartbeat, lifetime
 

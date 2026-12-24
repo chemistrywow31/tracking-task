@@ -2,6 +2,8 @@
 # Zero-token, non-blocking direct heartbeat wrapper for tracking-task (tt).
 # Resolves TT_SRC or sibling ../src automatically (including through symlinks)
 # and always exits 0 so host coding tools are never blocked.
+# Keep stdin intact for prompt metadata. Permission and question hooks must
+# never output a decision, even if Python fails to start.
 set +e
 
 PYTHON_BIN="${TT_PYTHON:-python3}"
@@ -45,10 +47,10 @@ if [ "$rc" -ne 0 ]; then
   for arg in "$@"; do
     case "$arg" in
       --quiet|-q) is_quiet=1 ;;
-      --runtime=gemini) is_gemini=1 ;;
+      --runtime=gemini|--runtime=agy|--runtime=antigravity) is_gemini=1 ;;
       --event=stop) is_stop=1 ;;
       *)
-        if [ "$prev" = "--runtime" ] && [ "$arg" = "gemini" ]; then is_gemini=1; fi
+        if [ "$prev" = "--runtime" ] && [[ "$arg" =~ ^(gemini|agy|antigravity)$ ]]; then is_gemini=1; fi
         if [ "$prev" = "--event" ] && [ "$arg" = "stop" ]; then is_stop=1; fi
         ;;
     esac

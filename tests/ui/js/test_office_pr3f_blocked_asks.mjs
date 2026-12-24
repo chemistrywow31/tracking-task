@@ -132,7 +132,7 @@ test('PR-3F picked options: the label alone for one question, "question：label"
   ] };
   assert.equal(describeAskPicks(multi, { 0: 1, 1: 2 }), '上線方式：先灰度；通知對象：全員');
   assert.equal(describeAskPicks(multi, { 1: 2 }), '通知對象：全員');
-  const long = { options: [{ label: '長'.repeat(500) }] };
+  const long = { options: [{ label: '長'.repeat(ASK_OPTION_MAX_CHARS + 200) }] };
   assert.equal(describeAskPicks(long, { 0: 0 }).length, ASK_OPTION_MAX_CHARS);
   assert.equal(describeAskPicks(null, { 0: 0 }), '');
 });

@@ -142,6 +142,7 @@ export function installOfficeViewSnapshot(ctx) {
         roleSubtitle: a.roleSubtitle || '',
         stageKey: a.stageKey || '',
         homeRoomId: a.homeRoomId,
+        approvalCount: a.approvalCount || 0,
         x: Math.round(a.x),
         y: Math.round(a.y),
         characterId: a.avatar?.characterId || '',

@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from .. import config as cfg_mod
+from .. import messages, model_dispatch
 from ..config import FactoryConfig
+from . import synonym_match
 
 VALID_PRIORITIES = ("low", "normal", "high", "critical")
 FIXED_CATEGORIES = (
@@ -34,6 +36,8 @@ FIXED_CATEGORIES = (
 VALID_CATEGORIES = (*FIXED_CATEGORIES, "general")
 VALID_AUTHORITIES = ("auto_decide", "decide_and_notify", "must_ask")
 VALID_TTL_CLASSES = ("evergreen", "permanent", "seasonal", "temporary")
+# What a peer that only knows the two original classes is sent instead (`[hub_sync] legacy_ttl_compat`)
+LEGACY_TTL_CLASS_MAP = {"evergreen": "permanent", "temporary": "seasonal"}
 
 SEASONAL_DECAY_DAYS = 90
 SEASONAL_DECAY_FACTOR = 0.6
@@ -124,7 +128,10 @@ _POSITIVE_POLARITY_RE = re.compile(
 )
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private key block", re.compile(r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----")),
+    (
+        "private key block",
+        re.compile(r"-----BEGIN[ \t]+(?:[A-Z0-9]{1,32}[ \t]+){0,6}PRIVATE[ \t]+KEY(?:[ \t]+[A-Z0-9]{1,32}){0,4}-----"),
+    ),
     ("GitHub classic PAT", re.compile(r"\bghp_[A-Za-z0-9_]{8,}")),
     ("GitHub fine-grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}")),
     ("API secret key", re.compile(r"(?<![A-Za-z0-9_])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}")),
@@ -209,7 +216,47 @@ CREATE TABLE IF NOT EXISTS auto_dispatch_log (
   reason TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_auto_dispatch_at ON auto_dispatch_log(dispatched_at);
+
+CREATE TABLE IF NOT EXISTS dispatch_skip_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL,
+  project TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  blockers TEXT NOT NULL DEFAULT '',
+  blocker_kind TEXT NOT NULL DEFAULT '',
+  is_head INTEGER NOT NULL DEFAULT 0 CHECK (is_head IN (0, 1)),
+  source TEXT NOT NULL DEFAULT '',
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_dispatch_skip_open ON dispatch_skip_log(ended_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_dispatch_skip_started ON dispatch_skip_log(started_at);
 """
+
+# Sync rows stamped further ahead than this are treated as clock/test pollution: a future timestamp
+# always satisfies `updated_at >= since`, so one such row would be re-sent on every sync forever.
+SYNC_FUTURE_SKEW_SEC = 300
+
+
+def mail_sync_ts(row: dict[str, Any]) -> int:
+    """Latest change time of a mailbox row as used by the sync cursors."""
+
+    def _int(val: Any) -> int:
+        try:
+            return int(val or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    return max(_int(row.get("created_at")), _int(row.get("claimed_at")), _int(row.get("acked_at")))
+
+
+def is_future_sync_ts(ts: Any, now: int, skew_sec: int = SYNC_FUTURE_SKEW_SEC) -> bool:
+    """True when a sync row claims a time further ahead of `now` than clock skew can explain."""
+    try:
+        return int(ts or 0) > int(now) + int(skew_sec)
+    except (TypeError, ValueError):
+        return False
+
 
 _DECISION_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("policy_code", "TEXT NOT NULL DEFAULT ''"),
@@ -226,7 +273,22 @@ _DECISION_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("last_hit_query_hash", "TEXT NOT NULL DEFAULT ''"),
 )
 
+# Additive mailbox columns for hub DBs created before they existed (never drop or rewrite columns here)
+_MAILBOX_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    # Earliest time the next offline delivery retry may run (0 = retry on the next flush)
+    ("next_retry_at", "INTEGER NOT NULL DEFAULT 0"),
+)
+
 AUTO_RELAY_READY_REASONS = frozenset({"new_ready", "dep_unlocked", "starved_project_idle"})
+# How long scheduling telemetry (wake-ups sent, wake-ups skipped) is kept for later review
+SCHEDULING_TELEMETRY_RETENTION_SEC = 30 * 86400
+DISPATCH_SKIP_REASONS = (
+    "single_concurrency_skipped",
+    "burst_budget_skipped",
+    "project_busy",
+    "not_highest_priority",
+    "escalated_capped",
+)
 AUTO_RELAY_STARVED_SIBLING_REASONS = ("new_ready", "dep_unlocked")
 HUMAN_HOLD_KEYWORDS = (
     "human",
@@ -320,7 +382,7 @@ def resolve_runner_cli(config: FactoryConfig | None = None) -> str | None:
     """Resolve optional multi-agent runner CLI via TT_RUNNER_CLI or factory.toml."""
     cfg = _cfg(config)
     candidates = [
-        os.environ.get("TT_RUNNER_CLI"),
+        cfg_mod.env("TT_RUNNER_CLI") or None,
         cfg.runner_cli or None,
     ]
     for cand in candidates:
@@ -335,16 +397,71 @@ def resolve_runner_cli(config: FactoryConfig | None = None) -> str | None:
     return None
 
 
-def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Create Hub tables and apply seamless additive ALTER TABLE migrations."""
+def remote_host_state_key(config: FactoryConfig | None = None) -> str:
+    """`sense_state` key holding the default remote host's reachability: `<host>_online`."""
+    host = re.sub(r"[^a-z0-9]+", "_", _cfg(config).remote_host.strip().lower()).strip("_")
+    return f"{host}_online" if host else "remote_hub_online"
+
+
+_HUB_CORE_TABLES = frozenset(
+    {
+        "decisions",
+        "mailbox",
+        "sense_state",
+        "nudge_cooldown",
+        "auto_dispatch_log",
+        "dispatch_skip_log",
+    }
+)
+_HUB_MIGRATION_INDEXES = frozenset(
+    {
+        "idx_decisions_cat_status",
+        "idx_decisions_policy_code",
+    }
+)
+
+
+def ensure_schema(conn: sqlite3.Connection, config: FactoryConfig | None = None) -> None:
+    """Create Hub tables and apply seamless additive ALTER TABLE migrations.
+
+    With a config, a policy column added to an older DB takes the `[decisions]` default as its
+    column default, so rows written before the column existed read as that deployment intends.
+    """
+    existing_tables = {
+        row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if _HUB_CORE_TABLES <= existing_tables:
+        dec_cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
+        mb_cols = {row[1] for row in conn.execute("PRAGMA table_info(mailbox)").fetchall()}
+        existing_indexes = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        if (
+            all(col_name in dec_cols for col_name, _ in _DECISION_MIGRATION_COLUMNS)
+            and all(col_name in mb_cols for col_name, _ in _MAILBOX_MIGRATION_COLUMNS)
+            and _HUB_MIGRATION_INDEXES <= existing_indexes
+        ):
+            return
+
     conn.executescript(HUB_SCHEMA_SQL)
+    overrides: dict[str, str] = {}
+    if config is not None:
+        if config.decisions.default_authority in VALID_AUTHORITIES:
+            overrides["authority"] = f"TEXT NOT NULL DEFAULT '{config.decisions.default_authority}'"
+        if config.decisions.default_ttl_class in VALID_TTL_CLASSES:
+            overrides["ttl_class"] = f"TEXT NOT NULL DEFAULT '{config.decisions.default_ttl_class}'"
     existing = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
     for col_name, col_def in _DECISION_MIGRATION_COLUMNS:
         if col_name not in existing:
-            conn.execute(f"ALTER TABLE decisions ADD COLUMN {col_name} {col_def}")
+            conn.execute(f"ALTER TABLE decisions ADD COLUMN {col_name} {overrides.get(col_name, col_def)}")
+    mailbox_cols = {row[1] for row in conn.execute("PRAGMA table_info(mailbox)").fetchall()}
+    for col_name, col_def in _MAILBOX_MIGRATION_COLUMNS:
+        if col_name not in mailbox_cols:
+            conn.execute(f"ALTER TABLE mailbox ADD COLUMN {col_name} {col_def}")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_decisions_cat_status ON decisions(category, status, updated_at)"
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_decisions_policy_code ON decisions(policy_code, status)")
     conn.commit()
 
 
@@ -353,15 +470,16 @@ def connect_hub(
     *,
     config: FactoryConfig | None = None,
 ) -> sqlite3.Connection:
-    path = get_hub_db_path(db_path, config=config)
+    cfg = _cfg(config)
+    path = get_hub_db_path(db_path, config=cfg)
     is_memory = str(path) == ":memory:"
     if not is_memory:
         path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 5000")
-    ensure_schema(conn)
+    conn.execute("PRAGMA journal_mode = WAL")
+    ensure_schema(conn, cfg)
     if not is_memory and path.exists():
         try:
             os.chmod(path, 0o600)
@@ -419,14 +537,21 @@ def _decision_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return d
 
 
-def _validate_policy_enums(category: str, authority: str, ttl_class: str) -> tuple[str, str, str]:
+def _validate_policy_enums(
+    category: str | None,
+    authority: str | None,
+    ttl_class: str | None,
+    config: FactoryConfig | None = None,
+) -> tuple[str, str, str]:
+    """Normalize the three policy enums; an omitted authority / ttl_class takes the `[decisions]` default."""
+    defaults = _cfg(config).decisions
     cat = (category or "general").strip().lower()
     if cat not in VALID_CATEGORIES:
         raise ValueError(f"invalid category '{cat}'; expected one of {', '.join(VALID_CATEGORIES)}")
-    auth = (authority or "decide_and_notify").strip().lower()
+    auth = (authority or defaults.default_authority).strip().lower()
     if auth not in VALID_AUTHORITIES:
         raise ValueError(f"invalid authority '{auth}'; expected one of {', '.join(VALID_AUTHORITIES)}")
-    ttl = (ttl_class or "evergreen").strip().lower()
+    ttl = (ttl_class or defaults.default_ttl_class).strip().lower()
     if ttl not in VALID_TTL_CLASSES:
         raise ValueError(f"invalid ttl_class '{ttl}'; expected one of {', '.join(VALID_TTL_CLASSES)}")
     return cat, auth, ttl
@@ -447,13 +572,20 @@ def mem_put(
     when_trigger: str = "",
     principle: str = "",
     default_action: str = "",
-    authority: str = "decide_and_notify",
+    authority: str | None = None,
     exceptions: str = "",
     evidence: str = "",
-    ttl_class: str = "evergreen",
+    ttl_class: str | None = None,
     now: int | None = None,
     config: FactoryConfig | None = None,
+    merge_if_similar: bool = False,
 ) -> dict[str, Any]:
+    """Store one decision policy.
+
+    An omitted `authority` / `ttl_class` takes the `[decisions]` default. Active policies in the same
+    scope and category that look like the new one come back as `similar_existing`; with
+    `merge_if_similar` the closest one is superseded instead (reported as `merged_from`).
+    """
     cfg = _cfg(config)
     scope_clean = (scope or "").strip()
     topic_clean = (topic or "").strip()
@@ -463,7 +595,8 @@ def mem_put(
     if not decision_clean:
         decision_clean = " | ".join(p for p in (principle_clean, action_clean) if p)
     source_clean = (source or "").strip()
-    code_clean = (policy_code or "").strip()
+    code_raw = (policy_code or "").strip()
+    code_clean = code_raw.upper()
     trigger_clean = (when_trigger or "").strip()
     exceptions_clean = (exceptions or "").strip()
     evidence_clean = (evidence or "").strip()
@@ -471,7 +604,7 @@ def mem_put(
     if not scope_clean or not topic_clean or not decision_clean:
         raise ValueError("scope, topic, and decision (or principle/default_action) must be non-empty")
 
-    cat_clean, auth_clean, ttl_clean = _validate_policy_enums(category, authority, ttl_class)
+    cat_clean, auth_clean, ttl_clean = _validate_policy_enums(category, authority, ttl_class, cfg)
     tag_list = parse_tags(tags)
     ensure_no_secret_leak(
         scope_clean,
@@ -479,6 +612,7 @@ def mem_put(
         decision_clean,
         source_clean,
         ",".join(tag_list),
+        code_raw,
         code_clean,
         trigger_clean,
         principle_clean,
@@ -497,23 +631,43 @@ def mem_put(
     dec_id = f"dec_{time.strftime('%Y%m%d_%H%M%S', time.localtime(ts))}_{uuid.uuid4().hex[:6]}"
     tags_json = json.dumps(tag_list, ensure_ascii=False)
 
+    similar_existing: list[dict[str, Any]] = []
+    merged_from: str | None = None
+    eff_supersedes = supersedes_id
+
     with connect_hub(db_path, config=cfg) as conn:
-        if supersedes_id:
-            old = conn.execute("SELECT id FROM decisions WHERE id = ?", (supersedes_id,)).fetchone()
+        similar_existing = synonym_match.find_similar_decisions(
+            conn,
+            scope=scope_clean,
+            category=cat_clean,
+            policy_code=code_clean,
+            topic=topic_clean,
+            when_trigger=trigger_clean,
+            decision=decision_clean,
+            exclude_id=eff_supersedes,
+        )
+        if merge_if_similar and not eff_supersedes and similar_existing:
+            eff_supersedes = similar_existing[0]["id"]
+            merged_from = eff_supersedes
+            similar_existing = [x for x in similar_existing if x["id"] != eff_supersedes]
+
+        if eff_supersedes:
+            old = conn.execute("SELECT id FROM decisions WHERE id = ?", (eff_supersedes,)).fetchone()
             if not old:
-                raise LookupError(f"decision to supersede not found: {supersedes_id}")
+                raise LookupError(f"decision to supersede not found: {eff_supersedes}")
             conn.execute(
                 "UPDATE decisions SET status = 'superseded', updated_at = ? WHERE id = ?",
-                (ts, supersedes_id),
+                (ts, eff_supersedes),
             )
+        # `last_hit_at` is left to the table default: NULL on a fresh hub DB, 0 on one whose column is NOT NULL
         conn.execute(
             """
             INSERT INTO decisions (
               id, scope, topic, decision, source, tags_json, status,
               supersedes_id, cloud_sync, created_at, updated_at,
               policy_code, category, when_trigger, principle, default_action,
-              authority, exceptions, evidence, ttl_class, hit_count, last_hit_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
+              authority, exceptions, evidence, ttl_class, hit_count
+            ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             (
                 dec_id,
@@ -522,7 +676,7 @@ def mem_put(
                 decision_clean,
                 source_clean,
                 tags_json,
-                supersedes_id,
+                eff_supersedes,
                 sync_flag,
                 ts,
                 ts,
@@ -539,7 +693,12 @@ def mem_put(
         )
         conn.commit()
         row = conn.execute("SELECT * FROM decisions WHERE id = ?", (dec_id,)).fetchone()
-    return _decision_row_to_dict(row)
+    result = _decision_row_to_dict(row)
+    if merged_from:
+        result["merged_from"] = merged_from
+    if similar_existing:
+        result["similar_existing"] = similar_existing
+    return result
 
 
 def mem_supersede(
@@ -761,6 +920,163 @@ def _hit_query_fingerprint(project: str | None, category: str | None, query: str
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _record_policy_hit(
+    db_path: Path | str | None,
+    policy: dict[str, Any],
+    q_hash: str,
+    ts: int,
+    dedupe_window_sec: int,
+    cfg: FactoryConfig,
+) -> bool:
+    """Count one hit on the matched policy unless the same query hit it within the dedupe window."""
+    win = max(0, int(dedupe_window_sec))
+    conn = connect_hub(db_path, config=cfg)
+    try:
+        if win > 0:
+            cur = conn.execute(
+                """
+                UPDATE decisions
+                SET hit_count = COALESCE(hit_count, 0) + 1,
+                    last_hit_at = MAX(COALESCE(last_hit_at, 0), ?),
+                    last_hit_query_hash = ?
+                WHERE id = ?
+                  AND NOT (
+                    COALESCE(last_hit_query_hash, '') = ?
+                    AND COALESCE(last_hit_at, 0) > 0
+                    AND ? >= COALESCE(last_hit_at, 0)
+                    AND (? - COALESCE(last_hit_at, 0)) < ?
+                  )
+                """,
+                (ts, q_hash, policy["id"], q_hash, ts, ts, win),
+            )
+        else:
+            cur = conn.execute(
+                """
+                UPDATE decisions
+                SET hit_count = COALESCE(hit_count, 0) + 1,
+                    last_hit_at = MAX(COALESCE(last_hit_at, 0), ?),
+                    last_hit_query_hash = ?
+                WHERE id = ?
+                """,
+                (ts, q_hash, policy["id"]),
+            )
+        if cur.rowcount <= 0:
+            return False
+        conn.commit()
+    finally:
+        conn.close()
+    policy["hit_count"] = int(policy["hit_count"]) + 1
+    if "last_hit_at" in policy:
+        policy["last_hit_at"] = max(int(policy.get("last_hit_at") or 0), ts)
+    return True
+
+
+def _mem_match_synonym(
+    db_path: Path | str | None,
+    query: str,
+    *,
+    project: str | None,
+    category: str | None,
+    limit: int,
+    record_hit: bool,
+    dedupe_window_sec: int,
+    now: int | None,
+    cfg: FactoryConfig,
+) -> dict[str, Any]:
+    """Policy match for `[decisions] matcher = "synonym"` (see synonym_match)."""
+    ts = int(time.time()) if now is None else int(now)
+    safe_limit = max(1, min(50, int(limit)))
+    raw_query = str(query or "").strip()
+
+    norm_proj: str | None = None
+    project_scopes: set[str] = set()
+    allowed_scopes: list[str] = []
+    if project and str(project).strip():
+        raw_p = str(project).strip()
+        if raw_p.lower().startswith("project:"):
+            raw_p = raw_p.split(":", 1)[1].strip()
+        if raw_p:
+            norm_proj = cfg.norm_project(raw_p)
+            project_scopes.add(f"project:{norm_proj}")
+            if raw_p != norm_proj:
+                project_scopes.add(f"project:{raw_p}")
+            if raw_p.lower() != norm_proj:
+                project_scopes.add(f"project:{raw_p.lower()}")
+            allowed_scopes = ["global", *sorted(project_scopes)]
+
+    cat_clean: str | None = None
+    if category and str(category).strip():
+        cat_clean = _validate_policy_enums(category, None, None, cfg)[0]
+
+    base = {"ok": True, "query": raw_query, "project": norm_proj, "category": cat_clean}
+    if not raw_query:
+        return {
+            **base,
+            "verdict": "NO_MATCH_OR_CONFLICT",
+            "conflict": False,
+            "reason": "empty_query",
+            "primary_policy": None,
+            "recommended_policy": None,
+            "count": 0,
+            "matches": [],
+            "recorded_hit": False,
+            "hit_deduped": False,
+        }
+
+    # Hard SQL filter: active + scope pruning + category, with security_redline always in scope
+    sql = "SELECT * FROM decisions WHERE status = 'active'"
+    params: list[Any] = []
+    if allowed_scopes:
+        placeholders = ",".join("?" for _ in allowed_scopes)
+        sql += f" AND scope IN ({placeholders})"
+        params.extend(allowed_scopes)
+    if cat_clean:
+        if cat_clean == "security_redline":
+            sql += " AND category = 'security_redline'"
+        else:
+            sql += " AND category IN (?, 'security_redline')"
+            params.append(cat_clean)
+
+    with connect_hub(db_path, config=cfg) as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    defaults = (cfg.decisions.default_authority, cfg.decisions.default_ttl_class)
+    top_matches = synonym_match.score_and_rank(
+        rows,
+        raw_query,
+        project_scopes=project_scopes,
+        now=ts,
+        limit=safe_limit,
+        synonym_map=synonym_match.build_synonym_map(cfg.decisions.synonym_groups or None),
+        project_multiplier=PROJECT_SPECIFICITY_MULTIPLIER,
+        seasonal_decay_days=SEASONAL_DECAY_DAYS,
+        seasonal_decay_factor=SEASONAL_DECAY_FACTOR,
+        defaults=defaults,
+    )
+    verdict, reason, primary_policy = synonym_match.synthesize_verdict(top_matches, project_scopes)
+
+    recorded_hit = False
+    hit_deduped = False
+    if record_hit and primary_policy is not None:
+        recorded_hit = _record_policy_hit(
+            db_path, primary_policy, _hit_query_fingerprint(norm_proj, cat_clean, raw_query), ts, dedupe_window_sec, cfg
+        )
+        hit_deduped = not recorded_hit
+
+    return {
+        **base,
+        "verdict": verdict,
+        "conflict": reason == "conflicting_policies",
+        "reason": reason,
+        "primary_policy": primary_policy,
+        "recommended_policy": primary_policy,
+        "count": len(top_matches),
+        "matches": top_matches,
+        "recorded_hit": recorded_hit,
+        "hit_deduped": hit_deduped,
+    }
+
+
 def mem_match(
     db_path: Path | str | None,
     query: str,
@@ -776,6 +1092,18 @@ def mem_match(
 ) -> dict[str, Any]:
     """6-step Context-Rot-Proof policy retrieval with O(1) compact output and deterministic verdict."""
     cfg = _cfg(config)
+    if cfg.decisions.matcher == "synonym":
+        return _mem_match_synonym(
+            db_path,
+            query,
+            project=project,
+            category=category,
+            limit=limit,
+            record_hit=record_hit,
+            dedupe_window_sec=dedupe_window_sec,
+            now=now,
+            cfg=cfg,
+        )
     ts = int(time.time()) if now is None else int(now)
     safe_limit = max(1, min(20, int(limit)))
 
@@ -896,48 +1224,10 @@ def mem_match(
     recorded_hit = False
     hit_deduped = False
     if record_hit and primary_policy is not None:
-        q_hash = _hit_query_fingerprint(norm_proj, cat_filter, raw_query)
-        win = max(0, int(dedupe_window_sec))
-        conn = connect_hub(db_path, config=cfg)
-        try:
-            if win > 0:
-                cur = conn.execute(
-                    """
-                    UPDATE decisions
-                    SET hit_count = COALESCE(hit_count, 0) + 1,
-                        last_hit_at = MAX(COALESCE(last_hit_at, 0), ?),
-                        last_hit_query_hash = ?
-                    WHERE id = ?
-                      AND NOT (
-                        COALESCE(last_hit_query_hash, '') = ?
-                        AND COALESCE(last_hit_at, 0) > 0
-                        AND ? >= COALESCE(last_hit_at, 0)
-                        AND (? - COALESCE(last_hit_at, 0)) < ?
-                      )
-                    """,
-                    (ts, q_hash, primary_policy["id"], q_hash, ts, ts, win),
-                )
-            else:
-                cur = conn.execute(
-                    """
-                    UPDATE decisions
-                    SET hit_count = COALESCE(hit_count, 0) + 1,
-                        last_hit_at = MAX(COALESCE(last_hit_at, 0), ?),
-                        last_hit_query_hash = ?
-                    WHERE id = ?
-                    """,
-                    (ts, q_hash, primary_policy["id"]),
-                )
-            if cur.rowcount > 0:
-                conn.commit()
-                primary_policy["hit_count"] = int(primary_policy["hit_count"]) + 1
-                prev_hit = int(primary_policy.get("last_hit_at") or 0)
-                primary_policy["last_hit_at"] = max(prev_hit, ts)
-                recorded_hit = True
-            else:
-                hit_deduped = True
-        finally:
-            conn.close()
+        recorded_hit = _record_policy_hit(
+            db_path, primary_policy, _hit_query_fingerprint(norm_proj, cat_filter, raw_query), ts, dedupe_window_sec, cfg
+        )
+        hit_deduped = not recorded_hit
 
     return {
         "ok": True,
@@ -966,22 +1256,25 @@ def mem_stale_candidates(
     scope: str | None = None,
     now: int | None = None,
     config: FactoryConfig | None = None,
+    older_than_days: int | None = None,
 ) -> list[dict[str, Any]]:
     """Return active seasonal/temporary policies untouched for >= ``days`` days."""
     cfg = _cfg(config)
     ts = int(time.time()) if now is None else int(now)
+    if older_than_days is not None:
+        days = older_than_days
     cutoff = ts - max(1, int(days)) * 86400
     sql = """
     SELECT * FROM decisions
     WHERE status = 'active'
       AND ttl_class IN ('seasonal', 'temporary')
-      AND COALESCE(last_hit_at, updated_at, created_at) <= ?
+      AND COALESCE(NULLIF(last_hit_at, 0), updated_at, created_at) <= ?
     """
     params: list[Any] = [cutoff]
     if scope:
         sql += " AND scope = ?"
         params.append(scope.strip())
-    sql += " ORDER BY COALESCE(last_hit_at, updated_at, created_at) ASC"
+    sql += " ORDER BY COALESCE(NULLIF(last_hit_at, 0), updated_at, created_at) ASC"
 
     with connect_hub(db_path, config=cfg) as conn:
         rows = conn.execute(sql, params).fetchall()
@@ -990,6 +1283,7 @@ def mem_stale_candidates(
         d = _decision_row_to_dict(r)
         ref_ts = int(d.get("last_hit_at") or d.get("updated_at") or d.get("created_at") or ts)
         d["idle_days"] = round(max(0, ts - ref_ts) / 86400.0, 1)
+        d["days_since_touch"] = max(0, ts - ref_ts) // 86400
         out.append(d)
     return out
 
@@ -1128,51 +1422,60 @@ def has_runner_identity(
     return any((source.get(name) or "").strip() for name in names)
 
 
-def deliver_runner_handoff(
+_SESSION_TARGET_RE = re.compile(r"^[a-z0-9_]+_session_id:")
+_RUNNER_SEND_ARGS = ("orchestration", "send")
+
+
+def runner_route(target: str, *, config: FactoryConfig | None = None) -> tuple[list[str] | None, str | None]:
+    """Runner send arguments and remote host for a mail recipient.
+
+    `bot:<name>` goes to the host `[bot_hosts]` gives it (local when it has none); a session address
+    is always local; `remote:<host>:<agent>` and `<host>:<agent>` for a configured remote host go to
+    that host. Anything else is not a runner address: (None, None).
+    """
+    cfg = _cfg(config)
+    raw = (target or "").strip()
+    if raw.startswith(("bot:", "session:")) or _SESSION_TARGET_RE.match(raw):
+        host = cfg.host_for_bot(raw) if raw.startswith("bot:") else None
+        if host:
+            return [*_RUNNER_SEND_ARGS, "--on", host, "--to", raw, "--type", "handoff"], host
+        return [*_RUNNER_SEND_ARGS, "--to", raw, "--type", "handoff"], None
+    host = agent = ""
+    if raw.startswith("remote:"):
+        parts = raw.split(":", 2)
+        if len(parts) == 3:
+            host, agent = parts[1].strip(), parts[2].strip()
+    else:
+        head, _, rest = raw.partition(":")
+        if head and head in cfg.remote_hosts():
+            host, agent = head, rest.strip()
+    if not host or not agent:
+        return None, None
+    if not agent.startswith("bot:"):
+        agent = f"bot:{agent}"
+    return [*_RUNNER_SEND_ARGS, "--on", host, "--to", agent, "--type", "handoff"], host
+
+
+def run_runner_send(
+    runner_bin: str,
+    send_args: list[str],
     *,
-    to_agent: str,
     subject: str,
     body: str,
-    dry_run: bool = False,
-    config: FactoryConfig | None = None,
     from_agent: str | None = None,
-) -> tuple[str, str | None, bool]:
-    """Single non-blocking runner delivery attempt. Returns (delivery_state, error_or_detail, attempted).
+    timeout: float = 15,
+    config: FactoryConfig | None = None,
+) -> tuple[bool, str]:
+    """Run one runner send, naming a system sender when the caller has no session of its own.
 
-    A runner CLI resolves the sender from the session it is called in. A scheduler has no session, so
-    the wake-up is refused before it reaches anyone. When `runner_identity_env` is configured and none
-    of those variables is set, the call names a system sender with `--from`; inside a session it never
-    does. If the runner answers with one of `runner_sender_retry_markers`, the call is retried once the
-    other way round, which covers a session the variable list does not know about.
+    Returns (ok, detail): stdout on success, the runner's own error text on failure. A runner CLI
+    resolves the sender from the session it is called in. A scheduler has no session, so the send
+    is refused before it reaches anyone. When `runner_identity_env` is configured and none of those
+    variables is set, the call names a system sender with `--from`; inside a session it never does.
+    If the runner answers with one of `runner_sender_retry_markers`, the send is repeated once the
+    other way round; such a refusal happens before delivery, so nothing is ever sent twice.
+    Raises subprocess.TimeoutExpired / OSError like subprocess.run.
     """
-    if dry_run:
-        return "dry_run", "skipped (dry-run)", False
-    if os.environ.get("TT_MAIL_SKIP_WAKE") == "1":
-        return "skipped", "wake disabled via env", False
-
-    target = to_agent.strip()
-    cmd_args: list[str] | None = None
-    if target.startswith(("bot:", "session:")) or re.match(r"^[a-z0-9_]+_session_id:", target):
-        cmd_args = ["orchestration", "send", "--to", target, "--type", "handoff"]
-    elif target.startswith("remote:"):
-        # Format: remote:<host>:<agent>
-        parts = target.split(":", 2)
-        if len(parts) == 3 and parts[1].strip() and parts[2].strip():
-            host_name = parts[1].strip()
-            remote_agent = parts[2].strip()
-            if not remote_agent.startswith("bot:"):
-                remote_agent = f"bot:{remote_agent}"
-            cmd_args = ["orchestration", "send", "--on", host_name, "--to", remote_agent, "--type", "handoff"]
-    else:
-        return "queued", f"non-runner target ({target}); stored in durable mailbox", False
-
-    if not cmd_args:
-        return "queued", f"non-runner target ({target}); stored in durable mailbox", False
-
-    runner_bin = resolve_runner_cli(config)
-    if not runner_bin:
-        return "offline_queued", "runner CLI not found", True
-
     cfg = _cfg(config)
     sender = runner_system_sender(from_agent, config=cfg)
     with_sender = bool(sender) and has_runner_identity(config=cfg) is False
@@ -1181,27 +1484,67 @@ def deliver_runner_handoff(
         # `--from` goes last so the positional layout of the command stays what it has always been
         full_cmd = [
             runner_bin,
-            *cmd_args,
+            *send_args,
             "--subject",
             subject[:180],
             "--body",
             body[:3500],
             *(["--from", sender] if use_sender else []),
         ]
-        proc = subprocess.run(full_cmd, capture_output=True, text=True, timeout=15, check=False)
+        proc = subprocess.run(full_cmd, capture_output=True, text=True, timeout=timeout, check=False)
         if proc.returncode == 0:
-            return True, ""
+            return True, (proc.stdout or "").strip()
         return False, (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
 
+    ok, detail = _send(with_sender)
+    if ok or not sender or not any(m and m in detail for m in cfg.runner_sender_retry_markers):
+        return ok, detail
+    ok, retry_detail = _send(not with_sender)
+    if ok:
+        return True, retry_detail
+    return False, f"{retry_detail} (first attempt: {detail[:120]})"
+
+
+def deliver_runner_handoff(
+    *,
+    to_agent: str,
+    subject: str,
+    body: str,
+    dry_run: bool = False,
+    config: FactoryConfig | None = None,
+    from_agent: str | None = None,
+    remote_host_online: bool | None = None,
+) -> tuple[str, str | None, bool]:
+    """Single non-blocking runner delivery attempt. Returns (delivery_state, error_or_detail, attempted).
+
+    Never retries in a loop. `from_agent` is the mail's sender; it names the runner sender only when
+    this process has no runner session of its own (see run_runner_send). `remote_host_online=False`
+    (the caller already probed the remote host) queues mail for that host without spawning anything,
+    so a known outage costs neither a subprocess nor a delivery attempt.
+    """
+    if dry_run:
+        return "dry_run", "skipped (dry-run)", False
+
+    cfg = _cfg(config)
+    target = to_agent.strip()
+    cmd_args, remote_host = runner_route(target, config=cfg)
+    if not cmd_args:
+        return "queued", f"non-runner target ({target}); stored in durable mailbox", False
+    if remote_host and remote_host_online is False:
+        return "offline_queued", f"remote host {remote_host} offline", False
+    if cfg_mod.env("TT_MAIL_SKIP_WAKE") == "1":
+        return "skipped", "wake disabled via env", False
+
+    runner_bin = resolve_runner_cli(cfg)
+    if not runner_bin:
+        return "offline_queued", "runner CLI not found", True
+
     try:
-        ok, detail = _send(with_sender)
-        if not ok and sender and any(m and m in detail for m in cfg.runner_sender_retry_markers):
-            first = detail
-            ok, detail = _send(not with_sender)
-            if not ok:
-                detail = f"{detail} (first attempt: {first[:120]})"
+        ok, detail = run_runner_send(
+            runner_bin, cmd_args, subject=subject, body=body, from_agent=from_agent, config=cfg
+        )
         if ok:
-            return "delivered", None, True
+            return cfg.delivered_state(), None, True
         return "offline_queued", detail[:300], True
     except subprocess.TimeoutExpired:
         return "offline_queued", "runner wake delivery timed out (15s)", True
@@ -1222,15 +1565,12 @@ def format_mail_wake_body(mail: dict[str, Any]) -> str:
         lines.append(f"Task ID: {mail['task_id']}")
     if mail.get("contract_path"):
         lines.append(f"Contract: {mail['contract_path']}")
-    lines.extend(
-        [
-            "",
-            mail["body"],
-            "",
-            f'Receipt: `tt mail ack {mail["id"]} --by {mail["to_agent"]} --note "<summary>"`',
-        ]
-    )
-    return "\n".join(lines)
+    body = mail["body"]
+    receipt = f'Receipt: `tt mail ack {mail["id"]} --by {mail["to_agent"]} --note "<summary>"`'
+    envelope = "\n".join([*lines, "", "", "", receipt])
+    if body.split("\n")[-1].startswith("TT_MODEL_V1 "):
+        body = model_dispatch.fit_relay_body(body, 3500 - len(envelope))
+    return "\n".join([*lines, "", body, "", receipt])
 
 
 def mail_send(
@@ -1250,6 +1590,8 @@ def mail_send(
     dry_run: bool = False,
     now: int | None = None,
     config: FactoryConfig | None = None,
+    remote_host_online: bool | None = None,
+    dedupe_all_statuses: bool = False,
 ) -> dict[str, Any]:
     cfg = _cfg(config)
     if priority not in VALID_PRIORITIES:
@@ -1259,15 +1601,6 @@ def mail_send(
     ts = int(time.time()) if now is None else int(now)
     mail_id = f"mail_{time.strftime('%Y%m%d_%H%M%S', time.localtime(ts))}_{uuid.uuid4().hex[:6]}"
     eff_thread = thread_ref or mail_id
-
-    if dedupe_key and not dry_run:
-        with connect_hub(db_path, config=cfg) as conn:
-            existing = conn.execute(
-                "SELECT * FROM mailbox WHERE dedupe_key = ? AND status != 'acked' ORDER BY created_at DESC LIMIT 1",
-                (dedupe_key,),
-            ).fetchone()
-            if existing:
-                return {"ok": True, "deduped": True, "mail": dict(existing)}
 
     mail_preview = {
         "id": mail_id,
@@ -1282,6 +1615,92 @@ def mail_send(
         "priority": priority,
     }
 
+    # Atomic reservation path (check ALL statuses + insert inside BEGIN IMMEDIATE BEFORE waking).
+    # Guarantees at most one mailbox row and at most one external wake under concurrent callers.
+    if dedupe_all_statuses and dedupe_key and not dry_run:
+        conn = connect_hub(db_path, config=cfg)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM mailbox WHERE dedupe_key = ? ORDER BY created_at DESC LIMIT 1",
+                (dedupe_key,),
+            ).fetchone()
+            if existing is not None:
+                conn.rollback()
+                return {"ok": True, "deduped": True, "mail": dict(existing)}
+            conn.execute(
+                """
+                INSERT INTO mailbox (
+                  id, from_agent, to_agent, subject, body, thread_ref, task_id,
+                  contract_path, scope, priority, status, delivery_state,
+                  delivery_attempts, last_delivery_error, claimed_by, receipt_note,
+                  dedupe_key, created_at, claimed_at, acked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'queued', 0, NULL, NULL, NULL, ?, ?, NULL, NULL)
+                """,
+                (
+                    mail_id,
+                    mail_preview["from_agent"],
+                    mail_preview["to_agent"],
+                    mail_preview["subject"],
+                    mail_preview["body"],
+                    eff_thread,
+                    task_id,
+                    contract_path,
+                    mail_preview["scope"],
+                    priority,
+                    dedupe_key,
+                    ts,
+                ),
+            )
+            conn.commit()
+            reserved_row = conn.execute("SELECT * FROM mailbox WHERE id = ?", (mail_id,)).fetchone()
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+        if not wake:
+            return {"ok": True, "deduped": False, "mail": dict(reserved_row)}
+
+        wake_body = format_mail_wake_body(mail_preview)
+        delivery_state, last_err, attempted = deliver_runner_handoff(
+            to_agent=mail_preview["to_agent"],
+            subject=mail_preview["subject"],
+            body=wake_body,
+            dry_run=False,
+            config=cfg,
+            from_agent=mail_preview["from_agent"],
+            remote_host_online=remote_host_online,
+        )
+        attempts = 1 if attempted else 0
+        with connect_hub(db_path, config=cfg) as conn:
+            conn.execute(
+                """
+                UPDATE mailbox
+                SET delivery_state = ?, delivery_attempts = ?, last_delivery_error = ?
+                WHERE id = ?
+                """,
+                (delivery_state, attempts, last_err, mail_id),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM mailbox WHERE id = ?", (mail_id,)).fetchone()
+        return {"ok": True, "deduped": False, "mail": dict(row)}
+
+    if dedupe_key and not dry_run:
+        with connect_hub(db_path, config=cfg) as conn:
+            existing = conn.execute(
+                # A dead letter is no longer being delivered: it must not swallow the same alert raised again
+                "SELECT * FROM mailbox WHERE dedupe_key = ? AND status != 'acked' AND delivery_state != ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (dedupe_key, DEAD_LETTER_STATE),
+            ).fetchone()
+            if existing:
+                return {"ok": True, "deduped": True, "mail": dict(existing)}
+
     delivery_state = "queued"
     last_err: str | None = None
     attempts = 0
@@ -1294,6 +1713,7 @@ def mail_send(
             dry_run=dry_run,
             config=cfg,
             from_agent=mail_preview["from_agent"],
+            remote_host_online=remote_host_online,
         )
         attempts = 1 if attempted else 0
     elif dry_run:
@@ -1489,13 +1909,167 @@ def mail_status(
     return dict(row)
 
 
+STALE_NUDGE_TTL_SEC = 1800
+DEFAULT_OFFLINE_FLUSH_MAX_RETRY = 3
+# Per-mail retry schedule for offline delivery: 30s, 60s, 120s ... capped at 30 min between tries.
+# After OFFLINE_RETRY_MAX_ATTEMPTS failed sends (about 3 hours) the mail is parked as `dead_letter`:
+# it stays pending in the recipient's inbox but is never auto-retried again. Only real send attempts
+# count; a pass that skips a host already known to be offline costs the mail nothing.
+OFFLINE_RETRY_BASE_SEC = 30
+OFFLINE_RETRY_MAX_INTERVAL_SEC = 1800
+OFFLINE_RETRY_MAX_ATTEMPTS = 12
+DEAD_LETTER_STATE = "dead_letter"
+
+
+def offline_retry_delay(attempts: int) -> int:
+    """Seconds to wait before the next offline retry, given how many sends have failed so far."""
+    n = max(1, int(attempts))
+    if n >= 16:
+        return OFFLINE_RETRY_MAX_INTERVAL_SEC
+    return min(OFFLINE_RETRY_MAX_INTERVAL_SEC, OFFLINE_RETRY_BASE_SEC * (2 ** (n - 1)))
+
+_MAIL_BODY_TASK_ID_RE = re.compile(
+    r"(?:^|\n)\s*(?:-\s*)?Task\s+ID\s*:\s*([A-Za-z0-9][A-Za-z0-9._-]{1,127})\b",
+    re.IGNORECASE,
+)
+_MAIL_SUBJ_AUTO_RELAY_TASK_RE = re.compile(
+    r"^\[auto-relay(?::[^\]]+)?\]\s+\[[^\]]+\]\s+([A-Za-z0-9][A-Za-z0-9._-]{1,127})\s*:",
+    re.IGNORECASE,
+)
+_MAIL_SUBJ_COLON_TASK_RE = re.compile(
+    r":\s*([a-z][a-z0-9_]*-[a-z0-9][a-z0-9._-]{1,120})\s*$",
+    re.IGNORECASE,
+)
+
+
+def record_done_milestones(
+    tconn: sqlite3.Connection,
+    task_id: str,
+    evidence: str,
+    now: int,
+) -> int:
+    """Insert DONE milestone rows for 'tt-sync' and any dep(parent=task_id, needs='DONE') scopes."""
+    has_ms = tconn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='milestone'").fetchone()
+    if not has_ms:
+        return 0
+    scopes: set[str] = {"tt-sync"}
+    has_dep = tconn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dep'").fetchone()
+    if has_dep:
+        for r in tconn.execute(
+            "SELECT DISTINCT scope FROM dep WHERE parent = ? AND needs = 'DONE'",
+            (task_id,),
+        ).fetchall():
+            sc = str(r[0] or "").strip()
+            if sc:
+                scopes.add(sc)
+    ev = (evidence or "closed")[:300]
+    for sc in sorted(scopes):
+        tconn.execute(
+            "INSERT OR REPLACE INTO milestone (task_id, name, scope, evidence, at) VALUES (?, 'DONE', ?, ?, ?)",
+            (task_id, sc, ev, int(now)),
+        )
+    return len(scopes)
+
+
+def clear_done_milestones(tconn: sqlite3.Connection, task_id: str) -> int:
+    """Remove DONE milestone rows when a closed task is reopened to a non-closed state."""
+    has_ms = tconn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='milestone'").fetchone()
+    if not has_ms:
+        return 0
+    scopes: set[str] = {"tt-sync"}
+    has_dep = tconn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dep'").fetchone()
+    if has_dep:
+        for r in tconn.execute(
+            "SELECT DISTINCT scope FROM dep WHERE parent = ? AND needs = 'DONE'",
+            (task_id,),
+        ).fetchall():
+            sc = str(r[0] or "").strip()
+            if sc:
+                scopes.add(sc)
+    deleted = 0
+    for sc in sorted(scopes):
+        cur = tconn.execute(
+            "DELETE FROM milestone WHERE task_id = ? AND name = 'DONE' AND scope = ?",
+            (task_id, sc),
+        )
+        deleted += int(cur.rowcount or 0)
+    return deleted
+
+
+def _extract_mail_task_id(mail_row: dict[str, Any]) -> str | None:
+    col = (mail_row.get("task_id") or "").strip()
+    if col:
+        return col
+    body = mail_row.get("body") or ""
+    m_body = _MAIL_BODY_TASK_ID_RE.search(body)
+    if m_body:
+        return m_body.group(1).strip()
+    subj = (mail_row.get("subject") or "").strip()
+    m_ar = _MAIL_SUBJ_AUTO_RELAY_TASK_RE.search(subj)
+    if m_ar:
+        return m_ar.group(1).strip()
+    m_col = _MAIL_SUBJ_COLON_TASK_RE.search(subj)
+    if m_col:
+        return m_col.group(1).strip()
+    return None
+
+
+def _is_ephemeral_nudge_mail(mail_row: dict[str, Any]) -> bool:
+    subj = (mail_row.get("subject") or "").strip().lower()
+    from_ag = (mail_row.get("from_agent") or "").strip().lower()
+    dedupe = (mail_row.get("dedupe_key") or "").strip().lower()
+    if subj.startswith(("[tt-sense]", "[auto-relay")):
+        return True
+    if from_ag in ("sys:tt-sense", "sys:auto-relay", "notify:tt-sense"):
+        return True
+    return dedupe.startswith("auto-relay:")
+
+
+def _load_task_states(tasks_db_path: Path | str | None) -> dict[str, str]:
+    if tasks_db_path is None or not str(tasks_db_path).strip():
+        return {}
+    path = Path(tasks_db_path)
+    if str(path) != ":memory:" and not path.exists():
+        return {}
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    try:
+        has_task = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task'").fetchone()
+        if not has_task:
+            return {}
+        return {str(r[0]): str(r[1]) for r in conn.execute("SELECT id, state FROM task").fetchall()}
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+
 def mail_flush_offline(
     db_path: Path | str | None,
     *,
     dry_run: bool = False,
+    tt_db_path: Path | str | None = None,
+    now: int | None = None,
+    stale_nudge_ttl_sec: int = STALE_NUDGE_TTL_SEC,
+    max_retry: int = DEFAULT_OFFLINE_FLUSH_MAX_RETRY,
+    offline_hosts: set[str] | frozenset[str] | None = None,
+    max_attempts: int = OFFLINE_RETRY_MAX_ATTEMPTS,
+    respect_backoff: bool = True,
+    runner_available: bool = True,
     config: FactoryConfig | None = None,
 ) -> dict[str, Any]:
+    """Retry offline-queued mail. Periodic callers keep `respect_backoff`; an explicit operator flush
+    passes False to retry everything now (attempts still count towards the dead-letter cap).
+
+    `runner_available=False` (the caller already knows the runner itself is down) expires what is due
+    to expire but sends nothing, so an outage of any length never uses up a mail's attempts.
+    """
     cfg = _cfg(config)
+    delivered_state = cfg.delivered_state()
+    ts = int(time.time()) if now is None else int(now)
+    retry_cap = max(0, int(max_retry))
+    attempts_cap = max(1, int(max_attempts))
+    task_states = _load_task_states(tt_db_path)
+
     with connect_hub(db_path, config=cfg) as conn:
         rows = [
             dict(r)
@@ -1508,30 +2082,110 @@ def mail_flush_offline(
             ).fetchall()
         ]
 
+    def _expire_reason(r: dict[str, Any]) -> str | None:
+        tid = _extract_mail_task_id(r)
+        if tid and task_states.get(tid) == "closed":
+            return "expired:task_already_closed"
+        if _is_ephemeral_nudge_mail(r) and stale_nudge_ttl_sec >= 0:
+            created_at = int(r.get("created_at") or 0)
+            age_sec = max(0, ts - created_at) if created_at > 0 else 0
+            if age_sec > stale_nudge_ttl_sec:
+                return "expired:stale_nudge_ttl"
+        return None
+
+    def _backoff_wait(r: dict[str, Any]) -> int:
+        if not respect_backoff:
+            return 0
+        return max(0, int(r.get("next_retry_at") or 0) - ts)
+
     if dry_run:
+        exp_closed = 0
+        exp_ttl = 0
+        eligible = 0
+        waiting = 0
+        for r in rows:
+            er = _expire_reason(r)
+            if er == "expired:task_already_closed":
+                exp_closed += 1
+            elif er == "expired:stale_nudge_ttl":
+                exp_ttl += 1
+            elif _backoff_wait(r) > 0:
+                waiting += 1
+            else:
+                eligible += 1
         return {
             "ok": True,
             "dry_run": True,
             "queued_count": len(rows),
             "delivered": 0,
             "still_offline": len(rows),
+            "expired_closed": exp_closed,
+            "expired_ttl": exp_ttl,
+            "would_retry": min(eligible, retry_cap),
+            "skipped_backoff": waiting,
+            "max_retry": retry_cap,
             "ids": [r["id"] for r in rows],
         }
 
     delivered = 0
     still_offline = 0
     skipped_cached = 0
-    failed_hosts: dict[str, str] = {}
+    expired_closed = 0
+    expired_ttl = 0
+    skipped_batch_cap = 0
+    skipped_backoff = 0
+    skipped_runner_unavailable = 0
+    dead_lettered = 0
+    live_retry_attempts = 0
+    failed_hosts: dict[str, str] = {h: f"host {h} offline" for h in (offline_hosts or ())}
     results: list[dict[str, Any]] = []
 
     with connect_hub(db_path, config=cfg) as conn:
         for r in rows:
             to_target = r["to_agent"]
-            host_key: str | None = None
-            if to_target.startswith("remote:"):
-                parts = to_target.split(":", 2)
-                if len(parts) >= 2 and parts[1].strip():
-                    host_key = parts[1].strip()
+            exp_reason = _expire_reason(r)
+            if exp_reason is not None:
+                if exp_reason == "expired:task_already_closed":
+                    expired_closed += 1
+                else:
+                    expired_ttl += 1
+                conn.execute(
+                    """
+                    UPDATE mailbox
+                    SET delivery_state = 'skipped',
+                        status = 'acked',
+                        receipt_note = ?,
+                        acked_at = ?,
+                        last_delivery_error = ?
+                    WHERE id = ?
+                    """,
+                    (exp_reason, ts, exp_reason, r["id"]),
+                )
+                results.append(
+                    {
+                        "id": r["id"],
+                        "to": to_target,
+                        "delivery_state": "skipped",
+                        "status": "acked",
+                        "expired_reason": exp_reason,
+                    }
+                )
+                continue
+
+            if not runner_available:
+                skipped_runner_unavailable += 1
+                still_offline += 1
+                results.append(
+                    {
+                        "id": r["id"],
+                        "to": to_target,
+                        "delivery_state": "offline_queued",
+                        "skipped_runner_unavailable": True,
+                    }
+                )
+                continue
+
+            host_key = runner_route(to_target, config=cfg)[1]
             if host_key and host_key in failed_hosts:
                 skipped_cached += 1
                 still_offline += 1
@@ -1545,6 +2199,36 @@ def mail_flush_offline(
                 )
                 continue
 
+            wait_sec = _backoff_wait(r)
+            if wait_sec > 0:
+                # Not due yet: costs no subprocess and does not use up this pass's retry budget
+                skipped_backoff += 1
+                still_offline += 1
+                results.append(
+                    {
+                        "id": r["id"],
+                        "to": to_target,
+                        "delivery_state": "offline_queued",
+                        "skipped_backoff": True,
+                        "retry_in_sec": wait_sec,
+                    }
+                )
+                continue
+
+            if live_retry_attempts >= retry_cap:
+                skipped_batch_cap += 1
+                still_offline += 1
+                results.append(
+                    {
+                        "id": r["id"],
+                        "to": to_target,
+                        "delivery_state": "offline_queued",
+                        "skipped_batch_cap": True,
+                    }
+                )
+                continue
+
+            live_retry_attempts += 1
             wake_body = format_mail_wake_body(r)
             new_state, err, attempted = deliver_runner_handoff(
                 to_agent=to_target,
@@ -1555,31 +2239,43 @@ def mail_flush_offline(
                 from_agent=r["from_agent"],
             )
             new_attempts = int(r["delivery_attempts"]) + (1 if attempted else 0)
-            if new_state == "delivered":
+            if new_state == delivered_state:
                 delivered += 1
-                conn.execute(
-                    """
-                    UPDATE mailbox
-                    SET delivery_state = 'delivered',
-                        delivery_attempts = ?,
-                        last_delivery_error = NULL
-                    WHERE id = ?
-                    """,
-                    (new_attempts, r["id"]),
-                )
-            else:
-                still_offline += 1
-                if host_key:
-                    failed_hosts[host_key] = err or "host offline"
                 conn.execute(
                     """
                     UPDATE mailbox
                     SET delivery_state = ?,
                         delivery_attempts = ?,
-                        last_delivery_error = ?
+                        last_delivery_error = NULL
                     WHERE id = ?
                     """,
-                    (new_state if new_state != "skipped" else "offline_queued", new_attempts, err, r["id"]),
+                    (delivered_state, new_attempts, r["id"]),
+                )
+            else:
+                still_offline += 1
+                if host_key:
+                    failed_hosts[host_key] = err or "host offline"
+                stored_state = new_state if new_state != "skipped" else "offline_queued"
+                next_retry_at = int(r.get("next_retry_at") or 0)
+                if attempted and stored_state == "offline_queued":
+                    if new_attempts >= attempts_cap:
+                        # Give up on auto-retry; the mail itself stays pending for the recipient to read
+                        dead_lettered += 1
+                        stored_state = new_state = DEAD_LETTER_STATE
+                        err = f"dead_letter:max_attempts({new_attempts}): {err or 'delivery failed'}"[:300]
+                        next_retry_at = 0
+                    else:
+                        next_retry_at = ts + offline_retry_delay(new_attempts)
+                conn.execute(
+                    """
+                    UPDATE mailbox
+                    SET delivery_state = ?,
+                        delivery_attempts = ?,
+                        last_delivery_error = ?,
+                        next_retry_at = ?
+                    WHERE id = ?
+                    """,
+                    (stored_state, new_attempts, err, next_retry_at, r["id"]),
                 )
             results.append({"id": r["id"], "to": to_target, "delivery_state": new_state, "error": err})
         conn.commit()
@@ -1591,6 +2287,14 @@ def mail_flush_offline(
         "delivered": delivered,
         "still_offline": still_offline,
         "skipped_cached_offline": skipped_cached,
+        "expired_closed": expired_closed,
+        "expired_ttl": expired_ttl,
+        "skipped_batch_cap": skipped_batch_cap,
+        "skipped_backoff": skipped_backoff,
+        "skipped_runner_unavailable": skipped_runner_unavailable,
+        "dead_lettered": dead_lettered,
+        "max_retry": retry_cap,
+        "max_attempts": attempts_cap,
         "results": results,
     }
 
@@ -1691,14 +2395,18 @@ def _active_worker_projects_from_hub(
     return projects
 
 
-def _is_human_wait_hold(wait_for: str | None, completed_task_id: str) -> bool:
+def _is_human_wait_hold(
+    wait_for: str | None,
+    completed_task_id: str,
+    extra_keywords: tuple[str, ...] = (),
+) -> bool:
     wf = (wait_for or "").strip()
     if not wf:
         return False
     wf_low = wf.lower()
     if completed_task_id and completed_task_id.lower() in wf_low:
         return False
-    return any(kw in wf_low for kw in HUMAN_HOLD_KEYWORDS)
+    return any(kw in wf_low for kw in (*HUMAN_HOLD_KEYWORDS, *extra_keywords))
 
 
 def _insert_tt_relay_event(
@@ -1723,6 +2431,103 @@ def _insert_tt_relay_event(
     )
 
 
+def summarize_blockers(blockers: list[dict[str, Any]], *, live_worker: bool = False) -> tuple[str, str]:
+    """Render the tasks occupying a project as (`id:state:stage,...`, kind).
+
+    kind is `review_only` when every occupant is in review and no worker is live in the project,
+    `review_with_worker` when every occupant is in review but a worker is live there as well
+    (lifting a review-only lock would still leave that project busy, so it must not be counted
+    as review-only time), `running` when at least one occupant is running, and `worker_only`
+    when the project is busy only because a worker is live in it.
+    The text ends with `+worker` whenever a live worker sits next to the listed occupants.
+    """
+    parts = sorted(
+        f"{b['id']}:{b.get('state') or ''}:{b.get('stage') or ''}" + (":paused" if b.get("paused") else "")
+        for b in blockers
+    )
+    if not parts:
+        return "", "worker_only"
+    if all((b.get("state") or "") == "review" for b in blockers):
+        kind = "review_with_worker" if live_worker else "review_only"
+    else:
+        kind = "running"
+    suffix = "+worker" if live_worker else ""
+    return ",".join(parts)[: 1000 - len(suffix)] + suffix, kind
+
+
+def record_dispatch_skips(
+    hub_db: Path | str | None,
+    observed: list[dict[str, Any]],
+    *,
+    now: int | None = None,
+    source: str = "tt-sense",
+    retention_sec: int = SCHEDULING_TELEMETRY_RETENTION_SEC,
+    config: FactoryConfig | None = None,
+) -> dict[str, int]:
+    """Persist why wake-ups were skipped, as one row per episode (started_at .. ended_at).
+
+    `observed` is the caller's complete view for this pass: one entry per task that is currently
+    skipped, with task_id, project, reason and optional blockers / blocker_kind / is_head.
+    A row is written only when a task's situation changes: a new or different skip opens a row
+    (closing the superseded one), and a task that is no longer skipped gets its row closed.
+    An unchanged pass performs no write at all, so a 10-second loop cannot grow the table.
+    """
+    cfg = _cfg(config)
+    ts = int(time.time()) if now is None else int(now)
+    wanted: dict[str, tuple[str, str, str, str, int]] = {}
+    for obs in observed:
+        tid = str(obs.get("task_id") or "").strip()
+        reason = str(obs.get("reason") or "").strip()
+        if not tid or reason not in DISPATCH_SKIP_REASONS:
+            continue
+        wanted[tid] = (
+            cfg.norm_project(obs.get("project")),
+            reason,
+            str(obs.get("blockers") or ""),
+            str(obs.get("blocker_kind") or ""),
+            1 if obs.get("is_head") else 0,
+        )
+
+    conn = connect_hub(hub_db, config=cfg)
+    try:
+        open_rows = conn.execute(
+            "SELECT id, task_id, project, reason, blockers, blocker_kind, is_head FROM dispatch_skip_log WHERE ended_at IS NULL"
+        ).fetchall()
+        to_close: list[int] = []
+        unchanged: set[str] = set()
+        for row in open_rows:
+            current = (row["project"], row["reason"], row["blockers"], row["blocker_kind"], int(row["is_head"]))
+            if wanted.get(row["task_id"]) == current and row["task_id"] not in unchanged:
+                unchanged.add(row["task_id"])
+            else:
+                to_close.append(int(row["id"]))
+        to_open = [(tid, vals) for tid, vals in wanted.items() if tid not in unchanged]
+        if to_close or to_open:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executemany("UPDATE dispatch_skip_log SET ended_at = ? WHERE id = ?", [(ts, rid) for rid in to_close])
+            conn.executemany(
+                """
+                INSERT INTO dispatch_skip_log (task_id, project, reason, blockers, blocker_kind, is_head, source, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [(tid, *vals, source[:64], ts) for tid, vals in to_open],
+            )
+            conn.execute(
+                "DELETE FROM dispatch_skip_log WHERE ended_at IS NOT NULL AND ended_at < ?",
+                (ts - max(0, int(retention_sec)),),
+            )
+            conn.commit()
+        return {"open": len(unchanged) + len(to_open), "opened": len(to_open), "closed": len(to_close)}
+    except Exception:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
 def check_and_record_auto_dispatch(
     hub_db: Path | str | None,
     *,
@@ -1737,6 +2542,7 @@ def check_and_record_auto_dispatch(
     config: FactoryConfig | None = None,
     max_nudges: int | None = None,
     stop_after_escalation: bool = False,
+    nudge_key_override: str | None = None,
 ) -> dict[str, Any]:
     """Atomically enforce per-(task, reason) cooldown and global burst budget cap.
 
@@ -1748,7 +2554,7 @@ def check_and_record_auto_dispatch(
     cfg = _cfg(config)
     ts = int(time.time()) if now is None else int(now)
     proj = cfg.norm_project(project)
-    nudge_key = f"{task_id}:{reason}"
+    nudge_key = (nudge_key_override or "").strip() or f"{task_id}:{reason}"
     cd_sec = max(0, int(cooldown_sec))
     win_sec = max(1, int(burst_window_sec))
     limit = max(1, int(burst_limit))
@@ -1826,7 +2632,10 @@ def check_and_record_auto_dispatch(
         escalated = int(prev["escalated_gg"]) if prev else 0
 
         if not dry_run:
-            conn.execute("DELETE FROM auto_dispatch_log WHERE dispatched_at < ?", (ts - 86400,))
+            conn.execute(
+                "DELETE FROM auto_dispatch_log WHERE dispatched_at < ?",
+                (ts - SCHEDULING_TELEMETRY_RETENTION_SEC,),
+            )
             conn.execute(
                 "INSERT INTO auto_dispatch_log (dispatched_at, project, task_id, reason) VALUES (?, ?, ?, ?)",
                 (ts, proj, task_id, reason),
@@ -1865,6 +2674,27 @@ def check_and_record_auto_dispatch(
         conn.close()
 
 
+def _c3_review_anchor(meta: Mapping[str, str]) -> str:
+    """Compute a stable review anchor from task metadata (PR, commit SHA, review round, or 'default')."""
+    parts: list[str] = []
+    pr_val = (meta.get("pr") or "").strip().lstrip("#")
+    if pr_val:
+        parts.append(f"pr:{pr_val}")
+    sha_val = (
+        meta.get("head_sha")
+        or meta.get("sha")
+        or meta.get("commit_sha")
+        or meta.get("review_sha")
+        or ""
+    ).strip()
+    if sha_val:
+        parts.append(f"sha:{sha_val[:40]}")
+    round_val = (meta.get("review_round") or meta.get("round") or "").strip()
+    if round_val:
+        parts.append(f"round:{round_val}")
+    return ":".join(parts) if parts else "default"
+
+
 def relay_auto_dispatch(
     tasks_db: Path | str | None,
     hub_db: Path | str | None,
@@ -1880,6 +2710,8 @@ def relay_auto_dispatch(
     burst_window_sec: int | None = None,
     live_worker_projects: set[str] | None = None,
     config: FactoryConfig | None = None,
+    remote_host_online: bool | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """0-token pre-checked auto-dispatch relay with 5 anti-waste locks."""
     cfg = _cfg(config)
@@ -1976,7 +2808,7 @@ def relay_auto_dispatch(
                     "head_task_id": head_id,
                 }
 
-            recipient = cfg.owner_bot_for(proj)
+            recipient = cfg.owner_bot_for_task(proj, meta)
         elif reason == "c3_review_ready":
             if state != "review" or meta.get("complexity") != "C3":
                 return {
@@ -2003,13 +2835,13 @@ def relay_auto_dispatch(
 
     if reason == "c3_review_ready":
         subject = f"[auto-relay:C3-review] [{proj}] {task_id}: {task['title'][:60]}"
-        header = "C3 high-risk task entered review; architect review requested:"
+        header = messages.text("relay.c3_review_header", cfg.locale)
     elif reason == "dep_unlocked":
         subject = f"[auto-relay:unlocked] [{proj}] {task_id}: {task['title'][:60]}"
-        header = "Upstream dependency closed and unlocked this task on an idle project:"
+        header = messages.text("relay.dep_unlocked_header", cfg.locale)
     else:
         subject = f"[auto-relay:{reason}] [{proj}] {task_id}: {task['title'][:60]}"
-        header = "Highest-priority ready task detected on an idle project:"
+        header = messages.text("relay.ready_header", cfg.locale)
 
     body_lines = [
         header,
@@ -2030,8 +2862,226 @@ def relay_auto_dispatch(
     if redline:
         body_lines.append(f"- {redline}")
     body = "\n".join(body_lines)
-
     ensure_no_secret_leak(subject, body)
+    resolved = model_dispatch.resolve_task_effective_model(
+        get_tasks_db_path(tasks_db, config=cfg), task_id, factory=cfg)
+    body = model_dispatch.inject_model_context_into_body(body, resolved)
+    model_info = {"effective_model_config": resolved["effective_model_config"],
+                  "model_block": body.split("\n")[-1]}
+    ensure_no_secret_leak(subject, body)
+
+    if reason == "c3_review_ready":
+        anchor = _c3_review_anchor(meta)
+        budget_nudge_key = f"{task_id}:{reason}:{anchor}"
+        cd_sec = 0 if force else max(0, int(eff_cooldown_sec))
+        win_sec = max(1, int(eff_burst_win))
+        limit = max(1, int(eff_burst_limit))
+        c3_dedupe_key = (
+            f"auto-relay:{task_id}:{reason}:{anchor}:force:{ts}:{uuid.uuid4().hex[:6]}"
+            if force
+            else f"auto-relay:{task_id}:{reason}:{anchor}"
+        )
+        mail_id = f"mail_{time.strftime('%Y%m%d_%H%M%S', time.localtime(ts))}_{uuid.uuid4().hex[:6]}"
+        mail_preview = {
+            "id": mail_id,
+            "from_agent": from_agent.strip(),
+            "to_agent": recipient.strip(),
+            "subject": subject.strip(),
+            "body": body,
+            "thread_ref": mail_id,
+            "task_id": task_id,
+            "contract_path": contract_path,
+            "scope": f"project:{proj}",
+            "priority": "high",
+        }
+
+        # Single atomic BEGIN IMMEDIATE transaction:
+        # 1. Check mailbox dedupe_key FIRST (across ALL statuses) so duplicate/losing contenders
+        #    NEVER burn auto_dispatch_log burst slots or nudge_cooldown entries.
+        # 2. Check cooldown and burst limit.
+        # 3. Record auto_dispatch_log + nudge_cooldown + insert reserved mailbox row atomically
+        #    BEFORE releasing the lock and performing the external wake for the single winner.
+        conn = connect_hub(hub_db, config=cfg)
+        try:
+            if not dry_run:
+                conn.execute("BEGIN IMMEDIATE")
+
+            if not force:
+                existing_c3 = conn.execute(
+                    "SELECT * FROM mailbox WHERE dedupe_key = ? ORDER BY created_at DESC LIMIT 1",
+                    (c3_dedupe_key,),
+                ).fetchone()
+                if existing_c3 is not None:
+                    if not dry_run:
+                        conn.rollback()
+                    existing_mail = dict(existing_c3)
+                    res: dict[str, Any] = {
+                        "dispatched": False,
+                        "deduped": True,
+                        "skip_reason": "deduped",
+                        "task_id": task_id,
+                        "project": proj,
+                        "reason": reason,
+                        "recipient": recipient,
+                        "mail_id": existing_mail["id"],
+                        "delivery_state": existing_mail["delivery_state"],
+                    }
+                    if dry_run:
+                        res["dry_run"] = True
+                        res["would_dispatch"] = False
+                    return res
+
+            prev = conn.execute(
+                "SELECT last_nudged_at, nudge_count, escalated_gg FROM nudge_cooldown WHERE nudge_key = ?",
+                (budget_nudge_key,),
+            ).fetchone()
+            if prev and (ts - int(prev["last_nudged_at"])) < cd_sec:
+                if not dry_run:
+                    conn.rollback()
+                return {
+                    "dispatched": False,
+                    "skip_reason": "cooldown",
+                    "task_id": task_id,
+                    "project": proj,
+                    "reason": reason,
+                    "recipient": recipient,
+                    "budget": {
+                        "allowed": False,
+                        "skip_reason": "cooldown",
+                        "nudge_key": budget_nudge_key,
+                        "remaining_sec": cd_sec - (ts - int(prev["last_nudged_at"])),
+                        "nudge_count": int(prev["nudge_count"]),
+                    },
+                }
+
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM auto_dispatch_log WHERE dispatched_at >= ?",
+                (ts - win_sec,),
+            ).fetchone()
+            recent_count = int(cnt_row["cnt"]) if cnt_row else 0
+            if recent_count >= limit:
+                if not dry_run:
+                    conn.rollback()
+                return {
+                    "dispatched": False,
+                    "skip_reason": "burst_budget_exceeded",
+                    "task_id": task_id,
+                    "project": proj,
+                    "reason": reason,
+                    "recipient": recipient,
+                    "budget": {
+                        "allowed": False,
+                        "skip_reason": "burst_budget_exceeded",
+                        "nudge_key": budget_nudge_key,
+                        "recent_count": recent_count,
+                        "burst_limit": limit,
+                        "burst_window_sec": win_sec,
+                    },
+                }
+
+            if dry_run:
+                return {
+                    "dispatched": False,
+                    "dry_run": True,
+                    "would_dispatch": True,
+                    **model_info,
+                    "task_id": task_id,
+                    "project": proj,
+                    "reason": reason,
+                    "recipient": recipient,
+                }
+
+            new_count = (int(prev["nudge_count"]) + 1) if prev else 1
+            escalated = int(prev["escalated_gg"]) if prev else 0
+            conn.execute(
+                "DELETE FROM auto_dispatch_log WHERE dispatched_at < ?",
+                (ts - SCHEDULING_TELEMETRY_RETENTION_SEC,),
+            )
+            conn.execute(
+                "INSERT INTO auto_dispatch_log (dispatched_at, project, task_id, reason) VALUES (?, ?, ?, ?)",
+                (ts, proj, task_id, reason),
+            )
+            conn.execute(
+                """
+                INSERT INTO nudge_cooldown (nudge_key, last_nudged_at, nudge_count, escalated_gg)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(nudge_key) DO UPDATE SET
+                  last_nudged_at = excluded.last_nudged_at,
+                  nudge_count = excluded.nudge_count,
+                  escalated_gg = excluded.escalated_gg
+                """,
+                (budget_nudge_key, ts, new_count, escalated),
+            )
+            conn.execute(
+                """
+                INSERT INTO mailbox (
+                  id, from_agent, to_agent, subject, body, thread_ref, task_id,
+                  contract_path, scope, priority, status, delivery_state,
+                  delivery_attempts, last_delivery_error, claimed_by, receipt_note,
+                  dedupe_key, created_at, claimed_at, acked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'high', 'pending', 'queued', 0, NULL, NULL, NULL, ?, ?, NULL, NULL)
+                """,
+                (
+                    mail_id,
+                    mail_preview["from_agent"],
+                    mail_preview["to_agent"],
+                    mail_preview["subject"],
+                    mail_preview["body"],
+                    mail_id,
+                    task_id,
+                    contract_path,
+                    mail_preview["scope"],
+                    c3_dedupe_key,
+                    ts,
+                ),
+            )
+            conn.commit()
+        except Exception:
+            if not dry_run:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            conn.close()
+
+        recipient_host = cfg.host_for_bot(recipient)
+        remote_online = remote_host_online if recipient_host and recipient_host == cfg.remote_host else None
+        wake_body = format_mail_wake_body(mail_preview)
+        delivery_state, last_err, attempted = deliver_runner_handoff(
+            to_agent=mail_preview["to_agent"],
+            subject=mail_preview["subject"],
+            body=wake_body,
+            dry_run=False,
+            config=cfg,
+            from_agent=mail_preview["from_agent"],
+            remote_host_online=remote_online,
+        )
+        attempts = 1 if attempted else 0
+        with connect_hub(hub_db, config=cfg) as uconn:
+            uconn.execute(
+                """
+                UPDATE mailbox
+                SET delivery_state = ?, delivery_attempts = ?, last_delivery_error = ?
+                WHERE id = ?
+                """,
+                (delivery_state, attempts, last_err, mail_id),
+            )
+            uconn.commit()
+            updated = uconn.execute("SELECT * FROM mailbox WHERE id = ?", (mail_id,)).fetchone()
+        mail = dict(updated)
+        return {
+            "dispatched": True,
+            **model_info,
+            "task_id": task_id,
+            "project": proj,
+            "reason": reason,
+            "recipient": recipient,
+            "mail_id": mail["id"],
+            "delivery_state": mail["delivery_state"],
+            "deduped": False,
+        }
 
     # Lock 3 & 4: Cooldown + Global burst budget cap
     budget = check_and_record_auto_dispatch(
@@ -2062,12 +3112,17 @@ def relay_auto_dispatch(
             "dispatched": False,
             "dry_run": True,
             "would_dispatch": True,
+            **model_info,
             "task_id": task_id,
             "project": proj,
             "reason": reason,
             "recipient": recipient,
         }
 
+    # A caller that already probed the default remote host passes the answer on: mail for a bot on
+    # that host is queued without a doomed send when the host is known to be down
+    recipient_host = cfg.host_for_bot(recipient)
+    remote_online = remote_host_online if recipient_host and recipient_host == cfg.remote_host else None
     mail_res = mail_send(
         hub_db,
         from_agent=from_agent,
@@ -2083,18 +3138,24 @@ def relay_auto_dispatch(
         dry_run=False,
         now=ts,
         config=cfg,
+        remote_host_online=remote_online,
     )
     mail = mail_res["mail"]
-    return {
-        "dispatched": True,
+    is_deduped = bool(mail_res.get("deduped", False))
+    out: dict[str, Any] = {
+        "dispatched": not is_deduped,
+        **model_info,
         "task_id": task_id,
         "project": proj,
         "reason": reason,
         "recipient": recipient,
         "mail_id": mail["id"],
         "delivery_state": mail["delivery_state"],
-        "deduped": bool(mail_res.get("deduped", False)),
+        "deduped": is_deduped,
     }
+    if is_deduped:
+        out["skip_reason"] = "deduped"
+    return out
 
 
 def unlock_and_relay_dependents(
@@ -2110,6 +3171,7 @@ def unlock_and_relay_dependents(
     wake: bool = True,
     live_worker_projects: set[str] | None = None,
     config: FactoryConfig | None = None,
+    remote_host_online: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Unlock children whose unmet deps are now empty and relay the highest-priority task per idle project."""
     cfg = _cfg(config)
@@ -2158,7 +3220,9 @@ def unlock_and_relay_dependents(
             proj = cfg.norm_project(child["project"])
             prev_state = child["state"]
             paused = int(child.get("paused") or 0)
-            human_hold = prev_state == "waiting" and _is_human_wait_hold(child.get("wait_for"), completed_task_id)
+            human_hold = prev_state == "waiting" and _is_human_wait_hold(
+                child.get("wait_for"), completed_task_id, cfg.sense.human_hold_keywords
+            )
             can_promote = prev_state == "waiting" and paused == 0 and not human_hold
 
             promoted = False
@@ -2226,6 +3290,7 @@ def unlock_and_relay_dependents(
                     "would_promote": bool(dry_run and can_promote),
                     "human_hold": human_hold,
                     "paused": bool(paused),
+                    "recipient": cfg.owner_bot_for_task(proj, meta),
                 }
             )
 
@@ -2246,7 +3311,9 @@ def unlock_and_relay_dependents(
 
     results: list[dict[str, Any]] = []
     dispatched_projects: set[str] = set()
-    extra_note = f"Parent task {completed_task_id} closed{sha_suffix}; all dependencies satisfied."
+    extra_note = messages.text(
+        "relay.parent_closed_note", cfg.locale, task_id=completed_task_id, sha_suffix=sha_suffix
+    )
 
     for rec in unlocked_records:
         cid = rec["task_id"]
@@ -2270,14 +3337,18 @@ def unlock_and_relay_dependents(
                 dry_run=True,
                 config=cfg,
             )
+            resolved = model_dispatch.resolve_task_effective_model(
+                get_tasks_db_path(tasks_db, config=cfg), cid, factory=cfg)
             relay_res = {
+                "effective_model_config": resolved["effective_model_config"],
+                "model_block": model_dispatch.build_relay_model_block(resolved),
                 "dispatched": False,
                 "dry_run": True,
                 "would_dispatch": bool(budget["allowed"]),
                 "skip_reason": budget["skip_reason"],
                 "task_id": cid,
                 "project": proj,
-                "recipient": cfg.owner_bot_for(proj),
+                "recipient": rec.get("recipient") or cfg.owner_bot_for(proj),
             }
         else:
             relay_res = relay_auto_dispatch(
@@ -2292,6 +3363,7 @@ def unlock_and_relay_dependents(
                 burst_limit=eff_burst_limit,
                 live_worker_projects=live_worker_projects,
                 config=cfg,
+                remote_host_online=remote_host_online,
             )
             if relay_res.get("dispatched"):
                 dispatched_projects.add(proj)

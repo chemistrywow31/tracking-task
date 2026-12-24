@@ -5,13 +5,13 @@
 // Retired '?view=parallel' links redirect cleanly to 'studio' via replaceState.
 // 'drafts' has no tab of its own any more (it is the first status chip of the list), but old '?view=drafts' links
 // still open the drafts-only list.
-export const VIEWS = ['dashboard', 'studio', 'office', 'rpg', 'list', 'board', 'drafts'];
+export const VIEWS = ['dashboard', 'trends', 'studio', 'office', 'rpg', 'list', 'board', 'drafts'];
 // Other names the factory line is asked for by: the retired parallel tab and "pipeline". Both open the studio
 // and the address bar is rewritten to ?view=studio, so the URL never names one view while another is shown.
 const STUDIO_ALIASES = Object.freeze(['parallel', 'pipeline']);
-// The six tabs of the top bar, in three groups: overview | the three live lenses | the two work lists.
+// The seven tabs of the top bar, in three groups: overview & trends | the three live lenses | the two work lists.
 export const NAV_GROUPS = Object.freeze([
-  Object.freeze(['dashboard']),
+  Object.freeze(['dashboard', 'trends']),
   Object.freeze(['studio', 'office', 'rpg']),
   Object.freeze(['list', 'board']),
 ]);

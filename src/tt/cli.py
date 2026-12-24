@@ -678,6 +678,13 @@ def close_reason(value):
     return value.strip()
 
 
+def card_choice(value):
+    clean = value.strip()
+    if not 1<=len(clean)<=120 or any(ord(ch)<32 or ord(ch)==127 for ch in clean):
+        raise argparse.ArgumentTypeError('choice of 1-120 printable characters required')
+    return clean
+
+
 def identifier(value):
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}',value):
         raise argparse.ArgumentTypeError('short identifier required')
@@ -717,7 +724,13 @@ def handle_command(db,a,now):
             return
         if not record(db,'reply',reply_key,t['id'],t['run_id'],cmd,now,c['id']):
             return
-        if c['status']!='open' or (a.choice!='skip' and a.choice not in json.loads(c['options'])):
+        raw_opts=json.loads(c['options'])
+        valid_choices={
+            (o.get('label') if isinstance(o,dict) else o)
+            for o in (raw_opts if isinstance(raw_opts,list) else [])
+            if (isinstance(o,str) and o) or (isinstance(o,dict) and isinstance(o.get('label'),str) and o.get('label'))
+        }
+        if c['status']!='open' or (a.choice!='skip' and a.choice not in valid_choices):
             raise ValueError('closed card or invalid option')
         skipped=a.choice=='skip'
         db.execute('UPDATE card SET status=?,answer=?,rev=rev+1 WHERE id=?',
@@ -1001,7 +1014,7 @@ def parser():
                 opts['choices']=['active','idle','unknown']
             if k=='term-idle':
                 opts['choices']=['yes','no']
-            c.add_argument('--'+k,required=True,type=int if k=='expect-rev' else str if k=='handoff' else close_reason if k=='reason' else identifier,**opts)
+            c.add_argument('--'+k,required=True,type=int if k=='expect-rev' else str if k=='handoff' else close_reason if k=='reason' else card_choice if k=='choice' else identifier,**opts)
     sub.choices['merged'].add_argument('--shared-receipt',action='store_true',
                                        help='this merge commit also closes another item; needs --reason')
     sub.choices['merged'].add_argument('--reason',type=close_reason)

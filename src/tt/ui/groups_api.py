@@ -4,7 +4,8 @@ import sqlite3
 import time
 import uuid
 
-from .. import groups, metrics, paths
+from ..model_dispatch import ModelSnapshot
+from .. import groups, metrics, paths, split_groups
 from . import dbconn, events, sense, store
 
 Error, require = store.Error, store.require
@@ -137,27 +138,54 @@ def _compute_views(db, rows, merged_at, locked_h, has_tm, now, *, scoped=False):
     return views
 
 
-def _task_item(r, merged_sha, unmet_rows, alerts, view, pr_order=None, sense_info=None):
+def _task_item(r, merged_sha, unmet_rows, alerts, view, pr_order=None, sense_info=None, split_info=None, requirement=None):
+    is_split = bool(split_info and split_info.get('group_source') == 'split')
+    resolved_rationale = r.get('split_rationale') or (split_info.get('split_rationale') if split_info else '') or ''
+    if pr_order is None:
+        resolved_order = r.get('pr_order')
+        if resolved_order is None:
+            resolved_order = split_info.get('pr_order') if is_split else 0
+    elif is_split and pr_order == 0 and split_info.get('pr_order'):
+        resolved_order = split_info.get('pr_order')
+    else:
+        resolved_order = pr_order
     item = dict(
         id=r['id'], project=r['project'], title=r['title'], state=r['state'], priority=r['priority'],
         paused=int(bool(r['paused'])), segment=r['segment'], wait_for=r['wait_for'], next_action=r['next_action'],
         last_at=r['last_at'], ui_rev=r['ui_rev'], draft_status=r['draft_status'],
-        split_rationale=r.get('split_rationale') or '',
-        pr_order=(r.get('pr_order') or 0) if pr_order is None else pr_order,
+        split_rationale=resolved_rationale,
+        pr_order=resolved_order,
         role=r.get('role'), merged_sha=merged_sha.get(r['id']), unmet=unmet_rows.get(r['id'], []),
         route_alert=alerts.get(r['id']) if r['state'] != 'closed' else None, metrics=view,
+        requirement=requirement,
     )
+    if split_info:
+        if split_info.get('group_id'):
+            item['group_id'] = split_info['group_id']
+            item['group_title'] = split_info.get('group_title')
+        if split_info.get('group_source'):
+            item['group_source'] = split_info['group_source']
+        if split_info.get('pr'):
+            item['pr'] = split_info['pr']
+        if split_info.get('merge_sha') and not item.get('merged_sha'):
+            item['merge_sha'] = split_info['merge_sha']
+        if split_info.get('split_children_count'):
+            item['split_children_count'] = split_info['split_children_count']
     if sense_info is not None:
         item.update(sense_info)
     return item
 
 
 def _match_task(t, q):
+    req = t.get('requirement') or {}
     return (q in t['id'].lower() or q in t['title'].lower() or q in t['project'].lower()
-            or q in (t.get('split_rationale') or '').lower())
+            or q in (t.get('split_rationale') or '').lower()
+            or q in (t.get('group_title') or '').lower()
+            or q in (req.get('title') or '').lower()
+            or q in (req.get('root_task_title') or '').lower())
 
 
-def list_tree(db, params=None, *, now=None, owner_aliases=metrics.OWNER_ALIASES):
+def list_tree(db, params=None, *, now=None, model_options=None, owner_aliases=metrics.OWNER_ALIASES):
     """GET /api/groups: O(1) batch SQL group tree with live metrics, bottlenecks and read-only legacy inference."""
     cfg = parse_query(params)
     now = int(time.time()) if now is None else int(now)
@@ -166,6 +194,25 @@ def list_tree(db, params=None, *, now=None, owner_aliases=metrics.OWNER_ALIASES)
     sql, _, has_006, has_tm = _task_select(tables)
     grp_rows = (groups._rows(db, 'SELECT * FROM req_group ORDER BY priority, sort_key, id') if has_006 else [])
     all_rows = groups._rows(db, sql)
+    grp_by_id = {g['id']: g for g in grp_rows}
+    formal_group_map = {}
+    if has_006:
+        for r in all_rows:
+            gid = r.get('group_id')
+            if gid is not None and gid in grp_by_id:
+                g = grp_by_id[gid]
+                formal_group_map[r['id']] = {
+                    'task_id': r['id'], 'group_id': gid, 'group_title': g['title'], 'group_project': g['project'],
+                    'group_status': g['status'], 'group_priority': g['priority'], 'group_rev': g['rev'],
+                    'refined_spec': g['refined_spec'], 'original_quote': g['original_quote'],
+                    'split_criteria': g['split_criteria'], 'split_rationale': r.get('split_rationale') or '',
+                    'pr_order': r.get('pr_order'), 'role': r.get('role'), 'attached_at': r.get('attached_at'),
+                }
+    req_index = split_groups.build_requirement_index(
+        all_rows, formal_group_map=formal_group_map, formal_groups=grp_by_id,
+    )
+    split_map = req_index['split_map']
+    req_summaries = req_index['summary_by_id']
     merged_sha, merged_at, unmet_rows, unmet_parents, open_cards, overdue_since, alerts, locked_h, gated = _batch_context(
         db, tables, None, now, scoped=False)
     edges = ([(p, c) for c, p in db.execute('SELECT DISTINCT child, parent FROM dep')] if cfg['infer_legacy'] else [])
@@ -226,16 +273,21 @@ def list_tree(db, params=None, *, now=None, owner_aliases=metrics.OWNER_ALIASES)
         ):
             sessions[sr[0]] = dict(task_id=sr[0], harness=sr[1], handle=sr[2], worktree_path=sr[3], state=sr[4], last_seen_at=sr[5])
 
+    models = ModelSnapshot(db, tables=tables, **(model_options or {}))
+
     def sense_for(r):
         dep_u = [p for p in unmet_parents.get(r['id'], ()) if all_states.get(p) not in (None, 'closed')]
-        return sense.enrich_task(r, now, dep_unmet=dep_u, session=sessions.get(r['id']), task_states=all_states)
+        info = sense.enrich_task(r, now, dep_unmet=dep_u, session=sessions.get(r['id']), task_states=all_states)
+        info['effective_model_config'] = models.resolve(r)
+        return info
 
     ctx = dict(live=needed, open_cards=open_cards, overdue_since=overdue_since, unmet=unmet_parents, gated=gated, views=views)
 
     out_groups = []
     for g in selected_groups:
         m_rows = by_gid.get(g['id'], ())
-        items = [_task_item(r, merged_sha, unmet_rows, alerts, views[r['id']], sense_info=sense_for(r)) for r in m_rows]
+        items = [_task_item(r, merged_sha, unmet_rows, alerts, views[r['id']], sense_info=sense_for(r),
+                            split_info=split_map.get(r['id']), requirement=req_summaries.get(r['id'])) for r in m_rows]
         if q and not (any(q in (g.get(k) or '').lower() for k in ('id', 'project', 'title', 'refined_spec', 'original_quote', 'split_criteria'))
                       or any(_match_task(t, q) for t in items)):
             continue
@@ -246,7 +298,8 @@ def list_tree(db, params=None, *, now=None, owner_aliases=metrics.OWNER_ALIASES)
     inferred_out = []
     for sg in inferred_raw:
         items = [_task_item(ungrouped_all[t['id']], merged_sha, unmet_rows, alerts, views[t['id']], pr_order=t['pr_order'],
-                            sense_info=sense_for(ungrouped_all[t['id']])) for t in sg['tasks']]
+                            sense_info=sense_for(ungrouped_all[t['id']]), split_info=split_map.get(t['id']),
+                            requirement=req_summaries.get(t['id'])) for t in sg['tasks']]
         title = next((t['title'] for t in items if t['state'] != 'closed'), items[0]['title']) if items else sg['suggested_id']
         if q and not (q in sg['suggested_id'].lower() or q in sg['project'].lower() or q in title.lower() or any(_match_task(t, q) for t in items)):
             continue
@@ -256,8 +309,10 @@ def list_tree(db, params=None, *, now=None, owner_aliases=metrics.OWNER_ALIASES)
                                  reason=sg['reason'], task_count=sg['task_count'], open_count=sg['open_count'],
                                  progress=groups._progress(items), metrics=roll['metrics'], bottleneck=roll['bottleneck'], tasks=items))
 
-    standalone_out = [_task_item(r, merged_sha, unmet_rows, alerts, views[r['id']], pr_order=0, sense_info=sense_for(r)) for r in standalone_rows]
-    closed_out = [_task_item(r, merged_sha, unmet_rows, alerts, views[r['id']], pr_order=0, sense_info=sense_for(r)) for r in closed_rows]
+    standalone_out = [_task_item(r, merged_sha, unmet_rows, alerts, views[r['id']], pr_order=0, sense_info=sense_for(r),
+                                 split_info=split_map.get(r['id']), requirement=req_summaries.get(r['id'])) for r in standalone_rows]
+    closed_out = [_task_item(r, merged_sha, unmet_rows, alerts, views[r['id']], pr_order=0, sense_info=sense_for(r),
+                             split_info=split_map.get(r['id']), requirement=req_summaries.get(r['id'])) for r in closed_rows]
     if q:
         standalone_out = [t for t in standalone_out if _match_task(t, q)]
         closed_out = [t for t in closed_out if _match_task(t, q)]
@@ -273,7 +328,7 @@ def list_tree(db, params=None, *, now=None, owner_aliases=metrics.OWNER_ALIASES)
     )
 
 
-def get_group(db, group_id, *, now=None, owner_aliases=metrics.OWNER_ALIASES):
+def get_group(db, group_id, *, now=None, model_options=None, owner_aliases=metrics.OWNER_ALIASES):
     """GET /api/groups/<id>: full single group detail with tasks, metrics, bottleneck and recent events."""
     groups.require_supported(db)
     now = int(time.time()) if now is None else int(now)
@@ -304,6 +359,66 @@ def get_group(db, group_id, *, now=None, owner_aliases=metrics.OWNER_ALIASES):
             tuple(tids),
         ):
             s_sessions[sr[0]] = dict(task_id=sr[0], harness=sr[1], handle=sr[2], worktree_path=sr[3], state=sr[4], last_seen_at=sr[5])
+    req_rows_by_id = {r['id']: r for r in m_rows}
+    for srow in groups._rows(
+        db,
+        "SELECT id,project,title,state,sort_key,last_at,handoff_ref FROM task "
+        "WHERE handoff_ref IS NOT NULL AND (handoff_ref LIKE '%parent=%' OR handoff_ref LIKE '%group_id=%')",
+    ):
+        req_rows_by_id.setdefault(srow['id'], srow)
+    ext_parents = sorted({
+        p for r in req_rows_by_id.values()
+        for p in (split_groups.clean_parent_id(split_groups.parse_meta(r.get('handoff_ref')).get('parent')),)
+        if p and p not in req_rows_by_id
+    })
+    for i in range(0, len(ext_parents), 500):
+        chunk = ext_parents[i:i + 500]
+        ph = ','.join('?' * len(chunk))
+        for prow in groups._rows(
+            db,
+            f'SELECT id,project,title,state,sort_key,last_at,handoff_ref FROM task WHERE id IN ({ph})',
+            tuple(chunk),
+        ):
+            req_rows_by_id.setdefault(prow['id'], prow)
+    req_tids = sorted(req_rows_by_id)
+    req_formal_map = {}
+    req_formal_groups = {group_id: grp}
+    for i in range(0, len(req_tids), 500):
+        chunk = req_tids[i:i + 500]
+        ph = ','.join('?' * len(chunk))
+        for fr in groups._rows(
+            db,
+            f"""SELECT r.task_id, r.group_id, g.title AS group_title, g.project AS group_project,
+                       g.status AS group_status, g.priority AS group_priority, g.rev AS group_rev,
+                       g.refined_spec, g.original_quote, g.split_criteria,
+                       r.split_rationale, r.pr_order, r.role, r.attached_at
+                FROM req_group_task r JOIN req_group g ON g.id=r.group_id
+                WHERE r.task_id IN ({ph})""",
+            tuple(chunk),
+        ):
+            req_formal_map[fr['task_id']] = fr
+            req_formal_groups.setdefault(fr['group_id'], {
+                'id': fr['group_id'], 'project': fr['group_project'], 'title': fr['group_title'],
+                'status': fr['group_status'], 'priority': fr['group_priority'], 'rev': fr['group_rev'],
+                'refined_spec': fr['refined_spec'], 'original_quote': fr['original_quote'],
+                'split_criteria': fr['split_criteria'],
+            })
+    for r in m_rows:
+        req_formal_map.setdefault(r['id'], {
+            'task_id': r['id'], 'group_id': group_id, 'group_title': grp['title'], 'group_project': grp['project'],
+            'group_status': grp['status'], 'group_priority': grp['priority'], 'group_rev': grp['rev'],
+            'refined_spec': grp['refined_spec'], 'original_quote': grp['original_quote'],
+            'split_criteria': grp['split_criteria'], 'split_rationale': r.get('split_rationale') or '',
+            'pr_order': r.get('pr_order'), 'role': r.get('role'), 'attached_at': r.get('attached_at'),
+        })
+    req_index = split_groups.build_requirement_index(
+        list(req_rows_by_id.values()),
+        formal_group_map=req_formal_map,
+        formal_groups=req_formal_groups,
+        detail_ids=tids,
+    )
+    split_map = req_index['split_map']
+    req_details = req_index['detail_by_id']
     items = [
         _task_item(
             r, merged_sha, unmet_rows, alerts, views[r['id']],
@@ -313,9 +428,38 @@ def get_group(db, group_id, *, now=None, owner_aliases=metrics.OWNER_ALIASES):
                 session=s_sessions.get(r['id']),
                 db=db,
             ),
+            split_info=split_map.get(r['id']),
+            requirement=req_details.get(r['id']),
         )
         for r in m_rows
     ]
+    models = ModelSnapshot(db, tables=tables, **(model_options or {}))
+    for item, row in zip(items, m_rows):
+        item['effective_model_config'] = models.resolve(row)
+    grp_members = [{**m, 'is_current': False} for m in req_index['group_members'].get(group_id, [])]
+    grp_requirement = {
+        'id': grp['id'],
+        'title': grp['title'],
+        'source': 'formal',
+        'parent_id': None,
+        'parent_title': '',
+        'parent_exists': False,
+        'root_task_id': None,
+        'root_task_title': '',
+        'root_exists': False,
+        'order_index': None,
+        'order_total': len(grp_members),
+        'order_label': '',
+        'completed_count': sum(1 for m in grp_members if m['state'] == 'closed'),
+        'split_rationale': '',
+        'has_original_quote': bool(str(grp.get('original_quote') or '').strip()),
+        'direct_order_index': None,
+        'direct_order_total': None,
+        'original_quote': grp.get('original_quote') or '',
+        'refined_spec': grp.get('refined_spec') or '',
+        'split_criteria': grp.get('split_criteria') or '',
+        'members': grp_members,
+    }
     ctx = dict(live={r['id']: r for r in m_rows}, open_cards=open_cards, overdue_since=overdue_since,
                unmet=unmet_parents, gated=gated, views=views)
     roll = metrics.group_metrics_rollup(db, group_id, items, now=now, group_row=grp, owner_aliases=owner_aliases, ctx=ctx)
@@ -327,7 +471,8 @@ def get_group(db, group_id, *, now=None, owner_aliases=metrics.OWNER_ALIASES):
     return dict(grp, schema_version=1, req_groups_table=True, metrics_table=has_tm,
                 capabilities=dict(req_groups=True, task_metrics=has_tm), data_rev=events.data_rev(db, tables=tables),
                 refined_summary=groups._summary(grp['refined_spec']), progress=groups._progress(items),
-                metrics=roll['metrics'], bottleneck=roll['bottleneck'], tasks=items, events=ev_rows)
+                metrics=roll['metrics'], bottleneck=roll['bottleneck'], tasks=items, events=ev_rows,
+                requirement=grp_requirement)
 
 
 # ---------------------------------------------------------------- HTTP POST writes

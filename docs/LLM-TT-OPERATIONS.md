@@ -33,14 +33,44 @@
 | **2. Start work** | `tt sync update <id> <spec\|dev\|test\|running> [--stage <slug>] --runner <agent> --next "<next step>"` | Mark active execution (7-stage shorthands `dispatch`, `spec`, `dev`, `test`, `review`, `deploy`, `done` set `stage=` automatically). |
 | **3. Open PR / Review** | `tt sync update <id> review --pr <N> --sha <head_sha> --next "<review status>"` | Bind PR + head SHA for CI/conflict/merge sensing (C3 triggers architect relay). |
 | **4. Waiting / Hold** | `tt sync update <id> waiting --wait-for "<reason>" --next "<unblock condition>"` | Use `waiting` or `decision` when awaiting human/external input (`tt sense` never false-alarms these). |
+| **4b. Decision card** | `tt sync update <id> decision --question "<plain question>" --reason "<background & status>" --option "A::pros & cons" --option "B::pros & cons" --recommend "A" [--fallback "<default action>"] [--detail-file "<path>"]` | Attach a plain-language 5-element decision card (full context, options with tradeoffs, recommendation, fallback, and optional whitelisted preview file) so the Boss Command Deck renders one-click approval choices instead of raw status text. Also accepted on `tt sync add`. |
 | **5. Verify merge** | `tt verify-merge <repo_path> <merge_sha> [--ref origin/main] [--no-fetch]` | Deterministic first-parent check. Must return `"verified": true` before closing. |
 | **6. Safe cleanup** | `tt gc <repo_path> --pr <N> [--delete-remote] [--dry-run]` | Squash-aware cleanup of merged branch & clean worktree (never runs `git worktree prune`). |
 | **7. SRE deploy (optional)** | `tt sre dispatch <project> "<summary>" --task-id <id> --sha <merge_sha>` / `tt sre start\|update\|block\|done <id>` | Enqueue outbound webhook wake (`hub-webhook-pusher`) and write back SRE progress locally or via `--remote` to `tt hubd`. |
 | **8. Close task** | `tt sync update <id> done --sha <merge_sha> --note "<summary>"` | Closes task and unlocks `--after` downstream slices via 0-token auto-relay. |
 
 **Valid states**: `draft` | `todo`/`ready`/`dispatch`/`triage`/`assign` | `spec`/`dev`/`test`/`deploy`/`sre`/`ship`/`running`/`in-progress` | `review` | `waiting` | `decision`/`needs-you` | `blocked` | `done`/`closed`.
-**Dynamic pipelines**: Inspect or apply custom 3–6 stage blueprints via `tt sync pipelines list|validate|apply`.
+**Dynamic pipelines**: Inspect or apply custom 3–8 stage blueprints via `tt sync pipelines list|validate|apply`.
+- Standalone interactive authoring (5-question interview, no `F-Team` required): [`skills/pipeline-builder/SKILL.md`](../skills/pipeline-builder/SKILL.md).
+- Blueprint store: `~/.config/tt/pipelines.json` (writes trigger instant SSE hot-reload on the Live Studio board).
 **Batch seeding**: Pass `--no-wake` on `tt sync add`/`update` during bulk seeding or metadata-only edits.
+
+### Model settings and worker receipts
+
+Use the same ledger and configuration directory on the sender and receiver. Check the current settings before editing.
+
+| Operation | Example |
+|---|---|
+| Read the global document and its integer revision | `tt sync models show --json` |
+| Resolve the task, its revision and launch arguments | `tt sync models resolve <id> --json` |
+| Preview a particular station | `tt sync models resolve <id> --stage review --json` |
+| Set a global default and ordered fallback | `tt sync models set-global --runner worker-a --model model-a --effort high --fallback '[{"runner":"worker-b","model":"model-b","effort":"medium"}]' --expected-revision 0 --request-id initial-write` |
+| Override one station for this task | `tt sync models set-task <id> --stage review --model model-c --effort high` |
+| Disable inherited fallback across the task | `tt sync models set-task <id> --fallback '[]'` |
+| Restore inheritance, including tasks with old manual SQLite routes | `tt sync models reset-task <id>` |
+| Report a confirmed fallback | `tt sync models receipt <id> --status fallback_used --config-revision <revision> --stage review --runner worker-b --model model-b --effort medium --reason runner_unavailable` |
+
+A setting without a stage changes the default. Stage-specific fields take precedence within each layer. Use `--config-json` on either setter to replace a whole document. The task document uses `mode="override"` and optional `default` and `stages` objects. Reset writes an explicit inherit marker. Existing locked claims retain their original snapshot.
+
+For concurrent writers, pass the integer `--expected-revision` and a fresh `--request-id`. Retry the identical request with the same values. Global settings and each task have separate revisions. Task receipts advance the task revision. On conflict, re-read before editing. The opaque `effective_model_config.config_revision` identifies the launch choice and goes in `--config-revision`.
+
+1. Read the final `TT_MODEL_V1` JSON line in a dispatch. Office CLI relays supply it in `TT_MODEL_CONTEXT`, and webhooks use `model_context`. Direct API routes keep their configured provider and model.
+2. Resolve the actual task again and check the revision and stage against the dispatch. A compact message can omit the fallback list. On mismatch, refresh the assignment before launching. Stop if `dispatchable` is false.
+3. Pass the concrete `launch_hints.argv` as separate arguments to a trusted adapter, then try `launch_hints.fallback` in order if needed. Never evaluate the message as shell code or pass `auto` or `default` as a model identifier.
+4. A handoff alone can only be reported as `dispatched`. Report `adopted` or `fallback_used` with the actual runner, model and effort only after confirmation. If no candidate works, report `unsupported` with a short reason code and seek manual handling.
+
+Back up both external settings files alongside the ledger. The directory is `TT_CONFIG_DIR`, then `$TT_STATE_ROOT/config` for non-default isolated state roots (under the default managed `TT_STATE_ROOT` `~/.local/state/tt`, UI and CLI still share `~/.config/tt/`; under `TT_TEST_SANDBOX=1` without explicit overrides, both isolate under `~/.local/state/tt/sandbox-config`), then `~/.config/tt`. The global file is `models.json`. The sibling task override file keys entries by canonical database path, so moving the database changes its identity. Repair malformed files before saving.
+
 
 ### Editing a task in place (`tt sync update` without a state)
 
@@ -74,11 +104,29 @@
 2. **Act strictly on the returned `verdict`**:
    - `AUTO_DECIDE` -> Execute the `recommended_policy` directly; cite its `policy_code` / `id` in your summary.
    - `DECIDE_AND_NOTIFY` -> Proceed without blocking; include a 1-line note stating the rule applied so the human can override later.
-   - `MUST_ASK` or `NO_MATCH_OR_CONFLICT` -> Ask the human using a **4-line plain-language decision card**:
-     1. **Project**: `<project>`
-     2. **Question**: `<one-sentence dilemma, no internal IDs>`
-     3. **Options**: `A (Recommended): <tradeoff>` vs `B: <tradeoff>`
-     4. **Reuse rule?**: `Apply this choice automatically next time? (Yes / One-off)`
+   - `MUST_ASK` or `NO_MATCH_OR_CONFLICT` -> Ask the human using the **5-Element Plain-Language Complete-Context Decision Card** (zero bare IDs such as `PR-3`, `T-12`, or `item #7` without plain-language explanation; readable in 15 seconds):
+     1. **Project & Original Goal**: Name the project in plain language and briefly restate what user demand / goal this work belongs to (never assume the human remembers yesterday's task code).
+     2. **Current Progress & What Happened**: Summarize what is already done, what checks ran, and what specific blocker or trade-off just appeared.
+     3. **Core Decision Question**: State the exact decision needed in one clear, conversational sentence.
+     4. **Options, Tradeoffs & Recommendation**: List concrete options (`Label::Pros, cons, risk, and scope`), explicitly mark the recommended choice with why, and state the safe default fallback if unanswered.
+     5. **Reuse Rule?**: State whether this is a one-off decision or should be saved as a reusable rule via `tt mem put`.
+
+   **Bad vs. Good Decision Card**:
+   - **Bad** (bare codes, missing context, no tradeoffs):
+     - Question: `Proceed with PR-3 or fallback?`
+     - Options: `A` / `B`
+   - **Good** (plain language, full 5-element context, clear tradeoffs & recommendation):
+     ```sh
+     tt-sync update <id> decision \
+       --reason "專案：API 閘道服務（原始需求：高流量列表分頁穩定化）。已完成壓測與單元測試，目前列表超過 10 萬筆時 Offset 分頁會出現跳頁與慢查詢。本次生效範圍：僅套用本服務此次改版；若核准 Cursor 分頁，將以 tt mem put 記成專案預設規則。" \
+       --question "列表查詢端點要改用 Cursor 分頁，還是先維持 Offset 分頁並加上限？" \
+       --option "改用 Cursor 分頁::大資料集效能穩定、不會跳頁；需同步更新前端翻頁元件（多半天工時）" \
+       --option "維持 Offset 並限 500 頁::改動最小今天可上線；深頁查詢仍較慢且即時新增時可能重複" \
+       --recommend "改用 Cursor 分頁" \
+       --fallback "暫緩合併，等待確認" \
+       --detail-file "docs/pagination-tradeoffs.md"
+     ```
+     *(When registering a new task instead of updating an existing one, remember to edit unstarted queued tasks in place with `tt-sync update <id> --append-note "..."` rather than duplicating via `tt-sync add`.)*
 3. **Record or supersede reusable policies** (never store one-off PR status or SHAs here):
    ```sh
    tt mem put --scope <global|project:<p>> --category <cat> --authority <auto_decide|decide_and_notify|must_ask> \

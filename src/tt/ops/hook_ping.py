@@ -5,6 +5,13 @@ Never blocks host coding tools: swallows all runtime/SQLite errors, enforces a
 50ms SQLite busy timeout, never creates a missing database file, and always
 exits 0 (emitting `{}` or `{"decision":""}` for Gemini/AGY hooks unless
 `--quiet` is passed).
+
+Owner waits: a session parked on a prompt only a person can answer (a permission
+request, a question, an input dialog) is recorded as one `hook_delivery` row whose
+`canonical_event` is `owner_wait.<kind>`. The newest row of a session decides: any
+later heartbeat of the same session (the tool ran, a new prompt, a stop) ends the
+wait, so nothing has to be deleted. Only the wait kind, the tool name and the agent
+process id are stored (`run_id`, see `encode_wait_meta`), never a command or a prompt.
 """
 
 from __future__ import annotations
@@ -23,12 +30,24 @@ MAX_STDIN_BYTES = 65536
 MAX_CONFIG_BYTES = 262144
 SQLITE_TIMEOUT_SEC = 0.05
 
+WAIT_EVENT_PREFIX = "owner_wait."
+WAIT_KINDS = ("permission", "question", "input")
+HEARTBEAT_EVENTS = ("heartbeat_active", "heartbeat_idle")
+# Notification payloads that mean "a person has to answer"; idle_prompt is the end of a turn, the rest say nothing.
+_WAIT_NOTIFICATION_KINDS = {"permission_prompt": "permission", "elicitation_dialog": "input"}
+_IDLE_NOTIFICATION_TYPES = frozenset({"idle_prompt"})
+_SHELL_NAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "env"})
+_QUESTION_TOOLS = frozenset({"askuserquestion", "requestuserinput"})
+_WAIT_TOOL_MAX = 48
+_PANE_REF_RE = re.compile(r"[0-9a-f]{12}")
+
 _EVENT_ALIASES: dict[str, str] = {
     "session_start": "session_start",
     "sessionstart": "session_start",
     "start": "session_start",
     "userpromptsubmit": "session_start",
     "preinvocation": "session_start",
+    "promptsubmit": "session_start",
     "tool_use": "tool_use",
     "tooluse": "tool_use",
     "posttooluse": "tool_use",
@@ -36,6 +55,8 @@ _EVENT_ALIASES: dict[str, str] = {
     "pretooluse": "tool_use",
     "pre_tool_use": "tool_use",
     "postinvocation": "tool_use",
+    "posttoolusefailure": "tool_use",
+    "elicitationresult": "tool_use",
     "tool": "tool_use",
     "heartbeat": "tool_use",
     "stop": "stop",
@@ -46,6 +67,19 @@ _EVENT_ALIASES: dict[str, str] = {
     "afteragent": "stop",
     "after_agent": "stop",
     "idle": "stop",
+    "stopfailure": "stop",
+    "stopcancelled": "stop",
+    "interrupt": "stop",
+    # A session parked on a person (see WAIT_KINDS). Keys are compared with "-" and "_" removed.
+    "permissionrequest": "wait_permission",
+    "waitpermission": "wait_permission",
+    "question": "wait_question",
+    "askuser": "wait_question",
+    "waitquestion": "wait_question",
+    "elicitation": "wait_input",
+    "waitinput": "wait_input",
+    # Resolved against the payload's notification_type in main(); on its own it records nothing.
+    "notification": "notification",
     "post_commit": "post_commit",
     "post-commit": "post_commit",
     "postcommit": "post_commit",
@@ -100,7 +134,7 @@ _IGNORED_CWD_PAIRS: tuple[tuple[str, str], ...] = (
 _USAGE = (
     "usage: python3 -m tt.ops.hook_ping "
     "--runtime <claude|gemini|codex|grok|git|custom> "
-    "--event <session_start|tool_use|stop|post_commit> "
+    "--event <session_start|tool_use|stop|post_commit|permission_request|question|notification> "
     "[--cwd DIR] [--session-id ID] [--task-id ID] "
     "[--project PROJ] [--stage STAGE] [--db PATH] [--quiet]\n"
 )
@@ -291,7 +325,128 @@ def _extract_stdin_fields(payload: dict[str, object]) -> dict[str, str]:
     if isinstance(tool, str) and tool.strip():
         out["tool_name"] = tool.strip()
 
+    ntype = payload.get("notification_type") or payload.get("notificationType")
+    if isinstance(ntype, str) and ntype.strip():
+        out["notification_type"] = ntype.strip().lower()
+
     return out
+
+
+def resolve_notification_event(notification_type: str | None) -> str | None:
+    """What a Notification hook means for liveness: a wait, the end of a turn, or nothing (None)."""
+    ntype = str(notification_type or "").strip().lower()
+    kind = _WAIT_NOTIFICATION_KINDS.get(ntype)
+    if kind:
+        return "wait_" + kind
+    if ntype in _IDLE_NOTIFICATION_TYPES:
+        return "stop"
+    return None
+
+
+def is_question_tool(name: str | None) -> bool:
+    """A tool whose whole purpose is to ask the person something (AskUserQuestion, request_user_input)."""
+    compact = "".join(ch for ch in str(name or "").lower() if ("a" <= ch <= "z") or ("0" <= ch <= "9"))
+    return compact in _QUESTION_TOOLS
+
+
+def _clean_tool_name(raw: str | None) -> str:
+    """A tool name as a short identifier: letters, digits, ``_ . -`` only (MCP names keep their shape)."""
+    out = []
+    for ch in str(raw or "").strip():
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in ("_", ".", "-"):
+            out.append(ch)
+        elif out and out[-1] != "_":
+            out.append("_")
+    return "".join(out).strip("_")[:_WAIT_TOOL_MAX]
+
+
+def pane_ref(pane_key: str | None) -> str:
+    """A short fingerprint of a runner pane key: enough to pair a wait with the runner's own row for that pane."""
+    key = str(pane_key or "").strip()
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12] if key else ""
+
+
+def encode_wait_meta(agent_pid: int | None = None, tool: str | None = None, pane: str | None = None) -> str | None:
+    """``pid=<n>;tool=<name>;pane=<ref>`` for a wait row's ``run_id``: which process is parked, on which tool,
+    and in which runner pane (``pane`` is a ``pane_ref`` fingerprint, never the key itself)."""
+    parts = []
+    if isinstance(agent_pid, int) and not isinstance(agent_pid, bool) and agent_pid > 1:
+        parts.append(f"pid={agent_pid}")
+    name = _clean_tool_name(tool)
+    if name:
+        parts.append(f"tool={name}")
+    if pane and _PANE_REF_RE.fullmatch(str(pane)):
+        parts.append(f"pane={pane}")
+    return ";".join(parts)[:128] or None
+
+
+def decode_wait_meta(raw: object) -> dict[str, object]:
+    """Inverse of ``encode_wait_meta``; anything unreadable is simply left out."""
+    out: dict[str, object] = {}
+    for part in str(raw or "").split(";"):
+        key, sep, value = part.partition("=")
+        if not sep:
+            continue
+        if key == "pid" and value.isascii() and value.isdigit() and int(value) > 1:
+            out["pid"] = int(value)
+        elif key == "tool" and value == _clean_tool_name(value) and value:
+            out["tool"] = value
+        elif key == "pane" and _PANE_REF_RE.fullmatch(value):
+            out["pane"] = value
+    return out
+
+
+def _process_parent(pid: int) -> tuple[int, str] | None:
+    """(parent pid, executable name) of a process: /proc where it exists, one bounded ``ps`` call elsewhere."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            data = fh.read(4096).decode("utf-8", "replace")
+        close = data.rindex(")")
+        return int(data[close + 2 :].split()[1]), data[data.index("(") + 1 : close]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import subprocess  # only a wait event gets here; heartbeats never pay for this import
+
+        proc = subprocess.run(
+            ["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=0.5, stdin=subprocess.DEVNULL, check=False,
+        )
+        ppid, _, comm = proc.stdout.strip().partition(" ")
+        return int(ppid), os.path.basename(comm.strip()).lstrip("-")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _runner_pane_key() -> str:
+    """The pane this session runs in, when a runner started it (``TT_PANE_KEY``, else the runner's own variable)."""
+    for name in ("TT_PANE_KEY", "ORCA_PANE_KEY", "ORCA_AGENT_PANE", "ORCA_TERMINAL_HANDLE"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def resolve_agent_pid(start_pid: int | None = None) -> int | None:
+    """The coding tool that ran this hook: the nearest ancestor that is not a shell (``TT_AGENT_PID`` overrides).
+
+    The page uses it as proof of life for a wait: once that process is gone, nobody is waiting any more.
+    """
+    explicit = os.environ.get("TT_AGENT_PID", "").strip()
+    if explicit.isascii() and explicit.isdigit() and int(explicit) > 1:
+        return int(explicit)
+    pid = os.getppid() if start_pid is None else int(start_pid)
+    for _ in range(6):
+        if pid <= 1:
+            return None
+        info = _process_parent(pid)
+        if info is None:
+            return None
+        parent, name = info
+        if name.lower() not in _SHELL_NAMES:
+            return pid
+        pid = parent
+    return None
 
 
 def _load_local_json() -> dict[str, object]:
@@ -669,8 +824,10 @@ def _insert_hook_delivery(
     canonical_event: str,
     task_id: str | None,
     detail_code: str,
+    run_id: str | None = None,
+    occurred_at: int | None = None,
 ) -> None:
-    """Insert a heartbeat row into hook_delivery with same-second collision safety."""
+    """Insert a heartbeat (or owner-wait) row into hook_delivery with same-second collision safety."""
     base_key = f"{session_key}:{now}"[:128]
     dedupe_key = base_key
     exists = conn.execute(
@@ -691,21 +848,41 @@ def _insert_hook_delivery(
 
     conn.execute(
         """INSERT INTO hook_delivery (
-             harness, dedupe_key, raw_event, canonical_event, task_id,
+             harness, dedupe_key, raw_event, canonical_event, task_id, run_id,
              external_session_id, status, detail_code, occurred_at, seen_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 'applied', ?, ?, ?)""",
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'applied', ?, ?, ?)""",
         (
             harness,
             dedupe_key,
             raw_event,
             canonical_event,
             task_id,
+            run_id,
             session_key[:256],
             detail_code,
-            now,
+            now if occurred_at is None else occurred_at,
             now,
         ),
     )
+
+
+def _pending_wait(conn: sqlite3.Connection, session_key: str) -> tuple[int, str, int, str | None] | None:
+    """The session's open owner wait as (rowid, canonical_event, occurred_at, run_id), or None.
+
+    A wait is open while it is the newest heartbeat-or-wait row of its session.
+    """
+    row = conn.execute(
+        """SELECT rowid, canonical_event, occurred_at, run_id
+           FROM hook_delivery
+           WHERE external_session_id = ?
+             AND (canonical_event IN ('heartbeat_active', 'heartbeat_idle') OR canonical_event LIKE 'owner_wait.%')
+           ORDER BY seen_at DESC, rowid DESC
+           LIMIT 1""",
+        (session_key[:256],),
+    ).fetchone()
+    if row is None or not str(row[1] or "").startswith(WAIT_EVENT_PREFIX):
+        return None
+    return int(row[0]), str(row[1]), int(row[2]), row[3]
 
 
 def _is_throttled(
@@ -769,6 +946,67 @@ def _match_open_task(
     return None, None
 
 
+def _record_owner_wait(
+    conn: sqlite3.Connection,
+    *,
+    rt: str,
+    ev: str,
+    kind: str,
+    ts: int,
+    session_key: str,
+    ctx: dict[str, str],
+    has_hs: bool,
+    meta: str | None,
+) -> dict[str, object]:
+    """Open (or refresh) the session's owner wait and park its task session, in one transaction.
+
+    One wait is one row: a second event for a prompt that is already open (a permission request followed by
+    its notification) refreshes that row and keeps when the wait began and what it first said about the tool.
+    """
+    canonical_event = WAIT_EVENT_PREFIX + kind
+    conn.execute("BEGIN IMMEDIATE")
+    pending = _pending_wait(conn, session_key)
+    if pending is not None:
+        rowid, _, _, known_meta = pending
+        merged = dict(decode_wait_meta(meta))
+        merged.update(decode_wait_meta(known_meta))
+        conn.execute(
+            "UPDATE hook_delivery SET canonical_event = ?, seen_at = ?, run_id = ? WHERE rowid = ?",
+            (canonical_event, ts, encode_wait_meta(merged.get("pid"), merged.get("tool"), merged.get("pane")), rowid),
+        )
+    else:
+        _insert_hook_delivery(
+            conn,
+            harness=rt[:64],
+            session_key=session_key,
+            now=ts,
+            event=ev,
+            raw_event=(ctx["worktree"] or ctx["project"] or "unknown")[:128],
+            canonical_event=canonical_event,
+            task_id=None,
+            detail_code=_make_detail_code(ctx["project"], ctx["stage"]),
+            run_id=meta,
+        )
+    if has_hs:
+        conn.execute(
+            "UPDATE harness_session SET state = 'blocked', last_seen_at = ? WHERE session_key = ? AND state = 'active'",
+            (ts, session_key),
+        )
+    conn.execute("COMMIT")
+    return {
+        "ok": True,
+        "action": "written",
+        "wait": kind,
+        "runtime": rt,
+        "event": ev,
+        "session_key": session_key,
+        "project": ctx["project"],
+        "worktree": ctx["worktree"],
+        "stage": ctx["stage"],
+        "refreshed": pending is not None,
+    }
+
+
 def record_heartbeat(
     *,
     runtime: str,
@@ -780,8 +1018,14 @@ def record_heartbeat(
     stage: str | None = None,
     db_path: str | None = None,
     now: int | None = None,
+    wait_tool: str | None = None,
+    agent_pid: int | None = None,
+    pane_key: str | None = None,
 ) -> dict[str, object]:
-    """Record a single non-blocking heartbeat into tasks.sqlite3.
+    """Record a single non-blocking heartbeat (or owner wait) into tasks.sqlite3.
+
+    ``event`` ``wait_permission`` / ``wait_question`` / ``wait_input`` opens an owner wait for the session
+    (``wait_tool``, ``agent_pid`` and the runner ``pane_key`` describe it); every other event is a heartbeat and ends an open one.
 
     Returns a compact status dict for testing/inspection; callers should never fail
     if this raises or skips.
@@ -807,6 +1051,10 @@ def record_heartbeat(
     )
     eff_session_id = (session_id or "").strip() or os.environ.get("TT_SESSION_ID", "").strip()
     session_key = make_session_key(rt, eff_session_id, ctx["worktree_path"])
+    wait_kind = ev[len("wait_"):] if ev.startswith("wait_") else ""
+    if ev == "notification" or (wait_kind and wait_kind not in WAIT_KINDS):
+        # A notification says nothing by itself (main() resolves it from the payload first)
+        return {"ok": True, "action": "noop", "reason": "not_a_heartbeat", "runtime": rt, "event": ev}
     is_active = ev in ("session_start", "tool_use")
     target_state = "active" if is_active else "idle"
     canonical_event = "heartbeat_active" if is_active else "heartbeat_idle"
@@ -834,7 +1082,17 @@ def record_heartbeat(
         if not has_hs and not has_hd:
             return {"ok": True, "action": "no_tables", "runtime": rt, "event": ev}
 
-        if ev == "tool_use" and _is_throttled(conn, session_key, ts, has_hs, has_hd):
+        if wait_kind:
+            if not has_hd:
+                return {"ok": True, "action": "no_tables", "runtime": rt, "event": ev}
+            return _record_owner_wait(
+                conn, rt=rt, ev=ev, kind=wait_kind, ts=ts, session_key=session_key, ctx=ctx,
+                has_hs=has_hs, meta=encode_wait_meta(agent_pid, wait_tool, pane_ref(pane_key)),
+            )
+
+        pending = _pending_wait(conn, session_key) if has_hd else None
+        # A heartbeat that ends an open wait is never throttled away: it is what takes the wait off the page
+        if ev == "tool_use" and pending is None and _is_throttled(conn, session_key, ts, has_hs, has_hd):
             return {
                 "ok": True,
                 "action": "throttled",
@@ -908,11 +1166,20 @@ def record_heartbeat(
                    WHERE session_key = ?""",
                 (ts, ts, session_key),
             )
+        elif not wrote_hs and pending is not None and has_hs:
+            # The wait parked this session; it is working again even though no task claims it right now
+            conn.execute(
+                """UPDATE harness_session
+                   SET state = 'active', last_seen_at = ?, ended_at = NULL
+                   WHERE session_key = ? AND state = 'blocked'""",
+                (ts, session_key),
+            )
 
         if has_hd and ev in ("session_start", "stop"):
             conn.execute(
                 """DELETE FROM hook_delivery
-                   WHERE canonical_event IN ('heartbeat_active', 'heartbeat_idle')
+                   WHERE (canonical_event IN ('heartbeat_active', 'heartbeat_idle')
+                          OR canonical_event LIKE 'owner_wait.%')
                      AND seen_at < ?""",
                 (max(0, ts - PRUNE_AGE_SEC),),
             )
@@ -931,6 +1198,7 @@ def record_heartbeat(
             "task_id": matched_task_id if wrote_hs else None,
             "wrote_hs": wrote_hs,
             "wrote_hd": wrote_hd,
+            "cleared_wait": pending is not None,
         }
     except Exception:
         if conn is not None:
@@ -1029,9 +1297,27 @@ def main(argv: list[str] | None = None, *, stdin: object = None, stdout: object 
         stdin_payload = _read_stdin_json(stdin=stdin)
         stdin_fields = _extract_stdin_fields(stdin_payload)
 
-        event = _normalize_event(opts["event"] or stdin_fields.get("event"))
+        # Grok also imports Claude hooks. Attribute both deliveries to the native
+        # session so they refresh one wait instead of creating a second one.
+        if os.environ.get("GROK_HOOK_EVENT") and os.environ.get("GROK_SESSION_ID") and runtime == "claude":
+            runtime = "grok"
+        raw_event = opts["event"] or stdin_fields.get("event")
+        event = _normalize_event(raw_event)
+        if str(raw_event).lower() == "pretooluse" and is_question_tool(stdin_fields.get("tool_name")):
+            event = "wait_question"
+        if event == "notification":
+            # Only a prompt a person must answer, or the idle prompt that ends a turn, is worth a row
+            event = resolve_notification_event(stdin_fields.get("notification_type")) or ""
+        if not event:
+            return 0
+        if event == "wait_question" and stdin_fields.get("tool_name") and not is_question_tool(stdin_fields["tool_name"]):
+            # Wired on every tool instead of the question tool alone: any other tool is ordinary work
+            event = "tool_use"
         eff_cwd = opts["cwd"] or stdin_fields.get("cwd") or os.environ.get("PWD") or os.getcwd()
         eff_session = opts["session_id"] or stdin_fields.get("session_id")
+        if runtime == "grok":
+            eff_session = eff_session or os.environ.get("GROK_SESSION_ID")
+        is_wait = event.startswith("wait_")
 
         record_heartbeat(
             runtime=runtime,
@@ -1042,6 +1328,9 @@ def main(argv: list[str] | None = None, *, stdin: object = None, stdout: object 
             project=opts["project"],
             stage=opts["stage"],
             db_path=opts["db"],
+            wait_tool=stdin_fields.get("tool_name") if is_wait else None,
+            agent_pid=resolve_agent_pid() if is_wait else None,
+            pane_key=_runner_pane_key() if is_wait else None,
         )
     except Exception:
         pass

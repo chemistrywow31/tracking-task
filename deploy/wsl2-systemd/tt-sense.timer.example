@@ -1,0 +1,18 @@
+# Optional WSL2 / Linux `systemd --user` timer to trigger `tt-sense.service` every 2 minutes.
+# Install alongside `tt-sense.service.example`:
+#   mkdir -p "$HOME/.config/systemd/user"
+#   cp deploy/wsl2-systemd/tt-sense.service.example "$HOME/.config/systemd/user/tt-sense.service"
+#   cp deploy/wsl2-systemd/tt-sense.timer.example "$HOME/.config/systemd/user/tt-sense.timer"
+#   systemctl --user daemon-reload && systemctl --user enable --now tt-sense.timer
+
+[Unit]
+Description=Run tt-sense every 2 minutes (WSL2 / Linux user timer)
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=tt-sense.service
+
+[Install]
+WantedBy=timers.target

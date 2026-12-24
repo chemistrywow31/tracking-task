@@ -21,6 +21,7 @@ import {
 } from './office-render.js';
 import {
   DEFAULT_OFFICE_BLUEPRINT,
+  isSenseFresh,
 } from './office-sim.js';
 import {
   DEFAULT_OFFICE_PACK_ID,
@@ -433,6 +434,195 @@ function normalizeLoungeTvPrefs(raw) {
   };
 }
 
+const MAX_HIDDEN_EMPTY_PROJECTS = 200;
+const HIDDEN_PROJECT_CODE_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function normalizeHiddenEmptyProjects(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (out.length >= MAX_HIDDEN_EMPTY_PROJECTS) break;
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim();
+    if (!cleaned || !HIDDEN_PROJECT_CODE_RE.test(cleaned)) continue;
+    const low = cleaned.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      out.push(low);
+    }
+  }
+  return out;
+}
+
+function collectActiveProjectLowerSet({ tasks, options } = {}) {
+  const sufficient = Array.isArray(tasks) && options?.tasksLoaded !== false;
+  const openTaskLower = new Set();
+  const dashOpenLower = new Set();
+  const liveWorkerLower = new Set();
+  const activeLower = new Set();
+
+  if (sufficient) {
+    for (const t of tasks) {
+      if (!t || typeof t !== 'object') continue;
+      const st = String(t.state || '').trim().toLowerCase();
+      if (st === 'closed') continue;
+      const pid = String(t.project || '').trim().toLowerCase();
+      if (!pid) continue;
+      openTaskLower.add(pid);
+      activeLower.add(pid);
+    }
+  }
+
+  const dashProjs = Array.isArray(options?.dashboard?.projects) ? options.dashboard.projects : [];
+  const dashOpenKeys = ['open', 'needs_owner', 'blocked', 'overdue', 'idle', 'waiting_dep', 'running', 'review', 'ready', 'draft'];
+  for (const p of dashProjs) {
+    if (!p || !p.id) continue;
+    const low = String(p.id).trim().toLowerCase();
+    if (!low) continue;
+    const c = p.counts || {};
+    if (dashOpenKeys.some((k) => (Number(c[k]) || 0) > 0)) {
+      dashOpenLower.add(low);
+      activeLower.add(low);
+    }
+  }
+
+  const senseData = options?.senseData;
+  if (isSenseFresh(senseData)) {
+    if (Array.isArray(senseData.active_workers)) {
+      for (const w of senseData.active_workers) {
+        const pid = typeof w === 'object' && w?.project ? String(w.project).trim().toLowerCase() : '';
+        if (!pid) continue;
+        liveWorkerLower.add(pid);
+        activeLower.add(pid);
+      }
+    }
+    if (Array.isArray(senseData.active_bots)) {
+      for (const b of senseData.active_bots) {
+        const pid = typeof b === 'object' && b?.project ? String(b.project).trim().toLowerCase() : '';
+        if (!pid) continue;
+        liveWorkerLower.add(pid);
+        activeLower.add(pid);
+      }
+    }
+  }
+
+  return { sufficient, activeLower, openTaskLower, dashOpenLower, liveWorkerLower };
+}
+
+function canHideEmptyProject(projectId, { tasks, options, roomInfo = null } = {}) {
+  const raw = String(projectId || '').trim();
+  if (!raw || !HIDDEN_PROJECT_CODE_RE.test(raw)) {
+    return { eligible: false, reason: 'invalid_project' };
+  }
+  const low = raw.toLowerCase();
+  const sig = collectActiveProjectLowerSet({ tasks, options });
+  if (!sig.sufficient) {
+    return { eligible: false, reason: 'insufficient_data' };
+  }
+  if (sig.openTaskLower.has(low)) {
+    return { eligible: false, reason: 'open_tasks' };
+  }
+  if (sig.dashOpenLower.has(low)) {
+    return { eligible: false, reason: 'dashboard_open' };
+  }
+  if (sig.liveWorkerLower.has(low)) {
+    return { eligible: false, reason: 'active_worker' };
+  }
+  if (roomInfo && typeof roomInfo === 'object') {
+    if (
+      (Number(roomInfo.activeCount) || 0) > 0
+      || (Number(roomInfo.queuedCount) || 0) > 0
+      || (Number(roomInfo.blockedCount) || 0) > 0
+      || (Number(roomInfo.liveCount) || 0) > 0
+      || (Number(roomInfo.decisionCount) || 0) > 0
+      || (Array.isArray(roomInfo.workingBots) && roomInfo.workingBots.length > 0)
+    ) {
+      return { eligible: false, reason: 'room_active' };
+    }
+  }
+  return { eligible: true, reason: 'empty', id: low };
+}
+
+function reconcileHiddenProjects(hiddenList, { tasks, options } = {}) {
+  const normalized = normalizeHiddenEmptyProjects(hiddenList);
+  const focusLower = String(options?.focusProject || '').trim().toLowerCase();
+  const sig = collectActiveProjectLowerSet({ tasks, options });
+  if (!sig.sufficient) {
+    return { effectiveHidden: [], persistedHidden: normalized, revived: [], changed: false };
+  }
+  const persistedHidden = [];
+  const revived = [];
+  for (const low of normalized) {
+    if (sig.activeLower.has(low)) {
+      revived.push(low);
+    } else {
+      persistedHidden.push(low);
+    }
+  }
+  const effectiveHidden = focusLower
+    ? persistedHidden.filter((low) => low !== focusLower)
+    : persistedHidden;
+  return {
+    effectiveHidden,
+    persistedHidden,
+    revived,
+    changed: revived.length > 0,
+  };
+}
+
+function resolveProjectFocusFloor(floorplan, projectId) {
+  const pid = String(projectId || '').trim();
+  const map = floorplan?.projectFloorMap;
+  if (!pid || !map || typeof map !== 'object') return null;
+  if (Number.isInteger(map[pid])) return map[pid];
+  const low = pid.toLowerCase();
+  for (const [key, idx] of Object.entries(map)) {
+    if (String(key).trim().toLowerCase() === low && Number.isInteger(idx)) return idx;
+  }
+  return null;
+}
+
+function findProjectFocusRoom(floorplan, projectId) {
+  const pid = String(projectId || '').trim();
+  const rooms = Array.isArray(floorplan?.rooms) ? floorplan.rooms : [];
+  if (!pid) return null;
+  const low = pid.toLowerCase();
+  return rooms.find((r) => r && r.kind === 'project' && String(r.projectId || '').trim().toLowerCase() === low) || null;
+}
+
+function resolveHiddenProjectEntries(hiddenList, { tasks, options } = {}) {
+  const normalized = normalizeHiddenEmptyProjects(hiddenList);
+  if (normalized.length === 0) return [];
+  const byLower = new Map();
+  for (const p of buildProjectCatalog(tasks, options)) {
+    const low = String(p?.id || '').trim().toLowerCase();
+    if (low && !byLower.has(low)) {
+      byLower.set(low, { id: p.id, label: p.label || p.id });
+    }
+  }
+  const dashProjs = Array.isArray(options?.dashboard?.projects) ? options.dashboard.projects : [];
+  for (const p of dashProjs) {
+    const id = String(p?.id || '').trim();
+    const low = id.toLowerCase();
+    if (low && !byLower.has(low)) {
+      byLower.set(low, { id, label: String(p.label || '').trim() || id });
+    }
+  }
+  const meta = options?.projectMeta && typeof options.projectMeta === 'object' ? options.projectMeta : {};
+  for (const [id, info] of Object.entries(meta)) {
+    const cleanId = String(id || '').trim();
+    const low = cleanId.toLowerCase();
+    if (low && !byLower.has(low)) {
+      byLower.set(low, { id: cleanId, label: String(info?.label || info?.name || '').trim() || cleanId });
+    }
+  }
+  return normalized.map((low) => {
+    const found = byLower.get(low);
+    return found ? { key: low, id: found.id, label: found.label } : { key: low, id: low, label: low };
+  });
+}
+
 function resolveBlueprint(options) {
   const list = Array.isArray(options?.pipelines) ? options.pipelines : [];
   const wantId = options?.pipelineId || options?.defaultPipeline || 'software-factory';
@@ -443,36 +633,353 @@ function resolveBlueprint(options) {
 }
 
 function buildProjectCatalog(tasks, options) {
-  const archived = new Set(Array.isArray(options?.archivedProjects) ? options.archivedProjects : []);
+  const archivedLower = new Set(
+    (Array.isArray(options?.archivedProjects) ? options.archivedProjects : [])
+      .map((id) => String(id || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
   const meta = options?.projectMeta && typeof options.projectMeta === 'object' ? options.projectMeta : {};
-  const map = new Map();
-
-  for (const [id, info] of Object.entries(meta)) {
-    if (!id || archived.has(id) || info?.archived) continue;
-    map.set(id, { id, label: String(info?.label || info?.name || id) });
-  }
   const dashProjs = Array.isArray(options?.dashboard?.projects) ? options.dashboard.projects : [];
-  for (const p of dashProjs) {
-    if (!p || !p.id || archived.has(p.id) || p.archived) continue;
-    if (!map.has(p.id)) map.set(p.id, { id: p.id, label: String(p.label || p.id) });
+  const hasDashboard = dashProjs.length > 0 || Boolean(options?.dashboard && typeof options.dashboard === 'object');
+  const configuredLower = new Set();
+  for (const id of (Array.isArray(options?.configuredProjects) ? options.configuredProjects : [])) {
+    const low = String(id || '').trim().toLowerCase();
+    if (low) configuredLower.add(low);
   }
+  if (options?.projectBindings && typeof options.projectBindings === 'object') {
+    for (const id of Object.keys(options.projectBindings)) {
+      const low = String(id || '').trim().toLowerCase();
+      if (low) configuredLower.add(low);
+    }
+  }
+  const hasConfiguredSignal = hasDashboard || Array.isArray(options?.configuredProjects);
+
+  const openCountById = new Map();
+  const openCountByLower = new Map();
   for (const t of Array.isArray(tasks) ? tasks : []) {
-    const pid = String(t?.project || '').trim();
-    if (!pid || archived.has(pid)) continue;
-    if (!map.has(pid)) map.set(pid, { id: pid, label: pid });
+    if (!t || typeof t !== 'object') continue;
+    const st = String(t.state || '').trim().toLowerCase();
+    if (st === 'closed') continue;
+    const pid = String(t.project || '').trim();
+    if (!pid) continue;
+    const low = pid.toLowerCase();
+    openCountById.set(pid, (openCountById.get(pid) || 0) + 1);
+    openCountByLower.set(low, (openCountByLower.get(low) || 0) + 1);
   }
+
   // A stale reading cannot open a room for a worker nobody has seen lately (same rule the sim applies)
   const senseData = options?.senseData;
   const workers = senseData && senseData.stale_sensor !== true && Array.isArray(senseData.active_workers)
     ? senseData.active_workers
     : [];
+  const liveWorkerLower = new Set();
   for (const w of workers) {
     const pid = typeof w === 'object' && w?.project ? String(w.project).trim() : '';
-    if (!pid || archived.has(pid)) continue;
-    if (!map.has(pid)) map.set(pid, { id: pid, label: pid });
+    if (pid) liveWorkerLower.add(pid.toLowerCase());
   }
 
-  return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
+  const dashInfoByLower = new Map();
+  for (const p of dashProjs) {
+    if (!p || !p.id) continue;
+    const pid = String(p.id).trim();
+    const low = pid.toLowerCase();
+    if (p.archived) archivedLower.add(low);
+    const isConf = Boolean(p.registered || p.repo_bound || p.configured || configuredLower.has(low));
+    const open = Number(p.counts?.open ?? 0) || 0;
+    const prev = dashInfoByLower.get(low);
+    if (!prev) {
+      dashInfoByLower.set(low, { configured: isConf, open });
+    } else {
+      prev.configured = prev.configured || isConf;
+      prev.open += open;
+    }
+  }
+  for (const [id, info] of Object.entries(meta)) {
+    if (info?.archived) archivedLower.add(String(id || '').trim().toLowerCase());
+  }
+
+  // Candidate scorer for case-insensitive canonical id selection (configured > open tasks > custom label > mixed case).
+  const groups = new Map();
+  const addCandidate = (rawId, rawLabel, { configured = false, openCount = 0 } = {}) => {
+    const id = String(rawId || '').trim();
+    if (!id) return;
+    const low = id.toLowerCase();
+    if (archivedLower.has(low)) return;
+    const label = String(rawLabel || '').trim() || id;
+    const isConf = Boolean(configured || configuredLower.has(low) || dashInfoByLower.get(low)?.configured);
+    const hasCustomLabel = Boolean(label && label !== id);
+    const hasUpper = id !== low;
+    const candOpen = Math.max(openCount, openCountById.get(id) || 0);
+    const score = (isConf ? 100000 : 0) + (candOpen > 0 ? 10000 + Math.min(candOpen, 999) : 0) + (hasCustomLabel ? 500 : 0) + (hasUpper ? 10 : 0);
+    const cur = groups.get(low);
+    if (!cur) {
+      groups.set(low, { id, label, configured: isConf, score });
+      return;
+    }
+    cur.configured = cur.configured || isConf;
+    if (score > cur.score || (score === cur.score && id < cur.id)) {
+      const bestLabel = hasCustomLabel ? label : ((cur.label && cur.label !== cur.id) ? cur.label : id);
+      cur.id = id;
+      cur.label = bestLabel;
+      cur.score = score;
+    } else if ((!cur.label || cur.label === cur.id) && hasCustomLabel) {
+      cur.label = label;
+    }
+  };
+
+  for (const [id, info] of Object.entries(meta)) {
+    if (!id || info?.archived) continue;
+    const low = id.toLowerCase();
+    const isConf = Boolean(info?.registered || info?.configured || configuredLower.has(low));
+    addCandidate(id, info?.label || info?.name || id, { configured: isConf });
+  }
+  for (const p of dashProjs) {
+    if (!p || !p.id || p.archived) continue;
+    const isConf = Boolean(p.registered || p.repo_bound || p.configured);
+    addCandidate(p.id, p.label || p.id, { configured: isConf, openCount: Number(p.counts?.open ?? 0) || 0 });
+  }
+  for (const t of Array.isArray(tasks) ? tasks : []) {
+    if (!t || typeof t !== 'object') continue;
+    if (String(t.state || '').trim().toLowerCase() === 'closed') continue;
+    const pid = String(t.project || '').trim();
+    if (!pid) continue;
+    addCandidate(pid, pid);
+  }
+  for (const w of workers) {
+    const pid = typeof w === 'object' && w?.project ? String(w.project).trim() : '';
+    if (!pid) continue;
+    addCandidate(pid, pid);
+  }
+
+  const out = [];
+  for (const [low, entry] of groups.entries()) {
+    const openTotal = (openCountByLower.get(low) || 0) || (dashInfoByLower.get(low)?.open || 0);
+    const hasLive = liveWorkerLower.has(low);
+    // Drop unconfigured historical residual projects with 0 open tasks and 0 live workers.
+    if (hasConfiguredSignal && !entry.configured && openTotal === 0 && !hasLive) {
+      continue;
+    }
+    out.push({ id: entry.id, label: entry.label });
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id));
+}
+
+// Boss Command Deck: exclude normal queued/waiting tasks (stall_reason empty or "none") that /api/dashboard
+// places under category="blocked" (waiting_dep), so they never show up with a red "卡住" pill on the deck.
+function filterDeckAttention(attention, tasks = []) {
+  const list = Array.isArray(attention) ? attention : [];
+  const taskById = new Map();
+  for (const t of Array.isArray(tasks) ? tasks : []) {
+    if (t && t.id) taskById.set(String(t.id), t);
+  }
+  return list.filter((item) => {
+    if (!item || typeof item !== 'object') return false;
+    if (item.category !== 'blocked') return true;
+    const t = item.task_id ? taskById.get(String(item.task_id)) : null;
+    if (t) {
+      const st = String(t.state || '').trim().toLowerCase();
+      const lv = String(t.live_state || '').trim().toLowerCase();
+      const sr = String(t.stall_reason || '').trim().toLowerCase();
+      const noStall = !sr || sr === 'none';
+      if ((st === 'waiting' || lv === 'queued') && noStall) {
+        return false;
+      }
+      return true;
+    }
+    const itemSt = String(item.state || '').trim().toLowerCase();
+    if (itemSt === 'waiting' && !item.overdue) {
+      return false;
+    }
+    return true;
+  });
+}
+
+const DECK_HEALTH_ORDER = Object.freeze(['red', 'amber', 'normal', 'quiet']);
+
+function computeDeckProjectHealth(c) {
+  if ((c.blocked || 0) > 0 || (c.overdue || 0) > 0) return 'red';
+  if ((c.needs_owner || 0) > 0 || (c.idle || 0) > 0 || (c.waiting_dep || 0) > 0 || (c.review || 0) >= 3) return 'amber';
+  return (c.open || 0) > 0 ? 'normal' : 'quiet';
+}
+
+function computeDeckProjectHealthReason(c, health) {
+  if (health === 'red') {
+    const items = [['卡住', c.blocked || 0], ['逾期', c.overdue || 0], ['等你決定', c.needs_owner || 0]];
+    return items.filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(' · ');
+  }
+  if (health === 'amber') {
+    const items = [['待拍板', c.needs_owner || 0], ['閒置', c.idle || 0], ['等前置', c.waiting_dep || 0], ['待審', c.review || 0]];
+    return items.filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(' · ');
+  }
+  if (health === 'normal') {
+    return (c.running || 0) > 0 ? `未結 ${c.open || 0} · 執行中 ${c.running || 0}` : `未結 ${c.open || 0}`;
+  }
+  return '靜止 · 0 未結';
+}
+
+// Boss Command Deck "專案健康": share the exact same case-insensitive merge & unconfigured 0-open-task residual
+// project filter as buildProjectCatalog so the Project Health matrix matches the office floorplan 1:1.
+function buildDeckProjectHealthList(dashProjects, tasks = [], options = {}) {
+  const rawList = Array.isArray(dashProjects) ? dashProjects : [];
+  if (rawList.length === 0) return [];
+  const configuredList = Array.isArray(options?.configuredProjects) ? options.configuredProjects : [];
+  const configuredLower = new Set(
+    configuredList.map((p) => String(typeof p === 'string' ? p : (p?.id || '')).trim().toLowerCase()).filter(Boolean),
+  );
+  const hasConfiguredSignal = configuredLower.size > 0
+    || rawList.some((p) => p && (p.registered === true || p.repo_bound === true || p.configured === true));
+
+  const senseData = options?.senseData;
+  const senseFresh = isSenseFresh(senseData);
+  const workers = senseFresh && Array.isArray(senseData.active_workers)
+    ? senseData.active_workers
+    : [];
+  const liveWorkerLower = new Set();
+  const liveWorkerTaskIds = new Set();
+  for (const w of workers) {
+    if (!w || typeof w !== 'object') continue;
+    const pid = String(w.project || '').trim();
+    if (pid) liveWorkerLower.add(pid.toLowerCase());
+    const tid = String(w.task_id || '').trim();
+    if (tid) liveWorkerTaskIds.add(tid);
+  }
+  if (senseFresh && Array.isArray(senseData.active_bots)) {
+    for (const b of senseData.active_bots) {
+      const pid = typeof b === 'object' && b?.project ? String(b.project).trim() : '';
+      if (pid) liveWorkerLower.add(pid.toLowerCase());
+    }
+  }
+  const hasTasksSignal = Array.isArray(tasks) && options?.tasksLoaded !== false;
+  const openTaskLower = new Set();
+  if (hasTasksSignal) {
+    for (const t of tasks) {
+      if (!t || typeof t !== 'object') continue;
+      if (String(t.state || '').trim().toLowerCase() === 'closed') continue;
+      const pid = String(t.project || '').trim().toLowerCase();
+      if (pid) openTaskLower.add(pid);
+    }
+  }
+  const hiddenLower = new Set(normalizeHiddenEmptyProjects(options?.hiddenEmptyProjects));
+  const focusLower = String(options?.focusProject || '').trim().toLowerCase();
+
+  // Count undisproved stalled running tasks per project so Project Health agrees with the office floor & sidebar.
+  const stalledRunningByLower = new Map();
+  for (const t of Array.isArray(tasks) ? tasks : []) {
+    if (!t || typeof t !== 'object' || t.paused) continue;
+    const st = String(t.state || '').trim().toLowerCase();
+    if (st !== 'running') continue;
+    const lv = String(t.live_state || '').trim().toLowerCase();
+    if (lv !== 'stalled') continue;
+    if (t.id && liveWorkerTaskIds.has(String(t.id))) continue;
+    const pid = String(t.project || '').trim().toLowerCase();
+    if (!pid) continue;
+    stalledRunningByLower.set(pid, (stalledRunningByLower.get(pid) || 0) + 1);
+  }
+
+  const archivedLower = new Set();
+  for (const p of rawList) {
+    if (p && p.id && p.archived) archivedLower.add(String(p.id).trim().toLowerCase());
+  }
+
+  const countKeys = ['open', 'needs_owner', 'blocked', 'overdue', 'idle', 'waiting_dep', 'running', 'review', 'ready', 'draft', 'closed_window', 'closed_total'];
+  const groups = new Map();
+  for (const p of rawList) {
+    if (!p || !p.id || p.archived) continue;
+    const id = String(p.id).trim();
+    if (!id) continue;
+    const low = id.toLowerCase();
+    if (archivedLower.has(low)) continue;
+    const label = String(p.label || '').trim() || id;
+    const isConf = Boolean(p.registered || p.repo_bound || p.configured || configuredLower.has(low));
+    const c = p.counts || {};
+    const candOpen = Number(c.open) || 0;
+    const hasCustomLabel = Boolean(label && label !== id);
+    const hasUpper = id !== low;
+    const score = (isConf ? 100000 : 0) + (candOpen > 0 ? 10000 + Math.min(candOpen, 999) : 0) + (hasCustomLabel ? 500 : 0) + (hasUpper ? 10 : 0);
+
+    let g = groups.get(low);
+    if (!g) {
+      const mergedCounts = {};
+      for (const k of countKeys) mergedCounts[k] = Number(c[k]) || 0;
+      g = {
+        id,
+        label,
+        description: p.description || '',
+        registered: Boolean(p.registered),
+        repo_bound: Boolean(p.repo_bound),
+        repo_display: p.repo_display || '',
+        configured: isConf,
+        archived: false,
+        counts: mergedCounts,
+        last_at: p.last_at ?? null,
+        score,
+      };
+      groups.set(low, g);
+      continue;
+    }
+
+    g.configured = g.configured || isConf;
+    g.registered = g.registered || Boolean(p.registered);
+    g.repo_bound = g.repo_bound || Boolean(p.repo_bound);
+    if (!g.repo_display && p.repo_display) g.repo_display = p.repo_display;
+    if (!g.description && p.description) g.description = p.description;
+    for (const k of countKeys) g.counts[k] += Number(c[k]) || 0;
+    if (p.last_at != null && (g.last_at == null || p.last_at > g.last_at)) g.last_at = p.last_at;
+
+    if (score > g.score || (score === g.score && id < g.id)) {
+      const bestLabel = hasCustomLabel ? label : ((g.label && g.label !== g.id) ? g.label : id);
+      g.id = id;
+      g.label = bestLabel;
+      g.score = score;
+    } else if ((!g.label || g.label === g.id) && hasCustomLabel) {
+      g.label = label;
+    }
+  }
+
+  const out = [];
+  for (const [low, g] of groups.entries()) {
+    if (hasConfiguredSignal && !g.configured && (g.counts.open || 0) === 0 && !liveWorkerLower.has(low)) {
+      continue;
+    }
+    if (
+      hiddenLower.has(low)
+      && low !== focusLower
+      && hasTasksSignal
+      && (g.counts.open || 0) === 0
+      && !openTaskLower.has(low)
+      && !liveWorkerLower.has(low)
+    ) {
+      continue;
+    }
+    const stalledMove = Math.min(g.counts.running || 0, stalledRunningByLower.get(low) || 0);
+    if (stalledMove > 0) {
+      g.counts.running -= stalledMove;
+      g.counts.blocked += stalledMove;
+    }
+    const health = computeDeckProjectHealth(g.counts);
+    const health_reason = computeDeckProjectHealthReason(g.counts, health);
+    out.push({
+      id: g.id,
+      label: g.label,
+      description: g.description,
+      registered: g.registered,
+      archived: false,
+      repo_bound: g.repo_bound,
+      repo_display: g.repo_display,
+      configured: g.configured,
+      health,
+      health_reason,
+      counts: g.counts,
+      last_at: g.last_at,
+    });
+  }
+  out.sort((a, b) => (
+    DECK_HEALTH_ORDER.indexOf(a.health) - DECK_HEALTH_ORDER.indexOf(b.health)
+    || (b.counts.open || 0) - (a.counts.open || 0)
+    || a.id.localeCompare(b.id, undefined, { sensitivity: 'base' })
+    || a.id.localeCompare(b.id)
+  ));
+  return out;
 }
 
 function extractUnmetParents(task) {
@@ -661,9 +1168,8 @@ export const E_CARD_ACTIONS = Object.freeze({
 export const DIVERGENCE_METER_REACH_PX = 115;
 export const DIVERGENCE_TARGET = '1.048596';
 export const DIVERGENCE_ROLL_MS = 850;
-// The "open the site" link has no built-in target. Its href comes from the Office preferences
-// (`divergence_meter.site_url`); with none set the modal has no such link. Nothing in the office loads the URL
-export const DIVERGENCE_SITE_URL_MAX = 512;
+// Only ever the href of the "open the site" link: nothing in the office loads it
+export const DIVERGENCE_SITE_URL = 'https://chemistry-wow.com/worldline-detector/';
 const DIVERGENCE_ROLL_FIRST_LOCK_MS = 300;
 const DIVERGENCE_ROLL_LOCK_STEP_MS = 70;
 
@@ -671,23 +1177,6 @@ const DIVERGENCE_ROLL_LOCK_STEP_MS = 70;
 export function isBossNearDivergenceMeter(boss, interactPt) {
   return Boolean(boss && interactPt) && !boss.roomId
     && Math.hypot(boss.x - interactPt.wx, boss.y - interactPt.wy) <= DIVERGENCE_METER_REACH_PX;
-}
-
-// A plain https URL with a host and no userinfo, port, whitespace or control character; anything else reads as unset
-export function normalizeDivergenceSiteUrl(raw) {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > DIVERGENCE_SITE_URL_MAX || /[\s\u0000-\u001f\u007f-\u009f]/.test(trimmed)) return '';
-  // The host follows the scheme directly, as the server's parser requires
-  if (!/^https:\/\/[^/?#\\@:]/i.test(trimmed)) return '';
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return '';
-  }
-  if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password || parsed.port) return '';
-  return trimmed;
 }
 
 const pad2 = (n) => String(n).padStart(2, '0');
@@ -706,12 +1195,12 @@ export function sampleDivergenceReading(rand = Math.random) {
 }
 
 const DIVERGENCE_GATE_VERDICT = Object.freeze({
-  label: '完全收束',
-  title: '觀測值抵達收束目標。',
-  copy: '觀測值與 1.048596 完全一致。誤差歸零，目標世界線此刻被觀測到。',
+  label: '命運石之門',
+  title: '境界面上的命運石之門',
+  copy: '觀測值與 1.048596 完全一致。既定收束已被欺騙，未知的門扉此刻開啟。',
 });
 const DIVERGENCE_VERDICTS = Object.freeze([
-  { label: '極吉', title: '距離收束目標，只餘一道觀測誤差。', copy: '收束正在鬆動。今日適合將擱置已久的決斷推過臨界點。' },
+  { label: '極吉', title: '距離命運石之門，只餘一道觀測誤差。', copy: '收束正在鬆動。今日適合將擱置已久的決斷推過臨界點。' },
   { label: '上吉', title: '世界線正朝有利座標偏移。', copy: '直覺會比計畫更早抵達答案。別忽略那個看似偶然的訊號。' },
   { label: '安定', title: '吸引子場維持中性收束。', copy: '不必急著改寫一切。守住節奏、完成眼前一步，就能維持座標。' },
   { label: '偏移', title: '觀測值正逐漸遠離目標收束。', copy: '再確認一次訊息與時間。一個小小誤差，可能將你帶往另一條世界線。' },
@@ -723,10 +1212,10 @@ export function rateDivergence(reading) {
   const target = Number(DIVERGENCE_TARGET);
   const value = Number(reading);
   const distance = Number.isFinite(value) ? Math.abs(value - target) : target;
-  if (String(reading) === DIVERGENCE_TARGET) return { ...DIVERGENCE_GATE_VERDICT, score: 100, distance: 0, isGate: true };
+  if (String(reading) === DIVERGENCE_TARGET) return { ...DIVERGENCE_GATE_VERDICT, score: 100, distance: 0, isSteinsGate: true };
   const score = Math.min(99, Math.max(0, Math.round((1 - Math.min(distance, target) / target) * 100)));
   const tier = score >= 85 ? 0 : score >= 65 ? 1 : score >= 45 ? 2 : score >= 25 ? 3 : 4;
-  return { ...DIVERGENCE_VERDICTS[tier], score, distance, isGate: false };
+  return { ...DIVERGENCE_VERDICTS[tier], score, distance, isSteinsGate: false };
 }
 
 // What the tubes show `elapsedMs` into an observation: they tumble and lock one by one, left to right, onto the reading
@@ -778,22 +1267,124 @@ export function formatDecisionSummary(shown, unfilteredTotal) {
 
 // The rules for answering an ask and for briefing a project are shared with the guild (?view=rpg): they live in the
 // dependency-free leaf rpg/shared-command-defs.js and are re-exported here unchanged.
+import {
+  normalizeAskProseCmp,
+  stripStrictTrailingOptionsBlock,
+} from '../rpg/shared-command-defs.js';
+
 export {
-  ASK_ANSWER_MAX_CHARS, ASK_OPTION_MAX_CHARS, BLOCKED_ASKS_STALE_MS, BRIEFING_LINE_JOINER, BRIEFING_MAX_CHARS,
-  askAnswerSignature, askSourceLabel, asksForProject, botTalkSignature, buildAskAnswerPayload, describeAskPicks,
-  flattenBriefing, formatAskAnsweredToast, formatBotTalkToast, groupAskOptions, makeAskRequestId, makeBotTalkRequestId,
-  resolveDraftRequestId, splitBlockedAsks,
+  ASK_ANSWER_MAX_CHARS, ASK_BG_COLLAPSE_CHARS, ASK_BG_COLLAPSE_LINES, ASK_MAX_OPTIONS, ASK_OPTION_MAX_CHARS,
+  BLOCKED_ASKS_STALE_MS, BRIEFING_LINE_JOINER, BRIEFING_MAX_CHARS, askAnswerSignature, askSourceLabel,
+  asksForProject, botTalkSignature, buildAskAnswerPayload, buildAskDisplayModel, describeAskPickItems,
+  describeAskPicks, findMatchingApprovalAsk, flattenBriefing, formatAskAnsweredToast, formatAskErrorDetail, formatBotTalkToast,
+  groupAskOptions, makeAskRequestId, makeBotTalkRequestId, normalizeAskProseCmp, resolveDraftRequestId,
+  splitBlockedAsks, splitStructuredParagraphs, stripRecommendationPrefix, stripStrictTrailingOptionsBlock,
 } from '../rpg/shared-command-defs.js';
 
 export const DECK_ASK_PREVIEW = 3;
 
+// Deduplicate card-surface context & question prose so multi-question cards do not print the same background twice
+// or dump the entire option list as plain text right above the clickable option buttons.
+export function summarizeAskCardProse(ask, hasDetail = false, hasOptions = false) {
+  const title = String(ask?.title || '').trim();
+  let context = String(ask?.context || '').trim();
+  let question = String(ask?.question || '').trim();
+  const normTitle = normalizeAskProseCmp(title);
+  if (context && (context === title || (normTitle && normalizeAskProseCmp(context) === normTitle))) context = '';
+  if (question && (question === title || (normTitle && normalizeAskProseCmp(question) === normTitle))) question = '';
+
+  if (hasOptions && question) {
+    question = stripStrictTrailingOptionsBlock(question, ask?.options);
+  }
+
+  if (context && question) {
+    const normCtx = normalizeAskProseCmp(context);
+    const normQ = normalizeAskProseCmp(question);
+    if (question === context || (normCtx && normCtx === normQ)) {
+      return { context: '', question };
+    }
+    if (question.startsWith(context)) {
+      const rest = question.slice(context.length).trim();
+      if (!rest) return { context: '', question: context };
+      if (hasDetail) {
+        const paras = rest.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+        const firstLines = (paras[0] || '').split('\n').map((l) => l.trim()).filter(Boolean);
+        const focusLine = firstLines.find((l) => l.startsWith('【卡在哪一題】') || l.startsWith('【問題】'));
+        // Preserve any extra non-option trailing paragraph (e.g. risk warning) on the card face as well
+        const extraParas = paras.slice(1);
+        if (hasOptions && focusLine) {
+          return { context: '', question: [focusLine, ...extraParas].join('\n\n') };
+        }
+        return { context, question: [focusLine || firstLines[0] || '', ...extraParas].filter(Boolean).join('\n\n') };
+      }
+      return { context, question: rest };
+    }
+    if (normCtx && normQ.includes(normCtx)) {
+      return { context: '', question };
+    }
+    if (normQ && normCtx.includes(normQ)) {
+      return { context: '', question: context };
+    }
+  }
+  return { context, question };
+}
+
 // Changes whenever a card built for this ask would look different
 export function askSignature(ask, draft) {
+  const od = ask?.original_demand && typeof ask.original_demand === 'object'
+    ? [
+      ask.original_demand.id || '', ask.original_demand.title || '', ask.original_demand.order_label || '',
+      ask.original_demand.completed_count ?? 0, ask.original_demand.order_total ?? 0,
+      ask.original_demand.original_quote || '', ask.original_demand.split_rationale || '',
+      ask.original_demand.root_task_id || '',
+      ask.original_demand.root_exists !== false,
+    ]
+    : null;
   return JSON.stringify([
-    ask?.title, ask?.context, ask?.question, ask?.updated_at, ask?.snoozed === true, ask?.project, ask?.bot_name,
-    (Array.isArray(ask?.options) ? ask.options : []).map((o) => [o?.label, o?.detail, o?.recommended === true, o?.group_index]),
-    draft?.submitting === true, draft?.error || '',
+    ask?.wait_token, ask?.source, ask?.worktree, ask?.terminal, ask?.waiting_since, ask?.harness, ask?.can_answer,
+    ask?.bot_paused === true,
+    ask?.title, ask?.context, ask?.background || '', ask?.question, ask?.recommendation_reason || '',
+    ask?.updated_at, ask?.snoozed === true, ask?.project, ask?.project_label || '', ask?.task_title || '',
+    ask?.bot_name, ask?.task_id || '', od,
+    ask?.card_id || '', ask?.card_rev ?? null,
+    (Array.isArray(ask?.options) ? ask.options : []).map((o) => [o?.label, o?.detail, o?.recommended === true, o?.group_index, o?.group || '']),
+    (Array.isArray(ask?.detail_sections) ? ask.detail_sections : []).map((s) => [s?.label, s?.text]),
+    ask?.detail_preview ? [ask.detail_preview.ref, ask.detail_preview.title, ask.detail_preview.content, ask.detail_preview.truncated === true] : null,
+    ask?.detail_ref ? [ask.detail_ref.ref, ask.detail_ref.status] : null,
+    (Array.isArray(ask?.tech_details) ? ask.tech_details : []).map((t) => [t?.key, t?.value]),
+    draft?.submitting === true, draft?.error || '', draft?.detailOpen === true, draft?.techOpen === true,
+    draft?.originOpen === true, draft?.bgOpen === true,
   ]);
+}
+
+// True only when a real source read failed or was truncated; gates outside an active run (gates_status === 'not_applicable')
+// and an optional unconfigured runner/hook table never trigger a false partial-read warning.
+export function isApprovalPartial(data) {
+  if (!data || typeof data !== 'object') return false;
+  const issues = Array.isArray(data.source_issues) ? data.source_issues : [];
+  const gateIssue = data.gates_status === 'unavailable';
+  const cliIssue = data.cli_status === 'unavailable';
+  const runnerIssue = data.runner_configured === false ? false : (data.runner_available === false);
+  const workerIssue = data.runner_available === true && data.workers_available === false;
+  return Boolean(data.partial || issues.length > 0 || runnerIssue || workerIssue || gateIssue || cliIssue);
+}
+
+const DETAIL_REF_STATUS_ZH = Object.freeze({
+  empty_dir: '目錄目前尚無檔案',
+  unconfigured_root: '尚未設定允許預覽的專案根目錄',
+  not_found: '找不到對應檔案',
+  too_large: '檔案超過預覽大小上限',
+  blocked: '基於安全規則不開放預覽',
+});
+
+export function formatDetailRefHint(detailRef, project = '') {
+  const parts = [];
+  if (project) parts.push(`來源專案：${project}`);
+  if (detailRef && typeof detailRef === 'object' && detailRef.ref) {
+    const note = DETAIL_REF_STATUS_ZH[detailRef.status] || '';
+    parts.push(note ? `參考路徑：${detailRef.ref}（${note}）` : `參考路徑：${detailRef.ref}`);
+  }
+  return parts.join(' · ');
 }
 
 export function resolveTalkTarget(ctx = {}) {
@@ -1404,6 +1995,10 @@ function mergeHandlers(opts, h) {
   const o = opts && typeof opts === 'object' ? opts : {};
   const c = h && typeof h === 'object' ? h : {};
   return {
+    approvalFeed: c.approvalFeed || null,
+    onApprovalReady: c.onApprovalReady || null,
+    onLoadBlockedAsks: c.onLoadBlockedAsks || null,
+    onAnswerBlockedAsk: c.onAnswerBlockedAsk || null,
     onSavePrefs: c.onSavePrefs || o.onSavePrefs || null,
     onDispatch: c.onDispatch || o.onDispatch || null,
     onTaskState: c.onTaskState || o.onTaskState || null,
@@ -1446,6 +2041,7 @@ function normalizeInitialPrefs(raw) {
     display: {
       active_projects_only: Boolean(p.display?.active_projects_only),
       show_path_preview: p.display?.show_path_preview !== false,
+      hidden_empty_projects: normalizeHiddenEmptyProjects(p.display?.hidden_empty_projects),
     },
     audio: {
       sfx_enabled: Boolean(p.audio?.sfx_enabled),
@@ -1457,7 +2053,6 @@ function normalizeInitialPrefs(raw) {
     agent_characters: normalizeAgentCharactersPrefs(p.agent_characters),
     company_sign: normalizeCompanySignPrefs(p.company_sign),
     lounge_tv: normalizeLoungeTvPrefs(p.lounge_tv),
-    divergence_meter: { site_url: normalizeDivergenceSiteUrl(p.divergence_meter?.site_url) },
     office_type: officeType,
     floor_packs: normalizeFloorPacksPrefs(p.floor_packs),
   };
@@ -1470,7 +2065,10 @@ export {
   SIGN_COLORS, SIGN_PATHLIKE_RE, YT_VIDEO_ID_RE, HAIR_LABELS, TOP_LABELS, PANTS_LABELS, SHOE_LABELS, ACCESSORY_LABELS,
   HEALTH_ZH, ATTN_CAT_ZH, PR_CI_ZH, STATE_ZH, HOTKEYS_AUTO_HIDE_MS, HOTKEYS_FADE_MS, el, makeIcon, isTypingTarget,
   normalizeBossPrefs, bossPrefsToAvatarOverrides, normalizeCompanySignPrefs, parseYouTubeTargetClient,
-  buildSafeYouTubeEmbedSrc, normalizeLoungeTvPrefs, resolveBlueprint, buildProjectCatalog, extractUnmetParents,
+  buildSafeYouTubeEmbedSrc, normalizeLoungeTvPrefs, resolveBlueprint, buildProjectCatalog, filterDeckAttention,
+  buildDeckProjectHealthList, extractUnmetParents,
   nextStageActionFor, buildAgentPortraitEl, drawPortraitCanvas, createSelectManager, ELEVATOR_REACH_PX, nextSelectUid,
-  mergeHandlers, normalizeInitialPrefs,
+  mergeHandlers, normalizeInitialPrefs, MAX_HIDDEN_EMPTY_PROJECTS, normalizeHiddenEmptyProjects,
+  canHideEmptyProject, reconcileHiddenProjects, resolveHiddenProjectEntries,
+  resolveProjectFocusFloor, findProjectFocusRoom,
 };

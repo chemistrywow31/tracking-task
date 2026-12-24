@@ -100,11 +100,11 @@ function makeRecordingCtx() {
   };
 }
 
-test('office-rig v2: all 90 chair_actions (70 up/down + 6 work_left + 14 Default Boss) + 6 empty chairs (incl. chair_empty_left) + special walks + props exist with valid PNG headers', () => {
-  assert.equal(Object.keys(CHAIR_ACTION_MANIFEST).length, 90, 'Expected exact 90 unified Chair-Actor PNGs (70 up/down + 6 work_left + 14 Default Boss)');
+test('office-rig v2: all 222 chair_actions (190 up/down + 18 work_left + 14 Default Boss) + 6 empty chairs (incl. chair_empty_left) + special walks + props exist with valid PNG headers', () => {
+  assert.equal(Object.keys(CHAIR_ACTION_MANIFEST).length, 222, 'Expected exact 222 unified Chair-Actor PNGs (190 up/down + 18 work_left + 14 Default Boss)');
   assert.equal(Object.keys(EMPTY_CHAIR_MANIFEST).length, 6, 'Expected 6 decoupled empty chair furniture PNGs (incl. chair_empty_left)');
-  assert.equal(Object.keys(OFFICE_RIG_MANIFEST).length, 96, 'Expected 96 total rig + chair_actions PNGs');
-  assert.equal(CHAIR_ACTION_CHARS.length, 6);
+  assert.equal(Object.keys(OFFICE_RIG_MANIFEST).length, 228, 'Expected 228 total rig + chair_actions PNGs');
+  assert.equal(CHAIR_ACTION_CHARS.length, 18);
   assert.deepEqual([...CHAIR_ACTION_DIRS], ['down', 'up']);
   assert.equal(CHAIR_ACTOR_SCALE, 0.59);
   assert.equal(RIG_BASE_SCALE, 0.415);
@@ -188,7 +188,7 @@ test('office-rig v8: inChair draws unified Chair-Actor (single cohesive drawImag
   const bank = makeMockRigBank();
   const baseAv = composeAvatar('dev-chair-v8', { role: 'dev' });
 
-  // 1. All 5 Special Characters x 5 emotions x down/up draw EXACTLY ONE unified Chair-Actor sprite!
+  // 1. All 16 Special Characters x 5 emotions x down/up draw EXACTLY ONE unified Chair-Actor sprite!
   for (const cid of VALID_CHARACTER_IDS) {
     const skin = resolveRigSkin({ characterId: cid });
     assert.equal(skin.isSpecial, true);

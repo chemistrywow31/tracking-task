@@ -137,15 +137,15 @@ class HistoryWindow {
 test('U5-7 nav: six tabs in three groups split by two separators; 草稿 left the top bar but ?view=drafts still opens', () => {
   const nav = INDEX_HTML.match(/<nav aria-label="主要畫面">(.*?)<\/nav>/);
   assert.ok(nav, 'main nav exists');
-  // 總覽 | 實況・辦公室・魔導公會 | 列表・看板, read straight off the markup
+  // 總覽・趨勢報表 | 實況・辦公室・魔導公會 | 列表・看板, read straight off the markup
   const groups = nav[1].split('<span class="nav-sep" aria-hidden="true"></span>')
     .map((part) => [...part.matchAll(/<button id="([^"]+)">([^<]+)<\/button>/g)].map((m) => m[2]));
-  assert.deepEqual(groups, [['總覽'], ['實況', '辦公室', '魔導公會'], ['列表', '看板']]);
+  assert.deepEqual(groups, [['總覽', '趨勢報表'], ['實況', '辦公室', '魔導公會'], ['列表', '看板']]);
   assert.equal((nav[1].match(/class="nav-sep"/g) || []).length, 2);
   assert.ok(!INDEX_HTML.includes('navDrafts'));
 
-  assert.deepEqual(NAV_GROUPS.map((g) => [...g]), [['dashboard'], ['studio', 'office', 'rpg'], ['list', 'board']]);
-  assert.equal(NAV_GROUPS.flat().length, 6);
+  assert.deepEqual(NAV_GROUPS.map((g) => [...g]), [['dashboard', 'trends'], ['studio', 'office', 'rpg'], ['list', 'board']]);
+  assert.equal(NAV_GROUPS.flat().length, 7);
   // The legacy drafts view keeps its route and lights the list tab
   assert.ok(VIEWS.includes('drafts'));
   assert.equal(parseQuery('?view=drafts').view, 'drafts');
@@ -220,12 +220,11 @@ test('U5-1 router: a tab switch keeps the project in focus and resets every othe
 
 test('U5-1 office: the URL project takes the camera on entering and only again when it changes', () => {
   const focus = sliceBetween(VIEW_SRC, '  function applyProjectFocus(projectId) {', '  // ---------------- U5-4 palette verbs');
-  // The same value re-sent by a live refresh is a no-op: the camera is not pulled back
-  assert.match(focus, /if \(pid === \(lastFocusProject \|\| ''\)\) return false;\s*lastFocusProject = pid \|\| null;/);
-  assert.match(focus, /if \(!focusProjectRoom\(pid\)\) return false;\s*cameraClaimed = true;/);
+  // The same value re-sent by a live refresh is a no-op: the camera is not pulled back; a failed focus never locks out retries
+  assert.match(focus, /if \(pid === \(lastFocusProject \|\| ''\)\) return false;\s*if \(!focusProjectRoom\(pid\)\) return false;\s*lastFocusProject = pid;\s*cameraClaimed = true;/);
   // A pod on another floor is reached by switching floor first, then the usual smooth fly
   const fly = sliceBetween(VIEW_SRC, '  function focusProjectRoom(projectId) {', '  // U5-1: the project in the URL');
-  assert.match(fly, /projectFloorMap\?\.\[pid\]/);
+  assert.match(fly, /resolveProjectFocusFloor\(sim\.state\.floorplan, pid\)/);
   assert.match(fly, /switchOfficeFloor\(onFloor, \{ fromElevator: false \}\);/);
   assert.match(fly, /return flyCameraToRoom\(room\.id, 1\.25\);/);
   // Entering: the remembered scene is applied first (controller start), the project focus after it, so it wins
@@ -359,8 +358,8 @@ test('U5-8 app.js: every task panel opens through the router, and a task-only ch
   assert.equal(sameScreen({ ...DEFAULTS, view: 'list' }, { ...DEFAULTS, view: 'list', project: 'a' }), false);
   assert.equal(sameScreen(null, { ...DEFAULTS }), false);
 
-  // Game views, overview, list and keyboard all call openTask; nothing opens a panel behind the router's back
-  assert.equal((APP_JS.match(/onOpenTask:id=>run\(\(\)=>openTask\(id(?:,'detail')?\)\)\(\),/g) || []).length, 5);
+  // Game views, overview, trends, list and keyboard all call openTask; nothing opens a panel behind the router's back
+  assert.equal((APP_JS.match(/onOpenTask:id=>run\(\(\)=>openTask\(id(?:,'detail')?\)\)\(\),/g) || []).length, 6);
   assert.ok(!/onOpenTask:id=>run\(\(\)=>open\(/.test(APP_JS));
   assert.ok(APP_JS.includes('card.onclick=run(()=>openTask(t.id));'));
   const openTask = sliceBetween(APP_JS, 'function openTask(id,tab=\'detail\'){', '// 深色遊戲舞台');
@@ -666,7 +665,7 @@ test('U5-3 app.js: `/` and N work in every view; list keys still never act on ta
   assert.ok(start > 0);
   // Typing in a field, a modifier combination or an open dialog: none of the single-key shortcuts fire
   assert.ok(handler.includes("if(e.ctrlKey||e.metaKey||e.altKey||document.querySelector('dialog[open]')||e.target.closest('input,textarea,select,[contenteditable=true]'))return;"));
-  const offList = handler.indexOf("const offList=parallelOn||view==='dashboard'||view==='studio'||view==='office'||view==='rpg';");
+  const offList = handler.indexOf("const offList=parallelOn||view==='dashboard'||view==='trends'||view==='studio'||view==='office'||view==='rpg';");
   const slash = handler.indexOf("if(e.key==='/'){e.preventDefault();if(offList)palette();else $('search').focus();return}");
   const draft = handler.indexOf("if(e.key==='n'){await newDraft();return}");
   const help = handler.indexOf("if(e.key==='?'){palette();return}");

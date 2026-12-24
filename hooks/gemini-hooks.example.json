@@ -1,6 +1,6 @@
 {
   "tt-heartbeat": {
-    "SessionStart": [
+    "PreInvocation": [
       {
         "type": "command",
         "command": "tt-hook-ping.sh --runtime gemini --event session_start",

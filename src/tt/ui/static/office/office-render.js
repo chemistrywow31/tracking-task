@@ -477,7 +477,9 @@ function getRoomMetrics(simState, roomId) {
     return {
       queuedCount: 0,
       blockedCount: 0,
+      decisionCount: 0,
       activeCount: 0,
+      liveCount: null,
       alertCount: 0,
       deployFlash: 0,
       stackPulse: 0,
@@ -490,7 +492,9 @@ function getRoomMetrics(simState, roomId) {
   return {
     queuedCount: Math.max(0, Math.floor(Number(raw.queuedCount ?? raw.queued ?? raw.readyCount ?? 0) || 0)),
     blockedCount: Math.max(0, Math.floor(Number(raw.blockedCount ?? raw.blocked ?? raw.depLockedCount ?? 0) || 0)),
+    decisionCount: Math.max(0, Math.floor(Number(raw.decisionCount ?? 0) || 0)),
     activeCount: Math.max(0, Math.floor(Number(raw.activeCount ?? raw.active ?? raw.runningCount ?? 0) || 0)),
+    liveCount: typeof raw.liveCount === 'number' && Number.isFinite(raw.liveCount) ? Math.max(0, Math.floor(raw.liveCount)) : null,
     alertCount: Math.max(0, Math.floor(Number(raw.alertCount ?? raw.alerts ?? 0) || 0)),
     deployFlash: Math.max(0, Number(raw.deployFlash ?? 0) || 0),
     stackPulse: Math.max(0, Number(raw.stackPulse ?? 0) || 0),
@@ -1630,8 +1634,39 @@ function drawDeskProps(ctx, pod, assets, isDark) {
   }
 }
 
-function isPodActive(pod, simState, litRooms) {
-  return !pod.empty && (litRooms.has(pod.roomId) || getRoomMetrics(simState, pod.roomId).activeCount > 0);
+function findPodAgent(pod, simState) {
+  const agents = Array.isArray(simState?.agents) ? simState.agents : null;
+  if (!agents || !pod || !pod.roomId) return null;
+  const seatIdx = Number.isInteger(pod.seatIndex) ? pod.seatIndex : 0;
+  for (let i = 0; i < agents.length; i += 1) {
+    const a = agents[i];
+    if (!a || typeof a !== 'object') continue;
+    if (pod.seatKey && a.seatKey && a.seatKey === pod.seatKey) return a;
+    if ((a.homeRoomId || a.roomId) === pod.roomId && (a.seatIndex ?? 0) === seatIdx) return a;
+  }
+  return null;
+}
+
+// Dual-monitor scrolling code animation is strictly synced to live work / a seated working NPC at this pod.
+// Idle, queued/waiting, blocked-without-worker, or empty-chair desks while the NPC is in the lounge stay dark.
+export function isPodActive(pod, simState, litRooms) {
+  if (!pod || pod.empty || !pod.roomId) return false;
+  const seatIdx = Math.max(0, Number(pod.seatIndex) || 0);
+  const agent = findPodAgent(pod, simState);
+  if (agent) {
+    const inLounge = agent.mode === 'lounge' || agent.mode === 'to_lounge';
+    const seatedWorking = Boolean(
+      !inLounge &&
+      (agent.inChair || agent.pose === 'sit_type') &&
+      (agent.pose === 'sit_type' || agent.pose === 'work' || agent.state === 'working'),
+    );
+    return seatedWorking;
+  }
+  const metrics = getRoomMetrics(simState, pod.roomId);
+  if (metrics.liveCount !== null) {
+    return metrics.liveCount > seatIdx;
+  }
+  return metrics.activeCount > seatIdx || (metrics.activeCount > 0 && litRooms instanceof Set && litRooms.has(pod.roomId));
 }
 
 // Pass 2 desk bases: the whole desk with legs and its baked 38-degree grounded shadow (no generic floor ellipse).
@@ -1907,7 +1942,9 @@ function renderPass3YSortedLayer(ctx, fplan, palette, simState, ui, litRooms, ti
       if (!rectsIntersect(r.x - 24, r.y - 24, r.w + 48, r.h + 48, view.x, view.y, view.w, view.h)) continue;
       drawItems.push({
         kind: 'pod_fg',
-        sortY: pod.hasFg ? (Number(pod.fgSortY) || (r.y + 84)) : (r.y + NORTH_DESK_FG_SORT_OFFSET),
+        sortY: pod.hasFg
+          ? (Number(pod.fgSortY) || (r.y + 84))
+          : (Number(pod.layerSortY) || (r.y + NORTH_DESK_FG_SORT_OFFSET)),
         tie: 35 + i,
         pod,
         podIndex: i,
@@ -2076,9 +2113,12 @@ function renderPass3YSortedLayer(ctx, fplan, palette, simState, ui, litRooms, ti
       const screenGlow = getScreenGlowForEntity(ent, fplan, litRooms);
       const phaseOffset = (fnv1a32(ent.id || '') % 11) * 0.43;
       const drawTrace = it.isBoss && frame ? {} : null;
+      // When an entity occupies a decoupled chair (empty chair hidden), always render its unified Chair-Actor
+      // even if its sim pose is 'idle' — never fall back to a chairless standing sprite on north-facing desks.
+      const spritePose = it.inChair && (!it.pose || it.pose === 'idle') ? 'sit_idle' : it.pose;
       drawPaperDollSprite(ctx, it.x, it.y, it.avatar, {
         facing: ent.facing || 'down',
-        pose: it.pose,
+        pose: spritePose,
         emotion: it.emotion,
         inChair: it.inChair,
         chairStyle: it.chairStyle,
@@ -2895,7 +2935,7 @@ function renderDeskCounterStands(ctx, fplan, simState, ui, view) {
         ? '#f5be4f'
         : isHover
           ? '#7dd3fc'
-          : (m.blockedCount > 0 ? '#f43f5e' : '#c9a46a');
+          : (m.blockedCount > 0 ? '#f43f5e' : m.decisionCount > 0 ? '#f59e0b' : '#c9a46a');
     drawStrokeBox(ctx, sx, sy, cr.w, slabH, borderCol, 1);
     ctx.fillStyle = packAccent;
     ctx.fillRect(sx + 1, sy + 1, cr.w - 2, 1);
@@ -3385,7 +3425,8 @@ function renderCharacterOverlays(ctx, overlayEntities, palette, simState = null)
       ctx.fillText('退件', x, y - 97.2);
     }
 
-    const rawBubble = entity.speechBubble || entity.bubble || entity.speech || entity.statusBubble;
+    const rawBubble = entity.approvalCount ? { text: `待批准 ${entity.approvalCount}`, tone: 'warn' }
+      : entity.speechBubble || entity.bubble || entity.speech || entity.statusBubble;
     if (rawBubble) {
       const bText = typeof rawBubble === 'object' ? String(rawBubble.text || '') : String(rawBubble);
       if (bText) {
@@ -3818,7 +3859,8 @@ function computeLitRoomSet(fplan, simState) {
     if (room.kind === 'boss' || room.kind === 'lounge') {
       lit.add(room.id);
     } else if (room.kind === 'project') {
-      if (metrics.isLit === true || metrics.activeCount > 0 || workingAgentRooms.has(room.id)) {
+      const hasLive = metrics.liveCount !== null ? metrics.liveCount > 0 : (metrics.isLit === true || metrics.activeCount > 0);
+      if (workingAgentRooms.has(room.id) || hasLive) {
         lit.add(room.id);
       }
     } else if (metrics.isLit !== false) {

@@ -1,0 +1,15 @@
+# Optional WSL2 / Linux `systemd --user` oneshot unit for 0-token `tt-sense` passes.
+# Pair with `tt-sense.timer.example` in ~/.config/systemd/user/.
+# If you installed with `--prefix DIR`, replace `%h/.local/bin` below with `DIR/bin`.
+
+[Unit]
+Description=tt 0-token live sensing pass (WSL2 / Linux user service)
+After=default.target
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/tt-sense

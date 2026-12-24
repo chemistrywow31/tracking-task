@@ -375,13 +375,22 @@ def aggregate(db, days=DEFAULT_DAYS, owner_aliases=OWNER_ALIASES, now=None, repo
     for project, n, at in db.execute('SELECT project, sum(state=\'closed\'), max(last_at) FROM task GROUP BY project'):
         counts[project]['closed_total'] = n or 0
         last[project] = at
+    factory_projects_lower = set()
+    try:
+        from .. import config as config_module
+        cfg = config_module.load_factory_config()
+        factory_projects_lower = {str(k).strip().lower() for k in (cfg.projects or {}) if str(k).strip()}
+    except (OSError, ValueError, RuntimeError, AttributeError, ImportError):
+        factory_projects_lower = set()
     rows = []
     for key, p in merged_projects.items():
         c = counts[key]
         health = _health(c)
         bound, display = projects.repo_status(key, repos)
+        is_configured = bool(p['registered'] or bound or key.lower() in factory_projects_lower)
         rows.append(dict(id=key, label=p['label'], description=p['description'], registered=p['registered'],
-                         archived=bool(p['archived']), repo_bound=bound, repo_display=display, health=health,
+                         archived=bool(p['archived']), repo_bound=bound, repo_display=display,
+                         configured=is_configured, health=health,
                          health_reason=_health_reason(c, health), counts=c,
                          last_at=last[key] if last[key] is not None else p.get('updated_at')))
     rows.sort(key=lambda r: (HEALTH_ORDER.index(r['health']), -r['counts']['open'], r['id']))

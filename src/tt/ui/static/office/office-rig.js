@@ -28,6 +28,18 @@ export const CHAIR_ACTION_CHARS = Object.freeze([
   'mj',
   'heisenberg',
   'saul',
+  'kurisu',
+  'kyouma',
+  'gon',
+  'killua',
+  'hisoka',
+  'chrollo',
+  'eren',
+  'mikasa',
+  'levi',
+  'gojo',
+  'yuji',
+  'bikini_fish',
 ]);
 
 export const CHAIR_ACTION_DIRS = Object.freeze([
@@ -69,8 +81,8 @@ export const EMPTY_CHAIR_MANIFEST = Object.freeze({
 
 // Complete Unified Hand-Drawn Chair-Actor Manifest (/assets/office/sprites/chair_actions/**)
 // - Base recolorable: 5 emotions x 2 dirs x (base + _z) = 20 PNGs
-// - 5 Special Chars (CHAIR_ACTION_CHARS without 'base'): 5 chars x 5 emotions x 2 dirs = 50 PNGs
-// - Left-facing Window-Column seated Chair-Actors (base + 5 special chars): 6 PNGs
+// - 17 Special Chars (CHAIR_ACTION_CHARS without 'base'): 17 chars x 5 emotions x 2 dirs = 170 PNGs
+// - Left-facing Window-Column seated Chair-Actors (base + 17 special chars): 18 PNGs
 // - Default Boss recolorable: 7 actions x (base + _z) = 14 PNGs
 function buildChairActionManifest() {
   const out = {};
@@ -116,6 +128,18 @@ export const OFFICE_RIG_SKINS = Object.freeze({
   mj: Object.freeze({ id: 'mj', chairPrefix: 'chair_actions/mj', spritePrefix: 'mj' }),
   heisenberg: Object.freeze({ id: 'heisenberg', chairPrefix: 'chair_actions/heisenberg', spritePrefix: 'heisenberg' }),
   saul: Object.freeze({ id: 'saul', chairPrefix: 'chair_actions/saul', spritePrefix: 'saul' }),
+  kurisu: Object.freeze({ id: 'kurisu', chairPrefix: 'chair_actions/kurisu', spritePrefix: 'kurisu' }),
+  kyouma: Object.freeze({ id: 'kyouma', chairPrefix: 'chair_actions/kyouma', spritePrefix: 'kyouma' }),
+  gon: Object.freeze({ id: 'gon', chairPrefix: 'chair_actions/gon', spritePrefix: 'gon' }),
+  killua: Object.freeze({ id: 'killua', chairPrefix: 'chair_actions/killua', spritePrefix: 'killua' }),
+  hisoka: Object.freeze({ id: 'hisoka', chairPrefix: 'chair_actions/hisoka', spritePrefix: 'hisoka' }),
+  chrollo: Object.freeze({ id: 'chrollo', chairPrefix: 'chair_actions/chrollo', spritePrefix: 'chrollo' }),
+  eren: Object.freeze({ id: 'eren', chairPrefix: 'chair_actions/eren', spritePrefix: 'eren' }),
+  mikasa: Object.freeze({ id: 'mikasa', chairPrefix: 'chair_actions/mikasa', spritePrefix: 'mikasa' }),
+  levi: Object.freeze({ id: 'levi', chairPrefix: 'chair_actions/levi', spritePrefix: 'levi' }),
+  gojo: Object.freeze({ id: 'gojo', chairPrefix: 'chair_actions/gojo', spritePrefix: 'gojo' }),
+  yuji: Object.freeze({ id: 'yuji', chairPrefix: 'chair_actions/yuji', spritePrefix: 'yuji' }),
+  bikini_fish: Object.freeze({ id: 'bikini_fish', chairPrefix: 'chair_actions/bikini_fish', spritePrefix: 'bikini_fish' }),
 });
 
 // Baseline luminances calibrated to base_*_down/up.png in chair_actions/

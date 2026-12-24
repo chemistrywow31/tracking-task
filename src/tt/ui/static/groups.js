@@ -3,6 +3,12 @@
 // Pure DOM rendering via createElement/textContent and md.js only.
 import { formatDurationZh } from './dashboard.js';
 import { render as markdown } from './md.js';
+import {
+  formatCompletionLabel,
+  formatPrOrderLabel,
+  renderRequirementBadge,
+  renderRequirementDetailCard,
+} from './requirement-view.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const GROUP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -78,7 +84,7 @@ export function formatTaskMetricChip(task) {
   return null;
 }
 
-function renderTaskRow(doc, t, { orderNum, groupProject, isBottleneck, isHighlight, isSelected, nudgedIds }, handlers) {
+function renderTaskRow(doc, t, { orderNum, orderTotal, groupProject, isBottleneck, isHighlight, isSelected, nudgedIds, showRequirementBadge = false }, handlers) {
   const cls = 'grp-task task' + (isSelected ? ' selected' : '') + (isBottleneck ? ' is-bottleneck' : '')
     + (isHighlight ? ' is-highlight' : '') + (t.state === 'closed' ? ' is-closed' : '');
   const row = el(doc, 'div', cls);
@@ -89,7 +95,11 @@ function renderTaskRow(doc, t, { orderNum, groupProject, isBottleneck, isHighlig
   row.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target === row) { e.preventDefault(); handlers.onOpenTask && handlers.onOpenTask(t.id); } });
 
   const left = el(doc, 'div', 'grp-pr-left');
-  if (orderNum != null) left.append(el(doc, 'span', 'grp-pr-num', `#${orderNum}`));
+  const prOrdText = t.requirement
+    ? formatPrOrderLabel(t)
+    : (orderNum != null ? (orderTotal ? formatPrOrderLabel(orderNum, orderTotal) : `#${orderNum}`) : '');
+  if (prOrdText) left.append(el(doc, 'span', 'grp-pr-num mono', prOrdText));
+  if (t.pr) left.append(el(doc, 'span', 'req-pr-pill mono', `#${t.pr}`));
   if (t.role && ROLE_ZH[t.role]) left.append(el(doc, 'span', 'grp-role', ROLE_ZH[t.role]));
   left.append(el(doc, 'strong', 'grp-pr-title', t.title || t.id), el(doc, 'span', 'grp-pr-id mono', t.id));
   // Complexity tier (C0-C3), the same badge the flat list and the board carry; a task without one shows none
@@ -158,9 +168,13 @@ function renderTaskRow(doc, t, { orderNum, groupProject, isBottleneck, isHighlig
   const head = el(doc, 'div', 'grp-pr-head');
   head.append(left, right);
   row.append(head);
+  if (showRequirementBadge) {
+    const reqBadge = renderRequirementBadge(doc, t, { compact: true, showProgress: true });
+    if (reqBadge) row.append(reqBadge);
+  }
   if (t.split_rationale) {
     const rat = el(doc, 'p', 'grp-rationale');
-    rat.append(el(doc, 'span', 'grp-label', '為什麼拆這顆：'), doc.createTextNode(t.split_rationale));
+    rat.append(el(doc, 'span', 'grp-label', '拆單理由：'), el(doc, 'span', null, t.split_rationale));
     row.append(rat);
   }
   const hasUnmet = Array.isArray(t.unmet) && t.unmet.length > 0;
@@ -214,12 +228,18 @@ function renderGroupCard(doc, g, tasksToShow, uiState, handlers, forceExpanded) 
 
   // Layer 1 scan bar: progress + at most 2 signals (duration + bottleneck).
   const prog = g.progress || { total: tasksToShow.length, merged: 0, closed: 0 };
+  const totalCnt = Number(prog.total) || 0;
+  const closedCnt = Math.min(totalCnt, Math.max(0, Number(prog.closed) || 0));
+  const mergedCnt = Math.min(totalCnt, Math.max(0, Number(prog.merged) || 0));
   const bar = el(doc, 'span', 'grp-bar');
   bar.setAttribute('aria-hidden', 'true');
   const fill = el(doc, 'span', 'grp-bar-fill');
-  fill.style.width = `${prog.total ? Math.round((prog.merged / prog.total) * 100) : 0}%`;
+  fill.style.width = `${totalCnt ? Math.round((closedCnt / totalCnt) * 100) : 0}%`;
   bar.append(fill);
-  const progText = `已合併 ${prog.merged} / ${prog.total} PR` + (prog.closed > prog.merged ? `（已結 ${prog.closed}）` : '');
+  const progDone = formatCompletionLabel(closedCnt, totalCnt) || `已完成 ${closedCnt}/${totalCnt}`;
+  const progText = mergedCnt > 0
+    ? `${progDone} · 已合併 ${mergedCnt}/${totalCnt}`
+    : progDone;
   const metaRow = el(doc, 'div', 'grp-meta-row');
   metaRow.append(bar, el(doc, 'span', 'grp-prog-text', progText));
   const m = g.metrics || {};
@@ -277,7 +297,7 @@ function renderGroupCard(doc, g, tasksToShow, uiState, handlers, forceExpanded) 
       const orderById = new Map((g.tasks || []).map((t, i) => [t.id, i + 1]));
       for (const t of tasksToShow) {
         listWrap.append(renderTaskRow(doc, t, {
-          orderNum: orderById.get(t.id), groupProject: g.project,
+          orderNum: orderById.get(t.id), orderTotal: allCount, groupProject: g.project,
           isBottleneck: g.bottleneck && g.bottleneck.task_id === t.id,
           isHighlight: uiState.highlightTaskId === t.id, isSelected: uiState.selectedTaskId === t.id,
           nudgedIds: uiState.nudgedIds,
@@ -309,9 +329,10 @@ function renderInferredCard(doc, sg, tasksToShow, uiState, handlers, forceExpand
   if (expanded) {
     const wrap = el(doc, 'div', 'grp-tasks');
     tasksToShow.forEach((t, idx) => wrap.append(renderTaskRow(doc, t, {
-      orderNum: idx + 1, groupProject: sg.project, isBottleneck: sg.bottleneck && sg.bottleneck.task_id === t.id,
+      orderNum: idx + 1, orderTotal: tasksToShow.length, groupProject: sg.project,
+      isBottleneck: sg.bottleneck && sg.bottleneck.task_id === t.id,
       isHighlight: uiState.highlightTaskId === t.id, isSelected: uiState.selectedTaskId === t.id,
-      nudgedIds: uiState.nudgedIds,
+      nudgedIds: uiState.nudgedIds, showRequirementBadge: true,
     }, handlers)));
     card.append(wrap);
   }
@@ -328,7 +349,7 @@ function renderProjectBuckets(doc, parent, tasks, headingTag, headingCls, uiStat
       bucket.append(renderTaskRow(doc, t, {
         orderNum: null, groupProject: proj, isBottleneck: false,
         isHighlight: uiState.highlightTaskId === t.id, isSelected: uiState.selectedTaskId === t.id,
-        nudgedIds: uiState.nudgedIds,
+        nudgedIds: uiState.nudgedIds, showRequirementBadge: true,
       }, handlers));
     }
     parent.append(bucket);
@@ -341,7 +362,7 @@ export function renderGroupsView(container, tree, uiState, handlers = {}) {
   const q = String(filters.search || '').trim().toLowerCase();
   const drill = uiState.drill || null, focusGroupId = uiState.focusGroupId || null;
 
-  const taskTextMatch = t => !q || [t.id, t.project, t.title, t.split_rationale, t.next_action, t.wait_for].some(v => String(v ?? '').toLowerCase().includes(q));
+  const taskTextMatch = t => !q || [t.id, t.project, t.title, t.split_rationale, t.next_action, t.wait_for, t.group_title, t.requirement?.title, t.requirement?.root_task_title].some(v => String(v ?? '').toLowerCase().includes(q));
   const taskMatch = t => (drill ? drill.test(t) : (!filters.project.length || filters.project.includes(t.project))
     && (!filters.state.length || filters.state.includes(t.state)) && (!filters.priority.length || filters.priority.includes(t.priority))) && taskTextMatch(t);
   const groupTextMatch = g => !q || [g.id, g.project, g.title, g.refined_spec, g.original_quote, g.split_criteria].some(v => String(v ?? '').toLowerCase().includes(q));
@@ -442,32 +463,15 @@ export function renderGroupsView(container, tree, uiState, handlers = {}) {
   return { visibleTaskIds, visibleGroupIds, totalShownTasks: visibleTaskIds.length };
 }
 
-// Layer 3: drawer "詳情" group context card + full metrics & timeline card.
+// Layer 3: drawer "詳情" requirement context card + full metrics & timeline card.
 export function renderDrawerExtras(task, handlers = {}, doc = globalThis.document) {
-  let groupCard = null;
-  if (task && task.group) {
-    const g = task.group;
-    groupCard = el(doc, 'section', 'grp-drawer-card');
-    groupCard.dataset.drawerCard = 'group';
-    const top = el(doc, 'div', 'grp-drawer-head');
-    top.append(el(doc, 'h3', null, '所屬需求群組'));
-    if (handlers.onOpenGroup) top.append(btn(doc, 'tt-btn grp-jump-btn', '查看此群組', () => handlers.onOpenGroup(g.id)));
-    const meta = el(doc, 'p', 'grp-drawer-title');
-    meta.append(el(doc, 'strong', null, g.title), doc.createTextNode(' '), el(doc, 'span', 'grp-proj', g.project),
-      doc.createTextNode(' '), el(doc, 'span', `grp-status st-${g.status}`, GROUP_STATUS_ZH[g.status] || '推進中'));
-    groupCard.append(top, meta);
-    if (g.split_rationale) { const p = el(doc, 'p', 'grp-drawer-line'); p.append(el(doc, 'span', 'grp-label', '為什麼拆這顆：'), doc.createTextNode(g.split_rationale)); groupCard.append(p); }
-    if (g.role || g.pr_order != null) {
-      const parts = [g.role && ROLE_ZH[g.role] ? `角色：${ROLE_ZH[g.role]}` : null, g.pr_order != null ? `順序 ${g.pr_order}` : null].filter(Boolean);
-      if (parts.length) groupCard.append(el(doc, 'p', 'grp-drawer-muted', parts.join(' · ')));
-    }
-    if (g.split_criteria) { const p = el(doc, 'p', 'grp-drawer-line'); p.append(el(doc, 'span', 'grp-label', '整體拆刀基準：'), doc.createTextNode(g.split_criteria)); groupCard.append(p); }
-    if (g.original_quote) {
-      const det = el(doc, 'details', 'grp-drawer-quote');
-      det.append(el(doc, 'summary', null, '查看原始需求原話'), el(doc, 'blockquote', 'grp-quote-text', g.original_quote));
-      groupCard.append(det);
-    }
-  }
+  const groupCard = task
+    ? renderRequirementDetailCard(doc, task, {
+        onOpenGroup: handlers.onOpenGroup,
+        onOpenTask: handlers.onOpenTask,
+        renderMarkdown: markdown,
+      })
+    : null;
 
   let metricsCard = null;
   if (task && task.metrics) {

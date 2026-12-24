@@ -20,6 +20,19 @@ from .. import config as cfg_mod
 from . import store
 
 SERVER_NAME = "tt-hub-mcp"
+# Public tool name -> core tool name. A wrapper that must keep older tool names alive fills this in;
+# calls under either name reach the same handler.
+TOOL_ALIASES: dict[str, str] = {}
+
+
+def _listed_tools() -> list[dict[str, Any]]:
+    """Tools as clients see them: aliased ones first, in alias order, under their public names."""
+    if not TOOL_ALIASES:
+        return TOOLS
+    by_name = {tool["name"]: tool for tool in TOOLS}
+    listed = [dict(by_name[core], name=alias) for alias, core in TOOL_ALIASES.items() if core in by_name]
+    aliased = set(TOOL_ALIASES.values())
+    return listed + [tool for tool in TOOLS if tool["name"] not in aliased]
 SERVER_VERSION = "2.4.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
@@ -84,10 +97,19 @@ TOOLS: list[dict[str, Any]] = [
                 "when_trigger": {"type": "string", "default": ""},
                 "principle": {"type": "string", "default": ""},
                 "default_action": {"type": "string", "default": ""},
-                "authority": {"type": "string", "enum": list(store.VALID_AUTHORITIES), "default": "decide_and_notify"},
+                "authority": {
+                    "type": "string",
+                    "enum": list(store.VALID_AUTHORITIES),
+                    "description": "Defaults to [decisions] default_authority",
+                },
                 "exceptions": {"type": "string", "default": ""},
                 "evidence": {"type": "string", "default": ""},
-                "ttl_class": {"type": "string", "enum": list(store.VALID_TTL_CLASSES), "default": "evergreen"},
+                "ttl_class": {
+                    "type": "string",
+                    "enum": list(store.VALID_TTL_CLASSES),
+                    "description": "Defaults to [decisions] default_ttl_class",
+                },
+                "merge_if_similar": {"type": "boolean", "default": False},
                 "source": {"type": "string", "default": ""},
                 "tags": {"type": "string", "description": "Comma-separated tags"},
                 "supersedes": {"type": "string", "description": "Optional old decision ID to mark superseded"},
@@ -202,7 +224,7 @@ def sense_status_snapshot(
                 parsed_state[k] = int(val)
             except ValueError:
                 parsed_state[k] = val
-        elif k in ("remote_hub_online",):
+        elif k == "remote_hub_online" or k == store.remote_host_state_key(cfg):
             parsed_state[k] = val.lower() in ("true", "1", "yes")
         else:
             parsed_state[k] = val
@@ -294,10 +316,11 @@ def call_tool(
                 when_trigger=str(arguments.get("when_trigger", "")),
                 principle=str(arguments.get("principle", "")),
                 default_action=str(arguments.get("default_action", "")),
-                authority=str(arguments.get("authority", "decide_and_notify")),
+                authority=arguments.get("authority") or None,
                 exceptions=str(arguments.get("exceptions", "")),
                 evidence=str(arguments.get("evidence", "")),
-                ttl_class=str(arguments.get("ttl_class", "evergreen")),
+                ttl_class=arguments.get("ttl_class") or None,
+                merge_if_similar=bool(arguments.get("merge_if_similar", False)),
                 config=cfg,
             )
             return {"ok": True, "decision": dec}, False
@@ -362,7 +385,7 @@ def call_tool(
     except (KeyError, ValueError, LookupError, store.SecretLeakError, store.ConfidentialRedLineError) as exc:
         return {"ok": False, "error": str(exc)}, True
     except OSError as exc:
-        print(f"tt-hub-mcp tool error ({name}): {exc}", file=sys.stderr)
+        print(f"{SERVER_NAME} tool error ({name}): {exc}", file=sys.stderr)
         return {"ok": False, "error": f"internal error: {exc}"}, True
 
 
@@ -396,7 +419,7 @@ def handle_rpc(
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _listed_tools()}}
 
     if method == "tools/call":
         tname = params.get("name")
@@ -409,7 +432,7 @@ def handle_rpc(
                 "id": req_id,
                 "error": {"code": -32602, "message": "Invalid params: tools/call requires string name and object arguments"},
             }
-        payload, is_err = call_tool(tname, targs, hub_db, tasks_db, config=config)
+        payload, is_err = call_tool(TOOL_ALIASES.get(tname, tname), targs, hub_db, tasks_db, config=config)
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -514,8 +537,12 @@ def serve_stdio(
     return 0
 
 
+# Program name shown in usage and error text; a wrapper installed under another name sets it before main()
+PROG = "tt mcp"
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="tt mcp", description="Unified Stdio MCP Server (Decision Brain, Mailbox & Sense)")
+    ap = argparse.ArgumentParser(prog=PROG, description="Unified Stdio MCP Server (Decision Brain, Mailbox & Sense)")
     ap.add_argument("--hub-db", default=None, help="Path to hub SQLite DB")
     ap.add_argument("--tasks-db", "--tt-db", dest="tasks_db", default=None, help="Path to tasks SQLite DB")
     ap.add_argument("--config", default=None, help="Path to factory.toml")

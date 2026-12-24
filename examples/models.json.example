@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "revision": 0,
+  "default": {
+    "runner": "auto",
+    "model": "default",
+    "effort": "medium",
+    "fallback": []
+  },
+  "stages": {
+    "review": {
+      "runner": "runner-a",
+      "model": "model-a",
+      "effort": "high",
+      "fallback": [
+        {"runner": "runner-b", "model": "model-b", "effort": "medium"}
+      ]
+    }
+  }
+}

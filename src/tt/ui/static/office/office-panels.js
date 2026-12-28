@@ -34,6 +34,11 @@ import {
   restoreFocusTarget,
 } from '../scroll-guard.js';
 import {
+  readJsonResponse,
+  buildHttpError,
+  buildInvalidJsonError,
+} from '../http-json.js';
+import {
   isTaskTrueStuck,
 } from './office-sim.js';
 import {
@@ -807,8 +812,10 @@ export function createOfficePanels(ctx) {
     const resp = await win.fetch(`/api/trends${qs.toString() ? `?${qs.toString()}` : ''}`, {
       headers: { Accept: 'application/json' },
     });
-    if (!resp.ok) throw new Error('無法讀取趨勢報表資料');
-    return resp.json();
+    const parsed = await readJsonResponse(resp);
+    if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, '無法讀取趨勢報表資料');
+    if (parsed.invalidJson || !parsed.data || typeof parsed.data !== 'object') throw buildInvalidJsonError(parsed.status);
+    return parsed.data;
   }
 
   function ensureBossTrendsController() {
@@ -961,15 +968,19 @@ export function createOfficePanels(ctx) {
     if (badge) badge.textContent = decisionsState.loaded ? String(totalAll) : '…';
     const digest = bossHudEl.querySelector('[data-role="decisions-digest"]');
     if (digest) {
-      digest.textContent = decisionsState.available
-        ? `決策記憶 ${decisionsState.loaded ? decisionSummaryText() : '…'}`
-        : '決策記憶未掛載';
+      digest.textContent = decisionsState.error
+        ? '決策記憶讀取失敗'
+        : decisionsState.available
+          ? `決策記憶 ${decisionsState.loaded ? decisionSummaryText() : '…'}`
+          : '決策記憶未掛載';
     }
     const countLabel = bossHudEl.querySelector('[data-role="decisions-summary"]');
     if (countLabel) {
-      countLabel.textContent = decisionsState.available
-        ? `顯示 ${decisionSummaryText()} 條決策規則`
-        : '尚未掛載決策資料庫';
+      countLabel.textContent = decisionsState.error
+        ? decisionsState.error
+        : decisionsState.available
+          ? `顯示 ${decisionSummaryText()} 條決策規則`
+          : '尚未掛載決策資料庫';
     }
   }
 
@@ -981,6 +992,16 @@ export function createOfficePanels(ctx) {
 
     if (decisionsState.loading && !decisionsState.loaded) {
       listWrap.append(el(doc, 'p', 'of-muted', '正在讀取決策記憶庫…'));
+      return;
+    }
+    if (decisionsState.error) {
+      const errBox = el(doc, 'div', 'of-dec-unmounted');
+      errBox.dataset.role = 'decisions-error';
+      errBox.append(
+        el(doc, 'strong', null, '無法讀取決策記憶庫'),
+        el(doc, 'p', 'of-ask-error', decisionsState.error),
+      );
+      listWrap.append(errBox);
       return;
     }
     if (!decisionsState.available) {

@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -300,7 +301,7 @@ STALL_REASON_ZH = {
 }
 
 PROJECT_OWNER_BOTS = {}
-DEFAULT_OWNER_BOT = 'bot:Lead'
+DEFAULT_OWNER_BOT = ''
 STALE_SENSOR_SEC = 180
 # A task's live claim (live_state=live in handoff_ref, or an agent session left 'active') is trusted for as long
 # as a sensor counts as fresh. Past that, whoever made the claim has stopped reporting and nothing takes it back.
@@ -308,27 +309,37 @@ LIVE_CLAIM_TTL_SEC = STALE_SENSOR_SEC
 SUBPROCESS_TIMEOUT = 15
 
 
-def owner_bot_for(project):
-    """Resolve canonical owner bot recipient for a project code via external config or generic default."""
+def _load_factory_config():
+    """Load FactoryConfig once, returning None if config cannot be parsed."""
+    try:
+        from .. import config as factory_config
+        return factory_config.load_config()
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def owner_bot_for(project, *, cfg=None):
+    """Resolve canonical owner bot recipient for a project code via external config (no placeholder fallback)."""
     key = str(project or '').strip()
     if key and key in PROJECT_OWNER_BOTS:
         return PROJECT_OWNER_BOTS[key]
-    try:
-        from .. import config as factory_config
-        cfg = factory_config.load_config()
-        return cfg.owner_bot_for(key)
-    except Exception:
-        return DEFAULT_OWNER_BOT
+    loaded = cfg if cfg is not None else _load_factory_config()
+    return loaded.owner_bot_for(key) if loaded is not None else DEFAULT_OWNER_BOT
 
 
-def _default_spec_bot():
-    """Resolve default coordinator/lead bot for spec-stage quick dispatch."""
-    try:
-        from .. import config as factory_config
-        cfg = factory_config.load_config()
-        return cfg.default_owner_bot or DEFAULT_OWNER_BOT
-    except Exception:
+def _default_spec_bot(*, cfg=None):
+    """Resolve dispatcher/coordinator bot for dispatch/spec quick dispatch (never falls back to placeholder)."""
+    loaded = cfg if cfg is not None else _load_factory_config()
+    if loaded is None:
         return DEFAULT_OWNER_BOT
+    return loaded.effective_dispatcher_bot() or loaded.default_owner_bot or DEFAULT_OWNER_BOT
+
+
+def _validate_ui_mail_recipient(target_bot, *, cfg=None):
+    """Validate a resolved UI mail recipient through the shared hub store validator."""
+    from ..hub import store as hub_store
+    loaded = cfg if cfg is not None else _load_factory_config()
+    return hub_store.validate_mail_recipient(target_bot, config=loaded)
 
 
 def hub_db_path(explicit=None):
@@ -685,7 +696,7 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
             if 'substrate' in hs_cols:
                 heartbeat_times.append(db.execute(
                     """SELECT max(last_seen_at) FROM harness_session
-                       WHERE substrate = 'hook' AND session_key NOT LIKE 'orca:%' AND last_seen_at <= ?""",
+                       WHERE substrate IN ('hook', 'hook_inferred') AND session_key NOT LIKE 'orca:%' AND last_seen_at <= ?""",
                     (now,),
                 ).fetchone()[0])
         if 'hook_delivery' in tables:
@@ -1218,23 +1229,41 @@ def hub_content_rev(hub_path=None):
         db.close()
 
 
+_REPO_TT_BIN = Path(__file__).resolve().parents[3] / 'bin' / 'tt'
+_REPO_TT_SUBCOMMANDS = frozenset({'tt', 'tt-sense'})
+
+
+def _is_executable_file(path):
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _repo_tt_fallback(name):
+    """Return the checkout's own ``bin/tt`` for repo-bundled ``tt`` / ``tt-*`` commands."""
+    if name in _REPO_TT_SUBCOMMANDS and _is_executable_file(_REPO_TT_BIN):
+        return _REPO_TT_BIN
+    return None
+
+
 def resolve_binary(env_var, name):
-    """Resolve helper binary via env var -> PATH -> ~/.orca/shared-hooks/<name>."""
-    candidates = []
-    env_val = os.environ.get(env_var)
+    """Resolve helper binary via env var -> PATH -> ~/.orca/shared-hooks -> ~/.local/bin -> repo bin/tt."""
+    env_val = (os.environ.get(env_var) or '').strip()
     if env_val:
-        candidates.append(Path(env_val).expanduser())
+        cand = Path(env_val).expanduser()
+        return cand if _is_executable_file(cand) else None
+    candidates = []
     which_val = shutil.which(name)
     if which_val:
         candidates.append(Path(which_val))
-    candidates.append(Path.home() / '.orca' / 'shared-hooks' / name)
+    home = Path.home()
+    candidates.append(home / '.orca' / 'shared-hooks' / name)
+    candidates.append(home / '.local' / 'bin' / name)
     for cand in candidates:
-        try:
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return cand
-        except OSError:
-            continue
-    return None
+        if _is_executable_file(cand):
+            return cand
+    return _repo_tt_fallback(name)
 
 
 def _parse_json_output(stdout):
@@ -1260,13 +1289,19 @@ def run_sense(db_path, hub_path=None, timeout=SUBPROCESS_TIMEOUT, *, model_optio
     if sense_bin is None:
         return 503, dict(ok=False, code='sense_unavailable', message='找不到即時感測程式 tt-sense')
     resolved_hub = hub_db_path(hub_path)
-    argv = [
-        str(sense_bin),
+    is_repo_tt = False
+    if sense_bin.name == 'tt':
+        try:
+            is_repo_tt = sense_bin == _REPO_TT_BIN or sense_bin.resolve() == _REPO_TT_BIN.resolve()
+        except OSError:
+            is_repo_tt = sense_bin == _REPO_TT_BIN
+    argv = [sys.executable, str(sense_bin), 'sense'] if is_repo_tt else [str(sense_bin)]
+    argv.extend([
         '--db', str(db_path),
         '--hub-db', str(resolved_hub),
         '--no-nudge',
         '--json',
-    ]
+    ])
     env = dict(os.environ)
     if model_options:
         if model_options.get('config_dir'):
@@ -1349,11 +1384,23 @@ def nudge_task(db_path, task_id, data=None, hub_path=None, timeout=SUBPROCESS_TI
             db=db,
         )
 
+    cfg = _load_factory_config()
+    target_bot = owner_bot_for(row['project'], cfg=cfg)
+    try:
+        target_bot = _validate_ui_mail_recipient(target_bot, cfg=cfg)
+    except ValueError as exc:
+        return 422, {
+            'ok': False,
+            'code': 'invalid_recipient',
+            'message': '專案收件機器人未設定或格式無效，請先於 factory.toml 設定有效的 owner_bot',
+            'detail': str(exc),
+            'target_bot': str(target_bot or ''),
+        }
+
     mail_bin = resolve_binary('CW_MAIL_BIN', 'cw-mail')
     if mail_bin is None:
         return 503, dict(ok=False, code='mail_unavailable', message='找不到催辦派信程式 cw-mail')
 
-    target_bot = owner_bot_for(row['project'])
     reason_code = enriched['stall_reason']
     reason_zh = STALL_REASON_ZH.get(reason_code, '')
     subject = f"[tt 催辦] {task_id} ({row['project']}): {row['title'][:60]}"
@@ -1640,7 +1687,17 @@ def trigger_instant_relay(db_path, hub_path=None, task_id=None, *, model_options
                 return dict(relay_status='skipped', reason='not_ready')
             project = str(row['project'] or '').strip()
             stage = normalize_stage_slug(parse_handoff_ref(row['handoff_ref']).get('stage') or '') or str(row['segment'] or 'dev').strip()
-            target_bot = _default_spec_bot() if stage in ('dispatch', 'spec') else owner_bot_for(project)
+            cfg = _load_factory_config()
+            target_bot = _default_spec_bot(cfg=cfg) if stage in ('dispatch', 'spec') else owner_bot_for(project, cfg=cfg)
+            try:
+                target_bot = _validate_ui_mail_recipient(target_bot, cfg=cfg)
+            except ValueError as exc:
+                return {
+                    'relay_status': 'skipped',
+                    'reason': 'invalid_recipient',
+                    'target_bot': str(target_bot or ''),
+                    'detail': str(exc),
+                }
             # Single-concurrency anti-waste guardrail: skip auto-wake if project already has an active run.
             if stage not in ('dispatch', 'spec') and project:
                 busy = db.execute(
@@ -1828,7 +1885,7 @@ def _validate_task_state_payload(data):
 
 def update_studio_task_state(db_path, data, source='ui', now=None):
     """Atomically transition task state from Studio interactive console, idempotent on request_id."""
-    from .. import metrics
+    from .. import metrics, milestones
     from . import store
 
     fields = _validate_task_state_payload(data)
@@ -1961,6 +2018,7 @@ def update_studio_task_state(db_path, data, source='ui', now=None):
                         new_handoff, task_id,
                     ),
                 )
+                milestones.retire_open_cards(db, task_id, prev_state=prev_state, new_state=new_state, now=ts)
                 ev_ref = f'{prev_state}->{new_state}' + (f' {note}' if note else '')
                 db.execute(
                     """INSERT INTO event(source, event_key, task_id, run_id, kind, happened_at, seen_at, evidence_ref)
@@ -2055,6 +2113,9 @@ def update_studio_task_state(db_path, data, source='ui', now=None):
                                            handoff_ref=?, rev=rev+1, ui_rev=ui_rev+1
                                        WHERE id=?""",
                                     (parent_last_action, ts, ts, parent_handoff, parent_id),
+                                )
+                                milestones.retire_open_cards(
+                                    db, parent_id, prev_state=parent_prev_state, new_state='closed', now=ts
                                 )
                                 parent_ev_ref = f'{parent_prev_state}->closed 子任務已全數交付（{task_id}）'
                                 db.execute(

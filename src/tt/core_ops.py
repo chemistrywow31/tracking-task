@@ -1008,6 +1008,7 @@ def complete(db, params, *, now=None, catalog_path=None):
             _update_task(db, 'complete', t, state='closed', wait_for=None, last_action='ai-complete', last_at=now, check_at=now,
                          next_action=f'closed ({eff_r})', **clear)
 
+        milestones.retire_open_cards(db, task_id, prev_state=prev, new_state=new_state, now=now)
         handoff_mod.metrics_on_complete(db, t, new_state, now, is_rework=is_rework)
         handoff_mod.session_on_end(db, task_id, 'closed' if new_state == 'closed' else 'completed', now)
         res = dict(outcome=outcome, milestones=ms_written, unlocked=sorted(set(unlocked)), cascaded=cascaded, artifact_sha256=artifact_sha)
@@ -1088,6 +1089,7 @@ def block(db, params, *, now=None, catalog_path=None):
         handoff_mod.session_on_end(db, task_id, 'blocked', now)
         _update_task(db, 'block', t, state=kind, term=None, session=None, runner='unknown', term_idle=0,
                      wait_for=eff_wait, last_action='ai-block', last_at=now, check_at=check_at, next_action=summary)
+        milestones.retire_open_cards(db, task_id, prev_state=prev, new_state=kind, now=now)
         res = dict(kind=kind, reason_code=reason_code, wait_for=eff_wait, card_id=card_id)
         gp = group_bridge.group_progress(db, task_id, handoff_mod.read_metrics, now)
         if gp is not None:

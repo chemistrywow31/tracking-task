@@ -20,6 +20,7 @@ import {
   findNearestWalkableTile,
   findWorldPath,
   canStandAtWorldPos,
+  hasLineOfSight,
   findNearestStandableWorldPos,
   moveWithWallSlide,
 } from './office-pathfind.js';
@@ -1052,25 +1053,25 @@ function getStationExit(st) {
 }
 
 // agentRadius > 0 (Boss) makes the path END on a point that radius can stand on; 0 keeps the legacy NPC anchoring.
-// The staff and the couriers (agentRadius 0) walk orthogonal routes: straight legs and square corners, which is all
-// a four-way sprite can show. The Boss keeps free-angle routes, like his WASD walk.
+// All walkers take free-angle routes. Four-way sprite facing is resolved separately for each leg.
 function buildStrictWorldPath(floorplan, startX, startY, targetX, targetY, snapRadius = 3, agentRadius = 0) {
   if (!floorplan || !Number.isFinite(startX) || !Number.isFinite(startY)) return [];
   if (!Number.isFinite(targetX) || !Number.isFinite(targetY)) return [];
 
   const ts = floorplan.tileSize || TILE_SIZE;
-  const pathOpts = agentRadius > 0 ? { snapRadius, agentRadius } : { snapRadius, orthogonal: true };
+  const pathOpts = agentRadius > 0 ? { snapRadius, agentRadius } : { snapRadius };
   const rawPath = findWorldPath(floorplan, { x: startX, y: startY }, { x: targetX, y: targetY }, pathOpts);
   if (rawPath.length > 0) {
     return rawPath;
   }
 
-  // Same small neighborhood fallback when already within 1 nav step
+  // A failed search may still have a standable goal across a wall. Check the whole fallback link.
   const goalTx = Math.floor(targetX / ts);
   const goalTy = Math.floor(targetY / ts);
   if (
     Math.hypot(targetX - startX, targetY - startY) > 1.5 &&
-    canStandAtWorldPos(floorplan, targetX, targetY, Math.max(5, agentRadius))
+    canStandAtWorldPos(floorplan, targetX, targetY, Math.max(5, agentRadius)) &&
+    hasLineOfSight(floorplan, startX, startY, targetX, targetY, Math.max(4, agentRadius))
   ) {
     return [{ x: targetX, y: targetY, tx: goalTx, ty: goalTy }];
   }

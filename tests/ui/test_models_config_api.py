@@ -48,9 +48,15 @@ class ModelsApiTests(unittest.TestCase):
         self.db = ui_synth.new_db(self.root)
         self.hub = self.root / "hub.sqlite3"
         self.pipe = self.root / "pipelines.json"
+        self.factory_cfg = self.root / "factory.toml"
+        self.factory_cfg.write_text(
+            '[projects.alpha]\nowner_bot = "bot:AlphaLead"\n\n[projects.beta]\nowner_bot = "bot:BetaLead"\n',
+            encoding="utf-8",
+        )
         env = patch.dict(
             os.environ,
             TT_CONFIG_DIR=str(self.config),
+            TT_FACTORY_CONFIG=str(self.factory_cfg),
             TT_DB_PATH=str(self.db),
             TT_HUB_DB=str(self.hub),
             TT_PIPELINES_PATH=str(self.pipe),

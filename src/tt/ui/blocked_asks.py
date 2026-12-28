@@ -1616,13 +1616,17 @@ def _fetch_task_asks(db_path, owner_aliases, detail_roots=None):
     owner_wait = f"lower(coalesce(t.wait_for,'')) IN ({marks})" if aliases else '0'
     sql = f"""SELECT t.id, t.project, t.title, t.state, t.priority, t.sort_key, t.wait_for, t.next_action, t.last_action,
                      t.last_at, t.handoff_ref, t.segment, {owner_wait} AS owner_wait,
-                     (SELECT count(*) FROM card c WHERE c.task_id=t.id AND c.status='open') AS open_cards,
+                     (SELECT count(*) FROM card c
+                       WHERE c.task_id=t.id AND c.status='open'
+                         AND (c.action_scope!='decision' OR t.state IN ('decision','needs-you','needs_you'))) AS open_cards,
                      (SELECT max(e.happened_at) FROM event e
                        WHERE e.task_id=t.id AND e.source='ui' AND e.kind=?) AS answered_at
               FROM task t
               WHERE t.state!='closed' AND t.paused=0
                 AND (t.state IN ('decision','needs-you','needs_you','blocked') OR {owner_wait}
-                     OR EXISTS (SELECT 1 FROM card c WHERE c.task_id=t.id AND c.status='open'))
+                     OR EXISTS (SELECT 1 FROM card c
+                                 WHERE c.task_id=t.id AND c.status='open'
+                                   AND (c.action_scope!='decision' OR t.state IN ('decision','needs-you','needs_you'))))
               ORDER BY t.priority, t.last_at DESC, t.id LIMIT ?"""
     args = (*aliases, OWNER_ANSWER_KIND, *aliases, MAX_TASK_ASKS)
     open_cards_by_task = {}
@@ -1647,9 +1651,12 @@ def _fetch_task_asks(db_path, owner_aliases, detail_roots=None):
             if task_ids:
                 ph = ','.join('?' * len(task_ids))
                 card_rows = db.execute(
-                    f"""SELECT id, task_id, action_scope, question, options, advice, reason, fallback, due_at, rev
-                        FROM card WHERE status='open' AND task_id IN ({ph})
-                        ORDER BY due_at ASC, id ASC""",
+                    f"""SELECT c.id, c.task_id, c.action_scope, c.question, c.options, c.advice, c.reason, c.fallback, c.due_at, c.rev
+                        FROM card c
+                        JOIN task t ON t.id = c.task_id
+                        WHERE c.status='open' AND c.task_id IN ({ph})
+                          AND (c.action_scope!='decision' OR t.state IN ('decision','needs-you','needs_you'))
+                        ORDER BY c.due_at ASC, c.id ASC""",
                     tuple(task_ids),
                 ).fetchall()
                 for c in card_rows:
@@ -2482,8 +2489,11 @@ def _record_task_answer(db_path, req, now):
                 store_module.require(seen['task_id'] == row['id'], 409, 'request_conflict', 'request_id 已用於其他回覆')
                 return dict(row), True
             has_open_card = db.execute(
-                "SELECT 1 FROM card WHERE task_id = ? AND status = 'open' LIMIT 1",
-                (row['id'],),
+                """SELECT 1 FROM card
+                   WHERE task_id = ? AND status = 'open'
+                     AND (action_scope != 'decision' OR ? IN ('decision', 'needs-you', 'needs_you'))
+                   LIMIT 1""",
+                (row['id'], row['state']),
             ).fetchone() is not None
             if has_open_card or req['card_id'] is not None:
                 if req['card_id'] is None or req['card_rev'] is None:
@@ -2493,8 +2503,9 @@ def _record_task_answer(db_path, req, now):
                 cur = db.execute(
                     """UPDATE card
                        SET status = 'answered', answer = ?, rev = rev + 1
-                       WHERE id = ? AND task_id = ? AND rev = ? AND status = 'open'""",
-                    (answer_val, req['card_id'], row['id'], req['card_rev']),
+                       WHERE id = ? AND task_id = ? AND rev = ? AND status = 'open'
+                         AND (action_scope != 'decision' OR ? IN ('decision', 'needs-you', 'needs_you'))""",
+                    (answer_val, req['card_id'], row['id'], req['card_rev'], row['state']),
                 )
                 if cur.rowcount != 1:
                     db.rollback()

@@ -219,7 +219,7 @@ class RunnerWakeSenderTests(RunnerHarness):
         cfg = self.cfg(runner_identity_env=(SESSION_VAR,))
         self.env("needs_sender")
         sent = store.mail_send(
-            self.hub_db, from_agent="sys:tt-sense", to_agent="bot:Lead", subject="stall alert", body="look", wake=True, config=cfg
+            self.hub_db, from_agent="sys:tt-sense", to_agent="bot:ApiLead", subject="stall alert", body="look", wake=True, config=cfg
         )["mail"]
         self.assertEqual((sent["delivery_state"], sent["delivery_attempts"]), ("delivered", 1))
         self.assertEqual(self.calls()[0][-2:], ["--from", "sys:tt-sense"])
@@ -230,7 +230,7 @@ class RunnerWakeSenderTests(RunnerHarness):
                 """
                 INSERT INTO mailbox (id, from_agent, to_agent, subject, body, thread_ref, status, delivery_state,
                                      delivery_attempts, last_delivery_error, created_at)
-                VALUES ('m-queued', 'bot:ApiLead', 'bot:Lead', 'handoff', 'body', 'm-queued', 'pending',
+                VALUES ('m-queued', 'bot:ApiLead', 'bot:WebLead', 'handoff', 'body', 'm-queued', 'pending',
                         'offline_queued', 4, 'sender_required: no active session', 1800000000)
                 """
             )

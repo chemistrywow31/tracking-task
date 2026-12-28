@@ -4,7 +4,7 @@ Update your original checkout to the intended release. Put its install prefix’
 Run `./bin/tt doctor` and compare the `version` check with [VERSION](VERSION).
 If the receipt is newer, confirm the checkout before downgrading. Read the [change history](CHANGELOG.md) and review the checklist below.
 
-Preview each installer with `--dry-run`. Keep any custom prefix and runner choices. Use `--harness none` if you previously skipped harness wiring. From the checkout, run
+Preview `./scripts/install-cli` and `tt onboard install` with `--dry-run` (for the macOS UI LaunchAgent plist, preview with `./scripts/render-ui-plist` instead; `scripts/install-ui` does not accept `--dry-run`). Keep any custom prefix and runner choices. Use `--harness none` if you previously skipped harness wiring. From the checkout, run
 
 ```bash
 ./scripts/install-cli --init-config --with-skills && tt onboard install
@@ -12,6 +12,39 @@ Preview each installer with `--dry-run`. Keep any custom prefix and runner choic
 
 Run `tt doctor --strict` until green, following [the repair guide](AGENT-README.md). Confirm `${XDG_CONFIG_HOME:-$HOME/.config}/tt/installed-version` matches `VERSION` with mode `0600`.
 The marker records the last successful installer step. Check all components even if it matches. Keep existing user settings and databases. No schedule is activated.
+
+## v0.4.0 → v0.4.1
+
+This patch release hardens Web UI error handling and opt-in reverse-proxy origin support (`TT_ALLOWED_ORIGINS`, community issue #8), automatically retires unanswered open `decision` cards when leaving `decision` state (community issue #9), makes `tt-sense` resolve cleanly under minimal `launchd` `PATH` once the UI process is restarted on `v0.4.1` without reinstalling plists (community issue #10), adds additive task-ledger migration `007_task_event_cursor.sql` with `tt sync events` and optimistic-concurrency `tt sync update` receipts, adds stepped stall-nudge backoff (with automatic `0600` pre-upgrade Hub backup before adding `nudge_cooldown` columns) and unified mailbox recipient validation, and improves Office World NPC diagonal routing.
+
+### Upgrade steps (`v0.4.0` → `v0.4.1`)
+
+1. **Update checkout, CLI wrappers, hooks, and task ledger (`007_task_event_cursor.sql`)**:
+   Run `tt-sync board` once before calling read-only `tt-sync events --since 0 --json` or machine-mode `tt-sync update --json` (both return `migration_required`, exit `2`, on a `v0.4.0` ledger until `tt-sync board` applies `007_task_event_cursor.sql` with an automatic `backup/tasks.pre-007-*.sqlite3` snapshot).
+
+```bash
+./scripts/install-cli --init-config --with-skills && tt onboard install && tt-sync board
+```
+
+2. **Restart any running Web UI process (required)**:
+   `v0.4.1` serves a new static module `/http-json.js` imported by `/app.js` and updates `src/tt/ui/sense.py`. An already-running `v0.4.0` UI process keeps its startup resource map and returns HTTP `404` for `/http-json.js` (and will not load the new `sense.py`) until restarted. Have the service owner schedule a restart while preserving any custom port, install prefix, label, and environment variables:
+   - macOS `launchd` service: `launchctl kickstart -k gui/$(id -u)/<label>` (default label `local.tracking-task.ui`)
+   - Linux / WSL2 `systemd --user` service: `systemctl --user restart tracking-task-ui`
+   - Foreground / manual service: stop and start `tt serve` again with your usual flags and environment
+
+   After restarting, reload the browser tab and confirm both `/app.js` and `/http-json.js` return HTTP `200` and the board loads normally.
+
+3. **Optional macOS LaunchAgent plist refresh**:
+   Restarting the existing `launchd` job in Step 2 is sufficient for `tt-sense` fallback (`~/.local/bin` and checkout `bin/tt`) to take effect. Only if you also want to prepend `~/.local/bin` (or a custom `--bin-dir`) to the plist `PATH`, preview with `./scripts/render-ui-plist --python /abs/path/to/python3` and reinstall with `./scripts/uninstall-ui && ./scripts/install-ui --python /abs/path/to/python3` (passing your existing `--port`, `--bin-dir`, and `TT_UI_LABEL` if customized).
+
+| Upgrade checklist | Auto-applied idempotently | Manual / opt-in |
+|---|---|---|
+| New CLIs | `tt sync events` and `tt sync update` conditional/receipt flags (`--expect-rev`, `--expect-cursor`, `--idempotency-key`, `--origin`, `--causation-id`, `--json`) are available through `tt` / `tt-sync` launchers once the ledger has `007_task_event_cursor.sql`. | Run `tt-sync board` once after upgrading before calling read-only `tt-sync events --since 0 --json` or machine-mode `tt-sync update --json`. |
+| New Skills | None | Paired users can run F-Team’s `factory-setup-doctor` in Upgrade Mode. |
+| New Hooks | None (`tt onboard install` preserves custom hooks). | None |
+| New Rules | Updated operational guidance in [LLM-TT-OPERATIONS.md](docs/LLM-TT-OPERATIONS.md), [PROJECT-ONBOARDING.md](docs/PROJECT-ONBOARDING.md), and [ARCHITECTURE.md](docs/ARCHITECTURE.md). | None |
+| New DB Migrations | **Task ledger (`tasks.sqlite3`)**: additive `007_task_event_cursor.sql` is auto-applied idempotently (with automatic `backup/tasks.pre-007-*.sqlite3` snapshot and `event` backfill) on the first `tt-sync` call such as `tt-sync board`. **Hub DB (`hub.sqlite3`)**: separate from task-ledger `007`, the first writable `connect_hub()` on an existing `v0.4.0` Hub DB automatically writes one `0600` backup (`backup/<db_stem>.pre-nudge-cols-<timestamp>.sqlite3`) before adding `task_state`, `task_stage`, and `task_last_at` to `nudge_cooldown` (idempotent; new DBs and subsequent opens create no backup; do not run task-ledger migrations against the Hub DB). | Run `tt-sync board` once before using `tt-sync events --since 0 --json` or `tt-sync update --json` on an existing `v0.4.0` task ledger. |
+| New Config Keys | `[sense]` adds defaults `nudge_backoff_multiplier = 2.0` and `nudge_max_cooldown_min = 480`; `[defaults] owner_bot` no longer falls back to placeholder `bot:Lead`. | **Required if Web UI is running**: restart the UI process after pulling `v0.4.1` (Step 2 above) and verify `/app.js` and `/http-json.js` both return `200`. Replace any placeholder `owner_bot = "bot:Lead"` in `~/.config/tt/factory.toml` with a concrete bot/label (e.g. `bot:ProjectLead`). Optional: set `TT_ALLOWED_ORIGINS` (comma-separated exact `http(s)://host[:port]` origins) for reverse-proxied UI access; optionally reinstall the macOS plist (Step 3 above) to also expose `~/.local/bin` in `launchd` `PATH`. |
 
 ## v0.3.0 → v0.4.0
 

@@ -5,6 +5,7 @@ import errno
 import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,7 @@ RESOURCES = {'/': ('index.html','text/html'), '/app.css': ('app.css','text/css')
              '/studio.css': ('studio.css','text/css'), '/studio.js': ('studio.js','text/javascript'),
              '/studio-scene.js': ('studio-scene.js','text/javascript'),
              '/router.js': ('router.js','text/javascript'), '/live.js': ('live.js','text/javascript'),
+             '/http-json.js': ('http-json.js','text/javascript'),
              '/projects.js': ('projects.js','text/javascript'),
              '/favicon.svg': ('favicon.svg','image/svg+xml'),
              '/fonts/Cubic_11.woff2': ('fonts/Cubic_11.woff2','font/woff2')}
@@ -111,6 +113,97 @@ STATIC_CACHE = 'no-cache'
 TASKS_CACHE_TTL = 2
 CSP = "default-src 'self'; frame-src https://www.youtube-nocookie.com https://www.youtube.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 BANNED = {6379,8570,8571,8590,8599,27017,27018}
+MAX_JSON_BODY = 262144
+_DRAIN_DEADLINE_SEC = 0.25
+_DRAIN_CHUNK_BYTES = 16384
+_ORIGIN_HOST_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*')
+_ORIGIN_PORT_RE = re.compile(r'[1-9][0-9]{0,4}')
+
+
+def _normalize_origin(value, *, allow_trailing_slash=False):
+    """Validate and normalize an exact http(s)://host[:port] origin, or return None.
+
+    Fail-closed on the raw input (no strip()): rejects any leading/trailing/internal whitespace
+    or control characters, wildcards, userinfo, paths (other than an optional single trailing slash
+    when parsing config), query/fragment, backslashes, and invalid IPv6 literals or ports.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value):
+        return None
+    if any(ch in value for ch in ('*', '?', '#', '\\', '@')):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ('http', 'https'):
+        return None
+    if not value.lower().startswith(scheme + '://'):
+        return None
+    if parts.query or parts.fragment or parts.username is not None or parts.password is not None:
+        return None
+    if parts.path not in (('', '/') if allow_trailing_slash else ('',)):
+        return None
+    netloc = parts.netloc
+    if not netloc:
+        return None
+    if netloc.startswith('['):
+        bracket_end = netloc.find(']')
+        if bracket_end <= 1:
+            return None
+        host_literal = netloc[1:bracket_end]
+        rest = netloc[bracket_end + 1:]
+        try:
+            ip = ipaddress.IPv6Address(host_literal)
+        except ValueError:
+            return None
+        host_out = f'[{ip.compressed}]'
+        if not rest:
+            port = None
+        elif rest.startswith(':') and _ORIGIN_PORT_RE.fullmatch(rest[1:]):
+            port = int(rest[1:])
+        else:
+            return None
+    else:
+        if '[' in netloc or ']' in netloc:
+            return None
+        if ':' in netloc:
+            host_part, _, port_part = netloc.partition(':')
+            if ':' in port_part or not _ORIGIN_PORT_RE.fullmatch(port_part):
+                return None
+            port = int(port_part)
+        else:
+            host_part, port = netloc, None
+        host_lower = host_part.lower()
+        if not _ORIGIN_HOST_RE.fullmatch(host_lower):
+            return None
+        host_out = host_lower
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if (scheme == 'http' and port == 80) or (scheme == 'https' and port == 443):
+        port = None
+    return f'{scheme}://{host_out}' if port is None else f'{scheme}://{host_out}:{port}'
+
+
+def parse_allowed_origins(raw):
+    """Parse comma-separated TT_ALLOWED_ORIGINS into a frozenset of exact normalized origins.
+
+    Only plain ASCII spaces around commas are trimmed; any control character (e.g. CR/LF/TAB)
+    or invalid origin entry is rejected fail-closed so a malformed value never widens the allowlist.
+    """
+    if not raw or not isinstance(raw, str):
+        return frozenset()
+    out = set()
+    for item in raw.split(','):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item):
+            continue
+        entry = item.strip(' ')
+        norm = _normalize_origin(entry, allow_trailing_slash=True)
+        if norm:
+            out.add(norm)
+    return frozenset(out)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -366,21 +459,68 @@ class Handler(BaseHTTPRequestHandler):
         except hook_spi.SpiError as exc:
             return self.reply(exc.http_status, dict(ok=False, code=exc.code, message=exc.safe_message()))
 
+    def _drain_small_body(self, *, clock=time.monotonic, max_seconds=_DRAIN_DEADLINE_SEC):
+        """Best-effort bounded drain of a small POST/PUT body before an early 4xx reply.
+
+        HTTP/1.0 closes the socket right after replying; closing while unread body bytes sit in the
+        receive buffer triggers TCP RST, which reverse proxies can turn into an empty 502.
+        A single monotonic deadline bounds total elapsed time across chunked read1() syscalls.
+        """
+        if 'Transfer-Encoding' in self.headers or 'Content-Length' not in self.headers:
+            return
+        length = self.header('Content-Length')
+        if not re.fullmatch('[0-9]{1,18}', length):
+            return
+        remaining = int(length)
+        if not (0 < remaining <= MAX_JSON_BODY):
+            return
+        prev = self.connection.gettimeout()
+        deadline = clock() + max_seconds
+        read_once = getattr(self.rfile, 'read1', None) or self.rfile.read
+        try:
+            while remaining > 0:
+                left = deadline - clock()
+                if left <= 0:
+                    break
+                self.connection.settimeout(left)
+                chunk = read_once(min(remaining, _DRAIN_CHUNK_BYTES))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (OSError, socket.timeout):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                self.connection.settimeout(prev)
+
     def json_body(self, host):
         """Shared POST checks (Origin, per-start CSRF token, JSON type, explicit bounded length)."""
-        require(self.header('Origin')=='http://'+host and secrets.compare_digest(
-            self.header('X-CSRF-Token').encode(),self.server.csrf.encode()),403,'origin','請重新載入頁面')
-        require(self.header('Content-Type').lower().replace(' ','') in
-                ('application/json','application/json;charset=utf-8'),415,'mime','請使用 JSON')
+        origin = self.header('Origin')
+        allowed_origins = getattr(self.server, 'allowed_origins', frozenset())
+        origin_ok = bool(origin) and (
+            origin == 'http://' + host
+            or (bool(allowed_origins) and _normalize_origin(origin, allow_trailing_slash=False) in allowed_origins)
+        )
+        if not origin_ok:
+            self._drain_small_body()
+            require(False, 403, 'origin', '來源網域未授權，請確認網址或重新載入頁面')
+        if not secrets.compare_digest(self.header('X-CSRF-Token').encode(), self.server.csrf.encode()):
+            self._drain_small_body()
+            require(False, 403, 'csrf', '頁面憑證已過期，請重新整理頁面後再送出')
+        if self.header('Content-Type').lower().replace(' ', '') not in (
+            'application/json', 'application/json;charset=utf-8',
+        ):
+            self._drain_small_body()
+            require(False, 415, 'mime', '請使用 JSON')
         require('Transfer-Encoding' not in self.headers)
-        require('Content-Length' in self.headers,411,'length','缺少長度')
+        require('Content-Length' in self.headers, 411, 'length', '缺少長度')
         length = self.header('Content-Length')
-        require(re.fullmatch('[0-9]{1,18}',length))
-        require(int(length)<=262144,413,'too_large','請求過大')
+        require(re.fullmatch('[0-9]{1,18}', length))
+        require(int(length) <= MAX_JSON_BODY, 413, 'too_large', '請求過大')
         raw = self.rfile.read(int(length))
-        require(len(raw)==int(length))
+        require(len(raw) == int(length))
         data = json.loads(raw.decode('utf-8'))
-        require(isinstance(data,dict))
+        require(isinstance(data, dict))
         return data
 
     def _handle_parallel(self, parts):
@@ -1192,19 +1332,30 @@ class _Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def bind(port=0, asset_ver=None):
+def bind(port=0, asset_ver=None, allowed_origins=None):
     ver = asset_ver if asset_ver is not None else events_module.compute_asset_ver(STATIC)
+    if allowed_origins is None:
+        origins = parse_allowed_origins(os.environ.get('TT_ALLOWED_ORIGINS', ''))
+    elif isinstance(allowed_origins, str):
+        origins = parse_allowed_origins(allowed_origins)
+    else:
+        origins = frozenset(
+            norm for item in allowed_origins
+            for norm in (_normalize_origin(item, allow_trailing_slash=True),) if norm
+        )
     if port:
         # Fixed port (managed launcher): validate, never fall back to a random or wider address.
         if not 1024 <= port <= 65535 or port in BANNED:
             raise ValueError('port not allowed')
         http = _Server(('127.0.0.1',port),Handler)
         http.asset_ver = ver
+        http.allowed_origins = origins
         return http
     while True:
         http = _Server(('127.0.0.1',0),Handler)
         if http.server_port not in BANNED:
             http.asset_ver = ver
+            http.allowed_origins = origins
             return http
         http.server_close()
 

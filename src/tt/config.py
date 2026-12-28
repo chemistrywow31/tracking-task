@@ -273,6 +273,9 @@ class SenseConfig:
     # escalation recipient instead of being re-nudged every cooldown. 0 disables the count cap.
     max_nudges: int = 2
     stop_after_escalation: bool = True
+    # Stepped/exponential backoff for consecutive stall nudges (1.0 = flat cooldown, 2.0 = 1x, 2x, 4x...).
+    nudge_backoff_multiplier: float = 2.0
+    nudge_max_cooldown_min: float = 480.0
     # Extra words (besides the built-in generic ones) that mark a `wait_for` as waiting on a person
     human_hold_keywords: tuple[str, ...] = ()
 
@@ -344,7 +347,7 @@ class FactoryConfig:
     paired_tasks_db: Path = field(default_factory=lambda: DEFAULT_TASKS_DB.expanduser())
     paired_hub_db: Path = field(default_factory=lambda: DEFAULT_HUB_DB.expanduser())
     hub_db_from_env: bool = False
-    default_owner_bot: str = "bot:Lead"
+    default_owner_bot: str = ""
     architect_bot: str = "bot:Architect"
     escalation_bot: str = "bot:Coordinator"
     runner_cli: str = ""
@@ -727,6 +730,8 @@ def load_config(config_path: Path | str | None = None, *, strict: bool = False) 
         headless_session_ttl_sec=max(0, _as_int(sense_sec.get("headless_session_ttl_sec"), 900)),
         max_nudges=max(0, _as_int(sense_sec.get("max_nudges"), 2)),
         stop_after_escalation=_as_bool(sense_sec.get("stop_after_escalation"), True),
+        nudge_backoff_multiplier=max(1.0, _as_float(sense_sec.get("nudge_backoff_multiplier"), 2.0)),
+        nudge_max_cooldown_min=max(0.0, _as_float(sense_sec.get("nudge_max_cooldown_min"), 480.0)),
         human_hold_keywords=tuple(
             k.lower() for k in _as_str_tuple(sense_sec.get("human_hold_keywords")) if k.strip()
         ),
@@ -790,7 +795,7 @@ def load_config(config_path: Path | str | None = None, *, strict: bool = False) 
         paired_hub_db=Path(hub_cfg or str(DEFAULT_HUB_DB)).expanduser(),
         hub_db_from_env=bool(hub_env),
         hub_db_configured=hub_db_configured,
-        default_owner_bot=str(defaults_sec.get("owner_bot") or "bot:Lead").strip(),
+        default_owner_bot=str(defaults_sec.get("owner_bot") or "").strip(),
         architect_bot=str(defaults_sec.get("architect_bot") or "bot:Architect").strip(),
         escalation_bot=str(defaults_sec.get("escalation_bot") or "bot:Coordinator").strip(),
         runner_cli=str(defaults_sec.get("runner_cli") or "").strip(),

@@ -320,7 +320,7 @@ Once `tt doctor --strict` exits `0` and the §4 smoke test passes, onboard the f
 
 1. **Register the project in `~/.config/tt/factory.toml`** (`chmod 600`, strictly outside Git):
    - Add `[projects.<slug>]` with `repo`, `owner_bot`, `aliases`, `confidential = false|true` (plus `redline_note` and a `[confidential]` block when `confidential = true`), and check `[defaults]` (`owner_bot`, `architect_bot`, `escalation_bot`).
-   - Under **Mode A / Mode B** (no Orca bots), `owner_bot` can stay a logical label (for example `"bot:Lead"` or a runner name); `tt-sync`, `tt-serve`, and `tt-sense` operate identically without Orca.
+   - Under **Mode A / Mode B** (no Orca bots), `owner_bot` can stay a concrete logical label (for example `"bot:Coordinator"` or `"bot:ProjectLead"`); `tt-sync`, `tt-serve`, and `tt-sense` operate identically without Orca.
 2. **Register the root task & vertical slices**:
    ```bash
    tt-sync board <slug>                                                             # check open work first

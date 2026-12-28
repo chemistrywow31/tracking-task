@@ -40,10 +40,13 @@ class ModelDispatchTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.db = self.root / "ledger.sqlite3"
+        factory_toml = self.root / "factory.toml"
+        factory_toml.write_text('[projects.alpha]\nowner_bot = "bot:AlphaLead"\n', encoding="utf-8")
         env = patch.dict(
             os.environ,
             HOME=str(self.root),
             TT_CONFIG_DIR=str(self.root / "config"),
+            TT_FACTORY_CONFIG=str(factory_toml),
             TT_DB_PATH=str(self.db),
             TT_HUB_DB=str(self.root / "hub.sqlite3"),
             TT_STATE_ROOT=str(self.root),

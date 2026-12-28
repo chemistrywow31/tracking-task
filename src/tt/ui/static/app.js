@@ -8,6 +8,7 @@ import {createProjectModal} from './projects.js';
 import {renderGroupsView,renderDrawerExtras,createGroupModal} from './groups.js';
 import {createGlobalModelSettingsController,createTaskModelTabController} from './model-settings.js';
 import {captureScrollState} from './scroll-guard.js';
+import {readJsonResponse,buildHttpError,buildInvalidJsonError} from './http-json.js';
 // 實況／辦公室／魔導公會三個重模組改為進入該視圖才下載：總覽、列表、看板首載不帶這些程式碼。
 // 載入成功後留在 viewModules（之後同步取用）；載入失敗不快取，下次進入視圖會重試。
 const VIEW_MODULE_LOADERS={
@@ -323,7 +324,10 @@ function notice(text,undo){
 const time=sec=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(sec*1000));
 async function api(path,body){
   const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':document.querySelector('meta[name=csrf]').content},body:JSON.stringify(body)}:{});
-  const data=await r.json();if(!r.ok)throw Object.assign(new Error(data.message),{status:r.status},data);return data;
+  const parsed=await readJsonResponse(r);
+  if(!parsed.ok)throw buildHttpError(parsed.data,parsed.status,body?'操作未儲存':'載入失敗');
+  if(parsed.invalidJson)throw buildInvalidJsonError(parsed.status);
+  return parsed.data;
 }
 // /api/tasks 是最大的一包（500 個任務約 1 MB）。記住上次的 ETag 與原文，下次帶 If-None-Match：資料沒變時伺服器回空的 304，
 // 就用手上那份原文重新 parse（呼叫端拿到的仍是全新物件，不會共用到被改過的舊物件）。回應本身仍是 no-store，瀏覽器不存。
@@ -331,10 +335,11 @@ let tasksEtag='',tasksText='';
 async function apiTasks(){
   const r=await fetch('/api/tasks',tasksEtag?{headers:{'If-None-Match':tasksEtag}}:{});
   if(r.status===304&&tasksText)return JSON.parse(tasksText);
-  const text=await r.text(),data=JSON.parse(text);
-  if(!r.ok)throw Object.assign(new Error(data.message),data);
-  tasksEtag=r.headers.get('ETag')||'';tasksText=tasksEtag?text:'';
-  return data;
+  const parsed=await readJsonResponse(r);
+  if(!parsed.ok)throw buildHttpError(parsed.data,parsed.status,'載入失敗');
+  if(parsed.invalidJson||!parsed.data||typeof parsed.data!=='object')throw buildInvalidJsonError(parsed.status);
+  tasksEtag=r.headers.get('ETag')||'';tasksText=tasksEtag?parsed.text:'';
+  return parsed.data;
 }
 const url=id=>'/api/tasks/'+encodeURIComponent(id);
 const task=id=>tasks.find(t=>t.id===id);

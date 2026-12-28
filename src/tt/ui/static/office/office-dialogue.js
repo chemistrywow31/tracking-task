@@ -30,6 +30,12 @@ import {
   restoreFocusTarget,
 } from '../scroll-guard.js';
 import {
+  readJsonResponse,
+  tryReadJsonResponse,
+  buildHttpError,
+  buildInvalidJsonError,
+} from '../http-json.js';
+import {
   el,
   makeIcon,
   isTypingTarget,
@@ -167,7 +173,7 @@ export function createOfficeDialogue(ctx) {
     const resp = await win.fetch(`/api/office/blocked-asks${refresh ? '?refresh=1' : ''}`, {
       headers: { Accept: 'application/json' },
     });
-    return resp.ok ? resp.json() : null;
+    return tryReadJsonResponse(resp);
   }
 
   // Never awaited by a render: the deck and the drawer paint first and take the asks when they arrive
@@ -259,13 +265,17 @@ export function createOfficeDialogue(ctx) {
       },
       body: JSON.stringify(payload),
     });
-    const body = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      const err = new Error(formatAskErrorDetail(body, '回覆送出失敗，請再試一次'));
-      err.status = resp.status;
-      err.code = typeof body?.code === 'string' ? body.code : '';
-      err.detail = typeof body?.detail === 'string' ? body.detail.trim() : '';
+    const parsed = await readJsonResponse(resp);
+    const body = parsed.data && typeof parsed.data === 'object' ? parsed.data : {};
+    if (!parsed.ok) {
+      const err = new Error(formatAskErrorDetail(body, '回覆送出失敗，請再試一次', parsed.status));
+      err.status = parsed.status;
+      err.code = typeof body.code === 'string' ? body.code : '';
+      err.detail = typeof body.detail === 'string' ? body.detail.trim() : '';
       throw err;
+    }
+    if (parsed.invalidJson) {
+      throw buildInvalidJsonError(parsed.status);
     }
     return body;
   }
@@ -907,8 +917,11 @@ export function createOfficeDialogue(ctx) {
           method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': readCsrfToken() },
           body: JSON.stringify({ ask_id: ask.ask_id, request_id: makeAskRequestId(), wait_token: ask.wait_token }),
         });
-        const data = await response.json();
-        if (!response.ok || !data.ok) throw new Error(data.message || '操作失敗');
+        const parsed = await readJsonResponse(response);
+        if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, '操作失敗');
+        if (parsed.invalidJson || !parsed.data || typeof parsed.data !== 'object') throw buildInvalidJsonError(parsed.status);
+        const data = parsed.data;
+        if (!data.ok) throw new Error(data.message || '操作失敗');
         draft.error = '';
         if (cli) {
           if (data.dismissed) state.handlers.approvalFeed?.remove(ask.ask_id);

@@ -39,7 +39,6 @@ RGBA_COLOR_RE = re.compile(r'^rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s
 PACK_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{1,39}$')
 FLOOR_KEY_RE = re.compile(r'^[0-9]$')
 ENV_VAR_RE = re.compile(r'^[A-Z][A-Z0-9_]{1,63}$')
-RECIPIENT_RE = re.compile(r'^[A-Za-z0-9:._-]{1,80}$')
 PROJECT_CODE_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 MAX_EXTERNAL_PACKS = 32
 MAX_PACK_JSON_BYTES = 128 * 1024
@@ -2441,8 +2440,19 @@ def _run_agent_relay(db_path, task_id, project, target_role, message, hub_path=N
 
         resolved = model_dispatch.resolve_task_effective_model(db_path, task_id, **(model_options or {}))
         if mode == 'cw_mail_orca':
-            recipient = str(route.get('recipient') or '').strip()
-            if recipient and RECIPIENT_RE.fullmatch(recipient):
+            raw_recipient = route.get('recipient')
+            recipient = raw_recipient if isinstance(raw_recipient, str) else ''
+            if recipient:
+                try:
+                    recipient = sense_module._validate_ui_mail_recipient(recipient)
+                except ValueError as exc:
+                    return {
+                        'mode': 'cw_mail_orca',
+                        'status': 'skipped',
+                        'target': recipient.strip(),
+                        'reason': 'invalid_recipient',
+                        'detail': str(exc),
+                    }
                 if os.environ.get('TT_TEST_SANDBOX') == '1' and not os.environ.get('CW_MAIL_BIN'):
                     return {'mode': 'cw_mail_orca', 'status': 'skipped', 'target': recipient, 'reason': 'sandbox'}
                 resolved_hub = sense_module.hub_db_path(hub_path)

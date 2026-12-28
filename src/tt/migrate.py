@@ -1,12 +1,13 @@
 """Apply the tracker UI migration to an explicitly selected phase-one database."""
 import argparse
 import os
-from pathlib import Path
 import re
 import sqlite3
 import tempfile
 import time
 import uuid
+from contextlib import closing
+from pathlib import Path
 
 NAME = '001_ui_controls'
 SOURCE = Path(__file__).resolve().parent / 'migrations' / (NAME + '.sql')
@@ -14,8 +15,6 @@ DDL = [s.strip() for s in SOURCE.read_text().split(';') if s.strip()]
 NAME_002 = '002_model_routing'
 SOURCE_002 = Path(__file__).resolve().parent / 'migrations' / (NAME_002 + '.sql')
 DDL_002 = [s.strip() for s in SOURCE_002.read_text().split(';') if s.strip()]
-# A function, so every call sees DDL lists patched by tests.
-MIGRATIONS = lambda: [(NAME, DDL), (NAME_002, DDL_002)]
 # 003 is opt-in: only `track migrate --task-parallel` installs it; connect/serve and bare migrate never do.
 NAME_003 = '003_task_parallel'
 SOURCE_003 = Path(__file__).resolve().parent / 'migrations' / (NAME_003 + '.sql')
@@ -24,6 +23,11 @@ DDL_003 = [s.strip() for s in SOURCE_003.read_text().split(';') if s.strip()]
 NAME_005_AI = '005_ai_native_harness'
 SOURCE_005_AI = Path(__file__).resolve().parent / 'migrations' / (NAME_005_AI + '.sql')
 DDL_005_AI = [s.strip() for s in SOURCE_005_AI.read_text().split(';') if s.strip()]
+
+
+def MIGRATIONS():
+    """Read the current core DDL lists on each call, including test overrides."""
+    return [(NAME, DDL), (NAME_002, DDL_002)]
 
 
 def signature(sql):
@@ -109,7 +113,9 @@ NAME_004 = '004_projects_ui'
 def ensure_projects_ui(path):
     """Opt-in 004 (project list for the overview): core 001/002 first, then 004 with its own backup."""
     ensure_migrated(path)
-    from tt.ui import projects  # lazy: the UI package depends on this module, not the other way round
+    # Lazy import because the UI package depends on this module.
+    from tt.ui import projects
+
     return projects.apply_004(path)
 
 
@@ -121,6 +127,66 @@ def ensure_req_groups(path):
     ensure_migrated(path)
     from . import groups
     return groups.apply_006(path)
+
+
+NAME_007 = '007_task_event_cursor'
+SOURCE_007 = SOURCE.with_name(NAME_007 + '.sql')
+# The last statement is a trigger with an internal semicolon.
+_prefix, _trigger = SOURCE_007.read_text().split('CREATE TRIGGER ')
+DDL_007 = [s.strip() for s in _prefix.split(';') if s.strip()]
+TRIGGER_007 = 'CREATE TRIGGER ' + _trigger.strip()
+
+
+def task_sync_supported(db):
+    """False for an untouched ledger. Never treat a partial installation as pending."""
+    objects = dict(db.execute("""SELECT name, sql FROM sqlite_schema WHERE name IN
+        ('schema_migration','event','task_event_cursor','task_event_by_task',
+         'task_event_by_project','task_event_cursor_after_insert')"""))
+    recorded = 'schema_migration' in objects and db.execute(
+        'SELECT 1 FROM schema_migration WHERE name=?', (NAME_007,)).fetchone()
+    if not recorded and objects.keys() <= {'schema_migration', 'event'}:
+        return False
+    trigger = objects.get('task_event_cursor_after_insert') or ''
+    if (not recorded or 'event' not in objects or missing(db, DDL_007)
+            or signature(trigger.rstrip(';')) != signature(TRIGGER_007.rstrip(';'))):
+        raise ValueError('Incomplete or incompatible task event cursor migration')
+    return True
+
+
+def ensure_task_sync(path, db=None):
+    """Install 007 on a core ledger, sharing the caller's idle connection when available."""
+    path = Path(path).resolve()
+    if db is None:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)) as conn:
+            return ensure_task_sync(path, conn)
+    with db:
+        db.execute('BEGIN')
+        current = task_sync_supported(db)
+        db.rollback()
+        if current:
+            return 'already_applied'
+        db.execute('BEGIN IMMEDIATE')
+        if task_sync_supported(db):
+            db.rollback()
+            return 'already_applied'
+        if not applied_all(db) or not db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='event'").fetchone():
+            raise ValueError('Task event cursors require a migrated task ledger')
+        backup(path, '007')
+        for statement in DDL_007:
+            db.execute(statement)
+        inserted = db.execute("""INSERT INTO task_event_cursor(task_id,project,source,kind,happened_at)
+            SELECT e.task_id,t.project,e.source,e.kind,e.happened_at
+            FROM event e JOIN task t ON t.id=e.task_id ORDER BY e.rowid""")
+        if inserted.rowcount != db.execute('SELECT COUNT(*) FROM event WHERE task_id IS NOT NULL').fetchone()[0]:
+            raise ValueError('Incomplete task event backfill')
+        db.execute(TRIGGER_007)
+        if db.execute('PRAGMA foreign_key_check').fetchone():
+            raise ValueError('Foreign key check failed')
+        db.execute('INSERT INTO schema_migration VALUES (?,?)', (NAME_007, int(time.time())))
+        if not task_sync_supported(db):
+            raise ValueError('Task event cursor verification failed')
+    return 'applied'
 
 
 def task_parallel_supported(db):

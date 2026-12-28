@@ -603,11 +603,14 @@ print(json.dumps({{'id': 'mail-001', 'status': 'pending', 'woke': True}}))
         self.assertEqual(after_task['ui_rev'], before_rev + 1)
         self.assertTrue(any(ev['kind'] == 'nudge' and ev['source'] == 'ui' for ev in after_task['events']))
 
-        # Default owner bot for unknown project
+        # Placeholder default owner bot (bot:Lead) for unknown project MUST be blocked with 422 before calling cw-mail
+        mail_args_file.unlink()
         with patch.dict(os.environ, {'CW_MAIL_BIN': str(mail_stub)}):
             status2, _, res2 = self._call(srv, 'POST', '/api/tasks/unknown-proj-1/nudge', {}, csrf=True)
-        self.assertEqual(status2, 200)
+        self.assertEqual(status2, 422)
+        self.assertEqual(res2['code'], 'invalid_recipient')
         self.assertEqual(res2['target_bot'], 'bot:Lead')
+        self.assertFalse(mail_args_file.exists(), 'cw-mail must not be invoked for placeholder recipient bot:Lead')
 
         # Regression (HIGH #2): confidential project draft task MUST pass --scope project:sec_audit
         draft_id = 'draft-' + '-'.join(('11111111', '2222', '4333', '8444', '555555555555'))
@@ -804,14 +807,14 @@ print(json.dumps({{'ok': True, 'woke': True}}))
         self.assertEqual(st_spec, 201)
         self.assertEqual(created_spec['next_action'], '待指揮官拆解規劃')
         self.assertEqual(created_spec['relay']['relay_status'], 'dispatched')
-        self.assertEqual(created_spec['relay']['target_bot'], 'bot:Lead')
+        self.assertEqual(created_spec['relay']['target_bot'], 'bot:Coordinator')
 
         deadline = time.monotonic() + 3.0
         while not relay_file.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertTrue(relay_file.exists(), 'non-blocking instant relay thread did not invoke cw-mail stub')
         rec = json.loads(relay_file.read_text())
-        self.assertEqual(rec[rec.index('--to') + 1], 'bot:Lead')
+        self.assertEqual(rec[rec.index('--to') + 1], 'bot:Coordinator')
         self.assertEqual(rec[rec.index('--scope') + 1], 'project:ops')
         self.assertIn('--wake', rec)
 
@@ -1199,6 +1202,141 @@ print(json.dumps({{'ok': True, 'woke': True}}))
         self.assertEqual(st_rw, 200)
         self.assertEqual(res_rw['stage'], 'dispatch')
         self.assertEqual(res_rw['segment'], 'spec')
+
+    def test_ui_recipient_guard_blocks_bot_lead_and_bare_names_and_routes_spec_to_dispatcher(self):
+        import subprocess
+
+        from tt.ui import office as office_mod
+        from tt.ui import sense as sense_mod
+        _seed_hub_db(self.hub_path, self.now)
+        srv = self._start_server(self.hub_path)
+
+        called_argv = []
+        sent_event = threading.Event()
+
+        def fake_mail_run(argv, **kwargs):
+            res = subprocess.CompletedProcess(argv, 0, json.dumps({'ok': True}), '')
+            called_argv.append(list(argv))
+            sent_event.set()
+            return res
+
+        # 1) Unconfigured factory.toml (no defaults.owner_bot): never invents bot:Lead
+        minimal_cfg = Path(self.folder.name) / 'minimal-factory.toml'
+        minimal_cfg.write_text(
+            '[defaults]\n'
+            'dispatcher_bot = "bot:Router"\n'
+            'escalation_bot = "bot:Coordinator"\n',
+            encoding='utf-8',
+        )
+        with (
+            patch.dict(os.environ, {'TT_FACTORY_CONFIG': str(minimal_cfg), 'CW_MAIL_BIN': '/bin/echo'}),
+            patch.object(sense_mod.subprocess, 'run', side_effect=fake_mail_run),
+        ):
+            self.assertEqual(sense['owner_bot_for']('unmapped-proj'), '')
+            self.assertEqual(sense['_default_spec_bot'](), 'bot:Router')
+
+            # Manual nudge on unmapped project returns 422 without invoking cw-mail
+            st_nudge, _, res_nudge = self._call(srv, 'POST', '/api/tasks/unknown-proj-1/nudge', {}, csrf=True)
+            self.assertEqual(st_nudge, 422)
+            self.assertEqual(res_nudge['code'], 'invalid_recipient')
+            self.assertEqual(called_argv, [])
+
+            # Quick dispatch for unmapped dev project skips async relay cleanly (never sends to bot:Lead)
+            st_dev, _, res_dev = self._call(
+                srv, 'POST', '/api/studio/dispatch',
+                {'request_id': str(uuid.uuid4()), 'project': 'orphan-proj', 'title': '未設定專案測試', 'stage': 'dev', 'wake': True},
+                csrf=True,
+            )
+            self.assertEqual(st_dev, 201)
+            self.assertEqual(res_dev['relay']['relay_status'], 'skipped')
+            self.assertEqual(res_dev['relay']['reason'], 'invalid_recipient')
+            self.assertEqual(called_argv, [])
+
+            # Office relay config with explicit placeholder, whitespace, or bare name is blocked before spawning cw-mail
+            for bad_rec in ('bot:Lead', 'bot:TBD', 'Ops', ' bot:Router', 'remote:hub-host:Bot:Ops'):
+                relay_cfg = Path(self.folder.name) / 'office-relay-bad.json'
+                relay_cfg.write_text(
+                    json.dumps({'default': {'mode': 'cw_mail_orca', 'recipient': bad_rec}}),
+                    encoding='utf-8',
+                )
+                out = office_mod._run_agent_relay(
+                    self.db_path,
+                    'alpha-stalled-1',
+                    'alpha',
+                    'dev',
+                    '請接手處理',
+                    hub_path=self.hub_path,
+                    relay_config_path=relay_cfg,
+                )
+                self.assertEqual(out['status'], 'skipped', bad_rec)
+                self.assertEqual(out['reason'], 'invalid_recipient', bad_rec)
+            self.assertEqual(called_argv, [])
+
+            # Quick dispatch for stage=dispatch routes to configured dispatcher_bot (bot:Router), never bot:Lead
+            st_disp, _, res_disp = self._call(
+                srv, 'POST', '/api/studio/dispatch',
+                {'request_id': str(uuid.uuid4()), 'project': 'orphan-proj', 'title': '總指揮受理派工', 'stage': 'dispatch', 'wake': True},
+                csrf=True,
+            )
+            self.assertEqual(st_disp, 201)
+            self.assertEqual(res_disp['relay']['relay_status'], 'dispatched')
+            self.assertEqual(res_disp['relay']['target_bot'], 'bot:Router')
+            self.assertTrue(sent_event.wait(2.0), 'instant relay thread did not invoke mail subprocess')
+            self.assertEqual(len(called_argv), 1)
+            argv = called_argv[0]
+            self.assertEqual(argv[argv.index('--to') + 1], 'bot:Router')
+
+    def test_issue10_resolve_binary_launchd_minimal_path_and_repo_fallback(self):
+        from tt.ui import sense as sense_mod
+
+        fake_home = Path(self.folder.name) / 'launchd-home'
+        local_bin = fake_home / '.local' / 'bin'
+        shared_hooks = fake_home / '.orca' / 'shared-hooks'
+        local_bin.mkdir(parents=True)
+        shared_hooks.mkdir(parents=True)
+
+        minimal_env = {'HOME': str(fake_home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'TT_SENSE_BIN': ''}
+
+        # 1) When neither shared-hooks nor ~/.local/bin has tt-sense, fall back to same-repo bin/tt
+        with patch.dict(os.environ, minimal_env, clear=False), patch.object(Path, 'home', return_value=fake_home):
+            resolved_repo = sense_mod.resolve_binary('TT_SENSE_BIN', 'tt-sense')
+            self.assertEqual(resolved_repo, sense_mod._REPO_TT_BIN)
+            # Non-tt helper binaries do NOT falsely fall back to bin/tt
+            self.assertIsNone(sense_mod.resolve_binary('CW_MAIL_BIN', 'cw-mail'))
+
+            # End-to-end run_sense using the repo bin/tt fallback under minimal launchd PATH
+            status, payload = sense_mod.run_sense(str(self.db_path), hub_path=str(self.hub_path))
+            self.assertEqual(status, 200, payload)
+            self.assertTrue(payload['ok'])
+            self.assertIn('sense', payload)
+
+        # 2) Directory or non-executable file at ~/.local/bin/tt-sense is safely skipped -> falls back to repo bin/tt
+        dir_cand = local_bin / 'tt-sense'
+        dir_cand.mkdir()
+        with patch.dict(os.environ, minimal_env, clear=False), patch.object(Path, 'home', return_value=fake_home):
+            self.assertEqual(sense_mod.resolve_binary('TT_SENSE_BIN', 'tt-sense'), sense_mod._REPO_TT_BIN)
+        dir_cand.rmdir()
+
+        non_exec = local_bin / 'tt-sense'
+        non_exec.write_text('#!/bin/sh\necho hi\n', encoding='utf-8')
+        non_exec.chmod(0o644)
+        with patch.dict(os.environ, minimal_env, clear=False), patch.object(Path, 'home', return_value=fake_home):
+            self.assertEqual(sense_mod.resolve_binary('TT_SENSE_BIN', 'tt-sense'), sense_mod._REPO_TT_BIN)
+
+        # 3) Executable ~/.local/bin/tt-sense is found under minimal launchd PATH (precedes repo fallback)
+        non_exec.chmod(0o755)
+        with patch.dict(os.environ, minimal_env, clear=False), patch.object(Path, 'home', return_value=fake_home):
+            self.assertEqual(sense_mod.resolve_binary('TT_SENSE_BIN', 'tt-sense'), non_exec)
+
+        # 4) Existing precedence preserved: ~/.orca/shared-hooks > ~/.local/bin
+        hook_bin = _make_stub_script(shared_hooks, 'tt-sense', 'print("{}")\n')
+        with patch.dict(os.environ, minimal_env, clear=False), patch.object(Path, 'home', return_value=fake_home):
+            self.assertEqual(sense_mod.resolve_binary('TT_SENSE_BIN', 'tt-sense'), hook_bin)
+
+        # 5) Explicit env var invalid path fails closed (never silently falls back)
+        bad_env = {**minimal_env, 'TT_SENSE_BIN': str(fake_home / 'does-not-exist')}
+        with patch.dict(os.environ, bad_env, clear=False), patch.object(Path, 'home', return_value=fake_home):
+            self.assertIsNone(sense_mod.resolve_binary('TT_SENSE_BIN', 'tt-sense'))
 
 
 if __name__ == '__main__':

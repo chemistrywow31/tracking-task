@@ -58,6 +58,14 @@ class StudioConsoleApiTests(unittest.TestCase):
         PROJECTS['apply_004'](self.db_path)
         MIGRATE['ensure_req_groups'](self.db_path)
         self.hub_path = Path(self.folder.name) / 'hub.sqlite3'
+        self.factory_cfg = Path(self.folder.name) / 'factory.toml'
+        self.factory_cfg.write_text(
+            '[projects.alpha]\nowner_bot = "bot:AlphaLead"\n\n[projects.beta]\nowner_bot = "bot:BetaLead"\n',
+            encoding='utf-8',
+        )
+        cfg_patch = patch.dict(os.environ, {'TT_FACTORY_CONFIG': str(self.factory_cfg)})
+        cfg_patch.start()
+        self.addCleanup(cfg_patch.stop)
         self.now = int(time.time())
 
         db = sqlite3.connect(self.db_path)

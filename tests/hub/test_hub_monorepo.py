@@ -103,7 +103,7 @@ class ConfigTests(unittest.TestCase):
         missing = self.tmp_path / "does-not-exist.toml"
         cfg = cfg_mod.load_config(missing)
         self.assertFalse(cfg.config_loaded)
-        self.assertEqual(cfg.default_owner_bot, "bot:Lead")
+        self.assertEqual(cfg.default_owner_bot, "")
         self.assertTrue(cfg.is_confidential_scope("confidential"))
         self.assertEqual(cfg.sense.nudge_cooldown_min, 30.0)
 
@@ -706,7 +706,7 @@ class MailAndMcpTests(unittest.TestCase):
     def test_mail_lifecycle_and_offline_flush(self) -> None:
         sent = store.mail_send(
             self.hub_db,
-            from_agent="bot:Lead",
+            from_agent="bot:ApiLead",
             to_agent="cli:worker",
             subject="Review PR #42",
             body="Please inspect API pagination changes.",
@@ -719,7 +719,7 @@ class MailAndMcpTests(unittest.TestCase):
 
         dup = store.mail_send(
             self.hub_db,
-            from_agent="bot:Lead",
+            from_agent="bot:ApiLead",
             to_agent="cli:worker",
             subject="Review PR #42",
             body="Duplicate",
@@ -746,7 +746,7 @@ class MailAndMcpTests(unittest.TestCase):
             body="Approved with zero HIGH issues.",
             config=self.cfg,
         )
-        self.assertEqual(rep["mail"]["to_agent"], "bot:Lead")
+        self.assertEqual(rep["mail"]["to_agent"], "bot:ApiLead")
         self.assertEqual(rep["mail"]["thread_ref"], mid)
         self.assertTrue(rep["mail"]["subject"].startswith("Re: "))
 

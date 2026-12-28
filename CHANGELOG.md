@@ -2,6 +2,40 @@
 
 [Upgrade instructions](UPGRADE.md) give the command that applies the automatic column. Check [VERSION](VERSION) for the current release.
 
+## [0.4.1] — v0.4.0 → v0.4.1
+
+This patch release hardens Web UI error handling and reverse-proxy origin support, converges decision-card lifecycle retirement, ensures `tt-sense` resolves cleanly under minimal `launchd` environments once the UI process is restarted on `v0.4.1` (without reinstalling plists), adds task-level optimistic-concurrency updates and event replay (`007_task_event_cursor.sql`), adds stepped stall-nudge backoff (with automatic `0600` pre-upgrade Hub backup before adding `nudge_cooldown` columns) and unified mailbox recipient validation, and improves Office World NPC diagonal routing.
+
+### Highlights
+- **Web UI error handling & reverse-proxy origin allowlist (Addresses community issue #8)**:
+  - Unified non-JSON and non-2xx HTTP error handling across frontend views via [http-json.js](src/tt/ui/static/http-json.js), surfacing decision query failures cleanly instead of crashing on non-JSON responses. **Upgrade note**: restart any running Web UI process after pulling `v0.4.1` so the server registers `/http-json.js` alongside `/app.js`, then reload the page and confirm both return HTTP `200`.
+  - Added explicit opt-in reverse-proxy origin support via comma-separated `TT_ALLOWED_ORIGINS` (strict fail-closed validation on exact `http(s)://host[:port]` origins) while keeping the `127.0.0.1` loopback bind, `Host` allowlist, and `X-CSRF-Token` check enforced.
+  - Separated HTTP `403` diagnostics for `origin` vs `csrf` rejections and added bounded request-body draining (`250ms` deadline / `256 KiB` cap) so early-4xx responses return cleanly without connection resets.
+- **Decision-card lifecycle convergence & CLI guardrails (Addresses community issue #9)**:
+  - Leaving `decision` state via `tt sync update` (or UI transitions) now automatically retires unanswered open `decision` cards on that task while preserving independent non-decision confirmation cards.
+  - Tightened decision-card scope, CLI conflict gates, answer guards, and read-side stale-card filtering to prevent invisible or lingering decision cards.
+- **Minimal-PATH `tt-sense` resolution & macOS UI LaunchAgent PATH (Addresses community issue #10)**:
+  - `resolve_binary()` in [sense.py](src/tt/ui/sense.py) now falls back to `~/.local/bin/<name>` and the checkout’s own `bin/tt` (`tt sense`) when `PATH` is minimal (such as macOS `launchd`), taking effect after restarting the running UI process without needing to reinstall the LaunchAgent plist.
+  - [render-ui-plist](scripts/render-ui-plist) and [install-ui](scripts/install-ui) now prepend `$HOME/.local/bin` (configurable via `--bin-dir`) to the generated LaunchAgent `PATH` for fresh or optional reinstalls.
+- **Task-level conditional updates, idempotent receipts & event replay (`007_task_event_cursor.sql`)**:
+  - Added additive SQLite migration [007_task_event_cursor.sql](src/tt/migrations/007_task_event_cursor.sql) (`task_event_cursor` table, per-task/per-project indexes, and `task_event_cursor_after_insert` trigger with automatic `backup/tasks.pre-007-*.sqlite3` snapshot and backfill), auto-applied idempotently on the first `tt-sync` call such as `tt-sync board`.
+  - Added `tt sync events` (`--since`, `--limit`, `--task`, `--project`, `--json`) for incremental cursor replay and `tt sync update` conditional/idempotent receipt flags (`--expect-rev`, `--expect-cursor`, `--idempotency-key`, `--origin`, `--causation-id`, `--json`; exit `5` on CAS/cursor/idempotency conflict). Run `tt-sync board` once after upgrading an existing ledger before invoking read-only `tt-sync events` or machine-mode `tt-sync update --json`.
+- **Stepped stall-nudge backoff, stall recovery, Hub pre-upgrade backup & unified mailbox recipient guard**:
+  - Added stepped/exponential cooldown backoff for consecutive stall nudges (`nudge_backoff_multiplier`, `nudge_max_cooldown_min`), automatic stall-reset on recovery, and project-scoped order-independent shared review/worker binding in `tt sense`.
+  - Added automatic `0600` pre-upgrade SQLite backup (`backup/<db_stem>.pre-nudge-cols-<timestamp>.sqlite3`) in [store.py](src/tt/hub/store.py) before adding `task_state`, `task_stage`, and `task_last_at` to `nudge_cooldown` on an existing `v0.4.0` Hub DB (idempotent; skipped on fresh DBs and subsequent opens).
+  - Enforced unified mailbox recipient validation across `tt mail`, `tt mcp`, `tt hubd`, `tt sense`, `tt sre`, and the Web UI: rejects placeholder recipients such as `bot:Lead`, trims unstripped targets, handles read-only legacy DBs safely, and hardens offline queue / SRE writeback paths.
+- **Office World NPC diagonal routing & side-walk sprite stability**:
+  - Improved Office World NPC diagonal pathfinding routes and stabilized the side-walk sprite frames (`right_walk_b.png`, `right_walk_b_z.png`).
+
+| Upgrade checklist | Auto-applied idempotently | Manual / opt-in |
+|---|---|---|
+| New CLIs | `tt sync events` subcommand and `tt sync update` conditional/receipt flags (`--expect-rev`, `--expect-cursor`, `--idempotency-key`, `--origin`, `--causation-id`, `--json`) are available through existing `tt` / `tt-sync` launchers once `007_task_event_cursor.sql` is applied. | Run `tt-sync board` once on an existing `v0.4.0` ledger before calling read-only `tt-sync events --since 0 --json` or machine-mode `tt-sync update --json`. |
+| New Skills | None (existing `pipeline-builder` skill unchanged). | Paired users can run F-Team’s `factory-setup-doctor` in Upgrade Mode. |
+| New Hooks | None (`tt onboard install` remains idempotent and preserves custom hooks). | None |
+| New Rules | Conditional update, event-cursor replay, and concrete `owner_bot` rules documented in [LLM-TT-OPERATIONS.md](docs/LLM-TT-OPERATIONS.md), [PROJECT-ONBOARDING.md](docs/PROJECT-ONBOARDING.md), and [ARCHITECTURE.md](docs/ARCHITECTURE.md). | None |
+| New DB Migrations | **Task ledger**: additive `007_task_event_cursor.sql` is auto-applied idempotently (with automatic `backup/tasks.pre-007-*.sqlite3` backup and event backfill) on the first `tt-sync` invocation such as `tt-sync board`. **Hub DB**: distinct from task-ledger `007`, the first writable open of an existing `v0.4.0` Hub DB automatically writes one `0600` backup (`backup/<db_stem>.pre-nudge-cols-<timestamp>.sqlite3`) before adding `task_state`, `task_stage`, and `task_last_at` to `nudge_cooldown`. | Run `tt-sync board` once before calling read-only `tt-sync events --since 0 --json` or machine-mode `tt-sync update --json` on an existing ledger. |
+| New Config Keys | `[sense]` defaults to `nudge_backoff_multiplier = 2.0` and `nudge_max_cooldown_min = 480`; `[defaults] owner_bot` no longer defaults to the placeholder `bot:Lead`. | **Required if Web UI is running**: restart the running UI process (e.g. `launchctl kickstart -k gui/$(id -u)/<label>`, `systemctl --user restart tracking-task-ui`, or restart `tt serve`, preserving custom port/prefix/label/env) and verify `/app.js` and `/http-json.js` both return `200`. Replace any placeholder `owner_bot = "bot:Lead"` in `~/.config/tt/factory.toml` with a concrete label (e.g. `bot:ProjectLead`). Optional: set `TT_ALLOWED_ORIGINS` for reverse-proxied UI access; macOS LaunchAgent users may optionally preview with `./scripts/render-ui-plist` and reinstall via `./scripts/uninstall-ui` and `./scripts/install-ui --python /abs/python3` (plus optional `--bin-dir`) to also expose `~/.local/bin` in `launchd` `PATH`. |
+
 ## v0.3.0 → v0.4.0
 
 This minor release adds out-of-the-box model configuration degradation, requirement groups and trend reporting, zero-amnesia pending approval cards, Office World 2.0 polish, hub/sensing event-gate convergence, and official Windows/WSL2 onboarding.

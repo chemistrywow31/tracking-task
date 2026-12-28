@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from typing import Any, BinaryIO
 
 from .. import config as cfg_mod
@@ -229,6 +230,8 @@ def sense_status_snapshot(
         else:
             parsed_state[k] = val
 
+    nudge_states = store.load_nudge_states(hub_db, now=int(time.time()), config=cfg)
+
     tasks: list[dict[str, Any]] = []
     tt_path = store.get_tasks_db_path(tasks_db, config=cfg)
     if tt_path.is_file():
@@ -244,23 +247,27 @@ def sense_status_snapshot(
                 sql += " ORDER BY project ASC, last_at DESC"
                 for r in conn.execute(sql, params).fetchall():
                     meta = store.parse_meta(r["handoff_ref"])
-                    tasks.append(
-                        {
-                            "id": r["id"],
-                            "project": r["project"],
-                            "title": r["title"],
-                            "state": r["state"],
-                            "runner": r["runner"],
-                            "paused": bool(r["paused"]),
-                            "last_at": r["last_at"],
-                            "live_state": meta.get("live_state", "idle"),
-                            "live_worker": meta.get("live_worker", ""),
-                            "live_seen": int(meta["live_seen"]) if meta.get("live_seen", "").isdigit() else None,
-                            "stall_reason": meta.get("stall_reason", "none"),
-                            "pr_ci": meta.get("pr_ci", "unknown"),
-                            "after": [x for x in meta.get("after", "").split(",") if x],
-                        }
-                    )
+                    stall_reason = meta.get("stall_reason", "none")
+                    entry: dict[str, Any] = {
+                        "id": r["id"],
+                        "project": r["project"],
+                        "title": r["title"],
+                        "state": r["state"],
+                        "runner": r["runner"],
+                        "paused": bool(r["paused"]),
+                        "last_at": r["last_at"],
+                        "live_state": meta.get("live_state", "idle"),
+                        "live_worker": meta.get("live_worker", ""),
+                        "live_seen": int(meta["live_seen"]) if meta.get("live_seen", "").isdigit() else None,
+                        "stall_reason": stall_reason,
+                        "pr_ci": meta.get("pr_ci", "unknown"),
+                        "after": [x for x in meta.get("after", "").split(",") if x],
+                    }
+                    if stall_reason and stall_reason != "none":
+                        ns = nudge_states.get(f"{r['id']}:{stall_reason}")
+                        if ns is not None:
+                            entry["nudge_state"] = ns
+                    tasks.append(entry)
     return {"ok": True, "sense_state": parsed_state, "open_tasks_count": len(tasks), "tasks": tasks}
 
 

@@ -418,14 +418,16 @@ def _scrub_card_block(value, limit):
     return '\n'.join(out).strip()
 
 
-def _load_open_cards(db, task_id, has_card_table):
+def _load_open_cards(db, task_id, has_card_table, *, task_state=None):
     """Read-only loader for scrubbed open decision/confirmation cards on single-task detail."""
-    if not has_card_table or not task_id:
+    if not has_card_table or not task_id or task_state == 'closed':
         return []
+    in_decision = task_state in ('decision', 'needs-you', 'needs_you') or task_state is None
+    scope_sql = '' if in_decision else " AND action_scope != 'decision'"
     out = []
     for r in db.execute(
-        """SELECT id, action_scope, question, options, advice, reason, fallback, due_at, rev
-           FROM card WHERE task_id=? AND status='open' ORDER BY due_at ASC, id ASC LIMIT 20""",
+        f"""SELECT id, action_scope, question, options, advice, reason, fallback, due_at, rev
+           FROM card WHERE task_id=? AND status='open'{scope_sql} ORDER BY due_at ASC, id ASC LIMIT 20""",
         (task_id,),
     ):
         advice = _scrub_card_block(r['advice'] or '', 400)
@@ -705,7 +707,7 @@ def read(db, key=None, view='tasks', catalog_path=None, now=None, *, full_requir
         route_defaults={seg: catalog['default_view'](cat, tasks[0]['project'], seg, now) for seg in SEGMENTS} if ok else None,
         parallel_settings=parallel_settings(db, key), fallback=fallback_detail(db, live[key], cat, now),
         group=group_info, metrics=task_metrics,
-        open_cards=_load_open_cards(db, key, 'card' in opt_tables))
+        open_cards=_load_open_cards(db, key, 'card' in opt_tables, task_state=tasks[0]['state']))
     if not full_requirement:
         out['requirement_detail'] = req_full
     return out

@@ -178,12 +178,28 @@ def refresh(db, now):
         _hook(db,r['id'],'dep-met','waiting','ready',r['paused'],now)
     db.execute("""UPDATE task SET check_at=? WHERE paused=0 AND state='saved' AND runner='active' AND check_at<=?""",
                (now+LIMIT['poll'],now))
-    timed = (db.execute("""SELECT id,paused FROM task WHERE project=? AND state='decision'
-        AND EXISTS(SELECT 1 FROM card WHERE task_id=task.id AND status='open' AND due_at<=?)""",
-        (paths.profile.get("pause_project"),now)).fetchall() if metrics.supported(db) else ())
+    pause_proj = paths.profile.get("pause_project")
+    timed_ids = [
+        r[0] for r in db.execute(
+            """SELECT id FROM task WHERE project=? AND state='decision'
+               AND EXISTS(SELECT 1 FROM card WHERE task_id=task.id AND status='open' AND due_at<=?)""",
+            (pause_proj, now),
+        ).fetchall()
+    ]
+    timed = (
+        db.execute(
+            """SELECT id,paused FROM task WHERE project=? AND state='decision'
+               AND EXISTS(SELECT 1 FROM card WHERE task_id=task.id AND status='open' AND due_at<=?)""",
+            (pause_proj, now),
+        ).fetchall()
+        if (timed_ids and metrics.supported(db))
+        else ()
+    )
     db.execute("""UPDATE task SET state='blocked',rev=rev+1,last_action='card-timeout',
         next_action='暫停該次動作並重提卡片' WHERE project=? AND state='decision'
-        AND EXISTS(SELECT 1 FROM card WHERE task_id=task.id AND status='open' AND due_at<=?)""",(paths.profile.get("pause_project"),now))
+        AND EXISTS(SELECT 1 FROM card WHERE task_id=task.id AND status='open' AND due_at<=?)""",(pause_proj,now))
+    for tid in timed_ids:
+        milestones.retire_open_cards(db, tid, prev_state='decision', new_state='blocked', now=now)
     for r in timed:
         _hook(db,r['id'],'card-timeout','decision','blocked',r['paused'],now)
     live = set(conditions(db,now))
@@ -513,6 +529,7 @@ def close_task(db, a, t, now):
     update(db,a.task,t['rev'],state='closed',term=None,last_at=now,last_action='close',check_at=now,
            next_action='已關閉（重複或被取代）' if a.reason in CLOSE_ANY_PROJECT and not a.close_reason
            else '已關閉（無 repo 合併）' if merged else '已關閉（%s）'%reason)
+    milestones.retire_open_cards(db, a.task, prev_state=t['state'], new_state='closed', now=now)
     _hook(db,a.task,'closed',t['state'],'closed',_paused(t),now)
 
 
@@ -739,6 +756,7 @@ def handle_command(db,a,now):
         ns='blocked' if pause else 'review'
         update(db,t['id'],t['rev'],state=ns,last_action=cmd,last_at=now,
                check_at=now,next_action='暫停該次動作並回報' if pause else '回報並核對卡片處置')
+        milestones.retire_open_cards(db, t['id'], prev_state=t['state'], new_state=ns, now=now)
         _hook(db,t['id'],'card-reply',t['state'],ns,_paused(t),now)
         return
     t=one(db,a.task)

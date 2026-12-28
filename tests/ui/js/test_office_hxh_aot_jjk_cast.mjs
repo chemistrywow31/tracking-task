@@ -6,7 +6,7 @@
 //   B. art: 24 sheets per character at the unified sizes, pinned to the delivered bytes
 //   C. sheet selection: every pose and facing picks a bundled sheet of the same character
 //   D. drawing: standing, walking, lounge poses and all 11 chair actions paint one sheet of the right size
-//   E. office floor: cast onto nine staff seats and onto the Boss, they sit, walk axis-aligned legs and rest in the
+//   E. office floor: cast onto nine staff seats and onto the Boss, they sit, walk free-angle routes and rest in the
 //      lounge on their own sheets, frame after frame, without one frame failing
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -331,7 +331,8 @@ const FLOOR_ROUNDS = [
 
 // One office shift with the given cast; returns who walked, and what each character was seen doing
 function runFloorShift(order) {
-  const sim = createOfficeSim({ blueprint: BP, projects: PROJECTS, rng: createSeededRng(564) });
+  // This seed visits all four lounge activities and all four facings within the same shift on free-angle routes.
+  const sim = createOfficeSim({ blueprint: BP, projects: PROJECTS, rng: createSeededRng(404) });
   // Two pods have a live worker (they type); everyone else has nothing live and wanders off to the lounge
   const tasks = [liveDev('alpha'), liveDev('beta')];
   const senseData = { ...FRESH, active_workers: tasks.map((t) => ({ worktree: t.live_worker, project: t.project, stage: 'dev' })) };
@@ -349,23 +350,21 @@ function runFloorShift(order) {
   const cam = createCameraState({ worldW: 2240, worldH: 1472, viewW: 2240, viewH: 1472, x: 1120, y: 736, zoom: 1 });
   const seen = Object.fromEntries(CAST.map((id) => [id, { sheets: new Set(), states: new Set(), walkFacings: new Set() }]));
   const last = new Map();
-  const walked = Object.fromEntries(staff.map((id) => [id, { total: 0, onAxis: 0, facingLeg: 0 }]));
+  const walked = Object.fromEntries(staff.map((id) => [id, 0]));
   for (let tick = 0; tick < 9000; tick += 1) {
     sim.step(1000 / 60);
     for (const a of sim.state.agents) {
       const prev = last.get(a.id);
-      if (prev && prev.pose === 'walk' && a.pose === 'walk') {
-        const ax = Math.abs(a.x - prev.x);
-        const ay = Math.abs(a.y - prev.y);
-        walked[a.id].total += Math.hypot(ax, ay);
-        if ((ax > 1e-6) !== (ay > 1e-6)) {
-          // Four-direction sheets: a leg runs along one axis and the character faces down it
-          walked[a.id].onAxis += ax + ay;
-          const leg = ax > 1e-6 ? (a.x > prev.x ? 'right' : 'left') : (a.y > prev.y ? 'down' : 'up');
-          if (a.facing === leg) walked[a.id].facingLeg += ax + ay;
-        }
+      const next = a.path[0];
+      const walking = a.pose === 'walk' && next && prev?.next === next;
+      if (walking) {
+        const dx = a.x - prev.x;
+        const dy = a.y - prev.y;
+        walked[a.id] += Math.hypot(dx, dy);
+        assert.ok(dx * (next.x - prev.x) + dy * (next.y - prev.y) > 0, a.id + ' advances along the route');
+        if (prev.walking) assert.equal(a.facing, prev.facing, a.id + ' keeps facing along the segment');
       }
-      last.set(a.id, { x: a.x, y: a.y, pose: a.pose });
+      last.set(a.id, { x: a.x, y: a.y, next, facing: a.facing, walking });
     }
     if (tick % 6 !== 0) continue;
     const ctx = createSpyCtx();
@@ -401,11 +400,7 @@ function runFloorShift(order) {
   const wanderers = staff.filter((id) => [...seen[casting[id]].states].some((s) => s.startsWith('to_lounge/')));
   assert.ok(wanderers.length >= 5, `idle staff walk to the lounge (${wanderers.length} did)`);
   for (const id of wanderers) {
-    // Routes are straight legs; only the corner steps and the short settle at a seat or a lounge spot leave the axes
-    const share = walked[id].onAxis / walked[id].total;
-    assert.ok(walked[id].total > 2000 && share > 0.9, `${id} walked ${walked[id].total.toFixed(0)}px, ${(share * 100).toFixed(1)}% along an axis`);
-    const facingShare = walked[id].facingLeg / walked[id].onAxis;
-    assert.ok(facingShare > 0.97, `${id} faced the leg walked for ${(facingShare * 100).toFixed(1)}% of it`);
+    assert.ok(walked[id] > 2000, id + ' walks across the office');
     const s = seen[casting[id]];
     assert.equal(s.walkFacings.size, 4, `${casting[id]} walked all four directions (${[...s.walkFacings]})`);
     for (const pose of ['coffee', 'tv', 'nap', 'smoke']) {

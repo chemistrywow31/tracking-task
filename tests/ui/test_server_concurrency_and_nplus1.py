@@ -634,6 +634,9 @@ class ServerConcurrencyAndNPlus1Tests(unittest.TestCase):
 
     def test_d_render_ui_plist_uses_non_background_process_type(self):
         state_dir = Path(self.folder.name) / 'plist-state'
+        fake_home = Path(self.folder.name) / 'plist-home'
+        fake_home.mkdir()
+        plist_env = {**os.environ, 'HOME': str(fake_home)}
         res = subprocess.run(
             [
                 str(REPO / 'scripts' / 'render-ui-plist'),
@@ -641,6 +644,7 @@ class ServerConcurrencyAndNPlus1Tests(unittest.TestCase):
                 '--port', '18764',
                 '--state-root', str(state_dir),
             ],
+            env=plist_env,
             capture_output=True,
             check=False,
         )
@@ -648,8 +652,50 @@ class ServerConcurrencyAndNPlus1Tests(unittest.TestCase):
         plist = plistlib.loads(res.stdout)
         self.assertIn(plist.get('ProcessType'), ('Interactive', 'Standard'))
         self.assertEqual(plist.get('ProcessType'), 'Interactive')
+        env_vars = plist.get('EnvironmentVariables') or {}
+        path_parts = env_vars.get('PATH', '').split(':')
+        self.assertEqual(path_parts[0], str(fake_home / '.local' / 'bin'))
+        for std_dir in ('/usr/bin', '/bin', '/usr/sbin', '/sbin'):
+            self.assertIn(std_dir, path_parts)
         lint = subprocess.run(['/usr/bin/plutil', '-lint', '-'], input=res.stdout, capture_output=True)
         self.assertEqual(lint.returncode, 0, lint.stderr.decode('utf-8', 'replace'))
+
+        # Custom --bin-dir override is respected cleanly
+        custom_bin = Path(self.folder.name) / 'custom-bin'
+        res_custom = subprocess.run(
+            [
+                str(REPO / 'scripts' / 'render-ui-plist'),
+                '--python', '/usr/bin/python3',
+                '--port', '18764',
+                '--state-root', str(state_dir),
+                '--bin-dir', str(custom_bin),
+            ],
+            env=plist_env,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(res_custom.returncode, 0, res_custom.stderr.decode('utf-8', 'replace'))
+        custom_plist = plistlib.loads(res_custom.stdout)
+        self.assertEqual(
+            (custom_plist.get('EnvironmentVariables') or {}).get('PATH', '').split(':')[0],
+            str(custom_bin),
+        )
+
+        # M2: Single --bin-dir containing path separator ':' must be rejected
+        res_bad_bin = subprocess.run(
+            [
+                str(REPO / 'scripts' / 'render-ui-plist'),
+                '--python', '/usr/bin/python3',
+                '--port', '18764',
+                '--state-root', str(state_dir),
+                '--bin-dir', f'{custom_bin}{os.pathsep}relative',
+            ],
+            env=plist_env,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad_bin.returncode, 0)
+        self.assertEqual(res_bad_bin.stdout, b'')
 
 
 if __name__ == '__main__':

@@ -273,6 +273,7 @@ def _update_local_task(
                     task_id,
                 ),
             )
+        hub_store.retire_open_cards(conn, task_id, prev_state=row["state"], new_state=new_state, now=now)
         ev_kind = "closed" if new_state == "closed" else "progress"
         sync_cli.insert_event(
             conn,
@@ -343,6 +344,7 @@ def _deliver_mail(
     )
     body_json = json.dumps(body_obj, ensure_ascii=False)
     hub_store.ensure_no_secret_leak(body_json)
+    hub_store.validate_mail_recipient(to_agent, config=cfg)
 
     mail_item: dict[str, Any] = {
         "from_agent": from_agent,
@@ -430,8 +432,13 @@ def cmd_dispatch(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             return _emit_error(f"red-line blocked: task {task_id} belongs to confidential project {local_proj}")
     p_level, mail_prio = _norm_priority(args.priority)
     scope = f"project:{proj}"
-    from_agent = args.from_agent or cfg.owner_bot_for(proj)
-    to_agent = args.to_agent or DEFAULT_SRE_RECIPIENT
+    from_agent = (
+        (args.from_agent or "").strip()
+        or cfg.owner_bot_for(proj)
+        or cfg.runner_sender
+        or "cli:tt-sre"
+    )
+    to_agent = DEFAULT_SRE_RECIPIENT if args.to_agent is None else args.to_agent
     sha = str(args.sha or "").strip()
     deploy_card = str(args.deploy_card or "").strip()
 
@@ -587,25 +594,31 @@ def cmd_progress(args: argparse.Namespace, cfg: FactoryConfig, op: str) -> int:
 
     mail_res: dict[str, Any] = {"skipped": True}
     if not getattr(args, "no_mail", False):
-        from_agent = args.from_agent or DEFAULT_SRE_SENDER
-        to_agent = args.to_agent or (cfg.owner_bot_for(proj) if proj else cfg.default_owner_bot)
-        subject = f"[tt-sre:{op}] {proj or task_id}: {summary}"
-        mail_prio = "high" if op == "block" else "normal"
-        try:
-            mail_res = _deliver_mail(
-                args,
-                cfg,
-                from_agent=from_agent,
-                to_agent=to_agent,
-                subject=subject,
-                body_obj=body_obj,
-                task_id=task_id,
-                scope=scope,
-                priority=mail_prio,
-                enforce_redline=False,
-            )
-        except (hub_store.SecretLeakError, hub_store.ConfidentialRedLineError, ValueError, RuntimeError, OSError) as exc:
-            return _emit_error(str(exc))
+        from_agent = (args.from_agent or "").strip() or DEFAULT_SRE_SENDER
+        if args.to_agent is not None:
+            to_agent = args.to_agent
+        else:
+            to_agent = cfg.owner_bot_for(proj) if proj else cfg.default_owner_bot
+        if args.to_agent is None and not to_agent and not use_remote:
+            mail_res = {"skipped": True, "reason": "no_owner_bot_configured"}
+        else:
+            subject = f"[tt-sre:{op}] {proj or task_id}: {summary}"
+            mail_prio = "high" if op == "block" else "normal"
+            try:
+                mail_res = _deliver_mail(
+                    args,
+                    cfg,
+                    from_agent=from_agent,
+                    to_agent=to_agent,
+                    subject=subject,
+                    body_obj=body_obj,
+                    task_id=task_id,
+                    scope=scope,
+                    priority=mail_prio,
+                    enforce_redline=False,
+                )
+            except (hub_store.SecretLeakError, hub_store.ConfidentialRedLineError, ValueError, RuntimeError, OSError) as exc:
+                return _emit_error(str(exc))
 
     task_res: dict[str, Any] = {"updated": False, "reason": "skipped"}
     if not args.dry_run and not args.no_local_task:
@@ -667,7 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--priority", default="P1", help="Priority (P0|P1|P2|P3 or critical|high|normal|low)")
     p_disp.add_argument("--deploy-card", default="", help="Optional contract or deploy card path")
     p_disp.add_argument("--from", dest="from_agent", default=None, help="Sender agent (default: project owner bot)")
-    p_disp.add_argument("--to", dest="to_agent", default=DEFAULT_SRE_RECIPIENT, help="SRE recipient (default: sre:worker)")
+    p_disp.add_argument("--to", dest="to_agent", default=None, help="SRE recipient (default: sre:worker)")
     p_disp.add_argument("--dedupe-key", default=None, help="Optional mailbox dedupe key")
     p_disp.add_argument("--create-task", action="store_true", help="Create task in local tasks.sqlite3 if absent")
     _add_transport_args(p_disp)

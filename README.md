@@ -1,6 +1,6 @@
 # `tt`（tracking-task）— 不掉球的 AI 軟體工廠看板
 
-**v0.4.0** · [升級清單](UPGRADE.md) · [版本紀錄](CHANGELOG.md)
+**v0.4.1** · [升級清單](UPGRADE.md) · [版本紀錄](CHANGELOG.md)
 
 用 `tt --version` 看目前指令的版本，更新原本的 repo 後，在該目錄執行 `./bin/tt doctor` 比對上次安裝紀錄。搭配 F-Team 時，可請 `factory-setup-doctor` 進入 Upgrade Mode，逐項檢查兩邊的升級結果。
 

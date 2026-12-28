@@ -498,7 +498,8 @@ class HubService:
         if redline:
             return 403, {"ok": False, "error": redline}
         from_agent = str(item.get("from_agent") or "").strip()
-        to_agent = str(item.get("to_agent") or "").strip()
+        raw_to = item.get("to_agent")
+        to_agent = raw_to if isinstance(raw_to, str) else ""
         subject = str(item.get("subject") or "").strip()
         body = str(item.get("body") or "")
         if not from_agent or not to_agent or not subject or not body:
@@ -780,7 +781,7 @@ class HubService:
                     (
                         mail_id,
                         str(m["from_agent"]).strip(),
-                        str(m["to_agent"]).strip(),
+                        str(m["to_agent"]) if m.get("to_agent") is not None else "",
                         str(m["subject"]).strip(),
                         str(m["body"]),
                         m.get("thread_ref") or mail_id,

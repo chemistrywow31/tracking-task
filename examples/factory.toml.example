@@ -11,7 +11,9 @@ alerts_dir = "~/.local/state/tt/alerts"
 # detail_roots = ["~/projects"]
 
 [defaults]
-owner_bot = "bot:Lead"
+# Set a concrete default owner bot for projects without their own [projects.<slug>] owner_bot
+# (placeholder names such as "bot:Lead" are rejected by the mailbox recipient guard).
+owner_bot = "bot:ProjectLead"
 architect_bot = "bot:Architect"
 escalation_bot = "bot:Coordinator"
 remote_host = "hub-host"
@@ -54,6 +56,9 @@ stall_min = 15
 starved_min = 20
 aging_min = 240
 nudge_cooldown_min = 30
+# Stepped/exponential backoff for consecutive stall nudges (1.0 = flat cooldown, 2.0 = 30m -> 60m -> 120m...).
+nudge_backoff_multiplier = 2.0
+nudge_max_cooldown_min = 480
 burst_limit = 3
 # One stall episode gets at most `max_nudges` nudges (the 2nd one also escalates to `escalation_bot`);
 # after that the task is reported as capped instead of being nudged again every cooldown.

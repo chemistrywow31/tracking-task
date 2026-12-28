@@ -18,6 +18,7 @@ p.add_argument('--python', required=True, help='absolute interpreter for the UI 
 p.add_argument('--port', type=int, default=8764)
 p.add_argument('--label', default='local.tracking-task.ui')
 p.add_argument('--state-root', default=str(paths.state))
+p.add_argument('--bin-dir', default=None, help='CLI bin directory to prepend to launchd PATH (default: ~/.local/bin)')
 a = p.parse_args()
 python = Path(a.python)
 if not python.is_absolute() or not os.access(python, os.X_OK):
@@ -31,8 +32,15 @@ if not 1024 <= a.port <= 65535 or a.port in BANNED:
 state = Path(a.state_root).expanduser()
 if not state.is_absolute():
     sys.exit('render-ui-plist: state root must be absolute')
-env = {'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
-profile = os.environ.get('GG_TRACKING_PROFILE') or str(Path.home()/'.config/tt/local.json')
+home = Path.home()
+if os.pathsep in str(home):
+    sys.exit('render-ui-plist: HOME must not contain path separators')
+bin_dir = Path(a.bin_dir).expanduser() if a.bin_dir else (home / '.local' / 'bin')
+if not bin_dir.is_absolute() or os.pathsep in str(bin_dir):
+    sys.exit('render-ui-plist: bin-dir must be a single absolute path')
+path_entries = [str(bin_dir), '/usr/bin', '/bin', '/usr/sbin', '/sbin']
+env = {'HOME': str(home), 'PATH': ':'.join(dict.fromkeys(path_entries))}
+profile = os.environ.get('GG_TRACKING_PROFILE') or str(home/'.config/tt/local.json')
 if Path(profile).is_file():
     env['GG_TRACKING_PROFILE'] = profile
 plist = {

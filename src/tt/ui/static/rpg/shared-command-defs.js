@@ -533,8 +533,18 @@ export function describeAskPicks(ask, picks) {
 }
 
 // Combine a server error message with its scrubbed diagnostic detail (if any) without duplicating text.
-export function formatAskErrorDetail(body, fallback = '回覆送出失敗，請再試一次') {
-  const base = typeof body?.message === 'string' && body.message.trim() ? body.message.trim() : fallback;
+// When body.message is absent (e.g. non-JSON proxy error page or empty body) and an HTTP status is known,
+// include "HTTP <status>" inside the fallback so proxy 403/501/502/504 failures stay diagnosable.
+export function formatAskErrorDetail(body, fallback = '回覆送出失敗，請再試一次', status = 0) {
+  const hasMsg = typeof body?.message === 'string' && body.message.trim().length > 0;
+  const codeTag = Number.isInteger(status) && status > 0 ? `HTTP ${status}` : '';
+  let base = hasMsg ? body.message.trim() : fallback;
+  if (!hasMsg && base && codeTag && !base.includes(codeTag)) {
+    const comma = base.indexOf('，');
+    base = comma > 0
+      ? `${base.slice(0, comma)}（${codeTag}）${base.slice(comma)}`
+      : `${base}（${codeTag}）`;
+  }
   const detail = typeof body?.detail === 'string' ? body.detail.trim() : '';
   if (!detail) return base;
   if (!base) return detail;

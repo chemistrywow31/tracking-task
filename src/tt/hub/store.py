@@ -13,11 +13,13 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .. import config as cfg_mod
 from .. import messages, model_dispatch
@@ -205,7 +207,10 @@ CREATE TABLE IF NOT EXISTS nudge_cooldown (
   nudge_key TEXT PRIMARY KEY,
   last_nudged_at INTEGER NOT NULL,
   nudge_count INTEGER NOT NULL DEFAULT 1,
-  escalated_gg INTEGER NOT NULL DEFAULT 0 CHECK (escalated_gg IN (0, 1))
+  escalated_gg INTEGER NOT NULL DEFAULT 0 CHECK (escalated_gg IN (0, 1)),
+  task_state TEXT NOT NULL DEFAULT '',
+  task_stage TEXT NOT NULL DEFAULT '',
+  task_last_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS auto_dispatch_log (
@@ -277,6 +282,13 @@ _DECISION_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
 _MAILBOX_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     # Earliest time the next offline delivery retry may run (0 = retry on the next flush)
     ("next_retry_at", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+# Additive nudge_cooldown columns for substantive-progress auto-reset
+_NUDGE_COOLDOWN_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("task_state", "TEXT NOT NULL DEFAULT ''"),
+    ("task_stage", "TEXT NOT NULL DEFAULT ''"),
+    ("task_last_at", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 AUTO_RELAY_READY_REASONS = frozenset({"new_ready", "dep_unlocked", "starved_project_idle"})
@@ -421,7 +433,40 @@ _HUB_MIGRATION_INDEXES = frozenset(
 )
 
 
-def ensure_schema(conn: sqlite3.Connection, config: FactoryConfig | None = None) -> None:
+def _backup_hub_db(conn: sqlite3.Connection, db_path: Path, label: str) -> Path:
+    """Create a 0600 consistent SQLite backup of an existing Hub DB before additive ALTER TABLE."""
+    resolved = db_path.resolve()
+    backup_dir = resolved.parent / "backup"
+    if backup_dir.is_symlink():
+        raise ValueError("unsafe backup directory")
+    backup_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(backup_dir, 0o700)
+    fd, tmp_name = tempfile.mkstemp(dir=backup_dir, prefix=f".{resolved.stem}.{label}-")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        dst = sqlite3.connect(str(tmp_path))
+        try:
+            conn.backup(dst)
+            if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise ValueError("hub backup verification failed")
+        finally:
+            dst.close()
+        os.chmod(tmp_path, 0o600)
+        final_path = backup_dir / f"{resolved.stem}.{label}-{int(time.time())}-{uuid.uuid4().hex[:8]}.sqlite3"
+        os.replace(tmp_path, final_path)
+        return final_path
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def ensure_schema(
+    conn: sqlite3.Connection,
+    config: FactoryConfig | None = None,
+    *,
+    db_path: Path | None = None,
+) -> None:
     """Create Hub tables and apply seamless additive ALTER TABLE migrations.
 
     With a config, a policy column added to an older DB takes the `[decisions]` default as its
@@ -430,6 +475,11 @@ def ensure_schema(conn: sqlite3.Connection, config: FactoryConfig | None = None)
     existing_tables = {
         row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     }
+    existing_nc_cols = (
+        {row[1] for row in conn.execute("PRAGMA table_info(nudge_cooldown)").fetchall()}
+        if "nudge_cooldown" in existing_tables
+        else set()
+    )
     if _HUB_CORE_TABLES <= existing_tables:
         dec_cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
         mb_cols = {row[1] for row in conn.execute("PRAGMA table_info(mailbox)").fetchall()}
@@ -439,9 +489,19 @@ def ensure_schema(conn: sqlite3.Connection, config: FactoryConfig | None = None)
         if (
             all(col_name in dec_cols for col_name, _ in _DECISION_MIGRATION_COLUMNS)
             and all(col_name in mb_cols for col_name, _ in _MAILBOX_MIGRATION_COLUMNS)
+            and all(col_name in existing_nc_cols for col_name, _ in _NUDGE_COOLDOWN_MIGRATION_COLUMNS)
             and _HUB_MIGRATION_INDEXES <= existing_indexes
         ):
             return
+
+    if (
+        db_path is not None
+        and str(db_path) != ":memory:"
+        and db_path.is_file()
+        and "nudge_cooldown" in existing_tables
+        and any(col_name not in existing_nc_cols for col_name, _ in _NUDGE_COOLDOWN_MIGRATION_COLUMNS)
+    ):
+        _backup_hub_db(conn, db_path, "pre-nudge-cols")
 
     conn.executescript(HUB_SCHEMA_SQL)
     overrides: dict[str, str] = {}
@@ -458,11 +518,51 @@ def ensure_schema(conn: sqlite3.Connection, config: FactoryConfig | None = None)
     for col_name, col_def in _MAILBOX_MIGRATION_COLUMNS:
         if col_name not in mailbox_cols:
             conn.execute(f"ALTER TABLE mailbox ADD COLUMN {col_name} {col_def}")
+    nudge_cols = {row[1] for row in conn.execute("PRAGMA table_info(nudge_cooldown)").fetchall()}
+    for col_name, col_def in _NUDGE_COOLDOWN_MIGRATION_COLUMNS:
+        if col_name not in nudge_cols:
+            conn.execute(f"ALTER TABLE nudge_cooldown ADD COLUMN {col_name} {col_def}")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_decisions_cat_status ON decisions(category, status, updated_at)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_decisions_policy_code ON decisions(policy_code, status)")
     conn.commit()
+
+
+def query_hub_readonly(
+    db_path: Path | str | None,
+    query_fn: Callable[[sqlite3.Connection], Any],
+    *,
+    default: Any = None,
+    config: FactoryConfig | None = None,
+) -> Any:
+    """Run a read-only query against an existing Hub DB without running DDL or mutating files.
+
+    Tolerates missing files, `0444` read-only files (falling back to SQLite `immutable=1` for
+    read-only WAL files where `-shm` cannot be created), and older schemas missing newer tables.
+    """
+    cfg = _cfg(config)
+    path = get_hub_db_path(db_path, config=cfg)
+    if str(path) == ":memory:" or not path.is_file():
+        return default
+    resolved = path.resolve()
+    encoded = quote(str(resolved), safe="/:@")
+    for uri_params in ("mode=ro", "mode=ro&immutable=1"):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"file:{encoded}?{uri_params}", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            return query_fn(conn)
+        except sqlite3.OperationalError:
+            if uri_params == "mode=ro":
+                continue
+            return default
+        except sqlite3.Error:
+            return default
+        finally:
+            if conn is not None:
+                conn.close()
+    return default
 
 
 def connect_hub(
@@ -473,13 +573,14 @@ def connect_hub(
     cfg = _cfg(config)
     path = get_hub_db_path(db_path, config=cfg)
     is_memory = str(path) == ":memory:"
+    existed = (not is_memory) and path.is_file()
     if not is_memory:
         path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA journal_mode = WAL")
-    ensure_schema(conn, cfg)
+    ensure_schema(conn, cfg, db_path=path if existed else None)
     if not is_memory and path.exists():
         try:
             os.chmod(path, 0o600)
@@ -1422,7 +1523,7 @@ def has_runner_identity(
     return any((source.get(name) or "").strip() for name in names)
 
 
-_SESSION_TARGET_RE = re.compile(r"^[a-z0-9_]+_session_id:")
+_SESSION_TARGET_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}_session_id:")
 _RUNNER_SEND_ARGS = ("orchestration", "send")
 
 
@@ -1573,6 +1674,123 @@ def format_mail_wake_body(mail: dict[str, Any]) -> str:
     return "\n".join([*lines, "", body, "", receipt])
 
 
+PLACEHOLDER_BOT_NAMES: frozenset[str] = frozenset(
+    {
+        "lead",
+        "tbd",
+        "todo",
+        "placeholder",
+        "example",
+        "unknown",
+        "none",
+        "null",
+        "changeme",
+        "replace_me",
+        "replaceme",
+        "your_bot",
+        "your-bot",
+        "name",
+        "bot",
+        "xxx",
+    }
+)
+_MAIL_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_MAIL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_MAIL_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_PLACEHOLDER_TEMPLATE_RE = re.compile(r"^(?:<.*>|\{.*\}|\$\{.*\}|\[.*\])$")
+_MAIL_RECIPIENT_HINT = (
+    "expected a prefixed address such as 'bot:<name>', 'ui:<name>', 'sys:<name>', 'cli:<name>', "
+    "'cmo:<name>', 'grok:<name>', 'dispatch:<id>', 'session:<id>', '<runner>_session_id:<id>', "
+    "or 'remote:<host>:<agent>'"
+)
+
+
+def _check_bot_name(name: str, raw: str) -> None:
+    if not name:
+        raise ValueError(f"invalid recipient '{raw}': missing bot name after prefix ({_MAIL_RECIPIENT_HINT})")
+    if _PLACEHOLDER_TEMPLATE_RE.match(name) or name.lower() in PLACEHOLDER_BOT_NAMES:
+        raise ValueError(
+            f"invalid recipient '{raw}': '{name}' is a reserved placeholder name; "
+            "configure a concrete recipient (e.g. set [projects.<slug>] owner_bot or [defaults] owner_bot in factory.toml)"
+        )
+    if not _MAIL_TOKEN_RE.match(name):
+        raise ValueError(f"invalid recipient '{raw}': invalid bot name '{name}' (use letters, digits, '.', '_' or '-')")
+
+
+def _validate_remote_target(target: str, raw: str) -> None:
+    if not target:
+        raise ValueError(f"invalid recipient '{raw}': missing remote target")
+    if ":" in target:
+        t_prefix, _, t_rest = target.partition(":")
+        if t_prefix.lower() == "bot":
+            _check_bot_name(t_rest, raw)
+            if t_prefix != "bot":
+                raise ValueError(
+                    f"invalid recipient '{raw}': inner namespace prefix must be lowercase 'bot:'"
+                )
+            return
+        raise ValueError(
+            f"invalid recipient '{raw}': invalid remote target '{target}' (expected '<agent>' or 'bot:<agent>')"
+        )
+    _check_bot_name(target, raw)
+
+
+def validate_mail_recipient(to_agent: str | None, *, config: FactoryConfig | None = None) -> str:
+    """Validate a mailbox recipient address across CLI, core, MCP, Hub HTTP, offline flush, and UI.
+
+    Rejects empty values, leading/trailing/embedded whitespace or control chars, bare names missing
+    a namespace prefix, uppercase or invalid prefixes, malformed inner remote targets, and reserved
+    placeholder bot names (such as ``bot:Lead``, ``bot:TBD``, ``bot:<...>``).
+    """
+    if not isinstance(to_agent, str) or not to_agent:
+        raise ValueError(f"invalid recipient '': recipient must be non-empty ({_MAIL_RECIPIENT_HINT})")
+    if to_agent != to_agent.strip() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in to_agent):
+        raise ValueError(f"invalid recipient {to_agent!r}: whitespace and control characters are not allowed")
+    raw = to_agent
+
+    if _SESSION_TARGET_RE.match(raw):
+        _, _, sess_id = raw.partition(":")
+        if not sess_id or _PLACEHOLDER_TEMPLATE_RE.match(sess_id) or not _MAIL_SUFFIX_RE.match(sess_id):
+            raise ValueError(f"invalid recipient '{raw}': missing or malformed session id")
+        return raw
+
+    if ":" not in raw:
+        raise ValueError(
+            f"invalid recipient '{raw}': missing namespace prefix "
+            f"(did you mean 'bot:{raw}'? {_MAIL_RECIPIENT_HINT})"
+        )
+
+    prefix, _, rest = raw.partition(":")
+    if prefix == "remote":
+        host, sep, agent = rest.partition(":")
+        if not sep or not host or not agent:
+            raise ValueError(f"invalid recipient '{raw}': expected 'remote:<host>:<agent>'")
+        if _PLACEHOLDER_TEMPLATE_RE.match(host) or not _MAIL_TOKEN_RE.match(host):
+            raise ValueError(f"invalid recipient '{raw}': invalid remote host '{host}'")
+        _validate_remote_target(agent, raw)
+        return raw
+
+    cfg = _cfg(config)
+    if prefix in cfg.remote_hosts():
+        _validate_remote_target(rest, raw)
+        return raw
+
+    if prefix.lower() == "bot":
+        _check_bot_name(rest, raw)
+        if prefix != "bot":
+            raise ValueError(f"invalid recipient '{raw}': namespace prefix must be lowercase 'bot:' (use 'bot:{rest}')")
+        return raw
+
+    if not _MAIL_PREFIX_RE.match(prefix):
+        if _MAIL_PREFIX_RE.match(prefix.lower()):
+            raise ValueError(f"invalid recipient '{raw}': namespace prefix must be lowercase '{prefix.lower()}:'")
+        raise ValueError(f"invalid recipient '{raw}': invalid namespace prefix '{prefix}:' ({_MAIL_RECIPIENT_HINT})")
+
+    if not rest or _PLACEHOLDER_TEMPLATE_RE.match(rest) or not _MAIL_SUFFIX_RE.match(rest):
+        raise ValueError(f"invalid recipient '{raw}': missing or invalid target after '{prefix}:'")
+    return raw
+
+
 def mail_send(
     db_path: Path | str | None,
     *,
@@ -1596,6 +1814,10 @@ def mail_send(
     cfg = _cfg(config)
     if priority not in VALID_PRIORITIES:
         raise ValueError(f"invalid priority: {priority}")
+    clean_from = (from_agent or "").strip() if isinstance(from_agent, str) else ""
+    if not clean_from:
+        raise ValueError("from_agent must be non-empty")
+    clean_to = validate_mail_recipient(to_agent, config=cfg)
     ensure_no_secret_leak(subject, body)
 
     ts = int(time.time()) if now is None else int(now)
@@ -1604,8 +1826,8 @@ def mail_send(
 
     mail_preview = {
         "id": mail_id,
-        "from_agent": from_agent.strip(),
-        "to_agent": to_agent.strip(),
+        "from_agent": clean_from,
+        "to_agent": clean_to,
         "subject": subject.strip(),
         "body": body,
         "thread_ref": eff_thread,
@@ -1996,6 +2218,20 @@ def clear_done_milestones(tconn: sqlite3.Connection, task_id: str) -> int:
     return deleted
 
 
+def retire_open_cards(
+    tconn: sqlite3.Connection,
+    task_id: str,
+    *,
+    prev_state: str | None,
+    new_state: str,
+    now: int,
+) -> int:
+    """Retire unanswered open cards when a task leaves ``decision`` or closes (shared helper)."""
+    from .. import milestones
+
+    return milestones.retire_open_cards(tconn, task_id, prev_state=prev_state, new_state=new_state, now=now)
+
+
 def _extract_mail_task_id(mail_row: dict[str, Any]) -> str | None:
     col = (mail_row.get("task_id") or "").strip()
     if col:
@@ -2070,17 +2306,35 @@ def mail_flush_offline(
     attempts_cap = max(1, int(max_attempts))
     task_states = _load_task_states(tt_db_path)
 
-    with connect_hub(db_path, config=cfg) as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT * FROM mailbox
-                WHERE status = 'pending' AND delivery_state = 'offline_queued'
-                ORDER BY created_at ASC
-                """
-            ).fetchall()
-        ]
+    if dry_run:
+        def _read_offline(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            has_mb = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mailbox'").fetchone()
+            if not has_mb:
+                return []
+            return [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT * FROM mailbox
+                    WHERE status = 'pending' AND delivery_state = 'offline_queued'
+                    ORDER BY created_at ASC
+                    """
+                ).fetchall()
+            ]
+
+        rows = query_hub_readonly(db_path, _read_offline, default=[], config=cfg)
+    else:
+        with connect_hub(db_path, config=cfg) as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT * FROM mailbox
+                    WHERE status = 'pending' AND delivery_state = 'offline_queued'
+                    ORDER BY created_at ASC
+                    """
+                ).fetchall()
+            ]
 
     def _expire_reason(r: dict[str, Any]) -> str | None:
         tid = _extract_mail_task_id(r)
@@ -2101,6 +2355,7 @@ def mail_flush_offline(
     if dry_run:
         exp_closed = 0
         exp_ttl = 0
+        invalid_rec = 0
         eligible = 0
         waiting = 0
         for r in rows:
@@ -2109,10 +2364,16 @@ def mail_flush_offline(
                 exp_closed += 1
             elif er == "expired:stale_nudge_ttl":
                 exp_ttl += 1
-            elif _backoff_wait(r) > 0:
-                waiting += 1
             else:
-                eligible += 1
+                try:
+                    validate_mail_recipient(r.get("to_agent"), config=cfg)
+                except ValueError:
+                    invalid_rec += 1
+                    continue
+                if _backoff_wait(r) > 0:
+                    waiting += 1
+                else:
+                    eligible += 1
         return {
             "ok": True,
             "dry_run": True,
@@ -2121,6 +2382,7 @@ def mail_flush_offline(
             "still_offline": len(rows),
             "expired_closed": exp_closed,
             "expired_ttl": exp_ttl,
+            "invalid_recipient": invalid_rec,
             "would_retry": min(eligible, retry_cap),
             "skipped_backoff": waiting,
             "max_retry": retry_cap,
@@ -2132,6 +2394,7 @@ def mail_flush_offline(
     skipped_cached = 0
     expired_closed = 0
     expired_ttl = 0
+    invalid_recipient = 0
     skipped_batch_cap = 0
     skipped_backoff = 0
     skipped_runner_unavailable = 0
@@ -2168,6 +2431,32 @@ def mail_flush_offline(
                         "delivery_state": "skipped",
                         "status": "acked",
                         "expired_reason": exp_reason,
+                    }
+                )
+                continue
+
+            try:
+                validate_mail_recipient(to_target, config=cfg)
+            except ValueError as exc:
+                invalid_recipient += 1
+                err_msg = f"invalid_recipient: {exc}"[:300]
+                conn.execute(
+                    """
+                    UPDATE mailbox
+                    SET delivery_state = 'failed',
+                        last_delivery_error = ?,
+                        next_retry_at = 0
+                    WHERE id = ?
+                    """,
+                    (err_msg, r["id"]),
+                )
+                results.append(
+                    {
+                        "id": r["id"],
+                        "to": to_target,
+                        "delivery_state": "failed",
+                        "invalid_recipient": True,
+                        "error": err_msg,
                     }
                 )
                 continue
@@ -2289,6 +2578,7 @@ def mail_flush_offline(
         "skipped_cached_offline": skipped_cached,
         "expired_closed": expired_closed,
         "expired_ttl": expired_ttl,
+        "invalid_recipient": invalid_recipient,
         "skipped_batch_cap": skipped_batch_cap,
         "skipped_backoff": skipped_backoff,
         "skipped_runner_unavailable": skipped_runner_unavailable,
@@ -2316,9 +2606,14 @@ def get_sense_state(
     *,
     config: FactoryConfig | None = None,
 ) -> dict[str, dict[str, Any]]:
-    with connect_hub(db_path, config=config) as conn:
+    def _read(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+        has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sense_state'").fetchone()
+        if not has_tbl:
+            return {}
         rows = conn.execute("SELECT key, value, updated_at FROM sense_state").fetchall()
-    return {r["key"]: {"value": r["value"], "updated_at": r["updated_at"]} for r in rows}
+        return {r["key"]: {"value": r["value"], "updated_at": r["updated_at"]} for r in rows}
+
+    return query_hub_readonly(db_path, _read, default={}, config=config)
 
 
 def _parse_after_csv(handoff_ref: str | None) -> list[str]:
@@ -2528,6 +2823,117 @@ def record_dispatch_skips(
         conn.close()
 
 
+def nudge_backoff_sec(
+    base_cooldown_sec: int,
+    nudge_count: int,
+    *,
+    multiplier: float = 2.0,
+    max_cooldown_sec: int | None = None,
+) -> int:
+    """Compute stepped/exponential cooldown interval in seconds after ``nudge_count`` nudges.
+
+    After nudge #1 the wait is ``1 * base_cooldown_sec``; after #2 it is ``multiplier * base``;
+    after #3 it is ``multiplier**2 * base``, capped at ``max(base, max_cooldown_sec)`` when given.
+    """
+    base = max(0, int(base_cooldown_sec))
+    count = int(nudge_count)
+    if base == 0 or count <= 0:
+        return 0
+    mult = max(1.0, float(multiplier))
+    exp = min(20, max(0, count - 1))
+    delay = round(base * (mult**exp))
+    if max_cooldown_sec is not None and int(max_cooldown_sec) > 0:
+        delay = min(delay, max(base, int(max_cooldown_sec)))
+    return delay
+
+
+def describe_nudge_state(
+    row: Mapping[str, Any],
+    *,
+    now: int,
+    cooldown_sec: int,
+    backoff_multiplier: float = 2.0,
+    max_cooldown_sec: int | None = None,
+    max_nudges: int = 2,
+    stop_after_escalation: bool = True,
+) -> dict[str, Any]:
+    """Summarize one `nudge_cooldown` row into a JSON-ready backoff/cap status dict."""
+    count = int(row.get("nudge_count") or 0)
+    last_at = int(row.get("last_nudged_at") or 0)
+    escalated = bool(int(row.get("escalated_gg") or 0))
+    eff_max = max(0, int(max_nudges))
+    is_capped = bool((stop_after_escalation and escalated) or (eff_max > 0 and count >= eff_max))
+    if is_capped:
+        return {
+            "status": "capped",
+            "nudge_count": count,
+            "max_nudges": eff_max,
+            "escalated": escalated,
+            "capped": True,
+            "last_nudged_at": last_at,
+            "backoff_sec": 0,
+            "next_nudge_at": None,
+            "remaining_sec": 0,
+        }
+    eff_backoff = nudge_backoff_sec(
+        cooldown_sec,
+        count,
+        multiplier=backoff_multiplier,
+        max_cooldown_sec=max_cooldown_sec,
+    )
+    next_at = last_at + eff_backoff
+    remaining = max(0, next_at - int(now))
+    return {
+        "status": "backoff" if remaining > 0 else "ready",
+        "nudge_count": count,
+        "max_nudges": eff_max,
+        "escalated": escalated,
+        "capped": False,
+        "last_nudged_at": last_at,
+        "backoff_sec": eff_backoff,
+        "next_nudge_at": next_at,
+        "remaining_sec": remaining,
+    }
+
+
+def load_nudge_states(
+    hub_db: Path | str | None,
+    *,
+    now: int,
+    config: FactoryConfig | None = None,
+    cooldown_sec: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Read-only snapshot of `nudge_cooldown` rows keyed by `nudge_key` (safe on absent/legacy/0444 DBs)."""
+    cfg = _cfg(config)
+    cd_sec = int(cfg.sense.nudge_cooldown_min * 60) if cooldown_sec is None else max(0, int(cooldown_sec))
+    max_cd_sec = int(cfg.sense.nudge_max_cooldown_min * 60) if cfg.sense.nudge_max_cooldown_min > 0 else None
+
+    def _read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nudge_cooldown'"
+        ).fetchone()
+        if not has_tbl:
+            return []
+        return [dict(r) for r in conn.execute("SELECT * FROM nudge_cooldown").fetchall()]
+
+    rows = query_hub_readonly(hub_db, _read, default=[], config=cfg)
+    out: dict[str, dict[str, Any]] = {}
+    for rd in rows:
+        key = str(rd.get("nudge_key") or "").strip()
+        if not key:
+            continue
+        out[key] = describe_nudge_state(
+            rd,
+            now=int(now),
+            cooldown_sec=cd_sec,
+            backoff_multiplier=cfg.sense.nudge_backoff_multiplier,
+            max_cooldown_sec=max_cd_sec,
+            max_nudges=cfg.sense.max_nudges,
+            stop_after_escalation=cfg.sense.stop_after_escalation,
+        )
+    return out
+
+
 def check_and_record_auto_dispatch(
     hub_db: Path | str | None,
     *,
@@ -2543,13 +2949,18 @@ def check_and_record_auto_dispatch(
     max_nudges: int | None = None,
     stop_after_escalation: bool = False,
     nudge_key_override: str | None = None,
+    backoff_multiplier: float = 1.0,
+    max_cooldown_sec: int | None = None,
+    task_state: str = "",
+    task_stage: str = "",
+    task_last_at: int = 0,
 ) -> dict[str, Any]:
-    """Atomically enforce per-(task, reason) cooldown and global burst budget cap.
+    """Atomically enforce per-(task, reason) stepped backoff, episode cap, and global burst budget cap.
 
     `max_nudges` / `stop_after_escalation` bound one stall episode: once a (task, reason) key has been
     nudged `max_nudges` times, or has been escalated, further calls are refused with
-    `skip_reason="escalated_capped"` and record nothing. Deleting the key (the task recovered) starts
-    a new episode.
+    `skip_reason="escalated_capped"` and record nothing. Deleting the key (the task recovered or made
+    substantive progress) starts a new episode.
     """
     cfg = _cfg(config)
     ts = int(time.time()) if now is None else int(now)
@@ -2558,6 +2969,7 @@ def check_and_record_auto_dispatch(
     cd_sec = max(0, int(cooldown_sec))
     win_sec = max(1, int(burst_window_sec))
     limit = max(1, int(burst_limit))
+    eff_max_nudges = max(0, int(max_nudges)) if max_nudges is not None else 0
 
     conn = connect_hub(hub_db, config=cfg)
     try:
@@ -2571,7 +2983,7 @@ def check_and_record_auto_dispatch(
         if prev:
             prev_count = int(prev["nudge_count"])
             prev_escalated = int(prev["escalated_gg"])
-            count_capped = max_nudges is not None and int(max_nudges) > 0 and prev_count >= int(max_nudges)
+            count_capped = eff_max_nudges > 0 and prev_count >= eff_max_nudges
             if (stop_after_escalation and prev_escalated >= 1) or count_capped:
                 if not dry_run:
                     conn.rollback()
@@ -2580,18 +2992,30 @@ def check_and_record_auto_dispatch(
                     "skip_reason": "escalated_capped",
                     "nudge_key": nudge_key,
                     "nudge_count": prev_count,
+                    "max_nudges": eff_max_nudges,
                     "escalated": prev_escalated,
+                    "capped": True,
                 }
-        if prev and (ts - int(prev["last_nudged_at"])) < cd_sec:
-            if not dry_run:
-                conn.rollback()
-            return {
-                "allowed": False,
-                "skip_reason": "cooldown",
-                "nudge_key": nudge_key,
-                "remaining_sec": cd_sec - (ts - int(prev["last_nudged_at"])),
-                "nudge_count": int(prev["nudge_count"]),
-            }
+            eff_cd_sec = nudge_backoff_sec(
+                cd_sec,
+                prev_count,
+                multiplier=backoff_multiplier,
+                max_cooldown_sec=max_cooldown_sec,
+            )
+            elapsed = ts - int(prev["last_nudged_at"])
+            if elapsed < eff_cd_sec:
+                if not dry_run:
+                    conn.rollback()
+                return {
+                    "allowed": False,
+                    "skip_reason": "cooldown",
+                    "nudge_key": nudge_key,
+                    "remaining_sec": eff_cd_sec - elapsed,
+                    "backoff_sec": eff_cd_sec,
+                    "next_nudge_at": int(prev["last_nudged_at"]) + eff_cd_sec,
+                    "nudge_count": prev_count,
+                    "max_nudges": eff_max_nudges,
+                }
 
         if reason == "starved_project_idle":
             for sib in AUTO_RELAY_STARVED_SIBLING_REASONS:
@@ -2608,7 +3032,10 @@ def check_and_record_auto_dispatch(
                         "skip_reason": "cooldown",
                         "nudge_key": sib_key,
                         "remaining_sec": cd_sec - (ts - int(sib_row["last_nudged_at"])),
+                        "backoff_sec": cd_sec,
+                        "next_nudge_at": int(sib_row["last_nudged_at"]) + cd_sec,
                         "nudge_count": int(sib_row["nudge_count"]),
+                        "max_nudges": eff_max_nudges,
                     }
 
         cnt_row = conn.execute(
@@ -2630,6 +3057,18 @@ def check_and_record_auto_dispatch(
 
         new_count = (int(prev["nudge_count"]) + 1) if prev else 1
         escalated = int(prev["escalated_gg"]) if prev else 0
+        reached_count_cap = eff_max_nudges > 0 and new_count >= eff_max_nudges
+        next_backoff = (
+            0
+            if reached_count_cap
+            else nudge_backoff_sec(
+                cd_sec,
+                new_count,
+                multiplier=backoff_multiplier,
+                max_cooldown_sec=max_cooldown_sec,
+            )
+        )
+        next_nudge_at = 0 if reached_count_cap else (ts + next_backoff)
 
         if not dry_run:
             conn.execute(
@@ -2642,14 +3081,28 @@ def check_and_record_auto_dispatch(
             )
             conn.execute(
                 """
-                INSERT INTO nudge_cooldown (nudge_key, last_nudged_at, nudge_count, escalated_gg)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO nudge_cooldown (
+                  nudge_key, last_nudged_at, nudge_count, escalated_gg,
+                  task_state, task_stage, task_last_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(nudge_key) DO UPDATE SET
                   last_nudged_at = excluded.last_nudged_at,
                   nudge_count = excluded.nudge_count,
-                  escalated_gg = excluded.escalated_gg
+                  escalated_gg = excluded.escalated_gg,
+                  task_state = excluded.task_state,
+                  task_stage = excluded.task_stage,
+                  task_last_at = excluded.task_last_at
                 """,
-                (nudge_key, ts, new_count, escalated),
+                (
+                    nudge_key,
+                    ts,
+                    new_count,
+                    escalated,
+                    str(task_state or "").strip(),
+                    str(task_stage or "").strip().lower(),
+                    int(task_last_at or 0),
+                ),
             )
             conn.commit()
 
@@ -2658,7 +3111,11 @@ def check_and_record_auto_dispatch(
             "skip_reason": None,
             "nudge_key": nudge_key,
             "nudge_count": new_count,
+            "max_nudges": eff_max_nudges,
             "escalated": escalated,
+            "capped": reached_count_cap,
+            "next_backoff_sec": next_backoff,
+            "next_nudge_at": None if reached_count_cap else next_nudge_at,
             "recent_count": recent_count + (0 if dry_run else 1),
             "burst_limit": limit,
             "dry_run": bool(dry_run),
@@ -2827,6 +3284,19 @@ def relay_auto_dispatch(
             }
     finally:
         tconn.close()
+
+    try:
+        recipient = validate_mail_recipient(recipient, config=cfg)
+    except ValueError as exc:
+        return {
+            "dispatched": False,
+            "skip_reason": "invalid_recipient",
+            "task_id": task_id,
+            "project": proj,
+            "reason": reason,
+            "recipient": str(recipient or ""),
+            "error": str(exc),
+        }
 
     contract_path = meta.get("contract") or None
     pr_num = meta.get("pr")

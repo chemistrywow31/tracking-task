@@ -64,7 +64,13 @@ def _batch_context(db, tables, task_ids, now, *, scoped=False):
         if parent not in unmet_parents[child]:
             unmet_parents[child].append(parent)
     open_cards, overdue_since = defaultdict(int), {}
-    for tid, due in db.execute(f"SELECT task_id, due_at FROM card WHERE status='open'{w_tid}", args):
+    w_ctid = f' AND c.task_id IN ({ph})' if scoped else ''
+    for tid, due in db.execute(
+        f"""SELECT c.task_id, c.due_at FROM card c JOIN task t ON t.id = c.task_id
+            WHERE c.status='open' AND t.state!='closed'
+              AND (c.action_scope!='decision' OR t.state IN ('decision','needs-you','needs_you')){w_ctid}""",
+        args,
+    ):
         open_cards[tid] += 1
         if due <= now and (tid not in overdue_since or due < overdue_since[tid]):
             overdue_since[tid] = due

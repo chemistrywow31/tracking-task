@@ -414,30 +414,34 @@ def _collect_recent_dispatches(
     if max_items == 0 or not senders:
         return []
     sender_marks = ", ".join("?" for _ in senders)
-    try:
-        with hub_store.connect_hub(hub_db, config=config) as hconn:
-            cols = {r[1] for r in hconn.execute("PRAGMA table_info(mailbox)").fetchall()}
-            if not cols:
-                return []
-            has_kind = "kind" in cols
-            kind_sql = ", kind" if has_kind else ""
-            rows = hconn.execute(
-                f"""
-                SELECT id, from_agent, to_agent, subject, task_id, scope, status, dedupe_key, created_at{kind_sql}
-                FROM mailbox
-                WHERE created_at >= ?
-                  AND LOWER(TRIM(from_agent)) IN ({sender_marks})
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT 50
-                """,
-                (cutoff, *senders),
-            ).fetchall()
-    except (sqlite3.Error, OSError):
-        return []
+    def _read_dispatches(hconn: sqlite3.Connection) -> tuple[list[dict[str, Any]], bool]:
+        cols = {r[1] for r in hconn.execute("PRAGMA table_info(mailbox)").fetchall()}
+        if not cols:
+            return [], False
+        has_kind = "kind" in cols
+        kind_sql = ", kind" if has_kind else ""
+        fetched = hconn.execute(
+            f"""
+            SELECT id, from_agent, to_agent, subject, task_id, scope, status, dedupe_key, created_at{kind_sql}
+            FROM mailbox
+            WHERE created_at >= ?
+              AND LOWER(TRIM(from_agent)) IN ({sender_marks})
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 50
+            """,
+            (cutoff, *senders),
+        ).fetchall()
+        return [dict(r) for r in fetched], has_kind
+
+    rows, has_kind = hub_store.query_hub_readonly(
+        hub_db,
+        _read_dispatches,
+        default=([], False),
+        config=config,
+    )
 
     recent: list[dict[str, Any]] = []
-    for r in rows:
-        rd = dict(r)
+    for rd in rows:
         raw_kind = str(rd.get("kind") or "").strip().lower() if has_kind else ""
         if raw_kind:
             if raw_kind not in DISPATCH_MAIL_KINDS:
@@ -1145,6 +1149,7 @@ def _collect_headless_live_signals(
     veto_by_task: dict[str, int] = {}
     hd_veto_by_session: dict[tuple[str, str], int] = {}
     hd_veto_by_task: dict[str, int] = {}
+    inferred_sessions: set[tuple[str, str]] = set()
     hs_candidates: list[dict[str, Any]] = []
 
     def _record_veto_session(ident: tuple[str, str], ts_val: int, is_ended: bool) -> None:
@@ -1163,22 +1168,53 @@ def _collect_headless_live_signals(
         if prev is None or ts_val > prev:
             hd_veto_by_session[ident] = ts_val
 
-    def _record_signal(tid: str, seen_at: int, live_worker: str, live_stage: str, source: str) -> None:
+    def _record_signal(
+        tid: str,
+        seen_at: int,
+        live_worker: str,
+        live_stage: str,
+        source: str,
+        *,
+        explicit_task: bool = True,
+    ) -> None:
         prev = signals.get(tid)
-        if prev is None or seen_at > int(prev["seen_at"]):
+        if prev is None:
             signals[tid] = {
                 "task_id": tid,
                 "seen_at": int(seen_at),
                 "live_worker": live_worker[:128],
                 "live_stage": live_stage,
                 "source": source,
+                "explicit_task": bool(explicit_task),
             }
+            return
+        merged_explicit = bool(prev.get("explicit_task")) or bool(explicit_task)
+        if seen_at > int(prev["seen_at"]):
+            signals[tid] = {
+                "task_id": tid,
+                "seen_at": int(seen_at),
+                "live_worker": live_worker[:128],
+                "live_stage": live_stage,
+                "source": source,
+                "explicit_task": merged_explicit,
+            }
+        elif merged_explicit and not prev.get("explicit_task"):
+            prev["explicit_task"] = True
 
     if "harness_session" in tables:
         hs_cols = {str(r[1]) for r in tconn.execute("PRAGMA table_info(harness_session)").fetchall()}
         if {"session_key", "task_id", "state", "last_seen_at"} <= hs_cols:
             select_cols = ["session_key", "task_id", "state", "last_seen_at"]
-            for opt in ("harness", "role", "handle", "worktree_path", "external_session_id", "lease_until", "ended_at"):
+            for opt in (
+                "harness",
+                "role",
+                "substrate",
+                "handle",
+                "worktree_path",
+                "external_session_id",
+                "lease_until",
+                "ended_at",
+            ):
                 if opt in hs_cols:
                     select_cols.append(opt)
             try:
@@ -1192,6 +1228,7 @@ def _collect_headless_live_signals(
                 tid = str(rd.get("task_id") or "").strip()
                 state = str(rd.get("state") or "").strip().lower()
                 harness = str(rd.get("harness") or "").strip()
+                substrate = str(rd.get("substrate") or "").strip().lower()
                 ext_sid = str(rd.get("external_session_id") or "").strip()
                 last_seen_raw = rd.get("last_seen_at")
                 ended_raw = rd.get("ended_at")
@@ -1206,6 +1243,11 @@ def _collect_headless_live_signals(
                     ident = _norm_session_identity(harness, raw_id)
                     if ident[1] and ident not in hs_identities:
                         hs_identities.append(ident)
+
+                is_inferred = substrate == "hook_inferred"
+                if is_inferred:
+                    for ident in hs_identities:
+                        inferred_sessions.add(ident)
 
                 is_non_active = (state != "active") or (ended_at is not None)
                 is_lease_expired = lease_until is not None and lease_until < int(now)
@@ -1240,6 +1282,7 @@ def _collect_headless_live_signals(
                         "last_seen_at": last_seen,
                         "live_worker": live_worker,
                         "live_stage": live_stage,
+                        "explicit_task": not is_inferred,
                     }
                 )
 
@@ -1323,7 +1366,15 @@ def _collect_headless_live_signals(
                     live_worker = f"{norm_harness}:{bare_sid}" if norm_harness else bare_sid
                 else:
                     live_worker = f"{norm_harness}:hook" if norm_harness else "headless:hook"
-                _record_signal(tid, event_ts, live_worker, live_stage, "hook_delivery")
+                is_explicit_hd = not (bool(bare_sid) and (norm_harness, bare_sid) in inferred_sessions)
+                _record_signal(
+                    tid,
+                    event_ts,
+                    live_worker,
+                    live_stage,
+                    "hook_delivery",
+                    explicit_task=is_explicit_hd,
+                )
 
     for cand in hs_candidates:
         tid = cand["task_id"]
@@ -1341,7 +1392,14 @@ def _collect_headless_live_signals(
         if vetoed_by_hd:
             continue
 
-        _record_signal(tid, last_seen, cand["live_worker"], cand["live_stage"], "harness_session")
+        _record_signal(
+            tid,
+            last_seen,
+            cand["live_worker"],
+            cand["live_stage"],
+            "harness_session",
+            explicit_task=bool(cand.get("explicit_task", True)),
+        )
 
     return signals
 
@@ -1692,6 +1750,9 @@ def ingest_sre_mail_events(
                             """,
                             (next_act, last_act, ts, ts + 86400, hub_store.format_meta(meta), eff_task_id),
                         )
+                    hub_store.retire_open_cards(
+                        tconn, eff_task_id, prev_state=existing["state"], new_state="running", now=ts
+                    )
                     if existing["state"] == "closed":
                         hub_store.clear_done_milestones(tconn, eff_task_id)
                 else:
@@ -1753,6 +1814,9 @@ def ingest_sre_mail_events(
                         """,
                         (new_state, runner_col, new_next, last_act, ts, ts + 86400, hub_store.format_meta(meta), eff_task_id),
                     )
+                    hub_store.retire_open_cards(
+                        tconn, eff_task_id, prev_state=existing["state"], new_state=new_state, now=ts
+                    )
                     if existing["state"] == "closed" and new_state != "closed":
                         hub_store.clear_done_milestones(tconn, eff_task_id)
                     _insert_tt_event(
@@ -1797,6 +1861,9 @@ def ingest_sre_mail_events(
                         """,
                         (new_next, new_next, last_act, ts, ts + 86400, hub_store.format_meta(meta), eff_task_id),
                     )
+                    hub_store.retire_open_cards(
+                        tconn, eff_task_id, prev_state=existing["state"], new_state="blocked", now=ts
+                    )
                     _insert_tt_event(tconn, eff_task_id, "sre_block", last_act, ts)
                     tconn.commit()
                     receipt_note = f"ingested:{eff_task_id}:block"
@@ -1839,6 +1906,9 @@ def ingest_sre_mail_events(
                         WHERE id = ?
                         """,
                         (new_next, last_act, ts, hub_store.format_meta(meta), eff_task_id),
+                    )
+                    hub_store.retire_open_cards(
+                        tconn, eff_task_id, prev_state=existing["state"], new_state="closed", now=ts
                     )
                     hub_store.record_done_milestones(tconn, eff_task_id, last_act, ts)
                     _insert_tt_event(tconn, eff_task_id, "sre_done", last_act, ts)
@@ -2048,6 +2118,9 @@ def ingest_cmo_mail_events(
                     """,
                     (new_next, last_act, ts, ts + 86400, hub_store.format_meta(meta), ev_task_id),
                 )
+                hub_store.retire_open_cards(
+                    tconn, ev_task_id, prev_state=existing["state"], new_state="running", now=ts
+                )
                 _insert_tt_event(tconn, ev_task_id, "cmo_start", f"{last_act} [{hub_store.format_meta(meta)}]", ts)
                 tconn.commit()
                 receipt_note = f"ingested:{ev_task_id}:start"
@@ -2086,6 +2159,9 @@ def ingest_cmo_mail_events(
                     WHERE id = ?
                     """,
                     (new_state, runner_col, new_next, last_act, ts, ts + 86400, hub_store.format_meta(meta), ev_task_id),
+                )
+                hub_store.retire_open_cards(
+                    tconn, ev_task_id, prev_state=existing["state"], new_state=new_state, now=ts
                 )
                 _insert_tt_event(
                     tconn,
@@ -2130,6 +2206,9 @@ def ingest_cmo_mail_events(
                     """,
                     (new_next, new_next, last_act, ts, ts + 86400, hub_store.format_meta(meta), ev_task_id),
                 )
+                hub_store.retire_open_cards(
+                    tconn, ev_task_id, prev_state=existing["state"], new_state="blocked", now=ts
+                )
                 _insert_tt_event(tconn, ev_task_id, "cmo_block", last_act, ts)
                 tconn.commit()
                 receipt_note = f"ingested:{ev_task_id}:block"
@@ -2171,6 +2250,9 @@ def ingest_cmo_mail_events(
                     WHERE id = ?
                     """,
                     (new_next, last_act, ts, hub_store.format_meta(meta), ev_task_id),
+                )
+                hub_store.retire_open_cards(
+                    tconn, ev_task_id, prev_state=existing["state"], new_state="closed", now=ts
                 )
                 hub_store.record_done_milestones(tconn, ev_task_id, last_act, ts)
                 _insert_tt_event(tconn, ev_task_id, "cmo_done", last_act, ts)
@@ -2584,26 +2666,62 @@ def _home_working_coordinators(active_bots: list[dict[str, Any]]) -> set[str]:
     }
 
 
+def _worker_explicitly_bound_to_task(
+    worker: dict[str, Any],
+    task: dict[str, Any],
+    meta: dict[str, str],
+    *,
+    config: FactoryConfig,
+) -> bool:
+    """True when a working worker is tied to this specific task (task_id, PR#, worktree/branch/prompt token, or item#)."""
+    tid = str(task.get("id") or "").strip()
+    if not tid:
+        return False
+    w_tid = (worker.get("task_id") or "").strip()
+    if w_tid and w_tid.lower() == tid.lower():
+        return True
+    w_proj = config.norm_project(worker.get("project"))
+    t_proj = config.norm_project(task.get("project"))
+    if (
+        worker.get("pr_num") is not None
+        and w_proj
+        and w_proj == t_proj
+        and _extract_task_pr(task, meta) == str(worker["pr_num"])
+    ):
+        return True
+    for src in (worker.get("worktree") or "", worker.get("branch") or "", worker.get("last_asked") or ""):
+        if _text_contains_task_id(src, tid):
+            return True
+    item_num = (meta.get("item") or "").strip()
+    return bool(
+        item_num
+        and re.search(rf"\bitem\s*[:#]\s*{re.escape(item_num)}\b", worker.get("last_asked") or "", re.IGNORECASE)
+    )
+
+
 def _is_stall_recovered(ct: dict[str, Any], reason: str, *, runner_ok: bool) -> bool:
-    """Return True only when a task genuinely recovered from a specific stall reason (never on transient blips)."""
+    """Return True only when a task genuinely recovered from a specific stall reason.
+
+    Requires an explicitly bound active worker (never a same-project-only fallback worker,
+    a project-inferred heartbeat without task_id, an unbound dispatcher, a coordinator
+    stall_hold, or plain pr_ci='pending') or a real state/dependency/CI exit.
+    """
     state = ct["state"]
-    live_state = ct["live_state"]
+    has_bound_worker = bool(ct.get("_has_bound_worker"))
     paused = bool(ct.get("paused"))
     has_unmet = bool(ct.get("unmet_deps"))
     if reason == "no_active_worker":
-        # Never wipe cooldown when the runner listing failed or while task stays running/review without a live worker
-        return bool(live_state == "live" or paused or has_unmet or state not in ("running", "review"))
+        return bool(has_bound_worker or paused or has_unmet or state not in ("running", "review"))
     if reason == "starved_project_idle":
-        # Genuine recovery means the ready task actually left ready, got paused/blocked, or got a live worker
-        return bool(state != "ready" or live_state == "live" or paused or has_unmet)
+        return bool(state != "ready" or has_bound_worker or paused or has_unmet)
     if reason == "ci_failed":
-        if state not in ("running", "review") or paused or live_state == "live":
+        if state not in ("running", "review") or paused or has_bound_worker:
             return True
         return ct.get("pr_ci") in ("pass", "merged")
     if reason == "merge_conflict":
-        if state not in ("running", "review") or paused or live_state == "live":
+        if state not in ("running", "review") or paused or has_bound_worker:
             return True
-        return ct.get("pr_ci") in ("pass", "pending", "merged")
+        return ct.get("pr_ci") in ("pass", "merged")
     return bool(runner_ok and ct.get("stall_reason") != reason)
 
 
@@ -2667,10 +2785,10 @@ def _run_sense_locked(
     if args.gh_fixture_file:
         gh_fixture = json.loads(Path(args.gh_fixture_file).read_text(encoding="utf-8"))
 
-    # Check GH throttle from hub sense_state
-    with hub_store.connect_hub(hub_db, config=cfg) as hconn:
-        row_gh = hconn.execute("SELECT value FROM sense_state WHERE key = 'last_gh_check_at'").fetchone()
-        last_gh_check = int(row_gh["value"]) if row_gh and str(row_gh["value"]).isdigit() else 0
+    # Check GH throttle from hub sense_state (strictly read-only so --dry-run never writes DDL)
+    sense_kv = hub_store.get_sense_state(hub_db, config=cfg)
+    raw_gh_ts = str((sense_kv.get("last_gh_check_at") or {}).get("value") or "")
+    last_gh_check = int(raw_gh_ts) if raw_gh_ts.isdigit() else 0
     should_check_gh = (not args.no_gh) and (gh_fixture is not None or (now - last_gh_check) >= cfg.sense.gh_check_interval_sec)
 
     auto_closed: list[dict[str, Any]] = []
@@ -2731,6 +2849,9 @@ def _run_sense_locked(
                                     hub_store.format_meta(meta),
                                     tid,
                                 ),
+                            )
+                            hub_store.retire_open_cards(
+                                tconn, tid, prev_state=t["state"], new_state="closed", now=now
                             )
                             hub_store.record_done_milestones(tconn, tid, f"tt-sense PR #{pr_num} merged {msha}", now)
                             _insert_tt_event(tconn, tid, "closed", f"tt-sense PR #{pr_num} merged {msha}", now)
@@ -2948,6 +3069,7 @@ def _run_sense_locked(
             headless_signal = headless_signals.get(tid)
             workers_for_task = task_workers_map.get(tid) or ([matched_worker] if matched_worker is not None else [])
             item_num = (old_meta.get("item") or "").strip()
+            shared_review_candidates: list[dict[str, Any]] = []
             shared_review_worker: dict[str, Any] | None = None
             if (
                 state == "review"
@@ -2957,16 +3079,27 @@ def _run_sense_locked(
                 and pr_ci not in ("fail", "conflict")
                 and item_num in review_item_workers
             ):
-                rev_candidates = review_item_workers[item_num]
+                shared_review_candidates = review_item_workers[item_num]
                 shared_review_worker = next(
-                    (w for w in rev_candidates if w.get("project") == proj_norm),
-                    rev_candidates[0],
+                    (w for w in shared_review_candidates if w.get("project") == proj_norm),
+                    shared_review_candidates[0],
                 )
 
             new_runner = old_runner
             live_worker = ""
             live_stage = ""
             live_seen = old_meta.get("live_seen", "")
+            can_have_bound_worker = not (
+                state == "decision" or paused == 1 or (state == "waiting" and not unmet) or bool(unmet)
+            )
+            has_bound_worker = can_have_bound_worker and bool(
+                any(_worker_explicitly_bound_to_task(w, t, old_meta, config=cfg) for w in workers_for_task)
+                or any(
+                    _worker_explicitly_bound_to_task(w, t, old_meta, config=cfg)
+                    for w in shared_review_candidates
+                )
+                or (headless_signal is not None and bool(headless_signal.get("explicit_task", True)))
+            )
             stall_hold = ""
             if state in ("running", "review"):
                 if tid in parents_with_active_children:
@@ -3137,6 +3270,7 @@ def _run_sense_locked(
                     "last_at": last_at,
                     "paused": paused,
                     "_rowid": int(t.get("rowid") or 0),
+                    "_has_bound_worker": has_bound_worker,
                     "runner": new_runner,
                     "live_state": live_state,
                     "live_worker": live_worker,
@@ -3173,27 +3307,71 @@ def _run_sense_locked(
     nudges: list[dict[str, Any]] = []
     dispatch_skips: dict[str, Any] | None = None
     cooldown_sec = int(cooldown_min * 60)
+    max_cooldown_sec = (
+        int(cfg.sense.nudge_max_cooldown_min * 60) if cfg.sense.nudge_max_cooldown_min > 0 else None
+    )
+    backoff_multiplier = cfg.sense.nudge_backoff_multiplier
 
     if not args.dry_run:
         with hub_store.connect_hub(hub_db, config=cfg) as hconn:
-            # Clear cooldowns for auto-closed tasks (and auto-closed parents) completely
-            for ac_id in auto_closed_ids:
-                hconn.execute("DELETE FROM nudge_cooldown WHERE nudge_key LIKE ?", (f"{ac_id}:%",))
-            # Clear stall cooldowns ONLY on genuine recovery (never on transient runner/project blips)
-            for ct in classified_tasks:
-                tid = ct["id"]
-                for sr in ACTIONABLE_STALL_REASONS:
-                    if ct["stall_reason"] != sr and _is_stall_recovered(ct, sr, runner_ok=runner_ok):
-                        hconn.execute("DELETE FROM nudge_cooldown WHERE nudge_key = ?", (f"{tid}:{sr}",))
-                if ct["state"] in ("running", "review"):
-                    for rr in ("new_ready", "dep_unlocked"):
-                        hconn.execute("DELETE FROM nudge_cooldown WHERE nudge_key = ?", (f"{tid}:{rr}",))
-                if ct["state"] != "review":
-                    hconn.execute(
-                        "DELETE FROM nudge_cooldown WHERE nudge_key = ? OR nudge_key LIKE ?",
-                        (f"{tid}:c3_review_ready", f"{tid}:c3_review_ready:%"),
-                    )
-            hconn.commit()
+            existing_cooldowns = {
+                str(r["nudge_key"]): dict(r)
+                for r in hconn.execute(
+                    "SELECT nudge_key, last_nudged_at, task_state, task_stage, task_last_at FROM nudge_cooldown"
+                ).fetchall()
+            }
+            if existing_cooldowns:
+                # Clear cooldowns for all closed tasks (both auto-closed and manually closed/done).
+                closed_ids = {tid for tid, st in all_states.items() if st == "closed"} | set(auto_closed_ids)
+                for nkey in list(existing_cooldowns):
+                    if nkey.partition(":")[0] in closed_ids:
+                        hconn.execute("DELETE FROM nudge_cooldown WHERE nudge_key = ?", (nkey,))
+                        existing_cooldowns.pop(nkey, None)
+
+                # Clear stall cooldowns ONLY on genuine recovery or substantive task progress
+                # (never on stall_hold, project-inferred heartbeats, plain pr_ci='pending', or self-nudges).
+                for ct in classified_tasks:
+                    tid = ct["id"]
+                    ct_stage = (task_meta.get(tid, {}).get("stage") or "").strip().lower()
+                    for sr in ACTIONABLE_STALL_REASONS:
+                        nkey = f"{tid}:{sr}"
+                        prev_cd = existing_cooldowns.get(nkey)
+                        if prev_cd is None:
+                            continue
+                        if ct["stall_reason"] != sr and _is_stall_recovered(ct, sr, runner_ok=runner_ok):
+                            hconn.execute("DELETE FROM nudge_cooldown WHERE nudge_key = ?", (nkey,))
+                            existing_cooldowns.pop(nkey, None)
+                            continue
+                        prev_state = str(prev_cd.get("task_state") or "").strip()
+                        prev_stage = str(prev_cd.get("task_stage") or "").strip().lower()
+                        prev_last_at = int(prev_cd.get("task_last_at") or 0)
+                        if not prev_state and prev_last_at == 0:
+                            # Pre-migration 4-column row: backfill progress baseline without clearing count/cap.
+                            hconn.execute(
+                                "UPDATE nudge_cooldown SET task_state = ?, task_stage = ?, task_last_at = ? "
+                                "WHERE nudge_key = ?",
+                                (ct["state"], ct_stage, int(ct["last_at"] or 0), nkey),
+                            )
+                            continue
+                        state_changed = bool(prev_state) and ct["state"] != prev_state
+                        stage_changed = bool(prev_state) and ct_stage != prev_stage
+                        progress_advanced = bool(prev_state) and int(ct["last_at"] or 0) > prev_last_at
+                        if state_changed or stage_changed or progress_advanced:
+                            hconn.execute("DELETE FROM nudge_cooldown WHERE nudge_key = ?", (nkey,))
+                            existing_cooldowns.pop(nkey, None)
+                    if ct["state"] in ("running", "review"):
+                        for rr in ("new_ready", "dep_unlocked"):
+                            rkey = f"{tid}:{rr}"
+                            if rkey in existing_cooldowns:
+                                hconn.execute("DELETE FROM nudge_cooldown WHERE nudge_key = ?", (rkey,))
+                                existing_cooldowns.pop(rkey, None)
+                    if ct["state"] != "review":
+                        c3_exact = f"{tid}:c3_review_ready"
+                        c3_pref = f"{tid}:c3_review_ready:"
+                        for ckey in [k for k in existing_cooldowns if k == c3_exact or k.startswith(c3_pref)]:
+                            hconn.execute("DELETE FROM nudge_cooldown WHERE nudge_key = ?", (ckey,))
+                            existing_cooldowns.pop(ckey, None)
+                hconn.commit()
 
     if not args.dry_run and not args.no_nudge:
         # Compute single highest-priority unblocked ready task per project (shelf head)
@@ -3225,6 +3403,7 @@ def _run_sense_locked(
             reason = ct["stall_reason"]
             tid = ct["id"]
             proj = ct["project"]
+            ct_stage = (task_meta.get(tid, {}).get("stage") or "").strip().lower()
 
             if reason == "starved_project_idle":
                 head_id = head_ready_by_project.get(proj)
@@ -3240,6 +3419,21 @@ def _run_sense_locked(
                     )
                     continue
 
+            owner_bot = ct["owner_bot"]
+            try:
+                owner_bot = hub_store.validate_mail_recipient(owner_bot, config=cfg)
+            except ValueError as exc:
+                nudges.append(
+                    {
+                        "task_id": tid,
+                        "stall_reason": reason,
+                        "owner_bot": str(owner_bot or ""),
+                        "action": "invalid_recipient_skipped",
+                        "error": str(exc),
+                    }
+                )
+                continue
+
             budget = hub_store.check_and_record_auto_dispatch(
                 hub_db,
                 project=proj,
@@ -3253,6 +3447,11 @@ def _run_sense_locked(
                 config=cfg,
                 max_nudges=cfg.sense.max_nudges,
                 stop_after_escalation=cfg.sense.stop_after_escalation,
+                backoff_multiplier=backoff_multiplier,
+                max_cooldown_sec=max_cooldown_sec,
+                task_state=ct["state"],
+                task_stage=ct_stage,
+                task_last_at=int(ct["last_at"] or 0),
             )
             if not budget["allowed"]:
                 if budget["skip_reason"] == "escalated_capped":
@@ -3262,7 +3461,9 @@ def _run_sense_locked(
                             "stall_reason": reason,
                             "action": "escalated_capped",
                             "nudge_count": budget.get("nudge_count"),
+                            "max_nudges": budget.get("max_nudges"),
                             "escalated": bool(budget.get("escalated")),
+                            "capped": True,
                         }
                     )
                 elif budget["skip_reason"] == "cooldown":
@@ -3271,6 +3472,10 @@ def _run_sense_locked(
                             "task_id": tid,
                             "stall_reason": reason,
                             "action": "cooldown_skipped",
+                            "nudge_count": budget.get("nudge_count"),
+                            "max_nudges": budget.get("max_nudges"),
+                            "backoff_sec": budget.get("backoff_sec"),
+                            "next_nudge_at": budget.get("next_nudge_at"),
                             "remaining_sec": budget["remaining_sec"],
                         }
                     )
@@ -3292,7 +3497,18 @@ def _run_sense_locked(
             new_count = int(budget["nudge_count"])
             escalated = int(budget["escalated"])
             nudge_key = budget["nudge_key"]
-            owner_bot = ct["owner_bot"]
+            will_escalate = new_count >= escalate_at and escalated == 0
+            escalation_error = ""
+            can_escalate = will_escalate
+            if will_escalate and ESCALATION_HOOK is None:
+                try:
+                    hub_store.validate_mail_recipient(cfg.escalation_bot, config=cfg)
+                except ValueError as exc:
+                    can_escalate = False
+                    escalation_error = str(exc)
+            capped_now = bool(budget.get("capped")) or (
+                cfg.sense.stop_after_escalation and (can_escalate or escalated >= 1)
+            )
             subject = messages.text("sense.nudge.subject", cfg.locale, reason=reason, task_id=tid)
             body_lines = [
                 messages.text("sense.nudge.intro", cfg.locale),
@@ -3302,6 +3518,8 @@ def _run_sense_locked(
                 f"- State: {ct['state']} | live_state: {ct['live_state']} | stall_reason: {reason} | pr_ci: {ct['pr_ci']}",
                 messages.text("sense.nudge.age", cfg.locale, age=ct["age_min"], count=new_count),
             ]
+            if capped_now:
+                body_lines.append(messages.text("sense.nudge.final_cap", cfg.locale, count=new_count))
             redline = cfg.confidential_redline_note(proj)
             if redline:
                 body_lines.append(f"- {redline}")
@@ -3333,7 +3551,7 @@ def _run_sense_locked(
             )
 
             escalated_now = False
-            if new_count >= escalate_at and escalated == 0:
+            if can_escalate:
                 if ESCALATION_HOOK is not None:
                     ESCALATION_HOOK(
                         hub_db=hub_db,
@@ -3369,18 +3587,33 @@ def _run_sense_locked(
                     hconn.commit()
                 escalated_now = True
 
-            nudges.append(
-                {
-                    "task_id": tid,
-                    "stall_reason": reason,
-                    "owner_bot": owner_bot,
-                    "nudge_count": new_count,
-                    "mail_id": mail_res["mail"]["id"],
-                    "delivery_state": mail_res["mail"]["delivery_state"],
-                    "escalated": escalated_now,
-                    "action": "nudged",
-                }
-            )
+            nudge_entry: dict[str, Any] = {
+                "task_id": tid,
+                "stall_reason": reason,
+                "owner_bot": owner_bot,
+                "nudge_count": new_count,
+                "max_nudges": cfg.sense.max_nudges,
+                "mail_id": mail_res["mail"]["id"],
+                "delivery_state": mail_res["mail"]["delivery_state"],
+                "escalated": escalated_now,
+                "capped": capped_now,
+                "next_backoff_sec": 0 if capped_now else int(budget.get("next_backoff_sec") or 0),
+                "next_nudge_at": None if capped_now else budget.get("next_nudge_at"),
+                "action": "nudged",
+            }
+            if escalation_error:
+                nudge_entry["escalation_error"] = escalation_error
+            nudges.append(nudge_entry)
+            if escalation_error:
+                nudges.append(
+                    {
+                        "task_id": tid,
+                        "stall_reason": reason,
+                        "escalation_bot": str(cfg.escalation_bot or ""),
+                        "action": "invalid_escalation_recipient",
+                        "error": escalation_error,
+                    }
+                )
 
         # Step 8b: Persist why wake-ups were skipped (one row per episode, written only on change).
         # Only a whole-board pass may reconcile: a --project run must not close other projects' rows.
@@ -3407,8 +3640,22 @@ def _run_sense_locked(
                 dispatch_skips = {"error": f"{type(exc).__name__}: {exc}"[:200]}
                 print(f"{PROG}: dispatch-skip telemetry not recorded: {type(exc).__name__}: {exc}", file=sys.stderr)
 
-    # Strip internal sort field before serializing summary
-    public_tasks = [{k: v for k, v in ct.items() if k != "_rowid"} for ct in classified_tasks]
+    # Strip internal fields and attach nudge backoff/cap status only when actionable stalls exist
+    has_actionable = any(ct["stall_reason"] in ACTIONABLE_STALL_REASONS for ct in classified_tasks)
+    nudge_states = (
+        hub_store.load_nudge_states(hub_db, now=now, config=cfg, cooldown_sec=cooldown_sec)
+        if has_actionable
+        else {}
+    )
+    public_tasks = []
+    for ct in classified_tasks:
+        item = {k: v for k, v in ct.items() if k not in ("_rowid", "_has_bound_worker")}
+        sr = item.get("stall_reason") or "none"
+        if sr in ACTIONABLE_STALL_REASONS:
+            ns = nudge_states.get(f"{item['id']}:{sr}")
+            if ns is not None:
+                item["nudge_state"] = ns
+        public_tasks.append(item)
 
     # Step 9: Flush offline mailbox (with closed-task, stale-nudge TTL, and batch-cap guards)
     offline_hosts = {target_remote} if (target_remote and runner_ok and not remote_hub_online) else None
@@ -3605,6 +3852,16 @@ def main(argv: list[str] | None = None) -> int:
                 extra += f" stage={t['live_stage']}"
             if t["stall_reason"] != "none":
                 extra += f" reason={t['stall_reason']}"
+            ns = t.get("nudge_state")
+            if isinstance(ns, dict):
+                cnt = ns.get("nudge_count", 0)
+                cap = ns.get("max_nudges", 0)
+                ratio = f"{cnt}/{cap}" if cap else str(cnt)
+                if ns.get("capped"):
+                    extra += f" nudge={ratio}(capped)"
+                elif ns.get("status") == "backoff":
+                    rem_min = max(1, round(int(ns.get("remaining_sec") or 0) / 60.0))
+                    extra += f" nudge={ratio}(backoff={rem_min}m)"
             if t["unmet_deps"]:
                 extra += f" after={','.join(t['unmet_deps'])}"
             print(f"  - [{t['live_state'].upper()}] {t['id']} ({t['project']}/{t['state']}){extra}")

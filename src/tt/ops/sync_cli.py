@@ -9,6 +9,7 @@ queued tasks (``update`` without a state), and 0-token auto-relay.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sqlite3
@@ -16,12 +17,12 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from .. import config as cfg_mod
 from .. import messages, model_config, model_dispatch, split_groups
-from .. import migrate as migrate_mod
 from .. import model_config_store as model_settings
 from ..config import FactoryConfig
 from ..hub import store as hub_store
@@ -173,11 +174,12 @@ def _has_foreign_layout(db_path: Path) -> bool:
 
     Read-only: only the layout check of each migration runs, nothing is written or backed up.
     """
+    from .. import migrate
+
     conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10.0)
     try:
-        migrate_mod.missing(conn)
-        for _name, ddl in migrate_mod.MIGRATIONS():
-            migrate_mod.missing(conn, ddl)
+        for _name, ddl in migrate.MIGRATIONS():
+            migrate.missing(conn, ddl)
     except ValueError:
         return True
     finally:
@@ -187,20 +189,27 @@ def _has_foreign_layout(db_path: Path) -> bool:
 
 def ensure_tasks_db(db_path: Path) -> None:
     """Create and migrate tasks.sqlite3 if missing or uninitialized."""
+    from .. import migrate
+
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
-    try:
+    with closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
         has_task = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task'").fetchone()
         if not has_task:
+            migrate.task_sync_supported(conn)  # reject a damaged ledger before creating anything
             conn.executescript(_SCHEMA_SQL.read_text(encoding="utf-8"))
-            conn.commit()
-    finally:
-        conn.close()
-    if _has_foreign_layout(db_path):
-        # Not ours to migrate: the ledger is used as it stands, and every optional column is probed
-        # before use (see task_has_column). Any other migration failure still stops the command.
-        return
-    migrate_mod.ensure_migrated(db_path)
+        try:
+            current = migrate.applied_all(conn)
+        except ValueError:
+            if migrate.task_sync_supported(conn) or not _has_foreign_layout(db_path):
+                raise
+            return
+        if not current:
+            if migrate.task_sync_supported(conn):
+                raise ValueError("Incomplete core migrations")
+            if _has_foreign_layout(db_path):
+                return
+            migrate.ensure_migrated(db_path)
+        migrate.ensure_task_sync(db_path, conn)
 
 
 def connect_tasks_db(db_path: Path, *, init_if_missing: bool = True) -> sqlite3.Connection:
@@ -364,6 +373,18 @@ def clear_done_milestones(conn: sqlite3.Connection, task_id: str) -> None:
     hub_store.clear_done_milestones(conn, task_id)
 
 
+def retire_open_cards(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    prev_state: str | None,
+    new_state: str,
+    now: int,
+) -> int:
+    """Retire unanswered open cards when a task leaves ``decision`` or closes."""
+    return hub_store.retire_open_cards(conn, task_id, prev_state=prev_state, new_state=new_state, now=now)
+
+
 def maybe_auto_close_parent(
     conn: sqlite3.Connection,
     child_meta: dict[str, str],
@@ -429,6 +450,7 @@ def maybe_auto_close_parent(
             parent_id,
         ),
     )
+    retire_open_cards(conn, parent_id, prev_state=parent["state"], new_state="closed", now=now)
     record_done_milestones(conn, parent_id, last_act, now)
     insert_event(conn, parent_id, "closed", f"{parent['state']}->closed | {last_act}", now, source=event_source)
     return parent_id
@@ -524,7 +546,7 @@ def upsert_decision_card(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='card'"
     ).fetchone()
     if not has_card:
-        conn.executescript(_CARD_TABLE_DDL)
+        conn.execute(_CARD_TABLE_DDL)
 
     opts, advice = _parse_decision_options(options_raw, recommend=recommend)
     q_text = (question or "").strip() or default_question
@@ -603,6 +625,13 @@ def upsert_decision_card(
     }
 
 
+def _has_decision_card_flags(args: argparse.Namespace, *, include_reason: bool = False) -> bool:
+    fields = ("question", "option", "recommend", "fallback")
+    if include_reason:
+        fields = (*fields, "reason")
+    return any(getattr(args, name, None) not in (None, "", []) for name in fields)
+
+
 def cmd_add(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     tasks_db = _resolve_tasks_db(args, cfg)
     proj = cfg.norm_project(args.project)
@@ -630,7 +659,15 @@ def cmd_add(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     if after_ids:
         meta["after"] = ",".join(after_ids)
 
-    state = STATE_MAP[args.state]
+    explicit_state_raw = getattr(args, "state", None)
+    has_strict_card = _has_decision_card_flags(args, include_reason=False)
+    if explicit_state_raw is None:
+        raw_state = "decision" if has_strict_card else "todo"
+    else:
+        raw_state = explicit_state_raw
+    state = STATE_MAP[raw_state]
+    if state != "decision" and has_strict_card:
+        return _fail("decision card flags (--question/--option/--recommend/--fallback) require --state decision")
     raw_stage = getattr(args, "stage", None)
     explicit_stage: str | None = None
     if raw_stage is not None:
@@ -642,8 +679,8 @@ def cmd_add(args: argparse.Namespace, cfg: FactoryConfig) -> int:
 
     if explicit_stage:
         stage: str | None = explicit_stage
-    elif args.state in _IMPLICIT_STATE_STAGES:
-        stage = _IMPLICIT_STATE_STAGES[args.state]
+    elif raw_state in _IMPLICIT_STATE_STAGES:
+        stage = _IMPLICIT_STATE_STAGES[raw_state]
     elif state == "review":
         stage = "review"
     elif state == "running":
@@ -739,17 +776,18 @@ def cmd_add(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                     ),
                 )
             insert_deps(conn, task_id, after_ids)
-            card_out = upsert_decision_card(
-                conn,
-                task_id,
-                question=getattr(args, "question", None),
-                options_raw=getattr(args, "option", None),
-                recommend=getattr(args, "recommend", None),
-                reason=getattr(args, "reason", None),
-                fallback=getattr(args, "fallback", None),
-                default_question=next_act or title_clean,
-                now=now,
-            )
+            if state == "decision":
+                card_out = upsert_decision_card(
+                    conn,
+                    task_id,
+                    question=getattr(args, "question", None),
+                    options_raw=getattr(args, "option", None),
+                    recommend=getattr(args, "recommend", None),
+                    reason=getattr(args, "reason", None),
+                    fallback=getattr(args, "fallback", None),
+                    default_question=next_act or title_clean,
+                    now=now,
+                )
             if state == "closed":
                 record_done_milestones(conn, task_id, last_act, now)
             insert_event(conn, task_id, "add", f"{title_clean} [{format_meta(meta)}]", now)
@@ -1018,6 +1056,7 @@ def cmd_split(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                     parent_id,
                 ),
             )
+            retire_open_cards(conn, parent_id, prev_state=parent["state"], new_state=parent_state, now=now)
             if parent_state == "closed":
                 record_done_milestones(conn, parent_id, parent_last, now)
             child_ids_csv = ",".join(c["id"] for c in children_out)
@@ -1102,7 +1141,149 @@ def _fail(message: str) -> int:
     return 2
 
 
+def _canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _sha256_hex(value):
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _match_idempotency_receipt(row, fingerprint):
+    stored = json.loads(row["receipt_json"] or "null")
+    result = stored.get("res") if isinstance(stored, dict) else None
+    task = result.get("task") if isinstance(result, dict) else None
+    if (not isinstance(task, dict) or not stored.get("op") or not isinstance(stored.get("m"), dict)
+            or not re.fullmatch("[0-9a-f]{64}", str(stored.get("fprint")))
+            or result.get("ok") is not True or result.get("replayed") is not False
+            or any(result.get(k) != row[k] for k in ("cursor", "task_id", "rev", "idempotency_key"))
+            or result.get("event_key") != f"te1:{row['cursor']}" or not isinstance(row["rev"], int)
+            or result.get("prev_rev") != row["rev"] - 1 or task.get("id") != row["task_id"]
+            or task.get("rev") != row["rev"] or task.get("project") != row["project"]
+            or not {"state", "stage", "paused"} <= task.keys()):
+        raise ValueError("Inconsistent receipt")
+    if stored["op"] == "sync.update" and stored["fprint"] == fingerprint:
+        return dict(result, replayed=True)
+    return None
+
+
+def _sync_error(code, task_id=None, **details):
+    result = {"ok": False, "error": dict(code=code, **details)}
+    if task_id is not None:
+        result["task_id"] = task_id
+    print(_canonical_json(result))
+    return 5 if code.endswith("_conflict") or code == "cursor_ahead" else 2
+
+
+def _number(value, minimum=0, maximum=2**63 - 1):
+    if not re.fullmatch("[0-9]+", value):
+        raise ValueError("Invalid integer")
+    number = int(value)
+    if not minimum <= number <= maximum:
+        raise ValueError("Integer out of range")
+    return number
+
+
+def _sync_label(value):
+    if value is None:
+        return None
+    if not value.isprintable() or not 1 <= len(value.strip()) <= 128:
+        raise ValueError("Invalid sync label")
+    ensure_no_secret_leak(value.strip())
+    return value.strip()
+
+
+def _update_fingerprint(args, title, append, detail, stage):
+    request = {name: getattr(args, name) for name in _IN_PLACE_EDIT_FLAGS}
+    for field in ("question", "reason", "recommend", "fallback"):
+        if request[field] is not None:
+            request[field] = request[field].strip()
+    implied = "review" if args.state == "review" else _IMPLICIT_STATE_STAGES.get(args.state)
+    request.update(
+        title=title, append_note=append, detail_file=detail, after=parse_after_args(args.after),
+        option=_parse_decision_options(args.option, recommend=args.recommend)[0],
+        state=STATE_MAP.get(args.state), stage=stage or implied,
+        expect_rev=args.expect_rev, expect_cursor=args.expect_cursor, no_wake=args.no_wake,
+        origin=args.origin, causation_id=args.causation_id,
+    )
+    return _sha256_hex(["sync.update.v1", args.id, request])
+
+
+def _high_water_mark(conn):
+    return conn.execute("SELECT COALESCE(MAX(cursor), 0) FROM task_event_cursor").fetchone()[0]
+
+
+def _existing_ledger(path, mode):
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def cmd_events(args, cfg):
+    from .. import migrate
+
+    try:
+        since = _number(args.since)
+        limit = _number(args.limit, 1, 500)
+    except ValueError:
+        return _sync_error("invalid_input")
+    path = _resolve_tasks_db(args, cfg)
+    if not path.is_file():
+        return _sync_error("migration_required")
+    with closing(_existing_ledger(path, "ro")) as conn:
+        conn.execute("BEGIN")
+        if not migrate.task_sync_supported(conn):
+            return _sync_error("migration_required")
+        high = _high_water_mark(conn)
+        if since > high:
+            return _sync_error("cursor_ahead", since=since, high_water_mark=high)
+        sql = """SELECT cursor,task_id,project,source,kind,happened_at,rev,origin,idempotency_key,causation_id
+                 FROM task_event_cursor"""
+        if args.task is not None and args.project is not None:
+            # Without statistics SQLite may otherwise walk the whole project's event range.
+            sql += " INDEXED BY task_event_by_task"
+        sql += " WHERE cursor > ? AND cursor <= ?"
+        params = [since, high]
+        if args.task is not None:
+            sql += " AND task_id = ?"
+            params.append(args.task)
+        if args.project is not None:
+            sql += " AND project = ?"
+            params.append(cfg.norm_project(args.project))
+        rows = conn.execute(sql + " ORDER BY cursor ASC LIMIT ?", (*params, limit + 1)).fetchall()
+    events = [dict(row, event_key=f"te1:{row['cursor']}") for row in rows[:limit]]
+    more = len(rows) > limit
+    print(_canonical_json({"ok": True, "events": events, "has_more": more,
+                           "next_cursor": events[-1]["cursor"] if more else high, "high_water_mark": high}))
+    return 0
+
+
+def _update_receipt(conn, args, prev_rev, cursor, card, parent, fingerprint):
+    task = dict(conn.execute("SELECT id,project,state,paused,rev,handoff_ref FROM task WHERE id=?", (args.id,)).fetchone())
+    task["paused"] = bool(task["paused"])
+    task["stage"] = parse_meta(task.pop("handoff_ref")).get("stage")
+    result = {"ok": True, "task_id": args.id, "prev_rev": prev_rev, "rev": task["rev"], "cursor": cursor,
+              "event_key": f"te1:{cursor}", "idempotency_key": args.idempotency_key, "replayed": False, "task": task}
+    if card:
+        result["card"] = {"id": card["id"], "rev": card["rev"]}
+    if parent:
+        result["auto_closed_parent"] = parent
+    receipt = _canonical_json({"op": "sync.update", "fprint": fingerprint, "m": {}, "res": result}) if fingerprint else None
+    changed = conn.execute("""UPDATE task_event_cursor SET rev=?, origin=?, causation_id=?,
+                              idempotency_key=?, receipt_json=? WHERE cursor=?""",
+                           (task["rev"], args.origin, args.causation_id, args.idempotency_key, receipt, cursor))
+    if changed.rowcount != 1:
+        raise sqlite3.IntegrityError("Missing event cursor")
+    return result
+
+
 def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
+    from .. import migrate
+
+    def invalid(message):
+        return _sync_error("invalid_input", args.id) if args.machine else _fail(message)
+
     tasks_db = _resolve_tasks_db(args, cfg)
     # No state given = in-place edit: state, runner, wait_for, term, last_at and check_at stay as
     # stored, the event is 'edit' (never progress/closed), and nothing is relayed or unlocked.
@@ -1114,16 +1295,16 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     if getattr(args, "title", None) is not None:
         title_new = str(args.title).strip()
         if not title_new:
-            return _fail("--title must be non-empty")
+            return invalid("--title must be non-empty")
     append_text: str | None = None
     if getattr(args, "append_note", None) is not None:
         append_text = str(args.append_note).strip()
         if not append_text:
-            return _fail("--append-note must be non-empty")
+            return invalid("--append-note must be non-empty")
     if append_text is not None and args.note is not None:
-        return _fail("--note replaces the note and --append-note adds to it; pass only one of them")
+        return invalid("--note replaces the note and --append-note adds to it; pass only one of them")
     if in_place and not any(getattr(args, name, None) not in (None, "", []) for name in _IN_PLACE_EDIT_FLAGS):
-        return _fail(
+        return invalid(
             "nothing to update: pass a state (e.g. running) or at least one edit flag "
             "(--title, --append-note, --note, --next, --wait-for, --stage, --pr, --sha, --runner, "
             "--complexity, --item, --contract, --detail-file, --question, --reason, --option, "
@@ -1134,7 +1315,11 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
         detail_file = _validate_detail_file(getattr(args, "detail_file", None))
         _validate_decision_card_args(getattr(args, "question", None), getattr(args, "option", None))
     except ValueError as exc:
-        return _fail(str(exc))
+        return invalid(str(exc))
+
+    has_strict_card = _has_decision_card_flags(args, include_reason=False)
+    if not in_place and STATE_MAP[raw_state] != "decision" and has_strict_card:
+        return invalid("decision card flags (--question/--option/--recommend/--fallback) require state 'decision'")
 
     try:
         ensure_no_secret_leak(
@@ -1152,7 +1337,7 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             *(getattr(args, "option", None) or []),
         )
     except SecretLeakError as exc:
-        return _fail(str(exc))
+        return invalid(str(exc))
 
     raw_stage = getattr(args, "stage", None)
     explicit_stage: str | None = None
@@ -1160,17 +1345,61 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
         try:
             explicit_stage = normalize_stage(raw_stage)
         except ValueError as exc:
-            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
-            return 2
+            return invalid(str(exc))
 
-    with connect_tasks_db(tasks_db) as conn:
+    fingerprint = None
+    if args.machine:
+        try:
+            if args.expect_rev is not None:
+                args.expect_rev = _number(args.expect_rev, 1)
+            if args.expect_cursor is not None:
+                args.expect_cursor = _number(args.expect_cursor)
+            args.idempotency_key = _sync_label(args.idempotency_key)
+            args.origin = _sync_label(args.origin)
+            args.causation_id = _sync_label(args.causation_id)
+        except ValueError as exc:
+            return invalid(str(exc))
+        if args.idempotency_key:
+            fingerprint = _update_fingerprint(args, title_new, append_text, detail_file, explicit_stage)
+        if not tasks_db.is_file():
+            return _sync_error("migration_required", args.id)
+
+    with closing(_existing_ledger(tasks_db, "rw") if args.machine else connect_tasks_db(tasks_db)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        supported = migrate.task_sync_supported(conn)
+        if args.machine and not supported:
+            return _sync_error("migration_required", args.id)
+        if fingerprint:
+            prior = conn.execute("SELECT * FROM task_event_cursor WHERE idempotency_key=?",
+                                 (args.idempotency_key,)).fetchone()
+            if prior:
+                replay = _match_idempotency_receipt(prior, fingerprint)
+                conn.rollback()
+                if replay is None:
+                    return _sync_error("idempotency_conflict", args.id, idempotency_key=args.idempotency_key)
+                print(_canonical_json(replay))
+                return 0
+
         row = conn.execute("SELECT * FROM task WHERE id = ?", (args.id,)).fetchone()
         if not row:
-            print(json.dumps({"ok": False, "error": f"task not found: {args.id}"}, ensure_ascii=False), file=sys.stderr)
-            return 2
+            return _sync_error("missing", args.id) if args.machine else _fail(f"task not found: {args.id}")
+        if args.expect_rev is not None and args.expect_rev != row["rev"]:
+            return _sync_error("rev_conflict", args.id, expected_rev=args.expect_rev, actual_rev=row["rev"])
+        high = _high_water_mark(conn) if supported else None
+        if args.expect_cursor is not None:
+            if args.expect_cursor > high:
+                return _sync_error("cursor_ahead", args.id, expected_cursor=args.expect_cursor, high_water_mark=high)
+            latest = conn.execute("SELECT COALESCE(MAX(cursor),0) FROM task_event_cursor WHERE task_id=?",
+                                  (args.id,)).fetchone()[0]
+            if latest > args.expect_cursor:
+                return _sync_error("cursor_conflict", args.id, expected_cursor=args.expect_cursor,
+                                   actual_cursor=latest, actual_rev=row["rev"])
 
         # An in-place edit keeps the stored state verbatim (it may be one STATE_MAP cannot name, e.g. claiming).
         new_state = row["state"] if in_place else STATE_MAP[raw_state]
+        if new_state != "decision" and has_strict_card:
+            conn.rollback()
+            return invalid("decision card flags (--question/--option/--recommend/--fallback) require state 'decision'")
         has_segment = task_has_column(conn, "segment")
         existing_segment = row["segment"] if has_segment else None
         meta = parse_meta(row["handoff_ref"])
@@ -1252,7 +1481,7 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             else:
                 last_act = f"{PROG} -> {new_state}"
         except ValueError as exc:
-            return _fail(str(exc))
+            return invalid(str(exc))
         if args.wait_for is not None:
             wait_for = args.wait_for
         elif in_place:
@@ -1263,100 +1492,44 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
 
         auto_closed_parent: str | None = None
         card_out: dict[str, Any] | None = None
+        retired_cards = 0
         try:
-            if in_place:
-                sets = ["rev = rev + 1", "ui_rev = ui_rev + 1", "wait_for = ?", "next_action = ?", "last_action = ?", "handoff_ref = ?"]
-                params: list[Any] = [wait_for, next_act, last_act, format_meta(meta) or None]
-                if title_new is not None:
-                    sets.append("title = ?")
-                    params.append(title_new)
-                if has_segment:
-                    sets.append("segment = ?")
-                    params.append(new_segment)
-                conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", (*params, args.id))
-            elif has_segment:
-                conn.execute(
-                    """
-                    UPDATE task
-                    SET state = ?,
-                        rev = rev + 1,
-                        ui_rev = ui_rev + 1,
-                        runner = ?,
-                        term = ?,
-                        paused = CASE WHEN ? = 'closed' THEN 0 ELSE paused END,
-                        paused_at = CASE WHEN ? = 'closed' THEN NULL ELSE paused_at END,
-                        wait_for = ?,
-                        next_action = ?,
-                        last_action = ?,
-                        last_at = ?,
-                        check_at = ?,
-                        handoff_ref = ?,
-                        segment = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        new_state,
-                        runner_col,
-                        term_val,
-                        new_state,
-                        new_state,
-                        wait_for,
-                        next_act,
-                        last_act,
-                        now,
-                        now + 86400,
-                        format_meta(meta) or None,
-                        new_segment,
-                        args.id,
-                    ),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE task
-                    SET state = ?,
-                        rev = rev + 1,
-                        ui_rev = ui_rev + 1,
-                        runner = ?,
-                        term = ?,
-                        paused = CASE WHEN ? = 'closed' THEN 0 ELSE paused END,
-                        paused_at = CASE WHEN ? = 'closed' THEN NULL ELSE paused_at END,
-                        wait_for = ?,
-                        next_action = ?,
-                        last_action = ?,
-                        last_at = ?,
-                        check_at = ?,
-                        handoff_ref = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        new_state,
-                        runner_col,
-                        term_val,
-                        new_state,
-                        new_state,
-                        wait_for,
-                        next_act,
-                        last_act,
-                        now,
-                        now + 86400,
-                        format_meta(meta) or None,
-                        args.id,
-                    ),
-                )
+            sets = ["rev = rev + 1", "ui_rev = ui_rev + 1", "wait_for = ?", "next_action = ?",
+                    "last_action = ?", "handoff_ref = ?"]
+            params = [wait_for, next_act, last_act, format_meta(meta) or None]
+            if title_new is not None:
+                sets.append("title = ?")
+                params.append(title_new)
+            if has_segment:
+                sets.append("segment = ?")
+                params.append(new_segment)
+            if not in_place:
+                sets.extend(["state = ?", "runner = ?", "term = ?", "last_at = ?", "check_at = ?",
+                             "paused = CASE WHEN ? = 'closed' THEN 0 ELSE paused END",
+                             "paused_at = CASE WHEN ? = 'closed' THEN NULL ELSE paused_at END"])
+                params.extend([new_state, runner_col, term_val, now, now + 86400, new_state, new_state])
+            changed = conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ? AND rev = ?",
+                                   (*params, args.id, row["rev"]))
+            if changed.rowcount != 1:
+                raise sqlite3.IntegrityError("Task revision changed")
             if args.after:
                 insert_deps(conn, args.id, after_ids)
-            card_out = upsert_decision_card(
-                conn,
-                args.id,
-                question=getattr(args, "question", None),
-                options_raw=getattr(args, "option", None),
-                recommend=getattr(args, "recommend", None),
-                reason=getattr(args, "reason", None),
-                fallback=getattr(args, "fallback", None),
-                default_question=next_act or title_new or row["title"],
-                now=now,
-            )
+            if not in_place:
+                retired_cards = retire_open_cards(
+                    conn, args.id, prev_state=row["state"], new_state=new_state, now=now
+                )
+            if new_state == "decision":
+                card_out = upsert_decision_card(
+                    conn,
+                    args.id,
+                    question=getattr(args, "question", None),
+                    options_raw=getattr(args, "option", None),
+                    recommend=getattr(args, "recommend", None),
+                    reason=getattr(args, "reason", None),
+                    fallback=getattr(args, "fallback", None),
+                    default_question=next_act or title_new or row["title"],
+                    now=now,
+                )
             if in_place:
                 changes: list[str] = []
                 if title_new is not None and title_new != row["title"]:
@@ -1374,29 +1547,41 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                 if card_out is not None:
                     changes.append(f"card: {card_out['id']}@rev{card_out['rev']}")
                 detail = " | ".join(changes) or "meta"
-                insert_event(conn, args.id, "edit", f"edit[{row['state']}] | {detail} | {format_meta(meta)}", now)
+                ev_kind = "edit"
+                evidence = f"edit[{row['state']}] | {detail} | {format_meta(meta)}"
             else:
-                if title_new is not None:
-                    conn.execute("UPDATE task SET title = ? WHERE id = ?", (title_new, args.id))
                 if new_state == "closed":
                     record_done_milestones(conn, args.id, f"{last_act} | {format_meta(meta)}", now)
                 elif row["state"] == "closed":
                     clear_done_milestones(conn, args.id)
                 ev_kind = "closed" if new_state == "closed" else "progress"
-                insert_event(conn, args.id, ev_kind, f"{row['state']}->{new_state} | {last_act} | {format_meta(meta)}", now)
-                if new_state == "closed":
-                    auto_closed_parent = maybe_auto_close_parent(
-                        conn, meta, now, merge_sha=meta.get("merge_sha", ""), locale=cfg.locale
-                    )
+                evidence = f"{row['state']}->{new_state} | {last_act} | {format_meta(meta)}"
+            insert_event(conn, args.id, ev_kind, evidence, now)
+            # Capture the primary event before a parent close can append its own.
+            if supported:
+                event = conn.execute("""SELECT cursor, task_id, source, kind FROM task_event_cursor
+                                        ORDER BY cursor DESC LIMIT 1""").fetchone()
+                if not event or event[0] <= high or tuple(event)[1:] != (args.id, "tt-sync", ev_kind):
+                    raise sqlite3.IntegrityError("Missing or inconsistent event cursor")
+            if ev_kind == "closed":
+                auto_closed_parent = maybe_auto_close_parent(
+                    conn, meta, now, merge_sha=meta.get("merge_sha", ""), locale=cfg.locale
+                )
+            if supported:
+                receipt = _update_receipt(conn, args, row["rev"], event["cursor"], card_out,
+                                          auto_closed_parent, fingerprint)
             conn.commit()
         except sqlite3.IntegrityError as exc:
             conn.rollback()
-            print(json.dumps({"ok": False, "error": f"dependency/integrity error: {exc}"}, ensure_ascii=False), file=sys.stderr)
-            return 2
+            if args.machine:
+                return _sync_error("integrity_error", args.id)
+            return _fail(f"dependency/integrity error: {exc}")
 
     out: dict[str, Any] = {"ok": True, "id": args.id, "prev_state": row["state"], "state": new_state, "meta": meta}
     if card_out is not None:
         out["card"] = card_out
+    if retired_cards:
+        out["retired_cards"] = retired_cards
     if auto_closed_parent:
         out["auto_closed_parent"] = auto_closed_parent
     if meta.get("stage"):
@@ -1439,6 +1624,9 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
     else:
         out["auto_relay"] = {"dispatched": False, "skip_reason": "no_wake"}
 
+    if args.machine:
+        print(_canonical_json(receipt))
+        return 0
     out["effective_model_config"] = model_dispatch.resolve_task_effective_model(
         tasks_db, out["id"], factory=cfg)["effective_model_config"]
     print(json.dumps(out, ensure_ascii=False))
@@ -1446,11 +1634,17 @@ def cmd_update(args: argparse.Namespace, cfg: FactoryConfig) -> int:
 
 
 def cmd_board(args: argparse.Namespace, cfg: FactoryConfig) -> int:
+    from .. import migrate
+
     tasks_db = _resolve_tasks_db(args, cfg)
     proj = cfg.norm_project(args.project) if args.project else None
-    with connect_tasks_db(tasks_db) as conn:
+    with closing(connect_tasks_db(tasks_db)) as conn:
+        conn.execute("BEGIN")
+        high = _high_water_mark(conn) if args.json and migrate.task_sync_supported(conn) else None
         has_segment = task_has_column(conn, "segment")
         seg_col = ", segment" if has_segment else ""
+        if args.json:
+            seg_col += ", rev, paused" if task_has_column(conn, "paused") else ", rev, 0 AS paused"
         sql = f"SELECT id, project, title, state, priority, wait_for, next_action, last_action, last_at, handoff_ref{seg_col} FROM task WHERE 1=1"
         params: list[Any] = []
         if not args.all:
@@ -1458,11 +1652,22 @@ def cmd_board(args: argparse.Namespace, cfg: FactoryConfig) -> int:
         if proj:
             sql += " AND project = ?"
             params.append(proj)
+        if args.task is not None:
+            sql += " AND id = ?"
+            params.append(args.task)
         sql += " ORDER BY project ASC, CASE state WHEN 'running' THEN 1 WHEN 'review' THEN 2 WHEN 'decision' THEN 3 WHEN 'ready' THEN 4 WHEN 'waiting' THEN 5 WHEN 'blocked' THEN 6 ELSE 9 END, priority ASC, last_at DESC"
         rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
         if args.json:
-            models = model_dispatch.ModelSnapshot(conn, factory=cfg)
+            models = model_dispatch.ModelSnapshot(conn, factory=cfg, task_id=args.task)
             for row in rows:
+                row["rev"] = int(row["rev"])
+                row["paused"] = bool(row["paused"])
+                if args.task is not None:
+                    row["cards"] = []
+                    if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='card'").fetchone():
+                        row["cards"] = [dict(card) for card in conn.execute(
+                            "SELECT id, rev, status FROM card WHERE task_id = ? AND action_scope = 'decision' ORDER BY id",
+                            (args.task,))]
                 row["effective_model_config"] = models.resolve(row)
 
     for r in rows:
@@ -1474,7 +1679,7 @@ def cmd_board(args: argparse.Namespace, cfg: FactoryConfig) -> int:
             r["live_stage"] = meta["live_stage"]
 
     if args.json:
-        print(json.dumps({"count": len(rows), "tasks": rows}, ensure_ascii=False, indent=2))
+        print(json.dumps({"count": len(rows), "tasks": rows, "high_water_mark": high}, ensure_ascii=False, indent=2))
         return 0
 
     scope = proj or _t(cfg, "sync.board.all_projects")
@@ -1566,6 +1771,7 @@ def cmd_reconcile(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                             r["id"],
                         ),
                     )
+                    retire_open_cards(conn, r["id"], prev_state=r["state"], new_state="closed", now=now)
                     record_done_milestones(conn, r["id"], f"reconcile PR #{pr_num} merged {msha}", now)
                     insert_event(conn, r["id"], "closed", f"reconcile PR #{pr_num} merged {msha}", now)
                     closed_parent = maybe_auto_close_parent(conn, meta, now, merge_sha=msha, locale=cfg.locale)
@@ -1600,7 +1806,8 @@ def cmd_archive_stale(args: argparse.Namespace, cfg: FactoryConfig) -> int:
         ).fetchall()
         ids = [r["id"] for r in rows]
         if not args.dry_run and ids:
-            for tid in ids:
+            for r in rows:
+                tid = r["id"]
                 conn.execute(
                     """
                     UPDATE task
@@ -1619,6 +1826,7 @@ def cmd_archive_stale(args: argparse.Namespace, cfg: FactoryConfig) -> int:
                     """,
                     (_t(cfg, "sync.next.archived"), now, tid),
                 )
+                retire_open_cards(conn, tid, prev_state=r["state"], new_state="closed", now=now)
                 record_done_milestones(conn, tid, "archived-stale (stale backlog cleanup)", now)
                 insert_event(conn, tid, "closed", "archived-stale (stale backlog cleanup)", now)
             conn.commit()
@@ -1791,12 +1999,28 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     _add_models_parser(sub)
+    probe = sub.add_parser("capabilities", help="Describe the executable's sync contract without opening a ledger")
+    probe.add_argument("--json", action="store_true", required=True)
+
+    events = sub.add_parser("events", help="Read task events after a durable ledger cursor")
+    events.add_argument("--since", required=True, help="Exclusive lower cursor bound, starting at 0")
+    events.add_argument("--limit", default="100", help="Page size, 1 to 500 (default 100)")
+    events.add_argument("--task", help="Filter by exact task ID")
+    events.add_argument("--project", help="Filter by project")
+    events.add_argument("--json", action="store_true", required=True)
+    events.set_defaults(func=cmd_events)
+
     p_add = sub.add_parser("add", help="Register a task immediately (anti-drop)")
     p_add.add_argument("project")
     p_add.add_argument("title")
     p_add.add_argument("--id")
     p_add.add_argument("--complexity", choices=("C0", "C1", "C2", "C3"), default="C1")
-    p_add.add_argument("--state", choices=tuple(STATE_MAP.keys()), default="todo")
+    p_add.add_argument(
+        "--state",
+        choices=tuple(STATE_MAP.keys()),
+        default=None,
+        help="Initial state (default: todo, or decision when decision card flags are provided)",
+    )
     p_add.add_argument("--stage", default=None, help="Pipeline stage slug (dispatch|spec|dev|test|review|deploy|done or custom)")
     p_add.add_argument("--pr", type=int)
     p_add.add_argument("--item", type=int)
@@ -1837,7 +2061,8 @@ def build_parser() -> argparse.ArgumentParser:
         "update",
         help="Change a task's state, or edit a task in place when no state is given",
         description=(
-            "Update a task atomically in 1 call. With STATE this is a state transition. "
+            "Update a task atomically in 1 call. With STATE this is a state transition (leaving "
+            "'decision' for any other state automatically retires unanswered open decision cards). "
             "Without STATE it is an in-place edit: the task keeps its current state, queue position "
             "and stall clocks, the event is recorded as 'edit', and no auto-relay wake or dependency "
             "unlock is triggered. To add requirements to a task that has not started yet "
@@ -1893,12 +2118,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_upd.add_argument("--no-wake", action="store_true", help="Disable 0-token auto-relay wake after update")
     p_upd.add_argument("--hub-db", dest="hub_db", default=argparse.SUPPRESS)
+    p_upd.add_argument("--expect-rev", help="Require this task revision")
+    p_upd.add_argument("--expect-cursor", help="Reject newer events for this task since the board snapshot")
+    p_upd.add_argument("--idempotency-key", help="Ledger-wide key for retrying the identical update")
+    p_upd.add_argument("--origin", help="Producer label, unauthenticated")
+    p_upd.add_argument("--causation-id", help="Producer event identifier")
+    p_upd.add_argument("--json", action="store_true", help="Return a machine-readable commit receipt")
     p_upd.set_defaults(func=cmd_update)
 
     p_brd = sub.add_parser("board", help="Print compact remaining-tasks checklist")
     p_brd.add_argument("project", nargs="?")
     p_brd.add_argument("--json", action="store_true")
     p_brd.add_argument("--all", action="store_true")
+    p_brd.add_argument("--task", help="Limit the board to one task ID and include decision card summaries in JSON")
     p_brd.set_defaults(func=cmd_board)
 
     p_rec = sub.add_parser("reconcile", help="Auto-close tasks whose PR is merged on GitHub")
@@ -1928,10 +2160,24 @@ def main(argv: list[str] | None = None) -> int:
         args.state, extra = extra[0], []
     if extra:
         ap.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.cmd == "capabilities":
+        print('{"contract_version":1,"task_cas":true,"idempotency":true,'
+              '"stable_event_key":true,"cursor_replay":true,"expect_cursor":true}')
+        return 0
     cfg = cfg_mod.load_config(args.config)
+    if args.cmd == "update":
+        args.machine = args.json or any(value is not None for value in (
+            args.expect_rev, args.expect_cursor, args.idempotency_key, args.origin, args.causation_id))
     if args.cmd == "add" and not args.runner:
         args.runner = cfg.runner_name or "agent"
-    return int(args.func(args, cfg))
+    try:
+        return int(args.func(args, cfg))
+    except (sqlite3.Error, ValueError):
+        if args.cmd == "events" or (args.cmd == "board" and args.json):
+            return _sync_error("integrity_error")
+        if args.cmd == "update" and args.machine:
+            return _sync_error("integrity_error", args.id)
+        raise
 
 
 if __name__ == "__main__":

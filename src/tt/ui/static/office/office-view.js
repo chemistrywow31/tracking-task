@@ -10,6 +10,7 @@ import {
   MAX_SEATS_PER_FLOOR,
   getRoomForTask,
 } from './office-layout.js';
+import { readJsonResponse, tryReadJsonResponse, buildHttpError, buildInvalidJsonError } from '../http-json.js';
 import {
   preloadAvatarSprites,
   onAvatarSpritesReady,
@@ -132,6 +133,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     loaded: false,
     loading: false,
     available: true,
+    error: '',
     total: 0,
     totalAll: null, // unfiltered total: the fixed denominator of the decision summary
     categories: [],
@@ -268,8 +270,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     officePacksFetched = true;
     try {
       const resp = await win.fetch('/api/office/packs', { headers: { Accept: 'application/json' } });
-      if (!resp.ok) return;
-      const payload = await resp.json();
+      const payload = await tryReadJsonResponse(resp);
       if (payload && Array.isArray(payload.packs)) {
         officePacks = mergeOfficePacks(payload.packs);
         updateOfficeTypeSelect();
@@ -283,18 +284,19 @@ function createOfficeController(container, initialTasks, initialOptions, initial
 
   async function loadDecisionsPage({ q = '', category = '', limit = 100 } = {}) {
     if (typeof handlers.onLoadDecisions === 'function') {
-      return handlers.onLoadDecisions({ q, category, status: 'active', limit });
+      const data = await handlers.onLoadDecisions({ q, category, status: 'active', limit });
+      if (!data || typeof data !== 'object') throw buildInvalidJsonError(0);
+      return data;
     }
     if (typeof win.fetch !== 'function') return null;
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ status: 'active', limit: String(limit) });
     if (q.trim()) params.set('q', q.trim());
     if (category.trim()) params.set('category', category.trim());
-    params.set('status', 'active');
-    params.set('limit', String(limit));
-    const resp = await win.fetch(`/api/office/decisions?${params.toString()}`, {
-      headers: { Accept: 'application/json' },
-    });
-    return resp.ok ? resp.json() : null;
+    const resp = await win.fetch(`/api/office/decisions?${params.toString()}`, { headers: { Accept: 'application/json' } });
+    const parsed = await readJsonResponse(resp);
+    if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, '載入決策記憶失敗');
+    if (parsed.invalidJson || !parsed.data || typeof parsed.data !== 'object') throw buildInvalidJsonError(parsed.status);
+    return parsed.data;
   }
 
   async function fetchDecisions({ q = decisionsState.q, category = decisionsState.category } = {}) {
@@ -307,10 +309,10 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       const data = await loadDecisionsPage({ q: decisionsState.q, category: decisionsState.category });
       if (seq !== decisionsReqSeq) return; // a newer search owns the panel now
       if (data && typeof data === 'object') {
+        decisionsState.error = '';
         decisionsState.available = data.available !== false;
         decisionsState.total = Number(data.total) || 0;
         if (!filtered) {
-          // The unfiltered total is the denominator of every "shown / total" readout: a search never moves it
           decisionsState.totalAll = decisionsState.total;
           decisionsState.categories = Array.isArray(data.categories) ? data.categories : [];
           decisionsState.scopes = Array.isArray(data.scopes) ? data.scopes : [];
@@ -319,14 +321,15 @@ function createOfficeController(container, initialTasks, initialOptions, initial
         decisionsState.loaded = true;
       }
       if (filtered && decisionsState.totalAll == null && decisionsState.available) {
-        const all = await loadDecisionsPage({ limit: 1 });
-        if (seq !== decisionsReqSeq) return;
-        if (all && typeof all === 'object') decisionsState.totalAll = Number(all.total) || 0;
+        try {
+          const all = await loadDecisionsPage({ limit: 1 });
+          if (seq === decisionsReqSeq && all && typeof all === 'object') decisionsState.totalAll = Number(all.total) || 0;
+        } catch {}
       }
-    } catch {
+    } catch (err) {
       if (seq !== decisionsReqSeq) return;
       decisionsState.loaded = true;
-      decisionsState.available = false;
+      decisionsState.error = typeof err?.message === 'string' && err.message.trim() ? err.message.trim() : '載入決策記憶失敗';
       decisionsState.decisions = [];
     } finally {
       if (seq === decisionsReqSeq) decisionsState.loading = false;
@@ -357,11 +360,10 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       },
       body: JSON.stringify(payload),
     });
-    const body = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(body?.message || '交辦任務失敗');
-    }
-    return body;
+    const parsed = await readJsonResponse(resp);
+    if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, '交辦任務失敗');
+    if (parsed.invalidJson || !parsed.data || typeof parsed.data !== 'object') throw buildInvalidJsonError(parsed.status);
+    return parsed.data;
   }
 
   function getActiveCompanySign() {

@@ -134,7 +134,7 @@ class _HubSandbox(unittest.TestCase):
         return self.rows("SELECT * FROM mailbox ORDER BY created_at, id")[0]
 
     def send(self, *, now: int = 1000, config=None, **kw) -> None:
-        fields = {"from_agent": "bot:Planner", "to_agent": "bot:Lead", "subject": "handoff", "body": "please continue"}
+        fields = {"from_agent": "bot:Planner", "to_agent": "bot:ApiLead", "subject": "handoff", "body": "please continue"}
         fields.update(kw)
         store.mail_send(self.hub_db, wake=True, now=now, config=config or self.cfg, **fields)
 
@@ -203,7 +203,7 @@ class OfflineRetryBackoffTests(_HubSandbox):
         self.assertEqual((row["delivery_state"], row["delivery_attempts"], row["next_retry_at"]), (store.DEAD_LETTER_STATE, 4, 0))
         self.assertTrue(row["last_delivery_error"].startswith("dead_letter:max_attempts(4): "))
         self.assertEqual(row["status"], "pending")  # still in the recipient's inbox
-        self.assertEqual([m["id"] for m in store.mail_inbox(self.hub_db, to_agent="bot:Lead", config=self.cfg)], [row["id"]])
+        self.assertEqual([m["id"] for m in store.mail_inbox(self.hub_db, to_agent="bot:ApiLead", config=self.cfg)], [row["id"]])
 
         calls = self.runner_calls()
         os.environ["FAKE_RUNNER_MODE"] = "ok"
@@ -326,7 +326,7 @@ class HubServiceTests(_HubSandbox):
         return base
 
     def mail_item(self, **kw) -> dict:
-        base = {"id": "mail_a", "from_agent": "bot:Planner", "to_agent": "bot:Lead", "subject": "s", "body": "b", "created_at": int(time.time())}
+        base = {"id": "mail_a", "from_agent": "bot:Planner", "to_agent": "bot:ApiLead", "subject": "s", "body": "b", "created_at": int(time.time())}
         base.update(kw)
         return base
 
@@ -471,14 +471,14 @@ class SyncClientTests(_HubSandbox):
         self.assertIn("edge_last_push_at", self.state())
         self.assertNotIn("hub_last_push_at", self.state())
 
-        self.service.mail_send({"from_agent": "bot:Planner", "to_agent": "bot:Lead", "subject": "remote", "body": "from the hub"})
+        self.service.mail_send({"from_agent": "bot:Planner", "to_agent": "bot:ApiLead", "subject": "remote", "body": "from the hub"})
         pulled = sync_client.do_pull(self.hub_db, "http://hub.invalid", "secret", config=cfg)
         self.assertEqual((pulled["ok"], pulled["pulled_mailbox"]), (True, 1))
         self.assertIn("edge_last_pull_at", self.state())
         self.assertNotIn("hub_last_pull_at", self.state())
 
         # A peer that sends no delivery state of its own: the pulled mail is marked as synced
-        bare = {"id": "mail_bare", "from_agent": "bot:Planner", "to_agent": "bot:Lead", "subject": "bare", "body": "b", "created_at": int(time.time())}
+        bare = {"id": "mail_bare", "from_agent": "bot:Planner", "to_agent": "bot:ApiLead", "subject": "bare", "body": "b", "created_at": int(time.time())}
         with mock.patch.object(sync_client, "_http_json", return_value={"ok": True, "decisions": [], "mailbox": [bare]}):
             sync_client.do_pull(self.hub_db, "http://hub.invalid", "secret", config=cfg)
         self.assertEqual(self.rows("SELECT delivery_state FROM mailbox WHERE id = 'mail_bare'")[0]["delivery_state"], "edge_synced")

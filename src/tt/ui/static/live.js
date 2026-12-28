@@ -7,6 +7,8 @@
 // The stream has a second, lighter report: `sense` means only agent heartbeats arrived and no task changed. That one
 // goes to onSense (the caller refetches /api/sense, a few hundred bytes) and never to onChanged.
 
+import { tryReadJsonResponse } from './http-json.js';
+
 export const POLL_MS = 15000;
 export const CHANGE_DEBOUNCE_MS = 500;
 export const CHANGE_MAX_WAIT_MS = 3000;
@@ -337,7 +339,7 @@ export function createLiveClient({
         const since = encodeURIComponent(lastRev ?? getLastRev() ?? '');
         const data = await bounded(async signal => {
           const r = await fetchImpl(`${pollUrl}?since=${since}`, withSignal({ cache: 'no-store' }, signal));
-          return r.ok ? r.json() : undefined;
+          return (await tryReadJsonResponse(r)) ?? undefined;
         });
         if (data !== undefined) seen(data);
       } else {

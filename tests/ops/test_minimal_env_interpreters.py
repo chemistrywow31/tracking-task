@@ -91,9 +91,9 @@ class MinimalEnvironmentTests(unittest.TestCase):
                 summary = json.loads(sensed.stdout)
                 self.assertEqual((summary["ok"], summary["dry_run"], summary["counts"]["total_open"]), (True, True, 1))
 
-                sent = self.tt(python, "mail", "--db", str(hub_db), "send", "--from", "bot:Planner", "--to", "bot:Lead", "--subject", "hello", "--body", "first mail")
+                sent = self.tt(python, "mail", "--db", str(hub_db), "send", "--from", "bot:Planner", "--to", "bot:ApiLead", "--subject", "hello", "--body", "first mail")
                 self.assertEqual(sent.returncode, 0, sent.stderr)
-                inbox = self.tt(python, "mail", "--db", str(hub_db), "inbox", "--to", "bot:Lead", "--json")
+                inbox = self.tt(python, "mail", "--db", str(hub_db), "inbox", "--to", "bot:ApiLead", "--json")
                 self.assertEqual(inbox.returncode, 0, inbox.stderr)
                 self.assertIn("hello", inbox.stdout)
 

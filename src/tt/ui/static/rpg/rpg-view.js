@@ -719,15 +719,42 @@ export function createRpgView({
           : {};
         const res = await globalThis.fetch(path, opts);
         if (!res) return null;
-        const data = await res.json();
+        let data = null;
+        let invalidJson = false;
+        try {
+          if (typeof res.text === 'function') {
+            const raw = await res.text();
+            if (raw && raw.trim()) data = JSON.parse(raw);
+            else invalidJson = true;
+          } else if (typeof res.json === 'function') {
+            data = await res.json();
+          }
+        } catch {
+          invalidJson = true;
+        }
+        const obj = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
         if (!res.ok) {
           const retryAfter = Number(res.headers?.get?.('Retry-After'));
+          const fallback = body !== undefined ? '操作未儲存' : '載入失敗';
+          const baseMsg = typeof obj.message === 'string' && obj.message.trim()
+            ? obj.message.trim()
+            : (Number.isInteger(res.status) && res.status > 0 ? `${fallback}（HTTP ${res.status}）` : fallback);
+          return {
+            ...obj,
+            ok: false,
+            status: res.status,
+            message: baseMsg,
+            ...(Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfterSec: retryAfter } : {}),
+          };
+        }
+        if (invalidJson) {
           return {
             ok: false,
             status: res.status,
-            message: data?.message || `HTTP ${res.status}`,
-            ...data,
-            ...(Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfterSec: retryAfter } : {}),
+            code: 'invalid_json',
+            message: Number.isInteger(res.status) && res.status > 0
+              ? `伺服器回傳格式異常（HTTP ${res.status}）`
+              : '伺服器回傳格式異常',
           };
         }
         return data;

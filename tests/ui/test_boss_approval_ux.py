@@ -1954,6 +1954,130 @@ class BossApprovalUxTests(unittest.TestCase):
         self.assertIn('關聯任務前情', labels_present)
         self.assertIn('近期進展', labels_present)
 
+    def test_issue9_leaving_decision_clears_blocked_asks_and_filters_legacy_orphan_cards(self):
+        from tt.ui import dashboard as dash_mod
+        from tt.ui import sense as sense_mod
+
+        # 1) Active write path: tt-sync update leaving decision retires open card and clears all UI views
+        self.assertEqual(sync_cli.main([
+            '--db', str(self.db_path),
+            'add', 'alpha', '離開決策自動收斂', '--id', 't-i9-live', '--state', 'decision',
+            '--question', '是否啟用新同步流程？',
+            '--option', '啟用::更快', '--option', '維持::保守', '--recommend', '啟用', '--no-wake',
+        ]), 0)
+        before_asks = {a['ask_id']: a for a in asks_mod.list_blocked_asks(str(self.db_path), runner=None)['asks']}
+        self.assertIn('tt_task:t-i9-live', before_asks)
+
+        self.assertEqual(sync_cli.main(['--db', str(self.db_path), 'update', 't-i9-live', 'dev', '--no-wake']), 0)
+        after_asks = {a['ask_id']: a for a in asks_mod.list_blocked_asks(str(self.db_path), runner=None)['asks']}
+        self.assertNotIn('tt_task:t-i9-live', after_asks)
+        with contextlib.closing(store_mod.connection(str(self.db_path), True)) as db:
+            c_row = db.execute("SELECT status, used_at FROM card WHERE task_id='t-i9-live'").fetchone()
+            self.assertEqual(c_row['status'], 'skipped')
+            self.assertIsNotNone(c_row['used_at'])
+
+        # 2) Studio UI state transition leaving decision also retires open decision cards atomically
+        self._add_task('t-i9-ui', project='alpha', title='工坊切出決策', state='decision')
+        self._add_card('c-i9-ui', 't-i9-ui', question='UI 測試題？', options=['A', 'B'])
+        st_ui, _ = sense_mod.update_studio_task_state(
+            str(self.db_path),
+            {'task_id': 't-i9-ui', 'state': 'running', 'request_id': str(uuid.uuid4())},
+            now=self.now,
+        )
+        self.assertEqual(st_ui, 200)
+        with contextlib.closing(store_mod.connection(str(self.db_path), True)) as db:
+            self.assertEqual(db.execute("SELECT status FROM card WHERE id='c-i9-ui'").fetchone()[0], 'skipped')
+
+        # 3) Legacy pre-upgrade DB: historical open action_scope='decision' cards on non-decision tasks
+        # MUST NOT pollute blocked-asks, dashboard needs_owner, or single-task detail open_cards
+        for st_name in ('running', 'waiting', 'review', 'closed'):
+            tid = f't-i9-legacy-{st_name}'
+            self._add_task(tid, project='alpha', title=f'歷史遺留-{st_name}', state=st_name)
+            self._add_card(f'c-i9-legacy-{st_name}', tid, question='歷史已解問題？', options=['A', 'B'])
+        # Blocked task with stale decision card: stays listed as tt_blocked (not approval), hides stale card,
+        # and can be answered cleanly without 409 ask_changed
+        self._add_task('t-i9-legacy-blocked', project='alpha', title='歷史遺留受阻', state='blocked')
+        self._add_card('c-i9-legacy-blocked', 't-i9-legacy-blocked', question='舊拍板題？', options=['A', 'B'])
+        # Non-decision confirmation card on a running task MUST still be surfaced (backward compatibility)
+        self._add_task('t-i9-scope-ok', project='alpha', title='進行中確認卡', state='running')
+        self._add_card('c-i9-scope-ok', 't-i9-scope-ok', question='核准外部部署？', options=['approve', 'pause'], action_scope='scope')
+
+        asks_body = asks_mod.list_blocked_asks(str(self.db_path), runner=None)
+        asks_by_id = {a['ask_id']: a for a in asks_body['asks']}
+        for st_name in ('running', 'waiting', 'review', 'closed'):
+            self.assertNotIn(f'tt_task:t-i9-legacy-{st_name}', asks_by_id)
+        self.assertIn('tt_task:t-i9-scope-ok', asks_by_id)
+        self.assertEqual(asks_by_id['tt_task:t-i9-scope-ok']['source'], 'tt_owner_wait')
+        self.assertIn('tt_task:t-i9-legacy-blocked', asks_by_id)
+        blk_ask = asks_by_id['tt_task:t-i9-legacy-blocked']
+        self.assertEqual(blk_ask['source'], 'tt_blocked')
+        self.assertIsNone(blk_ask['card_id'])
+        self.assertEqual(blk_ask['options'], [])
+
+        # Answering the blocked task without card_id succeeds despite the hidden legacy decision card
+        ans_st, ans_payload = asks_mod.answer_blocked_ask(
+            str(self.db_path),
+            {
+                'kind': 'tt_task', 'ask_id': 'tt_task:t-i9-legacy-blocked', 'task_id': 't-i9-legacy-blocked',
+                'selected_option': '', 'answer_text': '已知悉，繼續處理', 'request_id': f'req-{uuid.uuid4().hex[:12]}',
+            },
+            relay_config_path=str(self.root / 'no-relay.json'),
+        )
+        self.assertEqual(ans_st, 200, ans_payload)
+
+        # Dashboard needs_owner counts only the real scope confirmation card, not legacy decision orphans
+        with contextlib.closing(store_mod.connection(str(self.db_path), True)) as db:
+            dash = dash_mod.aggregate(db, days=7, now=self.now, repos={})
+            self.assertEqual(dash['summary']['needs_owner'], 1)
+            for st_name in ('running', 'closed'):
+                det = store_mod.read(db, key=f't-i9-legacy-{st_name}')
+                self.assertEqual(det['open_cards'], [])
+
+        # H4: Stale browser submitting card_id+rev against a hidden historical decision card on a running task
+        # MUST fail with 409 ask_changed, leave the card unanswered, write 0 events, and never invoke relay
+        with patch('tt.ui.office._run_agent_relay') as mock_relay:
+            with self.assertRaises(store_mod.Error) as ctx_h4:
+                asks_mod.answer_blocked_ask(
+                    str(self.db_path),
+                    {
+                        'kind': 'tt_task', 'ask_id': 'tt_task:t-i9-legacy-running', 'task_id': 't-i9-legacy-running',
+                        'card_id': 'c-i9-legacy-running', 'card_rev': 1,
+                        'selected_option': 'A', 'answer_text': '', 'request_id': f'req-{uuid.uuid4().hex[:12]}',
+                    },
+                    relay_config_path=str(self.root / 'no-relay.json'),
+                )
+            self.assertEqual(ctx_h4.exception.status, 409)
+            self.assertEqual(ctx_h4.exception.payload['code'], 'ask_changed')
+            mock_relay.assert_not_called()
+        with contextlib.closing(store_mod.connection(str(self.db_path), True)) as db:
+            c_h4 = db.execute("SELECT status, answer, rev FROM card WHERE id='c-i9-legacy-running'").fetchone()
+            ev_h4 = db.execute(
+                "SELECT count(*) FROM event WHERE task_id='t-i9-legacy-running' AND kind=?",
+                (asks_mod.OWNER_ANSWER_KIND,),
+            ).fetchone()[0]
+            self.assertEqual((c_h4['status'], c_h4['answer'], c_h4['rev']), ('open', None, 1))
+            self.assertEqual(ev_h4, 0)
+
+        # M1: 20 earlier-due historical decision cards on a running task MUST NOT crowd out a valid deploy_auth card
+        self._add_task('t-m1-crowd', project='alpha', title='20 舊決策卡不擠掉確認卡', state='running')
+        with contextlib.closing(store_mod.connection(str(self.db_path))) as db:
+            for i in range(20):
+                db.execute(
+                    """INSERT INTO card(id, task_id, action_scope, question, options, advice, reason, fallback, status, due_at)
+                       VALUES (?, 't-m1-crowd', 'decision', '舊題目？', '["A"]', 'A', '', 'A', 'open', ?)""",
+                    (f'c-m1-old-{i:02d}', self.now + i),
+                )
+            db.execute(
+                """INSERT INTO card(id, task_id, action_scope, question, options, advice, reason, fallback, status, due_at)
+                   VALUES ('c-m1-deploy', 't-m1-crowd', 'deploy_auth', '核准外部部署？', '["approve","pause"]',
+                           'pause', '', 'pause', 'open', ?)""",
+                (self.now + 9999,),
+            )
+            db.commit()
+        with contextlib.closing(store_mod.connection(str(self.db_path), True)) as db:
+            det_m1 = store_mod.read(db, key='t-m1-crowd')
+            self.assertEqual([c['id'] for c in det_m1['open_cards']], ['c-m1-deploy'])
+
 
 if __name__ == '__main__':
     unittest.main()

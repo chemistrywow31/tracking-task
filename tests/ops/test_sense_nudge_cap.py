@@ -112,7 +112,10 @@ class SenseNudgeCapTests(unittest.TestCase):
 
     def test_cap_switched_off_keeps_nudging_every_cooldown(self) -> None:
         cfg = dataclasses.replace(
-            self.cfg, sense=dataclasses.replace(self.cfg.sense, max_nudges=0, stop_after_escalation=False)
+            self.cfg,
+            sense=dataclasses.replace(
+                self.cfg.sense, max_nudges=0, stop_after_escalation=False, nudge_backoff_multiplier=1.0
+            ),
         )
         counts = [self.sense(T0 + i * COOLDOWN, cfg)["nudges"][0]["nudge_count"] for i in range(5)]
         self.assertEqual(counts, [1, 2, 3, 4, 5])

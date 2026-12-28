@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from uuid import UUID
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -225,6 +226,199 @@ class ForeignLedgerLayoutTests(_SyncSandbox):
         self.assertIn("f-1", out)
         row = self.rows("SELECT state, priority FROM task WHERE id = 'f-1'", db=foreign)[0]
         self.assertEqual(row["state"], "running")
+
+        board = json.loads(self.run_sync("board", "--json", db=foreign)[1])
+        self.assertIsNone(board["high_water_mark"])
+        for cmd in (("events", "--since", "0"), ("update", "f-1", "done", "--expect-rev", "2")):
+            code, out, err = self.run_sync(*cmd, "--json", db=foreign)
+            self.assertEqual((code, json.loads(out)["error"]["code"]), (2, "migration_required"), err)
+        self.assertEqual(self.rows("SELECT state FROM task", db=foreign), [{"state": "running"}])
+
+
+class TaskSyncTests(_SyncSandbox):
+    def call(self, *args, status=0, error=None):
+        code, out, err = self.run_sync(*args)
+        self.assertEqual((code, err), (status, ""), out)
+        result = json.loads(out)
+        if error:
+            self.assertEqual(result["error"]["code"], error)
+        return result
+
+    def add(self, task="T1", *args):
+        self.call("add", "demo", "Example", "--id", task, "--no-wake", *args)
+
+    def board(self, *args):
+        return self.call("board", "--all", "--task", "T1", "--json", *args)
+
+    def events(self, since, *args, **kwargs):
+        return self.call("events", "--since", str(since), "--json", *args, **kwargs)
+
+    def test_probe_and_unmigrated_ledger(self):
+        expected = '{"contract_version":1,"task_cas":true,"idempotency":true,"stable_event_key":true,"cursor_replay":true,"expect_cursor":true}\n'
+        with mock.patch.object(cfg_mod, "load_config", side_effect=AssertionError):
+            self.assertEqual(self.run_sync("capabilities", "--json"), (0, expected, ""))
+            self.assertEqual(self.run_sync("capabilities", "--json"), (0, expected, ""))
+        self.assertEqual(list(Path.home().iterdir()), [])
+        for existing in (False, True):
+            if existing:
+                with contextlib.closing(sqlite3.connect(self.tasks_db)) as db:
+                    db.executescript((SRC_DIR / "tt" / "schema.sql").read_text())
+            self.events(0, status=2, error="migration_required")
+            self.call("update", "T1", "done", "--json", status=2, error="migration_required")
+            self.assertEqual(self.tasks_db.exists(), existing)
+            self.assertFalse((self.root / "backup").exists())
+        self.assertEqual(self.board()["high_water_mark"], 0)
+        self.assertEqual(self.events(0), {"ok": True, "events": [], "has_more": False, "next_cursor": 0, "high_water_mark": 0})
+        self.call("update", "T1", "done", "--json", status=2, error="missing")
+        with contextlib.closing(sqlite3.connect(self.tasks_db)) as db:
+            db.execute("DROP INDEX task_event_by_task")
+        self.events(0, status=2, error="integrity_error")
+        self.call("update", "T1", "done", "--json", status=2, error="integrity_error")
+        self.call("board", "--json", status=2, error="integrity_error")
+
+    def test_input_bounds_and_secrets(self):
+        for since, limit in ((-1, 1), (2**63, 1), (0, 0), (0, 501)):
+            self.events(since, "--limit", str(limit), status=2, error="invalid_input")
+        for flag, value in (("--expect-rev", "0"), ("--expect-cursor", str(2**63)),
+                            ("--origin", FAKE_TOKEN), ("--idempotency-key", "a\nb"), ("--causation-id", "x"*129)):
+            result = self.call("update", "T1", "done", flag, value, status=2, error="invalid_input")
+            self.assertNotIn(FAKE_TOKEN, str(result))
+        self.call("update", "T1", "--origin", "adapter-a", status=2, error="invalid_input")
+        self.assertFalse(self.tasks_db.exists())
+
+    def test_same_snapshot_stale_writer_and_replay_after_later_change(self):
+        self.add("T1", "--note", "base")
+        request = ("update", "T1", "todo", "--append-note", " extra ", "--expect-rev", "1",
+                   "--expect-cursor", "1", "--idempotency-key", "bind1.e1", "--stage", "ship")
+        with mock.patch.object(sync_cli, "_safe_auto_relay") as relay:
+            first = self.call(*request)
+            self.assertEqual((first["rev"], first["task"]["stage"], first["cursor"]), (2, "deploy", 2))
+            conflict = self.call("update", "T1", "todo", "--expect-rev", "1", "--expect-cursor", "1",
+                                 status=5, error="rev_conflict")
+            self.assertEqual(conflict["error"], {"code": "rev_conflict", "expected_rev": 1, "actual_rev": 2})
+            self.call("update", "T1", "--title", "Later")
+            again = self.call("update", "T1", "--stage", "deploy", "--append-note", "extra", "ready",
+                              "--expect-rev", "1", "--expect-cursor", "1", "--idempotency-key", " bind1.e1 ", "--json")
+            self.assertEqual(again, dict(first, replayed=True))
+            for changed in ((*request, "--no-wake"), (*request, "--origin", "adapter-a"),
+                            ("update", "T2", "done", "--idempotency-key", "bind1.e1")):
+                self.call(*changed, status=5, error="idempotency_conflict")
+            relay.assert_called_once()
+        self.assertEqual(self.rows("SELECT rev,ui_rev,last_action FROM task"),
+                         [{"rev": 3, "ui_rev": 2, "last_action": "base ;; extra"}])
+        self.assertEqual([e["rev"] for e in self.events(0)["events"]], [None, 2, 3])
+        with contextlib.closing(sqlite3.connect(self.tasks_db)) as db, db:
+            db.execute("UPDATE task_event_cursor SET receipt_json='{}' WHERE cursor=2")
+        self.call(*request, status=2, error="integrity_error")
+
+    def test_offline_replay_then_ui_pause_with_unchanged_task_revision(self):
+        store = importlib.import_module("tt.ui.store")
+        self.add()
+        baseline = self.board()
+        self.add("T2")
+        with contextlib.closing(sqlite3.connect(self.tasks_db)) as db, db:
+            # A gap in the sequence need not contain any events for this subscription.
+            db.execute("UPDATE sqlite_sequence SET seq=16 WHERE name='task_event_cursor'")
+        request = ("update", "T1", "--append-note", "complete", "--expect-rev", "1",
+                   "--expect-cursor", str(baseline["high_water_mark"]), "--origin", "adapter-a",
+                   "--idempotency-key", "bind1.e1", "--causation-id", "e1", "--no-wake", "--json")
+        first = self.call(*request)
+        event, = self.events(16)["events"]
+        self.assertEqual((event["event_key"], event["origin"], event["idempotency_key"], event["causation_id"]),
+                         ("te1:17", "adapter-a", "bind1.e1", "e1"))
+        self.assertNotIn("receipt_json", event)
+        self.call("update", "T1", "--runner", "agent")
+        with contextlib.closing(sync_cli.connect_tasks_db(self.tasks_db)) as db, db:
+            store.mutate(db, "T1", "pause", {"request_id": str(UUID(int=1)), "expected_ui_rev": 2}, "ui", 1)
+        self.assertEqual(self.call(*request), dict(first, replayed=True))
+        snap = self.board()
+        self.assertEqual((snap["high_water_mark"], snap["tasks"][0]["rev"]), (19, 3))
+        self.assertIs(snap["tasks"][0]["paused"], True)
+        conflict = self.call("update", "T1", "dev", "--expect-rev", "3", "--expect-cursor", "18",
+                             status=5, error="cursor_conflict")
+        self.assertEqual(conflict["error"], {"code": "cursor_conflict", "expected_cursor": 18,
+                                             "actual_cursor": 19, "actual_rev": 3})
+        self.call("update", "T1", "dev", "--expect-cursor", "20", status=5, error="cursor_ahead")
+        page = self.events(17, "--limit", "1", "--task", "T1", "--project", "demo")
+        self.assertEqual((page["events"][0]["event_key"], page["has_more"], page["next_cursor"]), ("te1:18", True, 18))
+        last = self.events(page["next_cursor"], "--limit", "1")
+        self.assertEqual((last["events"][0]["event_key"], last["has_more"], last["next_cursor"]), ("te1:19", False, 19))
+        empty = self.events(17, "--task", "T1", "--project", "other")
+        self.assertEqual((empty["events"], empty["next_cursor"], empty["high_water_mark"]), ([], 19, 19))
+        self.assertEqual(self.events(19)["events"], [])
+        self.assertEqual(self.events(20, status=5, error="cursor_ahead")["error"],
+                         {"code": "cursor_ahead", "since": 20, "high_water_mark": 19})
+
+    def test_card_replay_closed_board_and_note_limit(self):
+        self.add("T1", "--note", "a")
+        flags = DecisionCardFlagTests.CARD[2:]
+        request = ("update", "T1", "decision", *flags, "--append-note", "b"*3995, "--idempotency-key", "bind1.e1")
+        result = self.call(*request)
+        self.assertEqual(self.call(*request), dict(result, replayed=True))
+        self.assertEqual(len(self.board()["tasks"][0]["last_action"]), 4000)
+        self.assertEqual(self.board()["tasks"][0]["cards"], [dict(result["card"], status="open")])
+        self.call("update", "T1", "--note", "a", "--json")
+        self.call("update", "T1", "--append-note", "b"*3996, "--json", status=2, error="invalid_input")
+        self.call("update", "T1", "done", "--no-wake", "--json")
+        self.assertEqual(self.call("board", "--task", "T1", "--json")["count"], 0)
+        self.assertEqual(self.call("board", "other", "--all", "--task", "T1", "--json")["count"], 0)
+        task, = self.board()["tasks"]
+        self.assertEqual(task["cards"], [dict(result["card"], rev=result["card"]["rev"] + 1, status="skipped")])
+        self.assertIn("detail_file=docs/demo/choice-card.md", task["handoff_ref"])
+        self.assertNotIn("cards", self.call("board", "--all", "--json")["tasks"][0])
+
+    def test_late_failure_rolls_back_parent_card_ddl_deps_and_milestones(self):
+        self.add()
+        self.add("T2")
+        child = self.call("split", "T1", "part", "--no-wake")["children"][0]["id"]
+        with contextlib.closing(sqlite3.connect(self.tasks_db)) as db:
+            db.execute("DROP TABLE card")
+            db.execute("""CREATE TRIGGER reject_receipt BEFORE UPDATE ON task_event_cursor
+                          BEGIN SELECT RAISE(ABORT,'late failure'); END""")
+        self.assertEqual(self.board()["tasks"][0]["cards"], [])
+
+        def snapshot():
+            return [self.rows("SELECT * FROM " + table) for table in ("task", "event", "task_event_cursor", "dep", "milestone")]
+
+        before = snapshot()
+        dec_req = ("update", child, "decision", "--question", "Proceed?", "--after", "T2",
+                   "--idempotency-key", "bind1.e0", "--no-wake")
+        self.call(*dec_req, status=2, error="integrity_error")
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.rows("SELECT name FROM sqlite_schema WHERE name='card'"), [])
+
+        done_req = ("update", child, "done", "--after", "T2",
+                    "--idempotency-key", "bind1.e1", "--no-wake")
+        self.call(*done_req, status=2, error="integrity_error")
+        self.assertEqual(snapshot(), before)
+
+        with contextlib.closing(sqlite3.connect(self.tasks_db)) as db:
+            db.execute("DROP TRIGGER reject_receipt")
+        result = self.call(*done_req)
+        self.assertEqual(result["auto_closed_parent"], "T1")
+        main, parent = self.events(result["cursor"] - 1)["events"]
+        self.assertEqual((main["task_id"], main["idempotency_key"], main["rev"]), (child, "bind1.e1", result["rev"]))
+        self.assertEqual((parent["task_id"], parent["idempotency_key"], parent["rev"]), ("T1", None, None))
+
+    def test_indexed_lookups(self):
+        self.add()
+        statements = []
+        open_ledger = sync_cli._existing_ledger
+
+        def traced(path, mode):
+            db = open_ledger(path, mode)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with mock.patch.object(sync_cli, "_existing_ledger", traced):
+            for flags in ((), ("--task", "T1"), ("--project", "demo"), ("--task", "T1", "--project", "demo")):
+                self.events(0, *flags)
+            self.call("update", "T1", "--title", "Changed", "--idempotency-key", "bind1.e1")
+        queries = [sql for sql in statements if "FROM task_event_cursor" in sql and "WHERE" in sql]
+        self.assertEqual(len(queries), 5)
+        for sql in queries:
+            plan = self.rows("EXPLAIN QUERY PLAN " + sql)
+            self.assertFalse(any("SCAN task_event_cursor" in r["detail"] for r in plan), plan)
 
 
 class PipelinesViewTests(_SyncSandbox):

@@ -1,15 +1,17 @@
 #!/bin/sh
-# Install and start the UI LaunchAgent. Usage: scripts/install-ui --python /abs/python3 [--port 8764]
+# Install and start the UI LaunchAgent. Usage: scripts/install-ui --python /abs/python3 [--port 8764] [--bin-dir /abs/dir]
 set -eu
 umask 077
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 label=${TT_UI_LABEL:-local.tracking-task.ui}
 port=8764
 python=
+bin_dir=
 while [ $# -gt 0 ]; do
   case "$1" in
     --python) python=$2; shift 2 ;;
     --port) port=$2; shift 2 ;;
+    --bin-dir) bin_dir=$2; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -22,7 +24,11 @@ touch "$state/logs/ui.out" "$state/logs/ui.err"
 chmod 600 "$state/logs/ui.out" "$state/logs/ui.err"
 tmp=$(mktemp "$dst.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
-"$repo/scripts/render-ui-plist" --python "$python" --port "$port" --label "$label" --state-root "$state" > "$tmp"
+if [ -n "$bin_dir" ]; then
+  "$repo/scripts/render-ui-plist" --python "$python" --port "$port" --label "$label" --state-root "$state" --bin-dir "$bin_dir" > "$tmp"
+else
+  "$repo/scripts/render-ui-plist" --python "$python" --port "$port" --label "$label" --state-root "$state" > "$tmp"
+fi
 plutil -lint "$tmp" >/dev/null
 if launchctl print "$domain/$label" >/dev/null 2>&1; then
   cmp -s "$tmp" "$dst" && { echo "install-ui: already installed"; exit 0; }

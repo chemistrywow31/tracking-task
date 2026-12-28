@@ -33,7 +33,7 @@ Add `[defaults]` and one `[projects.<slug>]` block per repository:
 ```toml
 # ~/.config/tt/factory.toml (chmod 600 — never commit to Git)
 [defaults]
-owner_bot = "bot:Lead"
+owner_bot = "bot:ProjectLead"
 architect_bot = "bot:Architect"
 escalation_bot = "bot:Coordinator"
 
@@ -56,7 +56,7 @@ blocked_agents = ["bot:FinanceLead"]
 blocked_markers = ["private-finance-app", "fin-app"]
 ```
 
-- **Mode A / Mode B (no Orca bots)**: `owner_bot` can stay a logical label (such as `"bot:Lead"` or your runner name); `tt-sync`, `tt-serve`, and `tt-sense` work identically without Orca.
+- **Mode A / Mode B (no Orca bots)**: `owner_bot` can stay a concrete logical label (such as `"bot:ProjectLead"` or `"bot:Coordinator"`); `tt-sync`, `tt-serve`, and `tt-sense` work identically without Orca.
 - **Confidential / local-only projects (`confidential = true`)**: never push to any remote, never sync off-machine (enforced with HTTP 403 by `tt hubd` / `tt hub-sync`), and pair with `F-Team`'s `f-ship-preflight --local-only` and `ship-review --local-only` (zero network, zero `gh`, zero push).
 
 ---

@@ -30,10 +30,10 @@
 | **1. Register task** | `tt sync add <project> "<title>" --complexity <C0\|C1\|C2\|C3> --state <dispatch\|ready> [--stage <slug>] [--priority 0-3] [--contract <path>] [--after <parent_id>]` | Log work immediately. Chain serial PR slices with `--after` so `tt sense` marks downstream slices `queued`. |
 | **1b. Amend a queued task** | `tt sync update <id> [--title "<new title>"] [--append-note "<more requirements>"] [--next "..."] [--wait-for "..."] [--after <parent_id>]` (no state) | In-place edit. The task keeps its state, queue position and stall clocks; the note is appended to the existing history (` ;; ` separator, never overwritten); the event is recorded as `edit`; no auto-relay wake, no dependency unlock. |
 | **1c. Split a parent** | `tt sync split <parent_id> "<slice 1>" "<slice 2>" ... [--parallel] [--parent-state waiting\|running\|closed]` | Creates child slices (chained with `--after` by default, independent with `--parallel`). The parent closes by itself when every child is done. Re-running with the same titles creates nothing new. |
-| **2. Start work** | `tt sync update <id> <spec\|dev\|test\|running> [--stage <slug>] --runner <agent> --next "<next step>"` | Mark active execution (7-stage shorthands `dispatch`, `spec`, `dev`, `test`, `review`, `deploy`, `done` set `stage=` automatically). |
+| **2. Start work** | `tt sync update <id> <spec\|dev\|test\|running> [--stage <slug>] --runner <agent> --next "<next step>"` | Mark active execution only while an agent/worker is actively working (7-stage shorthands `dispatch`, `spec`, `dev`, `test`, `review`, `deploy`, `done` set `stage=` automatically). |
 | **3. Open PR / Review** | `tt sync update <id> review --pr <N> --sha <head_sha> --next "<review status>"` | Bind PR + head SHA for CI/conflict/merge sensing (C3 triggers architect relay). |
-| **4. Waiting / Hold** | `tt sync update <id> waiting --wait-for "<reason>" --next "<unblock condition>"` | Use `waiting` or `decision` when awaiting human/external input (`tt sense` never false-alarms these). |
-| **4b. Decision card** | `tt sync update <id> decision --question "<plain question>" --reason "<background & status>" --option "A::pros & cons" --option "B::pros & cons" --recommend "A" [--fallback "<default action>"] [--detail-file "<path>"]` | Attach a plain-language 5-element decision card (full context, options with tradeoffs, recommendation, fallback, and optional whitelisted preview file) so the Boss Command Deck renders one-click approval choices instead of raw status text. Also accepted on `tt sync add`. |
+| **4. Waiting / Hold** | `tt sync update <id> waiting --wait-for "<reason>" --next "<unblock condition>"` | Use `waiting` when work is done and awaiting owner trial/review, external reply, or a schedule (releases the project slot so `project_busy` does not block other ready tasks; `tt sense` never false-alarms `waiting`). |
+| **4b. Decision card** | `tt sync update <id> decision --question "<plain question>" --reason "<background & status>" --option "A::pros & cons" --option "B::pros & cons" --recommend "A" [--fallback "<default action>"] [--detail-file "<path>"]` | Use `decision` when owner approval is required to continue: attaches a plain-language 5-element decision card so the Boss Command Deck renders one-click approval choices instead of raw status text. Also accepted on `tt sync add --state decision` (omitting `--state` with `--question`/`--option` defaults to `decision`). Leaving `decision` for any other state automatically retires unanswered `open` decision cards (`skipped`). |
 | **5. Verify merge** | `tt verify-merge <repo_path> <merge_sha> [--ref origin/main] [--no-fetch]` | Deterministic first-parent check. Must return `"verified": true` before closing. |
 | **6. Safe cleanup** | `tt gc <repo_path> --pr <N> [--delete-remote] [--dry-run]` | Squash-aware cleanup of merged branch & clean worktree (never runs `git worktree prune`). |
 | **7. SRE deploy (optional)** | `tt sre dispatch <project> "<summary>" --task-id <id> --sha <merge_sha>` / `tt sre start\|update\|block\|done <id>` | Enqueue outbound webhook wake (`hub-webhook-pusher`) and write back SRE progress locally or via `--remote` to `tt hubd`. |
@@ -81,6 +81,23 @@ Back up both external settings files alongside the ledger. The directory is `TT_
 - `--append-note` also works together with a state (`tt sync update <id> review --pr 12 --append-note "PR opened"`).
 - An in-place edit needs at least one field to change; an empty call is rejected. The state may be written before or after the options.
 - It works on any task, started or not. On a closed task it corrects the record and does not reopen it.
+
+### Conditional updates and event replay
+
+```sh
+tt sync capabilities --json
+tt sync board demo --all --task T1 --json
+tt sync events --since 16 --task T1 --project demo --limit 50 --json
+tt sync update T1 --append-note "phase complete" --expect-rev 6 --expect-cursor 16 --idempotency-key bind1.e1 --origin adapter-a --causation-id e1 --no-wake --json
+```
+
+1. Check that the executable reports `contract_version=1` with all five capabilities enabled. This probe opens no configuration or ledger. On a standard ledger, `board` initializes the database if needed and applies migration 007 with a backup. Historical task events are ordered by their stored row order. Bare `track migrate` still reports only 001 and 002. A foreign board with a null `high_water_mark` cannot sync. Neither `events` nor a conditional or JSON update creates or upgrades a database.
+2. Read `rev`, `paused` and the ledger-wide `high_water_mark` from **one board snapshot**. Include `--all` for closed tasks. Project and task filters intersect. Only a single-task query includes decision `cards` with id, rev and status. For a persisted stage, read `stage` in `handoff_ref`. The display stage may reflect live activity. Neither a card change nor a caller-supplied origin proves who approved an action.
+3. Start a new subscription at the snapshot water mark. For an existing subscription, keep its saved cursor and identical filters. Read strictly after `--since` in cursor order, with a page size of 1–500 (default 100). Save `next_cursor` only after processing the entire page. With `has_more=true` it names the last returned event. Otherwise it advances to the global water mark, even for an empty filtered page. Gaps are valid. Deduplicate by ledger and `event_key` (`te1:<cursor>`). A null event `rev` means the final revision is unknown. Re-read the board after catching up because some changes produce no event.
+4. Before writing, reconcile events through the snapshot water mark. Pass that mark and its matching task revision together. The revision catches edits and the cursor catches newer events on this task, including UI pauses. Other tasks can advance the global mark without blocking the write. Re-read on a conflict and resolve differences before retrying. Rebuild the baseline when replacing or restoring the ledger.
+5. Any new update flag or `--json` selects a commit receipt. Supply a unique ledger-wide key to retry the same request after a lost response. The key, origin and causation ID each accept 1–128 printable characters after trimming. Keep the original conditions and wake intent. A retry returns the original task summary, revision and event key with `replayed=true`, without a second edit or relay. The receipt covers the database commit only. Use `--no-wake` for external synchronization.
+
+Success exits 0. Machine-readable refusals carry `error.code` on stdout. Exit 5 covers `rev_conflict`, `cursor_conflict`, `idempotency_conflict` and `cursor_ahead` (check the ledger and snapshot). Exit 2 covers `invalid_input`, `missing`, `migration_required` and `integrity_error`. Argument syntax errors still print usage on stderr. If no receipt arrives, reconcile before sending another write.
 
 ---
 
@@ -140,7 +157,7 @@ Back up both external settings files alongside the ledger. The directory is `TT_
 
 ## 4. Cross-Agent Mailbox (`tt mail`) & MCP (`tt mcp`)
 
-- **Send handoff**: `tt mail send --from <me> --to <bot:Lead|remote:host:Lead|cli:agent> --subject "..." --body "..." [--task-id <id>] [--thread-ref <ref>] [--wake]`
+- **Send handoff**: `tt mail send --from <me> --to <bot:Coordinator|remote:host:OpsLead|cli:agent> --subject "..." --body "..." [--task-id <id>] [--thread-ref <ref>] [--wake]`
 - **Receive & receipt**: `tt mail inbox --to <me>` -> `tt mail claim <mail_id> --by <me>` -> `tt mail ack <mail_id> --by <me> --note "<summary>"`
 - **Reply / Offline recovery**: `tt mail reply <mail_id> --from <me> --body "..."` | `tt mail flush-offline`
 - **MCP (`tt mcp`) 9 tools**: `mem_match`, `mem_search`, `mem_put`, `mem_list`, `mail_send`, `mail_inbox`, `mail_claim`, `mail_ack`, `sense_status`.

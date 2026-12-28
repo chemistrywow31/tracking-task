@@ -97,9 +97,12 @@ def _tasks(db, now, has_gates):
             if has_gates else '0')
     sql = f"""SELECT t.id, t.project, t.title, t.state, t.priority, t.paused, lower(coalesce(t.wait_for,'')) AS wait_for,
         t.runner, t.term_idle, t.last_at, t.check_at,
-        (SELECT count(*) FROM card c WHERE c.task_id=t.id AND c.status='open') AS open_cards,
-        (SELECT count(*) FROM card c WHERE c.task_id=t.id AND c.status='open' AND c.due_at<=:now) AS overdue_cards,
-        (SELECT min(c.due_at) FROM card c WHERE c.task_id=t.id AND c.status='open' AND c.due_at<=:now) AS overdue_since,
+        (SELECT count(*) FROM card c WHERE c.task_id=t.id AND c.status='open'
+          AND (c.action_scope!='decision' OR t.state IN ('decision','needs-you','needs_you'))) AS open_cards,
+        (SELECT count(*) FROM card c WHERE c.task_id=t.id AND c.status='open' AND c.due_at<=:now
+          AND (c.action_scope!='decision' OR t.state IN ('decision','needs-you','needs_you'))) AS overdue_cards,
+        (SELECT min(c.due_at) FROM card c WHERE c.task_id=t.id AND c.status='open' AND c.due_at<=:now
+          AND (c.action_scope!='decision' OR t.state IN ('decision','needs-you','needs_you'))) AS overdue_since,
         EXISTS (SELECT 1 FROM unmet u WHERE u.child=t.id) AS unmet,
         {gate} AS gated
         FROM task t WHERE t.state!='closed'"""

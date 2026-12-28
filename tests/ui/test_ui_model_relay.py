@@ -28,7 +28,14 @@ class UiRelayTests(unittest.TestCase):
         self.hub = self.root / "hub.sqlite3"
         self.hub.touch()
         self.route = self.root / "relay.json"
-        env = patch.dict(os.environ, TT_CONFIG_DIR=str(self.root / "config"), CW_MAIL_BIN="/bin/echo")
+        self.factory_cfg = self.root / "factory.toml"
+        self.factory_cfg.write_text('[projects.alpha]\nowner_bot = "bot:AlphaLead"\n', encoding="utf-8")
+        env = patch.dict(
+            os.environ,
+            TT_CONFIG_DIR=str(self.root / "config"),
+            TT_FACTORY_CONFIG=str(self.factory_cfg),
+            CW_MAIL_BIN="/bin/echo",
+        )
         env.start()
         self.addCleanup(env.stop)
         with closing(sqlite3.connect(self.db)) as db:

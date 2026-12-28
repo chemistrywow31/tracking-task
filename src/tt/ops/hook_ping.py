@@ -924,16 +924,16 @@ def _match_open_task(
     has_task: bool,
     explicit_task_id: str | None,
     project: str,
-) -> tuple[str | None, str | None]:
-    """Return (matched_task_id, task_project) or (None, None)."""
+) -> tuple[str | None, str | None, bool]:
+    """Return (matched_task_id, task_project, is_explicit) or (None, None, False)."""
     if not has_task:
-        return None, None
+        return None, None, False
     tid = (explicit_task_id or os.environ.get("TT_TASK_ID") or "").strip()
     if tid:
         row = conn.execute("SELECT id, project FROM task WHERE id = ?", (tid,)).fetchone()
         if row is not None:
-            return str(row[0]), str(row[1] or "")
-        return None, None
+            return str(row[0]), str(row[1] or ""), True
+        return None, None, False
     row = conn.execute(
         """SELECT id, project FROM task
            WHERE project = ? AND state IN ('running', 'review')
@@ -942,8 +942,8 @@ def _match_open_task(
         (project,),
     ).fetchone()
     if row is not None:
-        return str(row[0]), str(row[1] or "")
-    return None, None
+        return str(row[0]), str(row[1] or ""), False
+    return None, None, False
 
 
 def _record_owner_wait(
@@ -1101,11 +1101,12 @@ def record_heartbeat(
                 "session_key": session_key,
             }
 
-        matched_task_id, task_proj = _match_open_task(conn, has_task, task_id, ctx["project"])
+        matched_task_id, task_proj, task_explicit = _match_open_task(conn, has_task, task_id, ctx["project"])
         eff_project = ctx["project"]
         if not project and not os.environ.get("TT_PROJECT") and matched_task_id and task_proj:
             eff_project = _slugify(task_proj, max_len=64, fallback=ctx["project"])
         detail_code = _make_detail_code(eff_project, ctx["stage"])
+        session_substrate = "hook" if task_explicit else "hook_inferred"
 
         conn.execute("BEGIN IMMEDIATE")
         wrote_hs = False
@@ -1118,10 +1119,11 @@ def record_heartbeat(
                          session_key, task_id, harness, role, substrate,
                          external_session_id, handle, worktree_path,
                          state, started_at, last_seen_at, ended_at
-                       ) VALUES (?, ?, ?, ?, 'hook', ?, ?, ?, ?, ?, ?, ?)
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(session_key) DO UPDATE SET
                          task_id = excluded.task_id,
                          role = excluded.role,
+                         substrate = excluded.substrate,
                          handle = excluded.handle,
                          worktree_path = excluded.worktree_path,
                          state = excluded.state,
@@ -1132,6 +1134,7 @@ def record_heartbeat(
                         matched_task_id,
                         rt[:64],
                         ctx["stage"][:64],
+                        session_substrate,
                         ext_sid,
                         raw_event[:128],
                         ctx["worktree_path"][:1024] or None,

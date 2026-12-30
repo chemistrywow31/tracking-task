@@ -72,7 +72,7 @@ class FallbackTests(StageCBase):
         row, claim = self.dev_claim(key)
         route = row['route']
         self.assertEqual((route['status'], route['label'], route['launch_args']),
-                         ('locked', 'agy·claude-opus-5-5·medium', ['--model', 'claude-opus-5-5-medium']))
+                         ('locked', 'agy·claude-opus-4-6·medium', ['--model', 'claude-opus-4-6-medium']))
         self.assertEqual((claim['fallback_index'], claim['fallback_reason']), (2, 'quota_exhausted'))
         cand = self.eval_of(claim)['candidates'][1]
         self.assertEqual((cand['class'], cand['code']), ('catalog', 'harness_not_allowed'))
@@ -80,7 +80,7 @@ class FallbackTests(StageCBase):
         self.assertEqual(tuple(dev), ('claude-code', 'opus', 'medium'))
         events = self.fallback_events(key)
         self.assertEqual([e['evidence_ref'] for e in events],
-                         ['dev Claude·opus·medium → agy·claude-opus-5-5·medium reason=quota_exhausted quota=ok@manual idx=2'])
+                         ['dev Claude·opus·medium → agy·claude-opus-4-6·medium reason=quota_exhausted quota=ok@manual idx=2'])
         self.assertEqual((events[0]['kind'], events[0]['run_id']), ('ui_model_fallback', None))
         self.assertTrue(route['fallback']['changed'])
         self.assertTrue(route['fallback']['handoff_first'])
@@ -90,12 +90,12 @@ class FallbackTests(StageCBase):
         again = self.row(self.claim(), key)['route']
         self.assertEqual(self.claims(key), before)
         self.assertEqual((again['label'], again['fallback']['changed'], again['fallback']['index']),
-                         ('agy·claude-opus-5-5·medium', False, 2))
+                         ('agy·claude-opus-4-6·medium', False, 2))
         self.assertEqual(len(self.fallback_events(key)), 1)
 
     def test_f4_primary_unavailable(self):
         key = self.registered('demo')
-        self.set_route(key, 'spec', 'agy', 'gemini-4-neon', 'high', now=T_AFTER)
+        self.set_route(key, 'spec', 'agy', 'gemini-2.5-pro', 'high', now=T_AFTER)
         self.quota('claude-code', 'ok')
         route = self.row(self.claim(now=T0+100), key)['route']
         claim, = self.claims(key)
@@ -145,6 +145,7 @@ class FallbackTests(StageCBase):
         self.assertEqual((again['status'], again['label']), ('locked', 'Claude·opus·high'))
 
     def test_f8_all_exhausted(self):
+        self.variant(lambda d: next(h for h in d['harnesses'] if h['id'] == 'grok').__setitem__('models', []))
         key = self.registered('demo')
         self.quota('claude-code', 'exhausted')
         self.quota('agy', 'exhausted', pool='claude-gpt')
@@ -170,6 +171,7 @@ class FallbackTests(StageCBase):
         self.assertEqual((row['route']['label'], claim['fallback_index']), ('Claude·opus·medium', 1))
 
     def test_f10_demo_never_codex(self):
+        self.variant(lambda d: next(h for h in d['harnesses'] if h['id'] == 'grok').__setitem__('models', []))
         key = self.registered('demo')
         self.quota('claude-code', 'ok')
         self.to_dev(key)
@@ -181,6 +183,7 @@ class FallbackTests(StageCBase):
         self.assertNotIn('codex', {row['route']['harness'], claim['harness']})
 
     def test_f11_task_chain_override(self):
+        self.variant(lambda d: next(h for h in d['harnesses'] if h['id'] == 'grok').__setitem__('models', []))
         a, b = self.f3_setup('demo', 'demo')
         out = self.ok('model', 'chain', 'set', a, 'dev', '--links', 'grok,agy')
         self.assertEqual((out['links'], out['changed']), ([dict(harness='grok', model=None, effort=None),
@@ -386,7 +389,7 @@ class FallbackTests(StageCBase):
         self.quota('agy', 'ok', pool='claude-gpt')
         row, claim = self.dev_claim(key)
         self.assertEqual((row['route']['label'], claim['fallback_index'], claim['needs_manual']),
-                         ('agy·claude-opus-5-5·medium', 2, 0))
+                         ('agy·claude-opus-4-6·medium', 2, 0))
         self.assertEqual(self.eval_of(claim)['candidates'][1]['class'], 'keep_unknown')
 
     def test_f20_keep_unknown_link(self):
@@ -402,6 +405,7 @@ class FallbackTests(StageCBase):
         self.assertTrue(row['route']['fallback']['changed'])
 
     def test_f21_blocked_then_first_round(self):
+        self.variant(lambda d: next(h for h in d['harnesses'] if h['id'] == 'grok').__setitem__('models', []))
         key = self.registered('demo')
         self.quota('claude-code', 'exhausted')
         self.quota('agy', 'exhausted', pool='claude-gpt')
@@ -447,7 +451,7 @@ class FallbackTests(StageCBase):
             self.mut(key, 'model/chain_set', dict(segment='dev', links=nope))
         self.assertEqual((caught.exception.status, caught.exception.payload['code'], caught.exception.payload['detail']['index']),
                          (422, 'chain_invalid', 0))
-        dup = [dict(harness='agy', model=None, effort=None), dict(harness='agy', model='claude-opus-5-5', effort=None)]
+        dup = [dict(harness='agy', model=None, effort=None), dict(harness='agy', model='claude-opus-4-6', effort=None)]
         with self.assertRaises(store['Error']) as caught:
             self.mut(key, 'model/chain_set', dict(segment='dev', links=dup))
         self.assertEqual(caught.exception.payload['detail']['index'], 1)
@@ -464,9 +468,18 @@ class FallbackTests(StageCBase):
         self.assertEqual(self.task(key)['ui_rev'], ui_rev+2)
 
     def test_retarget(self):
+        self.variant(lambda d: next(
+            m for m in next(h for h in d['harnesses'] if h['id'] == 'agy')['models']
+            if m['id'] == 'gemini-2.5-flash'
+        ).__setitem__('efforts', [
+            e for e in next(
+                m for m in next(h for h in d['harnesses'] if h['id'] == 'agy')['models']
+                if m['id'] == 'gemini-2.5-flash'
+            )['efforts'] if e['id'] != 'high'
+        ]))
         a = self.registered('demo')
-        self.set_route(a, 'ship', 'agy', 'gemini-4-hydrogen', 'xhigh')
-        self.ok('model', 'chain', 'set', a, 'dev', '--links', 'agy:gemini-4-hydrogen')
+        self.set_route(a, 'ship', 'agy', 'claude-opus-4-6', 'high')
+        self.ok('model', 'chain', 'set', a, 'dev', '--links', 'agy:claude-opus-4-6')
         ui_rev = self.task(a)['ui_rev']
         dump = list(self.db.iterdump())
         dry = self.ok('model', 'retarget', 'claude-code', 'opus', '--to', 'sonnet', '--dry-run')
@@ -482,14 +495,14 @@ class FallbackTests(StageCBase):
                                 (a,)).fetchone()
         self.assertEqual(event['source'], 'track-ui')
         self.assertTrue(event['evidence_ref'].endswith('src=cli'), event['evidence_ref'])
-        # gemini-4-carbon has no xhigh: the task_model row errors (exit 4); the effort-less chain link still moves.
-        result = self.cli('track', 'model', 'retarget', 'agy', 'gemini-4-hydrogen', '--to', 'gemini-4-carbon')
+        # gemini-2.5-flash has no high in this variant: task_model errors (exit 4); effort-less chain link still moves.
+        result = self.cli('track', 'model', 'retarget', 'agy', 'claude-opus-4-6', '--to', 'gemini-2.5-flash')
         self.assertEqual(result.returncode, 4, result.stderr)
         rows = json.loads(result.stdout)
         self.assertEqual(sorted((r['table'], r['status'], r['error']) for r in rows),
                          [('task_fallback', 'changed', None), ('task_model', 'error', 'effort_unknown')])
         self.assertEqual(self.db.execute("SELECT model FROM task_model WHERE task_id=? AND segment='ship'", (a,)).fetchone()[0],
-                         'gemini-4-hydrogen')
+                         'claude-opus-4-6')
 
     def test_retarget_keeps_default_origin(self):
         """PR-1B fix1: a retarget moves the model but a default row stays default, so rule 3 still ignores it."""

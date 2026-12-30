@@ -6,6 +6,8 @@
 //   - Exact slanted outer window polygons, thin frameless glass floor tracks (walk behind ALL glass walls!)
 //   - Two back-to-back 4-desk workbench islands (4 rows x 4 desks = 16 seats/floor) with live Desk Digital Counters
 
+import { localizeBuiltinPipeline, t as tr } from '../i18n.js';
+
 export const TILE_SIZE = 32;
 export const NAV_CELL = 4;
 export const MAX_SEATS_PER_FLOOR = 16;
@@ -135,6 +137,7 @@ export const OPEN_PLAN_POD_SLOTS = Object.freeze([
 const FALLBACK_BLUEPRINT = Object.freeze({
   id: 'software-factory',
   name: '軟體工程產線',
+  builtin: true,
   stages: Object.freeze([
     Object.freeze({ key: 'dispatch', label: '總指揮派工', short_label: '派工', room: 'exec_suite', staffing: 'singleton' }),
     Object.freeze({ key: 'spec', label: '戰略會議室', short_label: '規劃', room: 'exec_suite', staffing: 'singleton' }),
@@ -302,7 +305,8 @@ function makeDeskRect(grid, tx, ty, tw, th, tileSize, markObstacle = true) {
 }
 
 function normalizeBlueprint(blueprint) {
-  const bp = blueprint && typeof blueprint === 'object' ? blueprint : FALLBACK_BLUEPRINT;
+  const rawBp = blueprint && typeof blueprint === 'object' ? blueprint : FALLBACK_BLUEPRINT;
+  const bp = localizeBuiltinPipeline(rawBp);
   const rawStages = Array.isArray(bp.stages) && bp.stages.length > 0 ? bp.stages : FALLBACK_BLUEPRINT.stages;
   const seenKeys = new Set();
   const stages = [];
@@ -642,8 +646,8 @@ function populateBossSuite(grid, tileSize) {
     floor: 1,
     wing: 'top_center',
     roomType: 'boss_suite',
-    label: '老闆室',
-    shortLabel: '老闆室',
+    label: tr('office.room.boss'),
+    shortLabel: tr('office.room.boss'),
     tx: 20,
     ty: 9,
     tw: 15,
@@ -677,7 +681,7 @@ function populateBossSuite(grid, tileSize) {
     maskId: 'v2_boss_desk',
     interactType: 'boss_desk',
     roomId: 'boss',
-    label: '老闆辦公桌',
+    label: tr('office.room.boss_desk'),
     hitRect: { x: 786, y: 340, w: 232, h: 134 },
     seatKey: 'v2:boss_desk',
     chairFacing: 'down',
@@ -726,8 +730,8 @@ function populateWarSuite(grid, stage, tileSize, coResidents = []) {
     stageIndex: stage.index,
     staffing: stage.staffing,
     roomType: stage.room,
-    label: stage.label || '戰略會議室',
-    shortLabel: stage.short_label || '戰略室',
+    label: stage.label || tr('office.room.war_room'),
+    shortLabel: stage.short_label || tr('office.room.war_room_short'),
     tx: 8,
     ty: 9,
     tw: 12,
@@ -775,7 +779,7 @@ function populateWarSuite(grid, stage, tileSize, coResidents = []) {
         pose: 'work',
         maskId: 'v2_war_table',
         roomId: room.id,
-        label: leftStage.label || '總指揮派工',
+        label: leftStage.label || tr('office.room.dispatch'),
         seatKey: 'v2:war_chair_dispatch',
         chairFacing: 'down',
         chairStyle: 'swivel',
@@ -797,7 +801,7 @@ function populateWarSuite(grid, stage, tileSize, coResidents = []) {
         pose: 'work',
         maskId: 'v2_war_table',
         roomId: room.id,
-        label: stage.label || '戰略會議室',
+        label: stage.label || tr('office.room.war_room'),
         seatKey: 'v2:war_chair_1',
         chairFacing: 'down',
         chairStyle: 'swivel',
@@ -897,8 +901,8 @@ function populateReviewStudio(grid, stage, tileSize) {
     stageIndex: stage.index,
     staffing: stage.staffing,
     roomType: stage.room,
-    label: stage.label || '審查設計室',
-    shortLabel: stage.short_label || '審查室',
+    label: stage.label || tr('office.room.review'),
+    shortLabel: stage.short_label || tr('office.room.review_short'),
     tx: 35,
     ty: 9,
     tw: 15,
@@ -982,8 +986,8 @@ function populateSreShowcaseRoom(grid, stage, tileSize) {
     stageIndex: stage.index,
     staffing: stage.staffing,
     roomType: stage.room,
-    label: stage.label || 'SRE 玻璃機房',
-    shortLabel: stage.short_label || 'SRE 機房',
+    label: stage.label || tr('office.room.sre'),
+    shortLabel: stage.short_label || tr('office.room.sre_short'),
     tx: 44,
     ty: 33,
     tw: 24,
@@ -1057,8 +1061,8 @@ function populateBreakLoungeAndBalcony(grid, tileSize) {
     floor: 1,
     wing: 'atrium',
     roomType: 'atrium_lounge',
-    label: '休憩電視區',
-    shortLabel: '休憩電視區',
+    label: tr('office.room.lounge'),
+    shortLabel: tr('office.room.lounge'),
     tx: 40,
     ty: 20,
     tw: 27,
@@ -1115,7 +1119,7 @@ function populateBreakLoungeAndBalcony(grid, tileSize) {
       activity: 'coffee',
       interactType: 'coffee',
       roomId: 'lounge',
-      label: '手沖咖啡吧',
+      label: tr('office.room.coffee'),
       tx: 45,
       ty: 27,
       wx: 1432,
@@ -1134,7 +1138,7 @@ function populateBreakLoungeAndBalcony(grid, tileSize) {
       activity: 'coffee',
       interactType: 'coffee',
       roomId: 'lounge',
-      label: '手沖咖啡吧',
+      label: tr('office.room.coffee'),
       tx: 45,
       ty: 29,
       wx: 1442,
@@ -1153,7 +1157,7 @@ function populateBreakLoungeAndBalcony(grid, tileSize) {
       activity: 'coffee',
       interactType: 'coffee',
       roomId: 'lounge',
-      label: '手沖咖啡吧',
+      label: tr('office.room.coffee'),
       tx: 46,
       ty: 31,
       wx: 1452,
@@ -1172,7 +1176,7 @@ function populateBreakLoungeAndBalcony(grid, tileSize) {
       activity: 'tv',
       interactType: 'tv',
       roomId: 'lounge',
-      label: '劇院電視沙發',
+      label: tr('office.room.sofa'),
       tx: 53,
       ty: 30,
       wx: 1696,
@@ -1191,7 +1195,7 @@ function populateBreakLoungeAndBalcony(grid, tileSize) {
       activity: 'tv',
       interactType: 'tv',
       roomId: 'lounge',
-      label: '劇院電視沙發',
+      label: tr('office.room.sofa'),
       tx: 57,
       ty: 30,
       wx: 1812,
@@ -1210,7 +1214,7 @@ function populateBreakLoungeAndBalcony(grid, tileSize) {
       activity: 'nap',
       interactType: 'nap',
       roomId: 'lounge',
-      label: '午睡躺床',
+      label: tr('office.room.nap'),
       tx: 63,
       ty: 27,
       wx: 2006,
@@ -1229,7 +1233,7 @@ function populateBreakLoungeAndBalcony(grid, tileSize) {
       activity: 'smoke',
       interactType: 'smoke',
       roomId: 'lounge',
-      label: '戶外夜景陽台',
+      label: tr('office.room.balcony_night'),
       tx: 58,
       ty: 12,
       wx: 1876,
@@ -1248,7 +1252,7 @@ function populateBreakLoungeAndBalcony(grid, tileSize) {
       activity: 'watercooler',
       interactType: 'watercooler',
       roomId: 'lounge',
-      label: '陽台高腳吧',
+      label: tr('office.room.balcony_bar'),
       tx: 55,
       ty: 13,
       wx: 1770,
@@ -1791,7 +1795,7 @@ export function computeOfficeFloorplan(blueprint, projects = [], options = {}) {
   }
 
   // 5. Glass Scenic Elevator Station (far-left terrazzo concourse)
-  const floorLabel = totalFloors > 1 ? `景觀電梯 (F1-F${totalFloors})` : '景觀電梯';
+  const floorLabel = totalFloors > 1 ? tr('office.room.elevator_multi', { total: totalFloors }) : tr('office.room.elevator');
   const elevatorStation = {
     id: 'elevator_1',
     kind: 'elevator',

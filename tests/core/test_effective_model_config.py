@@ -278,7 +278,7 @@ class ModelSelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.resolve(execution_receipt={**receipt, 'status': 'adopted', 'model': 'default'})
 
-    def test_catalog_has_codex_gpt63_astra_first_and_complete_runners(self):
+    def test_catalog_has_public_suggestions_and_complete_runners(self):
         suggestions = models.default_catalog_suggestions()
         codex_items = [item for item in suggestions if item['runner'] == 'codex']
         self.assertTrue(codex_items)
@@ -286,52 +286,61 @@ class ModelSelectionTests(unittest.TestCase):
             codex_items[0],
             {
                 'runner': 'codex',
-                'model': 'gpt-6.3-astra',
+                'model': 'gpt-5.4',
                 'efforts': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
             },
         )
         by_runner = {}
         for item in suggestions:
             by_runner.setdefault(item['runner'], []).append(item['model'])
-        self.assertIn('gemini-4-neon', by_runner['agy'])
-        self.assertEqual(by_runner['claude-code'][:3], ['opus', 'sonnet', 'fable'])
+        self.assertIn('claude-opus-4-6', by_runner['claude-code'])
+        self.assertIn('claude-sonnet-4-6', by_runner['claude-code'])
+        self.assertIn('gemini-2.5-pro', by_runner['agy'])
         self.assertIn('gemini-2.5-pro', by_runner['gemini-cli'])
-
-        example = json.loads((EXAMPLES / 'model-catalog.example.json').read_text(encoding='utf-8'))
-        ex_codex = next(h for h in example['harnesses'] if h['id'] == 'codex')
-        self.assertEqual(ex_codex['models'][0]['id'], 'gpt-6.3-astra')
-        self.assertEqual(
-            [e['id'] for e in ex_codex['models'][0]['efforts']],
-            ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-        )
+        self.assertIn('grok-3', by_runner['grok'])
+        all_models = {item['model'] for item in suggestions}
+        for legacy_codename in ('gpt-6.3-astra', 'gpt-6.2-sol', 'gemini-4-neon', 'claude-opus-5-5', 'fable'):
+            self.assertNotIn(legacy_codename, all_models)
+        # Returning a fresh copy: mutating suggestions must not affect subsequent calls.
+        suggestions[0]['efforts'].append('mutated')
+        self.assertNotIn('mutated', models.default_catalog_suggestions()[0]['efforts'])
 
     def test_translate_orca_launch_and_fallback_launches(self):
         cases = (
             (
-                {'runner': 'agy', 'model': 'gemini-4-neon', 'effort': 'medium'},
+                {'runner': 'agy', 'model': 'gemini-2.5-pro', 'effort': 'medium'},
                 {
                     'agent': 'antigravity',
-                    'model': 'gemini-4-neon',
+                    'model': 'gemini-2.5-pro',
                     'effort': 'medium',
-                    'cli_args': ['--agent', 'antigravity', '--model', 'gemini-4-neon', '--effort', 'medium'],
+                    'cli_args': ['--agent', 'antigravity', '--model', 'gemini-2.5-pro', '--effort', 'medium'],
                 },
             ),
             (
-                {'runner': 'claude-code', 'model': 'opus', 'effort': 'high'},
+                {'runner': 'claude-code', 'model': 'claude-opus-4-6', 'effort': 'high'},
                 {
                     'agent': 'claude',
-                    'model': 'opus',
+                    'model': 'claude-opus-4-6',
                     'effort': 'high',
-                    'cli_args': ['--agent', 'claude', '--model', 'opus', '--effort', 'high'],
+                    'cli_args': ['--agent', 'claude', '--model', 'claude-opus-4-6', '--effort', 'high'],
                 },
             ),
             (
-                {'runner': 'codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                {'runner': 'codex', 'model': 'gpt-5.4', 'effort': 'high'},
                 {
                     'agent': 'codex',
-                    'model': 'gpt-6.3-astra',
+                    'model': 'gpt-5.4',
                     'effort': 'high',
-                    'cli_args': ['--agent', 'codex', '--model', 'gpt-6.3-astra', '--effort', 'high'],
+                    'cli_args': ['--agent', 'codex', '--model', 'gpt-5.4', '--effort', 'high'],
+                },
+            ),
+            (
+                {'runner': 'codex', 'model': 'custom-local-model-v1', 'effort': 'xhigh'},
+                {
+                    'agent': 'codex',
+                    'model': 'custom-local-model-v1',
+                    'effort': 'xhigh',
+                    'cli_args': ['--agent', 'codex', '--model', 'custom-local-model-v1', '--effort', 'xhigh'],
                 },
             ),
             (
@@ -353,10 +362,10 @@ class ModelSelectionTests(unittest.TestCase):
                 },
             ),
             (
-                {'runner': 'auto', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                {'runner': 'auto', 'model': 'gpt-5.4', 'effort': 'high'},
                 {
                     'agent': 'auto',
-                    'model': 'gpt-6.3-astra',
+                    'model': 'gpt-5.4',
                     'effort': 'high',
                     'cli_args': [],
                 },
@@ -398,11 +407,11 @@ class ModelSelectionTests(unittest.TestCase):
             'revision': 2,
             'default': {
                 'runner': 'codex',
-                'model': 'gpt-6.3-astra',
+                'model': 'gpt-5.4',
                 'effort': 'high',
                 'fallback': [
-                    {'runner': 'agy', 'model': 'gemini-4-neon', 'effort': 'medium'},
-                    {'runner': 'claude-code', 'model': 'opus', 'effort': 'default'},
+                    {'runner': 'agy', 'model': 'gemini-2.5-pro', 'effort': 'medium'},
+                    {'runner': 'claude-code', 'model': 'claude-opus-4-6', 'effort': 'default'},
                 ],
             },
             'stages': {},
@@ -412,9 +421,9 @@ class ModelSelectionTests(unittest.TestCase):
             resolved['orca_launch'],
             {
                 'agent': 'codex',
-                'model': 'gpt-6.3-astra',
+                'model': 'gpt-5.4',
                 'effort': 'high',
-                'cli_args': ['--agent', 'codex', '--model', 'gpt-6.3-astra', '--effort', 'high'],
+                'cli_args': ['--agent', 'codex', '--model', 'gpt-5.4', '--effort', 'high'],
             },
         )
         self.assertEqual(
@@ -422,15 +431,15 @@ class ModelSelectionTests(unittest.TestCase):
             [
                 {
                     'agent': 'antigravity',
-                    'model': 'gemini-4-neon',
+                    'model': 'gemini-2.5-pro',
                     'effort': 'medium',
-                    'cli_args': ['--agent', 'antigravity', '--model', 'gemini-4-neon', '--effort', 'medium'],
+                    'cli_args': ['--agent', 'antigravity', '--model', 'gemini-2.5-pro', '--effort', 'medium'],
                 },
                 {
                     'agent': 'claude',
-                    'model': 'opus',
+                    'model': 'claude-opus-4-6',
                     'effort': 'default',
-                    'cli_args': ['--agent', 'claude', '--model', 'opus'],
+                    'cli_args': ['--agent', 'claude', '--model', 'claude-opus-4-6'],
                 },
             ],
         )

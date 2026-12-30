@@ -3,6 +3,8 @@
 // Mirrors the 3 built-in portable Office Packs (software-hq, creative-studio, ops-command)
 // and merges live external packs discovered from GET /api/office/packs.
 
+import { getLang } from '../i18n.js';
+
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 const RGBA_COLOR_RE = /^rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d{1,3})\s*\)$/;
 const PACK_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
@@ -335,6 +337,303 @@ export const BUILTIN_OFFICE_PACKS = Object.freeze([
 
 const DEFAULT_PACK = BUILTIN_OFFICE_PACKS[0];
 
+const BUILTIN_PACKS_EN = Object.freeze({
+  'software-hq': Object.freeze({
+    name: 'Software Engineering HQ',
+    description: 'Default full-stack engineering HQ: strategy room, open-plan dev pods, review studio, and SRE glass room.',
+    counter_labels: Object.freeze(['Active', 'Queue', 'Stuck']),
+    rooms: Object.freeze({
+      boss: Object.freeze({
+        label: 'Boss Office',
+        subtitle: 'Executive command and decision hub',
+        cards: Object.freeze([
+          { title: 'Company Live Overview' },
+          { title: 'Project Health Matrix' },
+          { title: 'Core Decision Memory' },
+          { title: 'Command Shortcuts' },
+        ]),
+      }),
+      war: Object.freeze({
+        label: 'Strategy Room',
+        subtitle: 'Dispatcher intake and commander spec/PR slicing hub',
+        cards: Object.freeze([
+          { title: 'Strategy Room Metrics' },
+          { title: 'Stage Pipeline Load' },
+          { title: 'Dispatch & Planning Tasks' },
+          { title: 'Dispatcher Intake', placeholder: 'Enter a new request for dispatcher triage...' },
+          { title: 'Commander Spec Dispatch', placeholder: 'Enter spec or PR slicing item for commander...' },
+          { title: 'Architecture & Delivery Decisions' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      review: Object.freeze({
+        label: 'Review & Design',
+        subtitle: 'Code review, QA verification, and design quality gate',
+        cards: Object.freeze([
+          { title: 'Review Quality Metrics' },
+          { title: 'Task Priority Breakdown' },
+          { title: 'Pending Review & QA' },
+          { title: 'Test & Review Rules' },
+          { title: 'Review & Rework Stream' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      sre: Object.freeze({
+        label: 'SRE Glass Room',
+        subtitle: 'Continuous delivery, system health, and incident alerts',
+        cards: Object.freeze([
+          { title: 'Ops & Delivery Metrics' },
+          { title: 'Project Deploy Matrix' },
+          { title: 'Project Load Distribution' },
+          { title: 'Delivery & Alert Tasks' },
+          { title: 'Live Delivery & Handoff Stream' },
+          { title: 'Create Ops / Delivery Task', placeholder: 'Enter ops check or deployment item...' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      pod: Object.freeze({
+        label: 'Project Pod',
+        subtitle: 'Open-plan engineering workstation with live counters',
+        cards: Object.freeze([
+          { title: 'Pod Live Load' },
+          { title: 'Project Tasks' },
+          { title: 'Project Handoff Log' },
+          { title: 'Quick Dispatch to Project', placeholder: 'Enter dev task title to dispatch courier...' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      lounge: Object.freeze({
+        label: 'TV Lounge',
+        subtitle: 'Coffee bar, cinema wall, and dispatch desk',
+        cards: Object.freeze([
+          { title: 'Atrium Status' },
+          { title: 'Latest Company Activity' },
+          { title: 'Atrium Shortcuts' },
+        ]),
+      }),
+      balcony: Object.freeze({
+        label: 'Balcony',
+        subtitle: 'Skyline terrace and inspiration deck',
+        cards: Object.freeze([
+          { title: 'Balcony Overview' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+    }),
+  }),
+  'creative-studio': Object.freeze({
+    name: 'Content & Media Studio',
+    description: 'Warm workshop for content teams, scripts, and visual production: planning, creator desks, editorial review, and publishing.',
+    counter_labels: Object.freeze(['Making', 'Sched', 'Revise']),
+    rooms: Object.freeze({
+      boss: Object.freeze({
+        label: 'Editor Control',
+        subtitle: 'Editorial direction, approvals, and channel cadence',
+        cards: Object.freeze([
+          { title: 'Studio Production Overview' },
+          { title: 'Channel / Series Health' },
+          { title: 'Brand & Content Guidelines' },
+          { title: 'Editor Shortcuts' },
+        ]),
+      }),
+      war: Object.freeze({
+        label: 'Editorial Room',
+        subtitle: 'Topic ideation, script outlines, and release cadence',
+        cards: Object.freeze([
+          { title: 'Editorial Cadence' },
+          { title: 'Production Stage Split' },
+          { title: 'Topic & Style Decisions' },
+          { title: 'Planning & Pitch Queue' },
+          { title: 'Pitch New Topic', placeholder: 'Enter new concept, script, or feature title...' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      review: Object.freeze({
+        label: 'Editorial Review',
+        subtitle: 'Thumbnails, copy polish, and final cut approval',
+        cards: Object.freeze([
+          { title: 'Review Progress' },
+          { title: 'Draft Urgency Split' },
+          { title: 'Pending Editorial Review' },
+          { title: 'Design & Editorial Rules' },
+          { title: 'Review & Revision Stream' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      sre: Object.freeze({
+        label: 'Publish Control',
+        subtitle: 'Multi-platform scheduling, archival, and release monitoring',
+        cards: Object.freeze([
+          { title: 'Publish Control Metrics' },
+          { title: 'Series Release Matrix' },
+          { title: 'Channel Capacity Load' },
+          { title: 'Recent Publish & Handoff Stream' },
+          { title: 'Add Release Task', placeholder: 'Enter asset or scheduled publish item...' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      pod: Object.freeze({
+        label: 'Creator Desk',
+        subtitle: 'Editing, writing, and visual production pods',
+        cards: Object.freeze([
+          { title: 'Creator Desk Load' },
+          { title: 'Active & Scheduled Items' },
+          { title: 'Draft Handoff Log' },
+          { title: 'Dispatch Creative Task', placeholder: 'Enter script, edit, or thumbnail task...' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      lounge: Object.freeze({
+        label: 'Creative Lounge',
+        subtitle: 'Coffee corner, screening wall, and hangout zone',
+        cards: Object.freeze([
+          { title: 'Lounge Activity' },
+          { title: 'Live Studio Feed' },
+          { title: 'Lounge Shortcuts' },
+        ]),
+      }),
+      balcony: Object.freeze({
+        label: 'Balcony',
+        subtitle: 'City skyline terrace and brainstorming deck',
+        cards: Object.freeze([
+          { title: 'Balcony Overview' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+    }),
+  }),
+  'ops-command': Object.freeze({
+    name: 'Operations & Support Command',
+    description: 'Real-time command floor for ops, ticket routing, QA audits, and SLA dispatch.',
+    counter_labels: Object.freeze(['Active', 'Queue', 'Escal']),
+    rooms: Object.freeze({
+      boss: Object.freeze({
+        label: 'Ops Control',
+        subtitle: 'Cross-line SLA monitoring, escalations, and executive decisions',
+        cards: Object.freeze([
+          { title: 'Operations Overview' },
+          { title: 'Service Line Health Matrix' },
+          { title: 'Ops SOP & Decision Rules' },
+          { title: 'Ops Shortcuts' },
+        ]),
+      }),
+      war: Object.freeze({
+        label: 'Ops War Room',
+        subtitle: 'Cross-team dispatch, incident triage, and allocation',
+        cards: Object.freeze([
+          { title: 'Live Ops Metrics' },
+          { title: 'Service Line SLA Matrix' },
+          { title: 'Ticket Stage Load' },
+          { title: 'Ops & Escalation Decisions' },
+          { title: 'Dispatch Ops Ticket', placeholder: 'Enter incident report or ops dispatch item...' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      review: Object.freeze({
+        label: 'QA Audit Room',
+        subtitle: 'Service quality sampling, compliance checks, and follow-ups',
+        cards: Object.freeze([
+          { title: 'QA Audit Metrics' },
+          { title: 'Case Priority Breakdown' },
+          { title: 'Pending Audit & Review' },
+          { title: 'Compliance & QA Rules' },
+          { title: 'Audit & Rework Log' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      sre: Object.freeze({
+        label: 'SLA Dispatch Hub',
+        subtitle: 'SLA monitoring, queue depth, and escalation control',
+        cards: Object.freeze([
+          { title: 'Live SLA Levels' },
+          { title: 'Line SLA & Incident Matrix' },
+          { title: 'Service Line Queue Depth' },
+          { title: 'Escalations & Urgent Tickets' },
+          { title: 'Live Dispatch & Closure Stream' },
+          { title: 'Create Urgent SLA Dispatch', placeholder: 'Enter high-priority SLA item...' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      pod: Object.freeze({
+        label: 'Service Desk',
+        subtitle: 'Frontline business and customer ticket workspace',
+        cards: Object.freeze([
+          { title: 'Service Line Load' },
+          { title: 'Active & Queued Tickets' },
+          { title: 'Ticket Handoff Log' },
+          { title: 'Dispatch to Service Line', placeholder: 'Enter ticket or account follow-up...' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+      lounge: Object.freeze({
+        label: 'Coffee Lounge',
+        subtitle: 'Shift-break coffee bar and live wallboard',
+        cards: Object.freeze([
+          { title: 'Lounge Overview' },
+          { title: 'Latest Command Activity' },
+          { title: 'Atrium Shortcuts' },
+        ]),
+      }),
+      balcony: Object.freeze({
+        label: 'Balcony',
+        subtitle: 'Skyline shift-break terrace',
+        cards: Object.freeze([
+          { title: 'Balcony Overview' },
+          { title: 'Quick Actions' },
+        ]),
+      }),
+    }),
+  }),
+});
+
+const _localizedPackCache = new WeakMap();
+
+export function localizeBuiltinOfficePack(pack) {
+  const lang = getLang();
+  if (!pack || typeof pack !== 'object' || pack.builtin !== true || lang !== 'en') {
+    return pack;
+  }
+  const byLang = _localizedPackCache.get(pack);
+  if (byLang && byLang[lang]) return byLang[lang];
+  const en = BUILTIN_PACKS_EN[pack.id];
+  if (!en) return pack;
+  const localizedRooms = {};
+  const srcRooms = pack.rooms && typeof pack.rooms === 'object' ? pack.rooms : {};
+  for (const [rk, rv] of Object.entries(srcRooms)) {
+    const enRoom = en.rooms && en.rooms[rk];
+    if (!enRoom || !rv || typeof rv !== 'object') {
+      localizedRooms[rk] = rv;
+      continue;
+    }
+    const cards = Array.isArray(rv.cards)
+      ? rv.cards.map((card, idx) => {
+        const enCard = Array.isArray(enRoom.cards) ? enRoom.cards[idx] : null;
+        if (!enCard || !card || typeof card !== 'object') return card;
+        const patched = { ...card };
+        if (enCard.title) patched.title = enCard.title;
+        if (enCard.placeholder && typeof card.placeholder === 'string') patched.placeholder = enCard.placeholder;
+        return patched;
+      })
+      : [];
+    localizedRooms[rk] = {
+      ...rv,
+      label: enRoom.label || rv.label,
+      subtitle: enRoom.subtitle || rv.subtitle,
+      cards,
+    };
+  }
+  const localized = {
+    ...pack,
+    name: en.name || pack.name,
+    description: en.description || pack.description,
+    counter_labels: en.counter_labels || pack.counter_labels,
+    rooms: localizedRooms,
+  };
+  if (byLang) byLang[lang] = localized;
+  else _localizedPackCache.set(pack, { [lang]: localized });
+  return localized;
+}
+
 function normalizeHexColor(val, fallback = '#38bdf8') {
   if (typeof val === 'string' && HEX_COLOR_RE.test(val.trim())) {
     return val.trim().toLowerCase();
@@ -458,7 +757,7 @@ export function resolveRoomPackKey(room) {
 }
 
 export function getRoomPackMeta(pack, room) {
-  const active = pack && typeof pack === 'object' ? pack : DEFAULT_PACK;
+  const active = localizeBuiltinOfficePack(pack && typeof pack === 'object' ? pack : DEFAULT_PACK);
   const key = resolveRoomPackKey(room);
   const aliases = key === 'war'
     ? ['war', 'commander']
@@ -475,7 +774,8 @@ export function getRoomPackMeta(pack, room) {
       }
     }
   }
-  const fallbackEntry = DEFAULT_PACK.rooms[key] || DEFAULT_PACK.rooms.pod;
+  const fallbackPack = localizeBuiltinOfficePack(DEFAULT_PACK);
+  const fallbackEntry = fallbackPack.rooms[key] || fallbackPack.rooms.pod;
   const label = (entry && entry.label) || (fallbackEntry && fallbackEntry.label) || (room && room.label) || key;
   const role = (entry && entry.role) || (fallbackEntry && fallbackEntry.role) || 'dev';
   const subtitle = (entry && entry.subtitle) || (fallbackEntry && fallbackEntry.subtitle) || '';
@@ -497,13 +797,15 @@ export function getRoomPackMeta(pack, room) {
 }
 
 export function getCounterLabels(pack) {
-  const raw = pack && Array.isArray(pack.counter_labels) && pack.counter_labels.length === 3
-    ? pack.counter_labels
-    : DEFAULT_PACK.counter_labels;
+  const active = pack && typeof pack === 'object' ? localizeBuiltinOfficePack(pack) : localizeBuiltinOfficePack(DEFAULT_PACK);
+  const fallbackLabels = localizeBuiltinOfficePack(DEFAULT_PACK).counter_labels;
+  const raw = active && Array.isArray(active.counter_labels) && active.counter_labels.length === 3
+    ? active.counter_labels
+    : fallbackLabels;
   return [
-    String(raw[0] || '進行').slice(0, 8),
-    String(raw[1] || '待辦').slice(0, 8),
-    String(raw[2] || '卡住').slice(0, 8),
+    String(raw[0] || fallbackLabels[0]).slice(0, 8),
+    String(raw[1] || fallbackLabels[1]).slice(0, 8),
+    String(raw[2] || fallbackLabels[2]).slice(0, 8),
   ];
 }
 

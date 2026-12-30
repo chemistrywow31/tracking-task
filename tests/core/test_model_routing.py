@@ -7,7 +7,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
-import runpy
 import subprocess
 import tempfile
 import threading
@@ -224,7 +223,7 @@ class RoutingTests(unittest.TestCase):
 
     def test_r6_unavailable_then_dispatch(self):
         key = self.registered('demo')
-        self.set_route(key, 'spec', 'agy', 'gemini-4-neon', 'high', now=T_AFTER)
+        self.set_route(key, 'spec', 'agy', 'gemini-2.5-pro', 'high', now=T_AFTER)
         route = self.row(self.claim(now=T0+100), key)['route']
         self.assertEqual((route['status'], route['error']), ('blocked', 'unavailable'))
         before = list(self.db.iterdump())
@@ -233,7 +232,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(json.loads(refused.stderr)['error'], 'route_not_locked')
         self.assertEqual(before, list(self.db.iterdump()))
         route = self.row(self.claim(now=T_AFTER), key)['route']
-        self.assertEqual((route['status'], route['cli_model']), ('locked', 'gemini-4-neon-high'))
+        self.assertEqual((route['status'], route['cli_model']), ('locked', 'gemini-2.5-pro-high'))
         done = self.cli('track', 'dispatch', '--task', key, '--expect-rev', '2', '--request', 'req-r6', '--require-route')
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual([c['run_id'] for c in self.claims(key)], ['req-r6'])
@@ -262,7 +261,7 @@ class RoutingTests(unittest.TestCase):
         with patch.dict(core['consume'].__globals__, ROOT=self.root):
             self.hook(key, 'SAVED '+key, term, session, self.tick())
             self.hook(key, '', term, session, self.tick(), hook='Notification', extra=dict(notification_type='idle_prompt'))
-            self.set_route(key, 'spec', 'claude-code', 'fable', 'low')
+            self.set_route(key, 'spec', 'claude-code', 'claude-sonnet-4-6', 'low')
             count = len(self.claims())
             resume = self.row(self.claim(), key, 'resume')['route']
         self.assertEqual((resume['mode'], resume['segment']), ('run', 'spec'))
@@ -348,7 +347,7 @@ class RoutingTests(unittest.TestCase):
         self.claim()
         self.set_route(b, 'spec', 'claude-code', 'sonnet', 'medium')
         a, c = self.registered('demo', 'demo')
-        self.set_route(c, 'spec', 'agy', 'gemini-4-neon', 'high', now=T_AFTER)
+        self.set_route(c, 'spec', 'agy', 'gemini-2.5-pro', 'high', now=T_AFTER)
         with core['transaction'](self.db):
             core['refresh'](self.db, self.tick())
         self.legacy('old-d')
@@ -462,7 +461,7 @@ class RoutingTests(unittest.TestCase):
         self.claim()
         keys.append(str(self.task(key)['rev']))
         self.assertEqual(locked_segments(), dict(spec=(True, True), dev=(False, False), ship=(False, False)))
-        self.set_route(key, 'spec', 'claude-code', 'fable', 'high')
+        self.set_route(key, 'spec', 'claude-code', 'claude-sonnet-4-6', 'high')
         self.to_review(key)
         self.advance(key, 'dev')
         self.claim()

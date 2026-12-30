@@ -5,7 +5,6 @@ store.scan() zero-write rejection, parallel/slot/orca degradation, and track rou
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from ttenv import BIN, EXAMPLES, SRC, load  # noqa: E402
+from ttenv import BIN, EXAMPLES, load  # noqa: E402
 
 import tt.core_ops as ops  # noqa: E402
 import tt.handoff as handoff_mod  # noqa: E402
@@ -74,15 +73,15 @@ class CrossHarnessDispatchTests(unittest.TestCase):
                 m['unavailable_until'] = None
         cat_data['defaults'] = {
             'dev': [{'harness': 'claude-code', 'model': 'opus', 'effort': 'medium'}],
-            'spec': [{'harness': 'agy', 'model': 'gemini-4-carbon', 'effort': 'medium'}],
+            'spec': [{'harness': 'agy', 'model': 'gemini-2.5-flash', 'effort': 'medium'}],
             'ship': [{'harness': 'claude-code', 'model': 'sonnet', 'effort': 'medium'}],
         }
         cat_data['routing'] = {
             'fallback': {
-                'dev': [{'harness': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'medium'},
-                        {'harness': 'agy', 'model': 'gemini-4-carbon', 'effort': 'medium'}],
+                'dev': [{'harness': 'codex', 'model': 'gpt-5.4', 'effort': 'medium'},
+                        {'harness': 'agy', 'model': 'gemini-2.5-flash', 'effort': 'medium'}],
                 'spec': [{'harness': 'claude-code', 'model': 'opus', 'effort': 'medium'}],
-                'ship': [{'harness': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'medium'}],
+                'ship': [{'harness': 'codex', 'model': 'gpt-5.4', 'effort': 'medium'}],
             },
             'quota': {
                 'ttl_seconds': 900,
@@ -92,7 +91,7 @@ class CrossHarnessDispatchTests(unittest.TestCase):
                 'switch_on': ['exhausted'],
                 'on_unknown': 'keep',
                 'adapters': {'claude-code': 'claude', 'codex': 'codex', 'agy': 'agy'},
-                'pools': {'agy': {'gemini-4-carbon': 'gemini'}},
+                'pools': {'agy': {'gemini-2.5-flash': 'gemini'}},
             },
         }
         self.catalog_path.write_text(json.dumps(cat_data), encoding='utf-8')

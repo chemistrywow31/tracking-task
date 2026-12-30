@@ -277,16 +277,17 @@ class HookPingTests(unittest.TestCase):
         snap = sense.read_hub_sense(hub_path=self.hub_path, now=self.now + 65, tt_db_path=self.db_path)
         self.assertFalse(snap['stale_sensor'])
         self.assertEqual(snap['active_workers_count'], 1)
-        self.assertEqual(snap['active_workers'][0], dict(
-            worktree='solo-test-e2e',
-            project='solo-app',
-            agent='grok',
-            stage='test',
-            task_id=None,
-            source='hook',
-            age_text='1m',
-            seen_at=self.now,
-        ))
+        self.assertEqual(snap['active_workers'][0], {
+            'worktree': 'solo-test-e2e',
+            'project': 'solo-app',
+            'agent': 'grok',
+            'stage': 'test',
+            'task_id': None,
+            'session_key': 'grok:sess-solo-1',
+            'source': 'hook',
+            'age_text': '1m',
+            'seen_at': self.now,
+        })
 
         # TTL expiration (> 120s) drops worker cleanly
         expired = sense.read_direct_sessions(self.db_path, now=self.now + 121, ttl_sec=120)
@@ -1114,6 +1115,555 @@ class HookPingTests(unittest.TestCase):
         self.assertEqual(by_wt['remote-sre-alpha']['runner'], 'remote-sre')
         self.assertEqual(by_wt['remote-sre-alpha']['host'], 'ops-node-1')
         self.assertEqual(by_wt['alpha-sre-rollout']['stage'], 'deploy')
+
+    def test_issue11_unlinked_stage_default_and_bound_session_continuity(self):
+        # 1) Bidirectional derive_stage: unlinked generic -> '', unlinked keyword -> keyword, tracked generic -> 'dev'
+        self.assertEqual(hook_ping.derive_stage('inspect-app', has_task=False), '')
+        self.assertEqual(hook_ping.derive_stage('my-notes', 'main', has_task=False), '')
+        self.assertEqual(hook_ping.derive_stage('beta-rev-pr42', has_task=False), 'review')
+        self.assertEqual(hook_ping.derive_stage('alpha-qa-smoke', has_task=False), 'test')
+        self.assertEqual(hook_ping.derive_stage('alpha-dev-pr1', has_task=False), 'dev')
+        self.assertEqual(hook_ping.derive_stage('my-notes', explicit_stage='spec', has_task=False), 'spec')
+        self.assertEqual(hook_ping.derive_stage('inspect-app', has_task=True), 'dev')
+
+        # 2) Scenario B (unlinked, no stage keyword) writes empty stage and exposes session_key
+        wt_unlinked = self.root / 'workspaces' / 'notes' / 'notes-scratch'
+        wt_unlinked.mkdir(parents=True)
+        res_b = hook_ping.record_heartbeat(
+            runtime='claude',
+            event='session_start',
+            cwd=str(wt_unlinked),
+            session_id='sess-notes-1',
+            db_path=str(self.db_path),
+            now=self.now,
+        )
+        self.assertEqual(res_b['action'], 'written')
+        self.assertEqual(res_b['scenario'], 'B')
+        self.assertEqual(res_b['stage'], '')
+        self.assertIsNone(res_b['task_id'])
+
+        direct = sense.read_direct_sessions(self.db_path, now=self.now + 2)
+        by_sk = {w['session_key']: w for w in direct}
+        self.assertIn('claude:sess-notes-1', by_sk)
+        self.assertEqual(by_sk['claude:sess-notes-1']['stage'], '')
+        self.assertIsNone(by_sk['claude:sess-notes-1']['task_id'])
+
+        # 3) Tracked task without keyword keeps 'dev' default
+        self._add_task('gamma-1', 'gamma', 'running', last_at=self.now - 10)
+        wt_tracked = self.root / 'workspaces' / 'gamma' / 'gamma-scratch'
+        wt_tracked.mkdir(parents=True)
+        res_a = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='session_start',
+            cwd=str(wt_tracked),
+            session_id='sess-gamma-1',
+            db_path=str(self.db_path),
+            now=self.now,
+        )
+        self.assertEqual(res_a['scenario'], 'A')
+        self.assertEqual(res_a['task_id'], 'gamma-1')
+        self.assertEqual(res_a['stage'], 'dev')
+
+        # 4) Explicitly bound harness_session (substrate='hook') stays pinned across subsequent heartbeats
+        #    even when a newer open task exists in the same project, and releases once closed.
+        self._add_task('gamma-2', 'gamma', 'running', last_at=self.now + 5)
+        db = sqlite3.connect(self.db_path)
+        db.execute(
+            "UPDATE harness_session SET substrate='hook', task_id='gamma-1' WHERE session_key='codex:sess-gamma-1'"
+        )
+        db.commit()
+        db.close()
+
+        res_keep = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_tracked),
+            session_id='sess-gamma-1',
+            db_path=str(self.db_path),
+            now=self.now + 30,
+        )
+        self.assertEqual(res_keep['action'], 'written')
+        self.assertEqual(res_keep['task_id'], 'gamma-1')
+
+        # Once gamma-1 closes, the next heartbeat is no longer pinned to the closed task
+        db = sqlite3.connect(self.db_path)
+        db.execute("UPDATE task SET state='closed' WHERE id='gamma-1'")
+        db.commit()
+        db.close()
+        res_after_close = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_tracked),
+            session_id='sess-gamma-1',
+            db_path=str(self.db_path),
+            now=self.now + 60,
+        )
+        self.assertEqual(res_after_close['action'], 'written')
+        self.assertEqual(res_after_close['task_id'], 'gamma-2')
+
+    def test_issue11_h1_h4_hub_merge_preserves_session_key_and_conflict_isolation(self):
+        # H1: Overlapping Hub summary + direct hook preserves Hub metadata AND keeps session_key / task_id
+        wt_gamma = self.root / 'workspaces' / 'gamma' / 'gamma-scratch'
+        wt_gamma.mkdir(parents=True)
+        hb = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='session_start',
+            cwd=str(wt_gamma),
+            session_id='s1',
+            db_path=str(self.db_path),
+            now=self.now,
+        )
+        self.assertEqual(hb['session_key'], 'codex:s1')
+
+        hub_overlap = self.root / 'hub_h1.sqlite3'
+        _seed_minimal_hub_db(
+            hub_overlap,
+            self.now,
+            active_workers=[
+                {
+                    'worktree': 'gamma-scratch',
+                    'project': 'gamma',
+                    'agent': 'codex',
+                    'stage': '',
+                    'task_id': '',
+                    'host': 'local',
+                    'owner_bot': 'bot:Gamma',
+                },
+                {
+                    'worktree': 'shared-wt',
+                    'project': 'alpha',
+                    'agent': 'codex',
+                    'stage': '',
+                    'task_id': '',
+                },
+            ],
+            stale=False,
+        )
+        # Cross-project direct worker sharing bare worktree name 'shared-wt' in project 'beta'
+        wt_beta = self.root / 'workspaces' / 'beta' / 'shared-wt'
+        wt_beta.mkdir(parents=True)
+        hook_ping.record_heartbeat(
+            runtime='codex',
+            event='session_start',
+            cwd=str(wt_beta),
+            session_id='beta-s1',
+            db_path=str(self.db_path),
+            now=self.now,
+        )
+
+        # Before register: merged gamma worker has session_key='codex:s1', Hub metadata preserved;
+        # alpha's shared-wt must NOT inherit beta's session_key!
+        snap_before = sense.read_hub_sense(hub_path=hub_overlap, now=self.now + 2, tt_db_path=self.db_path)
+        by_key = {(w['project'], w['worktree']): w for w in snap_before['active_workers']}
+        gamma_w = by_key[('gamma', 'gamma-scratch')]
+        self.assertEqual(gamma_w['session_key'], 'codex:s1')
+        self.assertEqual(gamma_w['host'], 'local')
+        self.assertEqual(gamma_w['owner_bot'], 'bot:Gamma')
+        self.assertFalse(gamma_w.get('task_id'))
+        self.assertNotIn('session_key', by_key[('alpha', 'shared-wt')])
+
+        # After binding codex:s1 to a task: merged gamma worker carries BOTH session_key and task_id!
+        import uuid
+        st, created = sense.register_studio_track(
+            self.db_path,
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'gamma',
+                'title': '合併感測綁定測試',
+                'priority': 2,
+                'stage': '',
+                'session_key': 'codex:s1',
+                'worktree': 'gamma-scratch',
+                'agent': 'codex',
+            },
+            now=self.now + 5,
+        )
+        self.assertEqual(st, 201)
+        self.assertTrue(created['bound'])
+        snap_after = sense.read_hub_sense(hub_path=hub_overlap, now=self.now + 6, tt_db_path=self.db_path)
+        gamma_after = [w for w in snap_after['active_workers'] if w['project'] == 'gamma' and w['worktree'] == 'gamma-scratch']
+        self.assertEqual(len(gamma_after), 1)
+        self.assertEqual(gamma_after[0]['session_key'], 'codex:s1')
+        self.assertEqual(gamma_after[0]['task_id'], created['id'])
+        self.assertEqual(gamma_after[0]['host'], 'local')
+
+        # H4: Explicit conflicting --project on the same session_key must NOT attribute to gamma's task
+        #     or overwrite gamma's binding!
+        hb_conflict = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_gamma),
+            project='other',
+            session_id='s1',
+            db_path=str(self.db_path),
+            now=self.now + 30,
+        )
+        self.assertEqual(hb_conflict['project'], 'other')
+        self.assertIsNone(hb_conflict['task_id'])
+        self.assertFalse(hb_conflict['wrote_hs'])
+        # Original binding in gamma remains intact
+        direct_after = {w['session_key']: w for w in sense.read_direct_sessions(self.db_path, now=self.now + 35)}
+        self.assertEqual(direct_after['codex:s1']['project'], 'gamma')
+        self.assertEqual(direct_after['codex:s1']['task_id'], created['id'])
+
+    def test_issue11_round2_stale_hub_snapshot_reconciles_close_rebind_and_session_swap(self):
+        import uuid
+
+        wt_solo = self.root / 'workspaces' / 'notes' / 'notes-solo'
+        wt_solo.mkdir(parents=True)
+        t0 = self.now
+        hb0 = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='session_start',
+            cwd=str(wt_solo),
+            session_id='s1',
+            db_path=str(self.db_path),
+            now=t0,
+        )
+        self.assertEqual(hb0['session_key'], 'codex:s1')
+
+        st1, t1 = sense.register_studio_track(
+            self.db_path,
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'notes',
+                'title': '舊單一號',
+                'priority': 2,
+                'stage': '',
+                'session_key': 'codex:s1',
+                'worktree': 'notes-solo',
+                'agent': 'codex',
+            },
+            now=t0 + 2,
+        )
+        self.assertEqual(st1, 201)
+        self.assertTrue(t1['bound'])
+
+        # Hub snapshot captured while t1 is open with old session_key + task_id + stage='dev'
+        hub_stale = self.root / 'hub_round2_stale.sqlite3'
+        _seed_minimal_hub_db(
+            hub_stale,
+            t0 + 21,
+            active_workers=[
+                {
+                    'worktree': 'notes-solo',
+                    'project': 'notes',
+                    'agent': 'codex',
+                    'host': 'local',
+                    'session_key': 'codex:s1',
+                    'task_id': t1['id'],
+                    'stage': 'dev',
+                },
+            ],
+            stale=False,
+        )
+
+        # Close t1 at +24s: even before the next heartbeat, standalone Hub summary clears closed task_id
+        st_cls, _ = sense.update_studio_task_state(
+            self.db_path,
+            {'task_id': t1['id'], 'state': 'closed', 'request_id': str(uuid.uuid4())},
+            now=t0 + 24,
+        )
+        self.assertEqual(st_cls, 200)
+        snap_before_hb = sense.read_hub_sense(hub_path=hub_stale, now=t0 + 25, tt_db_path=self.db_path)
+        w_before_hb = [w for w in snap_before_hb['active_workers'] if w['project'] == 'notes' and w['worktree'] == 'notes-solo']
+        self.assertEqual(len(w_before_hb), 1)
+        self.assertEqual(w_before_hb[0]['task_id'], '')
+        self.assertEqual(w_before_hb[0]['stage'], '')
+
+        # +30s heartbeat releases old closed binding; merged read_hub_sense reconciles stale Hub snapshot
+        hb30 = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_solo),
+            session_id='s1',
+            db_path=str(self.db_path),
+            now=t0 + 30,
+        )
+        self.assertIsNone(hb30['task_id'])
+        snap31 = sense.read_hub_sense(hub_path=hub_stale, now=t0 + 31, tt_db_path=self.db_path)
+        w31 = [w for w in snap31['active_workers'] if w['project'] == 'notes' and w['worktree'] == 'notes-solo']
+        self.assertEqual(len(w31), 1)
+        self.assertEqual(w31[0]['session_key'], 'codex:s1')
+        self.assertEqual(w31[0]['task_id'], '')
+        self.assertEqual(w31[0]['stage'], '')
+        self.assertEqual(w31[0]['host'], 'local')
+
+        # +32s re-bind new task t2 -> merged read_hub_sense immediately reflects t2 (not stale t1!)
+        st2, t2 = sense.register_studio_track(
+            self.db_path,
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'notes',
+                'title': '新單二號',
+                'priority': 2,
+                'stage': '',
+                'session_key': 'codex:s1',
+                'worktree': 'notes-solo',
+                'agent': 'codex',
+            },
+            now=t0 + 32,
+        )
+        self.assertEqual(st2, 201)
+        snap33 = sense.read_hub_sense(hub_path=hub_stale, now=t0 + 33, tt_db_path=self.db_path)
+        w33 = [w for w in snap33['active_workers'] if w['project'] == 'notes' and w['worktree'] == 'notes-solo']
+        self.assertEqual(len(w33), 1)
+        self.assertEqual(w33[0]['session_key'], 'codex:s1')
+        self.assertEqual(w33[0]['task_id'], t2['id'])
+        self.assertEqual(w33[0]['host'], 'local')
+
+        # Session swap: s1 stops at +40s, s2 starts in same worktree at +44s while Hub still holds s1/t1
+        hook_ping.record_heartbeat(
+            runtime='codex',
+            event='stop',
+            cwd=str(wt_solo),
+            session_id='s1',
+            db_path=str(self.db_path),
+            now=t0 + 40,
+        )
+        # Also close t2 so s2 starts genuinely unlinked
+        sense.update_studio_task_state(
+            self.db_path,
+            {'task_id': t2['id'], 'state': 'closed', 'request_id': str(uuid.uuid4())},
+            now=t0 + 41,
+        )
+        hook_ping.record_heartbeat(
+            runtime='codex',
+            event='session_start',
+            cwd=str(wt_solo),
+            session_id='s2',
+            db_path=str(self.db_path),
+            now=t0 + 44,
+        )
+        snap46 = sense.read_hub_sense(hub_path=hub_stale, now=t0 + 46, tt_db_path=self.db_path)
+        w46 = [w for w in snap46['active_workers'] if w['project'] == 'notes' and w['worktree'] == 'notes-solo']
+        self.assertEqual(len(w46), 1)
+        self.assertEqual(w46[0]['session_key'], 'codex:s2')
+        self.assertEqual(w46[0]['task_id'], '')
+        self.assertEqual(w46[0]['stage'], '')
+        self.assertEqual(w46[0]['host'], 'local')
+        # Registering with the merged key (codex:s2) succeeds 201 bound=True
+        st3, t3 = sense.register_studio_track(
+            self.db_path,
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'notes',
+                'title': 's2 補建追蹤單',
+                'priority': 2,
+                'session_key': w46[0]['session_key'],
+                'worktree': 'notes-solo',
+                'agent': 'codex',
+            },
+            now=t0 + 47,
+        )
+        self.assertEqual(st3, 201)
+        self.assertTrue(t3['bound'])
+
+    def test_issue11_round2_explicit_task_id_respects_closed_and_cross_project_protection(self):
+        import uuid
+
+        wt_notes = self.root / 'workspaces' / 'notes' / 'notes-exp'
+        wt_notes.mkdir(parents=True)
+        t0 = self.now
+        self._add_task('notes-1', 'notes', 'running', last_at=t0 - 10)
+        self._add_task('notes-2', 'notes', 'running', last_at=t0 - 5)
+        self._add_task('other-1', 'other', 'running', last_at=t0 - 5)
+
+        hb0 = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='session_start',
+            cwd=str(wt_notes),
+            session_id='s-exp',
+            task_id='notes-1',
+            db_path=str(self.db_path),
+            now=t0,
+        )
+        self.assertEqual(hb0['task_id'], 'notes-1')
+        self.assertTrue(hb0['wrote_hs'])
+
+        # 1) Conflicting explicit project='other' WITH original task_id='notes-1': rejected, notes-1 last_seen_at untouched
+        hb_c1 = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_notes),
+            session_id='s-exp',
+            project='other',
+            task_id='notes-1',
+            db_path=str(self.db_path),
+            now=t0 + 30,
+        )
+        self.assertIsNone(hb_c1['task_id'])
+        self.assertFalse(hb_c1['wrote_hs'])
+        self.assertFalse(hb_c1['wrote_hd'])
+
+        # 2) Conflicting explicit project='other' WITH open task_id='other-1': rejected, notes-1 binding untouched
+        hb_c2 = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_notes),
+            session_id='s-exp',
+            project='other',
+            task_id='other-1',
+            db_path=str(self.db_path),
+            now=t0 + 35,
+        )
+        self.assertIsNone(hb_c2['task_id'])
+        self.assertFalse(hb_c2['wrote_hs'])
+        self.assertFalse(hb_c2['wrote_hd'])
+
+        # 3) Conflicting explicit task_id='other-1' even without --project: rejected, notes-1 binding untouched
+        hb_c3 = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_notes),
+            session_id='s-exp',
+            task_id='other-1',
+            db_path=str(self.db_path),
+            now=t0 + 40,
+        )
+        self.assertIsNone(hb_c3['task_id'])
+        self.assertFalse(hb_c3['wrote_hs'])
+        self.assertFalse(hb_c3['wrote_hd'])
+
+        db = sqlite3.connect(self.db_path)
+        hs_row = db.execute(
+            "SELECT task_id, last_seen_at, state FROM harness_session WHERE session_key='codex:s-exp'"
+        ).fetchone()
+        db.close()
+        self.assertEqual(hs_row, ('notes-1', t0, 'active'))
+
+        # 4) Legitimate same-project explicit reassignment to open 'notes-2' still succeeds
+        hb_ok = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_notes),
+            session_id='s-exp',
+            task_id='notes-2',
+            db_path=str(self.db_path),
+            now=t0 + 45,
+        )
+        self.assertEqual(hb_ok['task_id'], 'notes-2')
+        self.assertTrue(hb_ok['wrote_hs'])
+
+        # 5) Close sole remaining bound task 'notes-2' (and 'notes-1'), then heartbeat still passing old --task-id notes-2:
+        #    must NOT re-attribute closed task or write active harness_session, must release binding so re-register gets 201!
+        db = sqlite3.connect(self.db_path)
+        db.execute("UPDATE task SET state='closed' WHERE id IN ('notes-1', 'notes-2')")
+        db.commit()
+        db.close()
+
+        hb_closed = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_notes),
+            session_id='s-exp',
+            task_id='notes-2',
+            db_path=str(self.db_path),
+            now=t0 + 80,
+        )
+        self.assertEqual(hb_closed['scenario'], 'B')
+        self.assertIsNone(hb_closed['task_id'])
+        self.assertFalse(hb_closed['wrote_hs'])
+        self.assertTrue(hb_closed['wrote_hd'])
+
+        st_new, created_new = sense.register_studio_track(
+            self.db_path,
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'notes',
+                'title': '結案後即使殘留舊 TT_TASK_ID 也能補建',
+                'priority': 2,
+                'session_key': 'codex:s-exp',
+                'worktree': 'notes-exp',
+                'agent': 'codex',
+            },
+            now=t0 + 81,
+        )
+        self.assertEqual(st_new, 201)
+        self.assertTrue(created_new['bound'])
+
+        # 6) Round 3 H1: Subsequent heartbeats still carrying the stale closed same-project
+        #    TT_PROJECT=notes + TT_TASK_ID=notes-2 past the 120s TTL must continue attributing
+        #    to the newly bound open task B across harness_session, hook_delivery, direct & Hub sense!
+        hub_r3 = self.root / 'hub_round3_stale.sqlite3'
+        _seed_minimal_hub_db(
+            hub_r3,
+            t0 + 82,
+            active_workers=[
+                {
+                    'worktree': 'notes-exp',
+                    'project': 'notes',
+                    'agent': 'codex',
+                    'host': 'local',
+                    'session_key': 'codex:s-exp',
+                    'task_id': '',
+                    'stage': '',
+                },
+            ],
+            stale=False,
+        )
+        with patch.dict(os.environ, {'TT_PROJECT': 'notes', 'TT_TASK_ID': 'notes-2'}):
+            for offset in (110, 150, 210):
+                hb_cont = hook_ping.record_heartbeat(
+                    runtime='codex',
+                    event='tool_use',
+                    cwd=str(wt_notes),
+                    session_id='s-exp',
+                    db_path=str(self.db_path),
+                    now=t0 + offset,
+                )
+                self.assertEqual(hb_cont['action'], 'written')
+                self.assertEqual(hb_cont['task_id'], created_new['id'])
+                self.assertTrue(hb_cont['wrote_hs'])
+                self.assertTrue(hb_cont['wrote_hd'])
+
+        db = sqlite3.connect(self.db_path)
+        hs_after = db.execute(
+            "SELECT task_id, last_seen_at, state FROM harness_session WHERE session_key='codex:s-exp'"
+        ).fetchone()
+        hd_after = db.execute(
+            """SELECT task_id, seen_at, canonical_event
+               FROM hook_delivery
+               WHERE external_session_id='codex:s-exp'
+               ORDER BY seen_at DESC, rowid DESC LIMIT 1"""
+        ).fetchone()
+        db.close()
+        self.assertEqual(hs_after, (created_new['id'], t0 + 210, 'active'))
+        self.assertEqual(hd_after, (created_new['id'], t0 + 210, 'heartbeat_active'))
+
+        # Past +120s from B's initial last_seen_at (t0+80 -> t0+211): both direct and merged Hub sense show B!
+        direct_r3 = {w['session_key']: w for w in sense.read_direct_sessions(self.db_path, now=t0 + 211)}
+        self.assertIn('codex:s-exp', direct_r3)
+        self.assertEqual(direct_r3['codex:s-exp']['task_id'], created_new['id'])
+        self.assertEqual(direct_r3['codex:s-exp']['seen_at'], t0 + 210)
+
+        merged_r3 = sense.read_hub_sense(hub_path=hub_r3, now=t0 + 212, tt_db_path=self.db_path)
+        w_r3 = [w for w in merged_r3['active_workers'] if w['project'] == 'notes' and w['worktree'] == 'notes-exp']
+        self.assertEqual(len(w_r3), 1)
+        self.assertEqual(w_r3[0]['session_key'], 'codex:s-exp')
+        self.assertEqual(w_r3[0]['task_id'], created_new['id'])
+        self.assertEqual(w_r3[0]['host'], 'local')
+
+        # Cross-project stale closed ID must STILL be rejected without touching B!
+        self._add_task('other-closed', 'other', 'closed', last_at=t0)
+        hb_cross_closed = hook_ping.record_heartbeat(
+            runtime='codex',
+            event='tool_use',
+            cwd=str(wt_notes),
+            session_id='s-exp',
+            task_id='other-closed',
+            db_path=str(self.db_path),
+            now=t0 + 240,
+        )
+        self.assertIsNone(hb_cross_closed['task_id'])
+        self.assertFalse(hb_cross_closed['wrote_hs'])
+        self.assertFalse(hb_cross_closed['wrote_hd'])
+        db = sqlite3.connect(self.db_path)
+        hs_untouched = db.execute(
+            "SELECT task_id, last_seen_at FROM harness_session WHERE session_key='codex:s-exp'"
+        ).fetchone()
+        db.close()
+        self.assertEqual(hs_untouched, (created_new['id'], t0 + 210))
 
 
 if __name__ == '__main__':

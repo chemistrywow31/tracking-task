@@ -23,36 +23,34 @@ ORCA_AGENT_MAP = {
 _CODEX_SIX_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max', 'ultra')
 _CLAUDE_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
+# Editable starter suggestions only. Users may specify any custom model ID directly
+# or override defaults locally via ~/.config/tt/models.json (kept outside Git).
 BUILTIN_CATALOG_SUGGESTIONS = (
+    {'runner': 'claude-code', 'model': 'claude-opus-4-6', 'efforts': list(_CLAUDE_EFFORTS)},
+    {'runner': 'claude-code', 'model': 'claude-sonnet-4-6', 'efforts': list(_CLAUDE_EFFORTS)},
     {'runner': 'claude-code', 'model': 'opus', 'efforts': list(_CLAUDE_EFFORTS)},
     {'runner': 'claude-code', 'model': 'sonnet', 'efforts': list(_CLAUDE_EFFORTS)},
-    {'runner': 'claude-code', 'model': 'fable', 'efforts': list(_CLAUDE_EFFORTS)},
-    {'runner': 'codex', 'model': 'gpt-6.3-astra', 'efforts': list(_CODEX_SIX_EFFORTS)},
-    {'runner': 'codex', 'model': 'gpt-6.2-sol', 'efforts': list(_CODEX_SIX_EFFORTS)},
-    {'runner': 'codex', 'model': 'gpt-6.2-astra', 'efforts': list(_CODEX_SIX_EFFORTS)},
-    {'runner': 'codex', 'model': 'gpt-6.1-terra', 'efforts': list(_CODEX_SIX_EFFORTS)},
-    {'runner': 'codex', 'model': 'gpt-6.1-sol', 'efforts': list(_CODEX_SIX_EFFORTS)},
-    {'runner': 'codex', 'model': 'gpt-6-astra', 'efforts': list(_CODEX_SIX_EFFORTS)},
-    {'runner': 'codex', 'model': 'gpt-6-sol', 'efforts': list(_CODEX_SIX_EFFORTS)},
-    {'runner': 'codex', 'model': 'gpt-6-luna', 'efforts': list(_CLAUDE_EFFORTS)},
-    {'runner': 'codex', 'model': 'gpt-5.6-luna', 'efforts': list(_CLAUDE_EFFORTS)},
-    {'runner': 'agy', 'model': 'gemini-4-neon', 'efforts': ['low', 'medium', 'high', 'xhigh']},
-    {'runner': 'agy', 'model': 'gemini-4-carbon', 'efforts': ['low', 'medium', 'high']},
-    {'runner': 'agy', 'model': 'gemini-4-hydrogen', 'efforts': ['low', 'medium', 'high', 'xhigh']},
-    {'runner': 'agy', 'model': 'gemini-pro-orchestrator-neon', 'efforts': ['default']},
-    {'runner': 'agy', 'model': 'gemini-pro-orchestrator', 'efforts': ['default']},
-    {'runner': 'agy', 'model': 'gemini-pro-orchestrator-argon', 'efforts': ['default']},
-    {'runner': 'agy', 'model': 'claude-opus-5-5', 'efforts': ['low', 'medium', 'high']},
-    {'runner': 'agy', 'model': 'claude-sonnet-5-5', 'efforts': ['low', 'medium', 'high']},
+    {'runner': 'codex', 'model': 'gpt-5.4', 'efforts': list(_CODEX_SIX_EFFORTS)},
+    {'runner': 'codex', 'model': 'gpt-5.3-codex', 'efforts': list(_CODEX_SIX_EFFORTS)},
+    {'runner': 'codex', 'model': 'o4-mini', 'efforts': list(_CODEX_SIX_EFFORTS)},
+    {'runner': 'agy', 'model': 'gemini-2.5-pro', 'efforts': ['low', 'medium', 'high']},
+    {'runner': 'agy', 'model': 'gemini-2.5-flash', 'efforts': ['low', 'medium', 'high']},
+    {'runner': 'agy', 'model': 'claude-opus-4-6', 'efforts': ['low', 'medium', 'high']},
+    {'runner': 'agy', 'model': 'claude-sonnet-4-6', 'efforts': ['low', 'medium', 'high']},
     {'runner': 'gemini-cli', 'model': 'auto', 'efforts': ['default']},
     {'runner': 'gemini-cli', 'model': 'gemini-2.5-pro', 'efforts': ['default']},
-    {'runner': 'gemini-cli', 'model': 'gemini-3.5-flash', 'efforts': ['default']},
-    {'runner': 'gemini-cli', 'model': 'gemini-3.1-flash-lite', 'efforts': ['default']},
+    {'runner': 'gemini-cli', 'model': 'gemini-2.5-flash', 'efforts': ['default']},
+    {'runner': 'grok', 'model': 'grok-3', 'efforts': ['low', 'medium', 'high']},
+    {'runner': 'grok', 'model': 'grok-3-mini', 'efforts': ['low', 'medium', 'high']},
 )
 
 
 def default_catalog_suggestions():
-    """Return a fresh copy of the canonical portable catalog suggestions."""
+    """Return a fresh copy of the editable portable catalog suggestions.
+
+    These entries are convenience defaults only; resolution and ~/.config/tt/models.json
+    accept any valid custom model ID.
+    """
     return [
         {'runner': item['runner'], 'model': item['model'], 'efforts': list(item['efforts'])}
         for item in BUILTIN_CATALOG_SUGGESTIONS

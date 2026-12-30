@@ -349,7 +349,6 @@ test('office-render v2 Wave A: 2240x1472 openplan masters + 20 v2_* masks + 8 mo
     pod_desk_north_fg_day: [184, 130], pod_desk_north_fg_night: [184, 130],
     prop_mug: [19, 17], prop_succulent: [19, 23], prop_lamp_day: [28, 36], prop_lamp_night: [46, 52], prop_notebook: [32, 22],
     plaque_compact_day: [132, 28], plaque_compact_night: [132, 28], plaque_wide_day: [176, 28], plaque_wide_night: [176, 28],
-    divergence_table_day: [96, 84], divergence_table_night: [96, 84],
   };
   assert.deepEqual(
     Object.keys(OFFICE_ASSET_MANIFEST.props).sort(),
@@ -402,30 +401,21 @@ test('office-render v2 Wave A: 2240x1472 openplan masters + 20 v2_* masks + 8 mo
   const maskDecodedBytes = 2 * DIORAMA_MASKS.reduce((sum, m) => { const box = getDioramaMaskSourceBox(m); return sum + box.w * box.h * 4; }, 0);
   assert.ok(maskDecodedBytes < 8 * 1024 * 1024, `masks decode to ${maskDecodedBytes} bytes`);
 
-  // All 228 rig assets (6 empty chairs incl. chair_empty_left + 208 Chair-Actors incl. 18 *_work_left + 14 Default Boss)
+  // All 41 original rig assets (6 empty chairs incl. chair_empty_left + 21 base Chair-Actors + 14 Default Boss PNGs)
   const rigEntries = Object.entries(OFFICE_ASSET_MANIFEST.rig || {});
-  assert.equal(rigEntries.length, 228, 'expected 6 empty chairs + 208 unified Chair-Actor PNGs + 14 Default Boss PNGs');
+  assert.equal(rigEntries.length, 41, 'expected 6 empty chairs + 21 base Chair-Actor PNGs + 14 Default Boss PNGs');
   for (const [, rigUrl] of rigEntries) checkPng(rigUrl);
 
-  // Base chibi sprites & 17 Special Characters (153 unified 128x136 walk frames + 68 work/coffee)
+  // Base original chibi sprites (35 poses x base + _z) and 0 bundled IP special characters
   const spriteKeys = Object.keys(OFFICE_ASSET_MANIFEST.sprites);
   assert.equal(spriteKeys.length, 35);
   for (const sk of spriteKeys) {
     checkPng(OFFICE_ASSET_MANIFEST.sprites[sk].base);
     checkPng(OFFICE_ASSET_MANIFEST.sprites[sk].zone);
   }
-  assert.deepEqual([...VALID_CHARACTER_IDS], [
-    'cloud', 'tifa', 'mj', 'heisenberg', 'saul', 'kurisu', 'kyouma',
-    'gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji',
-    'bikini_fish',
-  ]);
-  assert.equal(SPECIAL_CHARACTERS.length, 17);
+  assert.deepEqual([...VALID_CHARACTER_IDS], []);
+  assert.equal(SPECIAL_CHARACTERS.length, 0);
   assert.equal(SPECIAL_SPRITE_POSES.length, 13);
-  for (const sp of SPECIAL_CHARACTERS) {
-    for (const pose of SPECIAL_SPRITE_POSES) {
-      checkPng(`/assets/office/sprites/special/${sp.id}_${pose}.png`);
-    }
-  }
 
   // Verify 6-project Night render draws hq_openplan_night, all 10 v2_* masks, Window-Left + South-Front (_fg) + North-Back pods, and clipped War/SRE screens!
   const renderer = createOfficeRenderer({ assets: makeMockDioramaAssets() });
@@ -523,7 +513,7 @@ test('office-render PR-4a F1: the base blit and the furniture masks resample at 
     simState.boss.inChair = true;
     simState.boss.avatar = composeAvatar('boss:f1', { role: 'boss' });
     simState.agents = [
-      { id: 'ag_seat', x: southPod.seatPoint.wx, y: southPod.seatPoint.wy, facing: 'down', pose: 'sit_type', inChair: true, seatEmotion: 'rush', seatKey: southPod.seatKey, avatar: composeAvatar('ag_seat', { overrides: { characterId: 'cloud' } }) },
+      { id: 'ag_seat', x: southPod.seatPoint.wx, y: southPod.seatPoint.wy, facing: 'down', pose: 'sit_type', inChair: true, seatEmotion: 'rush', seatKey: southPod.seatKey, avatar: composeAvatar('ag_seat') },
     ];
     simState.couriers = [];
     const cam = createCameraState({ worldW: 2240, worldH: 1472, viewW: 2400, viewH: 1600, x: 1120, y: 736, zoom: 1.0 });
@@ -693,7 +683,7 @@ test('office-render: Pass 3 frameless glass & south-facing pod_desk_south_fg Y-s
     // Character walking IN FRONT OF TV monolith (y=860 > sortY=834!) — MUST draw AFTER Cinema TV!
     { id: 'ag_infront_tv', x: 1718, y: 860, facing: 'down', pose: 'walk', avatar: composeAvatar('ag_tv_front', { overrides: { topColor: '#ff3366' } }) },
     // Character seated behind the south desk (seat y < pod_desk_south_fg sortY=856!)
-    { id: 'ag_south_pod', x: southPod.seatPoint.wx, y: southPod.seatPoint.wy, facing: 'down', pose: 'sit_type', inChair: true, seatEmotion: 'rush', seatKey: southPod.seatKey, avatar: composeAvatar('ag_south', { overrides: { characterId: 'cloud' } }) },
+    { id: 'ag_south_pod', x: southPod.seatPoint.wx, y: southPod.seatPoint.wy, facing: 'down', pose: 'sit_type', inChair: true, seatEmotion: 'rush', seatKey: southPod.seatKey, avatar: composeAvatar('ag_south') },
     { id: 'ag_smoke', x: smokeSpot.wx, y: smokeSpot.wy, facing: 'up', pose: 'smoke', avatar: composeAvatar('ag_smoke', { overrides: { topColor: '#11aa11' } }) },
     { id: 'ag_nap', x: napSpot.wx, y: napSpot.wy, facing: 'left', pose: 'nap', avatar: composeAvatar('ag_nap', { overrides: { topColor: '#1122ee' } }) },
     { id: 'ag_tv', x: tvSpot.wx, y: tvSpot.wy, facing: 'up', pose: 'tv', avatar: composeAvatar('ag_tv', { overrides: { topColor: '#ee7711' } }) },
@@ -750,7 +740,7 @@ test('office-render: Pass 3 frameless glass & south-facing pod_desk_south_fg Y-s
   assert.ok(southPod.seatPoint.wy < southPod.fgSortY, 'South-front seated agent must sort before pod_desk_south_fg');
 
   // Verify actual draw timeline order: desk base (Pass 2) -> south-facing Chair-Actor -> pod_desk_south_fg tabletop
-  const southAgentIdx = timeline.findIndex((e) => e.kind === 'img' && e.name === 'rig:chair_actions/cloud_rush_down');
+  const southAgentIdx = timeline.findIndex((e) => e.kind === 'img' && e.name === 'rig:chair_actions/base_rush_down');
   const isSouthPodDraw = (e, name) => e.kind === 'img' && e.name === name
     && e.args[0] === southPod.podRect.x && e.args[1] === southPod.podRect.y;
   const southBaseIdx = timeline.findIndex((e) => isSouthPodDraw(e, 'prop:pod_desk_south_night'));

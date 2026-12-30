@@ -1,10 +1,8 @@
 """§8 S series: store model actions, create with routes, audit events and rollback."""
-import copy
 import datetime as dt
 import json
 import os
 from pathlib import Path
-import runpy
 import sqlite3
 import tempfile
 import unittest
@@ -116,7 +114,7 @@ class ModelStoreTests(unittest.TestCase):
 
     def test_s5_unavailable_window(self):
         key = self.bare()
-        values = dict(segment='ship', harness='agy', model='gemini-4-neon', effort='high')
+        values = dict(segment='ship', harness='agy', model='gemini-2.5-pro', effort='high')
 
         def direct(now):
             db = store['connection'](self.path)
@@ -134,7 +132,7 @@ class ModelStoreTests(unittest.TestCase):
         self.assertEqual(self.models(key), {})
         self.assertEqual(self.events(key, 'ui_model_set'), [])
         direct(T_AFTER)
-        self.assertEqual(self.models(key)['ship']['model'], 'gemini-4-neon')
+        self.assertEqual(self.models(key)['ship']['model'], 'gemini-2.5-pro')
 
     def test_s6_unverified(self):
         def change(data):
@@ -148,7 +146,7 @@ class ModelStoreTests(unittest.TestCase):
 
     def test_s7_harness_not_allowed(self):
         key = self.bare()
-        failure = self.error(self.act, key, 'model/set', segment='dev', harness='codex', model='gpt-6.2-sol', effort='medium')
+        failure = self.error(self.act, key, 'model/set', segment='dev', harness='codex', model='gpt-5.4', effort='medium')
         self.assertEqual((failure.status, failure.payload['code']), (422, 'harness_not_allowed'))
 
     def test_s8_s9_reset_and_defaults(self):
@@ -171,7 +169,7 @@ class ModelStoreTests(unittest.TestCase):
 
     def test_s10_defaults_all_or_nothing(self):
         def change(data):
-            data['defaults']['global']['ship'] = [dict(harness='codex', model='gpt-6.2-sol', effort='medium')]
+            data['defaults']['global']['ship'] = [dict(harness='codex', model='gpt-5.4', effort='medium')]
         path = self.variant(change, 'noship.json')
         key = self.bare()
         rev = self.ui_rev(key)
@@ -201,12 +199,12 @@ class ModelStoreTests(unittest.TestCase):
         self.assertEqual(detail['catalog_status'], 'catalog_missing')
         # ③ explicit unavailable segment rolls everything back.
         count = self.db.execute('SELECT count(*) FROM task').fetchone()[0]
-        neon = dict(spec=dict(harness='agy', model='gemini-4-neon', effort='high'), dev=None, ship=None)
+        cooldown = dict(spec=dict(harness='agy', model='gemini-2.5-pro', effort='high'), dev=None, ship=None)
         db = store['connection'](self.path)
         try:
             db.execute('BEGIN IMMEDIATE')
             with self.assertRaises(store['Error']) as failure:
-                store['mutate'](db, None, 'create', dict(request_id=str(uuid.uuid4()), project='demo', title='x', routes=neon),
+                store['mutate'](db, None, 'create', dict(request_id=str(uuid.uuid4()), project='demo', title='x', routes=cooldown),
                                 'ui', T_BEFORE, catalog_path=self.catalog)
             db.rollback()
         finally:

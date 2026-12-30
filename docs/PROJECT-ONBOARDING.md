@@ -100,14 +100,14 @@ tt-track add --task my-web-app-s1 --project my-web-app \
 
 ### Step 4 — Optional Custom 3–8 Stage Pipeline (`pipeline-builder`)
 
-`software-factory` (7 stages) is only the out-of-the-box Default Preset. To design a custom **3–8 stage** workflow (software variant, content/video, research/case review, ops/marketing, or fully custom), invoke [`skills/pipeline-builder/SKILL.md`](../skills/pipeline-builder/SKILL.md) (5-question interview -> Schema v1 `~/.config/tt/pipelines.json` -> instant SSE hot-reload on `http://127.0.0.1:8764/`):
+`software-factory` (7 stages) is only the out-of-the-box Default Preset. To design a custom **3–8 stage** workflow (software variant, content/video, research/case review, ops/marketing, or fully custom), invoke [`skills/pipeline-builder/SKILL.md`](../skills/pipeline-builder/SKILL.md) (5-question interview -> Schema v1 `~/.config/tt/pipelines.json` -> SSE auto-updates on `http://127.0.0.1:8764/`, typically without restart):
 
 ```bash
-tt-sync pipelines list
-tt-sync pipelines validate /tmp/my-blueprint.json
-tt-sync pipelines apply /tmp/my-blueprint.json
+tt sync pipelines list
+tt sync pipelines validate /tmp/my-blueprint.json
+tt sync pipelines apply /tmp/my-blueprint.json
 # To bind projects from the CLI in one call:
-python3 -m tt.ui.pipelines apply /tmp/my-blueprint.json --bind my-web-app
+tt sync pipelines apply /tmp/my-blueprint.json --bind my-web-app
 ```
 
 Move tasks across custom stages with `tt-sync update <task_id> running --stage <stage_key>` (use `review` for review gates and `done` for the terminal stage).

@@ -28,6 +28,7 @@ import {
   computeWalkStridePhase,
   selectSpecialSpritePose,
   selectSpritePose,
+  setLocalSkins,
 } from '../../../src/tt/ui/static/office/office-avatar.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -100,11 +101,12 @@ function makeRecordingCtx() {
   };
 }
 
-test('office-rig v2: all 222 chair_actions (190 up/down + 18 work_left + 14 Default Boss) + 6 empty chairs (incl. chair_empty_left) + special walks + props exist with valid PNG headers', () => {
-  assert.equal(Object.keys(CHAIR_ACTION_MANIFEST).length, 222, 'Expected exact 222 unified Chair-Actor PNGs (190 up/down + 18 work_left + 14 Default Boss)');
+test('office-rig v2: all 35 original chair_actions (20 base up/down + 1 base work_left + 14 Default Boss) + 6 empty chairs exist with valid PNG headers', () => {
+  assert.equal(Object.keys(CHAIR_ACTION_MANIFEST).length, 35, 'Expected exact 35 original Chair-Actor PNGs (20 base up/down + 1 base work_left + 14 Default Boss)');
   assert.equal(Object.keys(EMPTY_CHAIR_MANIFEST).length, 6, 'Expected 6 decoupled empty chair furniture PNGs (incl. chair_empty_left)');
-  assert.equal(Object.keys(OFFICE_RIG_MANIFEST).length, 228, 'Expected 228 total rig + chair_actions PNGs');
-  assert.equal(CHAIR_ACTION_CHARS.length, 18);
+  assert.equal(Object.keys(OFFICE_RIG_MANIFEST).length, 41, 'Expected 41 total original rig + chair_actions PNGs');
+  assert.deepEqual([...CHAIR_ACTION_CHARS], ['base']);
+  assert.deepEqual(Object.keys(OFFICE_RIG_SKINS), []);
   assert.deepEqual([...CHAIR_ACTION_DIRS], ['down', 'up']);
   assert.equal(CHAIR_ACTOR_SCALE, 0.59);
   assert.equal(RIG_BASE_SCALE, 0.415);
@@ -113,13 +115,9 @@ test('office-rig v2: all 222 chair_actions (190 up/down + 18 work_left + 14 Defa
     assertValidPng(url);
   }
 
-  // Verify 20 new cohesive 4-dir Special Character walk stride PNGs
-  const newSpecialPoses = ['down_walk_b', 'up_walk_a', 'up_walk_b', 'right_walk_b'];
-  for (const cid of VALID_CHARACTER_IDS) {
-    for (const p of newSpecialPoses) {
-      assertValidPng(`/assets/office/sprites/special/${cid}_${p}.png`);
-    }
-  }
+  // Verify bundled IP special sprites directory is absent in clean public repo
+  assert.equal(VALID_CHARACTER_IDS.length, 0);
+  assert.equal(fs.existsSync(path.join(STATIC_ROOT, 'assets/office/sprites/special')), false);
 
   // Verify 4 new Base Chibi walk_b PNGs
   for (const name of ['down_walk_b', 'down_walk_b_z', 'up_walk_b', 'up_walk_b_z']) {
@@ -263,7 +261,7 @@ test('office-rig v8: inChair draws unified Chair-Actor (single cohesive drawImag
   for (const pose of ['walk', 'idle', 'coffee', 'tv', 'smoke', 'nap', 'carry_doc', 'dropoff']) {
     const ctxSofa = makeRecordingCtx();
     assert.equal(
-      drawRigCharacter(ctxSofa, 1696, 956, { characterId: 'tifa' }, {
+      drawRigCharacter(ctxSofa, 1696, 956, baseAv, {
         facing: 'up',
         pose,
         inChair: true,
@@ -344,17 +342,29 @@ test('office-rig v8: distance-driven 4-phase stride cycles cleanly through walk_
     ['walk_a', 'idle', 'walk_b', 'idle', 'walk_a'],
   );
   const bossAv = composeAvatar('boss:primary', { role: 'boss' });
-  for (const facing of ['down', 'up', 'right', 'left']) {
-    const dir = facing === 'left' ? 'right' : facing;
-    // The Default Boss strides on his own sheets (boss_front is his front idle)
-    assert.deepEqual(
-      bossDists.slice(0, 4).map((d) => selectSpritePose(bossAv, { facing, pose: 'walk', walkDistPx: d, isBoss: true }).poseName),
-      [`boss_${dir}_walk_a`, dir === 'down' ? 'boss_front' : `boss_${dir}_idle`, `boss_${dir}_walk_b`, dir === 'down' ? 'boss_front' : `boss_${dir}_idle`],
-    );
-    assert.deepEqual(
-      bossDists.slice(0, 4).map((d) => selectSpecialSpritePose('heisenberg', { facing, pose: 'walk', walkDistPx: d, isBoss: true }).poseKey),
-      [`${dir}_walk_a`, `${dir}_idle`, `${dir}_walk_b`, `${dir}_idle`],
-    );
+  try {
+    setLocalSkins([{
+      id: 'sample_guest',
+      label: '原創客座',
+      series: 'Custom',
+      preview: '/assets/local-skins/custom/special/sample_guest_down_idle.png',
+      sprites_base: '/assets/local-skins/custom/special',
+      chair_actions_base: '/assets/local-skins/custom/chair_actions',
+    }]);
+    for (const facing of ['down', 'up', 'right', 'left']) {
+      const dir = facing === 'left' ? 'right' : facing;
+      // The Default Boss strides on his own sheets (boss_front is his front idle)
+      assert.deepEqual(
+        bossDists.slice(0, 4).map((d) => selectSpritePose(bossAv, { facing, pose: 'walk', walkDistPx: d, isBoss: true }).poseName),
+        [`boss_${dir}_walk_a`, dir === 'down' ? 'boss_front' : `boss_${dir}_idle`, `boss_${dir}_walk_b`, dir === 'down' ? 'boss_front' : `boss_${dir}_idle`],
+      );
+      assert.deepEqual(
+        bossDists.slice(0, 4).map((d) => selectSpecialSpritePose('sample_guest', { facing, pose: 'walk', walkDistPx: d, isBoss: true }).poseKey),
+        [`${dir}_walk_a`, `${dir}_idle`, `${dir}_walk_b`, `${dir}_idle`],
+      );
+    }
+  } finally {
+    setLocalSkins([]);
   }
 });
 

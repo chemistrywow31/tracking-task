@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import runpy
 import sqlite3
 import stat
 import subprocess
@@ -74,7 +73,7 @@ class ModelCliTests(unittest.TestCase):
         self.assertEqual(set(applied), {'id', 'ui_rev', 'applied', 'skipped'})
         self.assertEqual(set(applied['applied']), {'spec', 'ship'})
         self.assertEqual(applied['skipped'], ['dev'])
-        self.refused('harness_not_allowed', 4, 'model', 'set', key, 'dev', '--harness', 'codex', '--model', 'gpt-6.2-sol',
+        self.refused('harness_not_allowed', 4, 'model', 'set', key, 'dev', '--harness', 'codex', '--model', 'gpt-5.4',
                      '--effort', 'medium')
         error = self.refused('revision', 5, 'model', 'set', key, 'dev', '--harness', 'claude-code', '--model', 'opus',
                              '--effort', 'low', '--expect-ui-rev', '0')

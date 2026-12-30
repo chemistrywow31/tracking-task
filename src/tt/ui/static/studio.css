@@ -454,6 +454,48 @@
   flex-wrap: wrap;
 }
 
+.st-register-bar {
+  background: var(--bg-surface);
+  border-bottom: 2px solid var(--border);
+}
+
+.st-df-tag.is-register {
+  background: var(--bg-well);
+  color: var(--text);
+  border: 1.5px solid var(--border);
+}
+
+.st-rf-session {
+  font-size: 11px;
+  padding: 2px 7px;
+  background: var(--bg-well);
+  color: var(--text-2);
+  border: 1px solid var(--border-soft);
+  white-space: nowrap;
+}
+
+.st-rf-proj {
+  width: 112px;
+  padding: 5px 8px;
+  border: 2px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.st-rf-proj.is-locked {
+  background: var(--bg-well);
+  color: var(--text-2);
+}
+
+.st-rf-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-2);
+}
+
 .st-df-tag {
   font-family: var(--font-pix);
   font-size: 12px;
@@ -4206,9 +4248,9 @@ button.st-pin.is-standby.is-open .st-pin-stage {
   font-size: 11px;
   line-height: 1.2;
   padding: 1px 6px;
-  background: var(--warn-soft);
-  color: var(--warn-text);
-  border: 1.5px solid var(--warn-edge);
+  background: var(--bg-well);
+  color: var(--text-2);
+  border: 1.5px solid var(--border-soft);
   white-space: nowrap;
   flex: none;
 }
@@ -4678,16 +4720,21 @@ button.st-pin.is-standby.is-open .st-pin-stage {
     font-size: 17px;
   }
   .st-bay-head {
-    padding: 5px 2px;
+    padding: 5px 4px;
     flex-direction: column;
     align-items: center;
     gap: 2px;
+    min-width: 0;
+  }
+  .st-bay-title {
+    max-width: 100%;
+    min-width: 0;
   }
   .st-bay-code {
     display: none;
   }
   .st-bay-name {
-    font-size: 10px;
+    font-size: 9.5px;
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;

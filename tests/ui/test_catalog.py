@@ -4,8 +4,6 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-import re
-import runpy
 import tempfile
 import unittest
 from ttenv import BIN, EXAMPLES, FIXTURES, SRC, load  # noqa: E402,F401
@@ -78,27 +76,31 @@ class CatalogTests(unittest.TestCase):
 
     def test_c5_unavailable_until(self):
         cat = self.load()
-        before = cat_mod['selectable'](cat, 'agy', 'gemini-4-neon', 'high', 'demo', T_BEFORE)
+        before = cat_mod['selectable'](cat, 'agy', 'gemini-2.5-pro', 'high', 'demo', T_BEFORE)
         self.assertEqual((before['selectable'], before['code'], before['until']),
                          (False, 'unavailable', '2099-01-01T00:00:00+08:00'))
-        self.assertTrue(cat_mod['selectable'](cat, 'agy', 'gemini-4-neon', 'high', 'demo', T_AFTER)['selectable'])
+        self.assertTrue(cat_mod['selectable'](cat, 'agy', 'gemini-2.5-pro', 'high', 'demo', T_AFTER)['selectable'])
 
     def test_c6_agy_selectable(self):
         cat = self.load()
-        for model, effort in [('gemini-4-carbon', 'medium'), ('gemini-4-hydrogen', 'xhigh'),
-                              ('claude-opus-5-5', 'high'), ('claude-sonnet-5-5', 'low')]:
+        for model, effort in [('gemini-2.5-flash', 'medium'),
+                              ('claude-opus-4-6', 'high'), ('claude-sonnet-4-6', 'low')]:
             self.assertTrue(cat_mod['selectable'](cat, 'agy', model, effort, 'demo', T0)['selectable'], model)
 
     def test_c7_codex_projects(self):
         cat = self.load()
-        self.assertEqual(cat_mod['selectable'](cat, 'codex', 'gpt-6.2-sol', 'medium', 'demo', T0)['code'], 'harness_not_allowed')
-        self.assertTrue(cat_mod['selectable'](cat, 'codex', 'gpt-6.2-sol', 'medium', 'tracking', T0)['selectable'])
+        self.assertEqual(cat_mod['selectable'](cat, 'codex', 'gpt-5.4', 'medium', 'demo', T0)['code'], 'harness_not_allowed')
+        self.assertTrue(cat_mod['selectable'](cat, 'codex', 'gpt-5.4', 'medium', 'tracking', T0)['selectable'])
 
     def test_c8_grok(self):
         cat = self.load()
         grok = next(h for h in cat_mod['payload'](cat, 'demo', T0)['harnesses'] if h['id'] == 'grok')
-        self.assertEqual((grok['selectable'], grok['blocked_code']), (False, 'no_models'))
+        self.assertEqual((grok['selectable'], grok['blocked_code']), (True, None))
         self.assertEqual(cat_mod['selectable'](cat, 'grok', 'x', 'y', 'demo', T0)['code'], 'model_unknown')
+        data = copy.deepcopy(self.data)
+        next(h for h in data['harnesses'] if h['id'] == 'grok')['models'] = []
+        empty_grok = next(h for h in cat_mod['payload'](self.load(data), 'demo', T0)['harnesses'] if h['id'] == 'grok')
+        self.assertEqual((empty_grok['selectable'], empty_grok['blocked_code']), (False, 'no_models'))
 
     def test_c9_defaults(self):
         cat = self.load()
@@ -109,12 +111,12 @@ class CatalogTests(unittest.TestCase):
         for seg in ('dev', 'ship'):
             d = cat_mod['resolve_default'](cat, 'tracking', seg, T0)
             self.assertEqual((d['harness'], d['model'], d['effort'], d['rule']),
-                             ('codex', 'gpt-6.2-sol', 'medium', 'project:tracking#1'))
+                             ('codex', 'gpt-5.4', 'medium', 'project:tracking#1'))
 
     def test_c10_unverified_falls_back(self):
         data = copy.deepcopy(self.data)
         codex = data['harnesses'][1]
-        effort = next(e for m in codex['models'] if m['id'] == 'gpt-6.2-sol' for e in m['efforts'] if e['id'] == 'medium')
+        effort = next(e for m in codex['models'] if m['id'] == 'gpt-5.4' for e in m['efforts'] if e['id'] == 'medium')
         effort['verified'] = False
         d = cat_mod['resolve_default'](self.load(data), 'tracking', 'dev', T0)
         self.assertEqual(d['rule'], 'global#1')
@@ -122,7 +124,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_c11_no_valid_default(self):
         data = copy.deepcopy(self.data)
-        data['defaults']['global']['spec'] = [dict(harness='agy', model='gemini-4-neon', effort='high')]
+        data['defaults']['global']['spec'] = [dict(harness='agy', model='gemini-2.5-pro', effort='high')]
         d = cat_mod['resolve_default'](self.load(data), 'demo', 'spec', T_BEFORE)
         self.assertEqual(d['error'], 'no_valid_default')
         self.assertEqual([s['code'] for s in d['skipped']], ['unavailable'])
@@ -130,9 +132,9 @@ class CatalogTests(unittest.TestCase):
     def test_c12_launch_args(self):
         cat = self.load()
         self.assertEqual(cat_mod['launch_args'](cat, 'claude-code', 'opus', 'high'), ['--model', 'opus', '--effort', 'high'])
-        self.assertEqual(cat_mod['launch_args'](cat, 'agy', 'gemini-4-carbon', 'medium'), ['--model', 'gemini-4-carbon-medium'])
-        self.assertEqual(cat_mod['launch_args'](cat, 'codex', 'gpt-6.2-sol', 'medium'),
-                         ['-m', 'gpt-6.2-sol', '-c', 'model_reasoning_effort=medium'])
+        self.assertEqual(cat_mod['launch_args'](cat, 'agy', 'gemini-2.5-flash', 'medium'), ['--model', 'gemini-2.5-flash-medium'])
+        self.assertEqual(cat_mod['launch_args'](cat, 'codex', 'gpt-5.4', 'medium'),
+                         ['-m', 'gpt-5.4', '-c', 'model_reasoning_effort=medium'])
 
     def test_c13_fixture_matches_example(self):
         example = json.loads(EXAMPLE.read_text())
@@ -141,7 +143,7 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn('routing', fixture)
         del example['routing']
         pointer = fixture['harnesses'][2]['models'][0]
-        self.assertEqual((fixture['harnesses'][2]['id'], pointer['id']), ('agy', 'gemini-4-neon'))
+        self.assertEqual((fixture['harnesses'][2]['id'], pointer['id']), ('agy', 'gemini-2.5-pro'))
         self.assertEqual(example['harnesses'][2]['models'][0]['unavailable_until'], '2026-12-08T14:04:00+08:00')
         self.assertEqual(pointer['unavailable_until'], '2099-01-01T00:00:00+08:00')
         self.assertNotEqual(example, fixture)

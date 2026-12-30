@@ -1,7 +1,8 @@
 [project]
 name = "tracking-task"
-version = "0.4.1"
+version = "0.4.2"
 description = "All-in-one AI-native software factory monorepo: local task tracker, 8-bit live studio, 0-token sensing, anti-rot shared decision brain, durable mailbox, and self-hosted hub"
+license = {text = "MIT"}
 requires-python = ">=3.9"
 dependencies = []
 

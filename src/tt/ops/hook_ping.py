@@ -122,10 +122,12 @@ _REVIEW_TOKENS = frozenset({"rev", "review", "reviewer", "verifier"})
 _TEST_TOKENS = frozenset({"test", "qa", "e2e", "smoke"})
 _SPEC_TOKENS = frozenset({"spec", "plan", "grill"})
 _DEPLOY_TOKENS = frozenset({"sre", "deploy", "deployer", "rollout"})
+_DEV_TOKENS = frozenset({"dev", "develop"})
 _REVIEW_SUBS = ("-rev-", "_rev_", "-review", "_review", "reviewer", "verifier")
 _TEST_SUBS = ("-test-", "_test_", "-qa-", "_qa_", "-e2e-", "_e2e_", "-smoke-", "_smoke_")
 _SPEC_SUBS = ("-spec-", "_spec_", "-plan-", "_plan_", "-grill-", "_grill_")
 _DEPLOY_SUBS = ("-sre-", "_sre_", "-deploy-", "_deploy_")
+_DEV_SUBS = ("-dev-", "_dev_")
 _IGNORED_CWD_PAIRS: tuple[tuple[str, str], ...] = (
     (".orca", "bots"),
     (".orca", "agent-hooks"),
@@ -214,8 +216,21 @@ def _split_tokens(text: str) -> set[str]:
     return tokens
 
 
-def derive_stage(worktree_name: str, branch_name: str = "", explicit_stage: str | None = None) -> str:
-    """Derive pipeline stage from explicit override or worktree/branch naming."""
+def derive_stage(
+    worktree_name: str,
+    branch_name: str = "",
+    explicit_stage: str | None = None,
+    *,
+    has_task: bool = True,
+) -> str:
+    """Derive pipeline stage from explicit override or worktree/branch naming.
+
+    Tracked sessions (``has_task=True``) default to ``'dev'`` when no explicit
+    stage or stage keyword is present; unlinked sessions (``has_task=False``)
+    return ``''`` so the UI displays generic active (``進行中``) instead of
+    claiming ``開發中``.
+    """
+    default_stage = "dev" if has_task else ""
     explicit = _normalize_stage_explicit(explicit_stage)
     if explicit:
         return explicit
@@ -226,7 +241,7 @@ def derive_stage(worktree_name: str, branch_name: str = "", explicit_stage: str 
             return _EXPLICIT_ROLE_STAGE[m.group(1).lower()]
     combined = f"{wt} {branch_name or ''}".strip().lower()
     if not combined:
-        return "dev"
+        return default_stage
     tokens = _split_tokens(combined)
     if (tokens & _REVIEW_TOKENS) or any(sub in combined for sub in _REVIEW_SUBS):
         return "review"
@@ -236,7 +251,9 @@ def derive_stage(worktree_name: str, branch_name: str = "", explicit_stage: str 
         return "spec"
     if (tokens & _DEPLOY_TOKENS) or any(sub in combined for sub in _DEPLOY_SUBS):
         return "deploy"
-    return "dev"
+    if (tokens & _DEV_TOKENS) or any(sub in combined for sub in _DEV_SUBS):
+        return "dev"
+    return default_stage
 
 
 def _read_stdin_json(stdin: object = None) -> dict[str, object]:
@@ -743,6 +760,7 @@ def derive_context(
     explicit_project: str | None = None,
     explicit_stage: str | None = None,
     local_cfg: dict[str, object] | None = None,
+    has_task: bool = True,
 ) -> dict[str, str]:
     """Derive (project, worktree, worktree_path, branch, stage) cleanly without spawning subprocesses."""
     cfg = _load_local_json() if local_cfg is None else local_cfg
@@ -785,7 +803,7 @@ def derive_context(
         else:
             project = _slugify(fallback_base, max_len=64)
 
-    stage = derive_stage(worktree, branch, explicit_stage=explicit_stage)
+    stage = derive_stage(worktree, branch, explicit_stage=explicit_stage, has_task=has_task)
     return {
         "project": project,
         "worktree": worktree[:128],
@@ -807,7 +825,7 @@ def make_session_key(runtime: str, session_id: str | None, worktree_path: str) -
 
 
 def _make_detail_code(project: str, stage: str) -> str:
-    st = (stage or "dev")[:25]
+    st = (stage or "")[:25]
     max_proj = max(1, 63 - len(st))
     proj = (project or "default")[:max_proj]
     return f"{proj}:{st}"[:64]
@@ -891,13 +909,25 @@ def _is_throttled(
     now: int,
     has_hs: bool,
     has_hd: bool,
+    has_task: bool = False,
 ) -> bool:
     """Return True when the session already wrote an active heartbeat within THROTTLE_SEC."""
     if has_hs:
-        row = conn.execute(
-            "SELECT state, last_seen_at FROM harness_session WHERE session_key = ?",
-            (session_key,),
-        ).fetchone()
+        if has_task:
+            row = conn.execute(
+                """SELECT hs.state, hs.last_seen_at, t.state
+                   FROM harness_session hs
+                   LEFT JOIN task t ON t.id = hs.task_id
+                   WHERE hs.session_key = ?""",
+                (session_key,),
+            ).fetchone()
+            if row is not None and row[0] == "active" and str(row[2] or "") == "closed":
+                return False
+        else:
+            row = conn.execute(
+                "SELECT state, last_seen_at FROM harness_session WHERE session_key = ?",
+                (session_key,),
+            ).fetchone()
         if row is not None and row[0] == "active":
             age = now - int(row[1])
             if 0 <= age < THROTTLE_SEC:
@@ -924,16 +954,59 @@ def _match_open_task(
     has_task: bool,
     explicit_task_id: str | None,
     project: str,
-) -> tuple[str | None, str | None, bool]:
-    """Return (matched_task_id, task_project, is_explicit) or (None, None, False)."""
+    *,
+    session_key: str | None = None,
+    has_hs: bool = False,
+    explicit_project: bool = False,
+) -> tuple[str | None, str | None, bool, bool]:
+    """Return (matched_task_id, task_project, is_explicit, has_project_conflict)."""
     if not has_task:
-        return None, None, False
+        return None, None, False, False
+
+    bound_task_id: str | None = None
+    bound_task_proj_raw = ""
+    bound_proj = ""
+    if has_hs and session_key:
+        bound = conn.execute(
+            """SELECT hs.task_id, t.project, t.state, hs.substrate
+               FROM harness_session hs
+               JOIN task t ON t.id = hs.task_id
+               WHERE hs.session_key = ?
+               LIMIT 1""",
+            (session_key,),
+        ).fetchone()
+        if bound is not None and str(bound[2] or "") != "closed" and str(bound[3] or "") == "hook":
+            bound_task_id = str(bound[0])
+            bound_task_proj_raw = str(bound[1] or "")
+            bound_proj = _slugify(bound_task_proj_raw, max_len=64, fallback="")
+
     tid = (explicit_task_id or os.environ.get("TT_TASK_ID") or "").strip()
     if tid:
-        row = conn.execute("SELECT id, project FROM task WHERE id = ?", (tid,)).fetchone()
-        if row is not None:
-            return str(row[0]), str(row[1] or ""), True
-        return None, None, False
+        if bound_task_id and explicit_project and bound_proj and project and bound_proj != project:
+            return None, None, False, True
+        row = conn.execute("SELECT id, project, state FROM task WHERE id = ?", (tid,)).fetchone()
+        if row is None or str(row[2] or "") == "closed":
+            if bound_task_id is not None:
+                if row is not None:
+                    row_proj = _slugify(str(row[1] or ""), max_len=64, fallback="")
+                    if bound_proj and row_proj and bound_proj != row_proj:
+                        return None, None, False, True
+                return bound_task_id, bound_task_proj_raw, True, False
+            return None, None, False, False
+        row_proj = _slugify(str(row[1] or ""), max_len=64, fallback="")
+        if explicit_project and row_proj and project and row_proj != project:
+            return None, None, False, True
+        if bound_task_id and bound_proj and row_proj and bound_proj != row_proj:
+            return None, None, False, True
+        return str(row[0]), str(row[1] or ""), True, False
+
+    if bound_task_id is not None:
+        if explicit_project and bound_proj and project and bound_proj != project:
+            # Explicit --project / TT_PROJECT conflicts with the active hook binding:
+            # do not attribute this heartbeat to the bound task and do not overwrite its binding.
+            return None, None, False, True
+        return bound_task_id, bound_task_proj_raw, True, False
+
     row = conn.execute(
         """SELECT id, project FROM task
            WHERE project = ? AND state IN ('running', 'review')
@@ -942,8 +1015,8 @@ def _match_open_task(
         (project,),
     ).fetchone()
     if row is not None:
-        return str(row[0]), str(row[1] or ""), False
-    return None, None, False
+        return str(row[0]), str(row[1] or ""), False, False
+    return None, None, False, False
 
 
 def _record_owner_wait(
@@ -1048,7 +1121,9 @@ def record_heartbeat(
         explicit_project=project,
         explicit_stage=stage,
         local_cfg=local_cfg,
+        has_task=False,
     )
+    has_explicit_project = bool((project and project.strip()) or os.environ.get("TT_PROJECT", "").strip())
     eff_session_id = (session_id or "").strip() or os.environ.get("TT_SESSION_ID", "").strip()
     session_key = make_session_key(rt, eff_session_id, ctx["worktree_path"])
     wait_kind = ev[len("wait_"):] if ev.startswith("wait_") else ""
@@ -1092,7 +1167,7 @@ def record_heartbeat(
 
         pending = _pending_wait(conn, session_key) if has_hd else None
         # A heartbeat that ends an open wait is never throttled away: it is what takes the wait off the page
-        if ev == "tool_use" and pending is None and _is_throttled(conn, session_key, ts, has_hs, has_hd):
+        if ev == "tool_use" and pending is None and _is_throttled(conn, session_key, ts, has_hs, has_hd, has_task=has_task):
             return {
                 "ok": True,
                 "action": "throttled",
@@ -1101,11 +1176,20 @@ def record_heartbeat(
                 "session_key": session_key,
             }
 
-        matched_task_id, task_proj, task_explicit = _match_open_task(conn, has_task, task_id, ctx["project"])
+        matched_task_id, task_proj, task_explicit, proj_conflict = _match_open_task(
+            conn,
+            has_task,
+            task_id,
+            ctx["project"],
+            session_key=session_key,
+            has_hs=has_hs,
+            explicit_project=has_explicit_project,
+        )
         eff_project = ctx["project"]
-        if not project and not os.environ.get("TT_PROJECT") and matched_task_id and task_proj:
+        if not has_explicit_project and matched_task_id and task_proj:
             eff_project = _slugify(task_proj, max_len=64, fallback=ctx["project"])
-        detail_code = _make_detail_code(eff_project, ctx["stage"])
+        eff_stage = ctx["stage"] or ("dev" if matched_task_id else "")
+        detail_code = _make_detail_code(eff_project, eff_stage)
         session_substrate = "hook" if task_explicit else "hook_inferred"
 
         conn.execute("BEGIN IMMEDIATE")
@@ -1125,7 +1209,7 @@ def record_heartbeat(
                          role = excluded.role,
                          substrate = excluded.substrate,
                          handle = excluded.handle,
-                         worktree_path = excluded.worktree_path,
+                         worktree_path = COALESCE(excluded.worktree_path, harness_session.worktree_path),
                          state = excluded.state,
                          last_seen_at = excluded.last_seen_at,
                          ended_at = CASE WHEN excluded.state = 'active' THEN NULL ELSE excluded.ended_at END""",
@@ -1133,7 +1217,7 @@ def record_heartbeat(
                         session_key,
                         matched_task_id,
                         rt[:64],
-                        ctx["stage"][:64],
+                        (eff_stage or "dev")[:64],
                         session_substrate,
                         ext_sid,
                         raw_event[:128],
@@ -1148,7 +1232,7 @@ def record_heartbeat(
             except sqlite3.Error:
                 wrote_hs = False
 
-        if has_hd:
+        if has_hd and not proj_conflict:
             _insert_hook_delivery(
                 conn,
                 harness=rt[:64],
@@ -1162,21 +1246,37 @@ def record_heartbeat(
             )
             wrote_hd = True
 
-        if not wrote_hs and not is_active and has_hs:
-            conn.execute(
-                """UPDATE harness_session
-                   SET state = 'idle', last_seen_at = ?, ended_at = ?
-                   WHERE session_key = ?""",
-                (ts, ts, session_key),
-            )
-        elif not wrote_hs and pending is not None and has_hs:
-            # The wait parked this session; it is working again even though no task claims it right now
-            conn.execute(
-                """UPDATE harness_session
-                   SET state = 'active', last_seen_at = ?, ended_at = NULL
-                   WHERE session_key = ? AND state = 'blocked'""",
-                (ts, session_key),
-            )
+        if not wrote_hs and has_hs and not proj_conflict:
+            if not is_active:
+                conn.execute(
+                    """UPDATE harness_session
+                       SET state = 'idle', last_seen_at = ?, ended_at = ?
+                       WHERE session_key = ?""",
+                    (ts, ts, session_key),
+                )
+            else:
+                if has_task:
+                    # Release any active/blocked session still pointing at a closed task so
+                    # direct sensing and subsequent register-track see this session as unlinked.
+                    conn.execute(
+                        """UPDATE harness_session
+                           SET state = 'completed', ended_at = coalesce(ended_at, ?)
+                           WHERE session_key = ?
+                             AND state IN ('active', 'blocked')
+                             AND EXISTS (
+                               SELECT 1 FROM task t
+                               WHERE t.id = harness_session.task_id AND t.state = 'closed'
+                             )""",
+                        (ts, session_key),
+                    )
+                if pending is not None:
+                    # The wait parked this session; it is working again even though no task claims it right now
+                    conn.execute(
+                        """UPDATE harness_session
+                           SET state = 'active', last_seen_at = ?, ended_at = NULL
+                           WHERE session_key = ? AND state = 'blocked'""",
+                        (ts, session_key),
+                    )
 
         if has_hd and ev in ("session_start", "stop"):
             conn.execute(
@@ -1197,7 +1297,7 @@ def record_heartbeat(
             "session_key": session_key,
             "project": eff_project,
             "worktree": ctx["worktree"],
-            "stage": ctx["stage"],
+            "stage": eff_stage,
             "task_id": matched_task_id if wrote_hs else None,
             "wrote_hs": wrote_hs,
             "wrote_hd": wrote_hd,

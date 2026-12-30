@@ -5,9 +5,11 @@
 // close and toggle them.
 // Feature module of office-view.js: createOfficePanels(ctx) is built once per controller and closes over ctx.
 
+import { getLang, localizeBottleneckReason, t as tr } from '../i18n.js';
 import {
   SPECIAL_CHARACTERS,
   getSpecialCharacter,
+  specialCharLabel,
   composeAvatar,
 } from './office-avatar.js';
 import {
@@ -44,11 +46,12 @@ import {
 import {
   DECISION_CAT_ZH,
   DECISION_AUTH_ZH,
-  VALID_CHARACTER_ID_SET,
+  isValidCharacterId,
   HEALTH_ZH,
   ATTN_CAT_ZH,
   PR_CI_ZH,
   STATE_ZH,
+  untrackedStageLabel,
   el,
   makeIcon,
   isTypingTarget,
@@ -69,6 +72,7 @@ import {
   canHideEmptyProject,
   reconcileHiddenProjects,
   resolveHiddenProjectEntries,
+  trMap,
 } from './office-chrome-defs.js';
 
 export function createOfficePanels(ctx) {
@@ -167,13 +171,13 @@ export function createOfficePanels(ctx) {
     const entry = resolveHiddenProjectEntries([projectId], { tasks: state.tasks, options: state.options })[0];
     const label = entry?.label || String(projectId || '').trim();
     if (!check.eligible) {
-      showFloorToast(`「${label}」仍有未結任務或活躍工作者，目前不可隱藏空桌`);
+      showFloorToast(tr('office.panels.hide_busy', { label }));
       if (drawerRoomId) renderRoomDrawer();
       return false;
     }
     const prevHidden = normalizeHiddenEmptyProjects(state.prefs.display.hidden_empty_projects);
     if (!prevHidden.includes(check.id) && prevHidden.length >= MAX_HIDDEN_EMPTY_PROJECTS) {
-      showFloorToast(`已達隱藏空桌上限（最多 ${MAX_HIDDEN_EMPTY_PROJECTS} 個），請先恢復部分空桌後再操作`);
+      showFloorToast(tr('office.panels.hide_limit', { max: MAX_HIDDEN_EMPTY_PROJECTS }, '已達隱藏空桌上限'));
       return false;
     }
     const nextHidden = normalizeHiddenEmptyProjects([...prevHidden, check.id]);
@@ -193,7 +197,7 @@ export function createOfficePanels(ctx) {
       if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
       return false;
     }
-    showFloorToast(`已隱藏「${label}」空桌（保留歷史與派工設定，有新工作自動重現）`);
+    showFloorToast(tr('office.panels.hide_done', { label }));
     return true;
   }
 
@@ -218,7 +222,7 @@ export function createOfficePanels(ctx) {
       if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
       return false;
     }
-    showFloorToast(`已恢復顯示「${label}」桌位`);
+    showFloorToast(tr('office.panels.restore_one', { label }));
     return true;
   }
 
@@ -238,7 +242,7 @@ export function createOfficePanels(ctx) {
       if (typeof renderSceneHiddenDesks === 'function') renderSceneHiddenDesks();
       return false;
     }
-    showFloorToast(`已恢復顯示全部 ${prevHidden.length} 個空桌`);
+    showFloorToast(tr('office.panels.restore_all', { count: prevHidden.length }));
     return true;
   }
 
@@ -334,14 +338,14 @@ export function createOfficePanels(ctx) {
       : (info.activeCount > 0 || (info.wing === 'top_left' && info.dispatcherActive));
     const hasDecision = (info.decisionCount || 0) > 0;
     const badgeText = info.blockedCount > 0
-      ? '有卡住'
+      ? tr('office.panels.room_st.blocked')
       : isLiveWorking
-        ? '運作中'
+        ? tr('office.panels.room_st.working')
         : hasDecision
-          ? '待拍板'
+          ? tr('office.panels.room_st.decision')
           : info.isLit
-            ? '亮燈待命'
-            : '暗燈閒置';
+            ? tr('office.panels.room_st.ready')
+            : tr('office.panels.room_st.idle');
     const badgeCls = info.blockedCount > 0
       ? 'is-block'
       : isLiveWorking
@@ -359,7 +363,7 @@ export function createOfficePanels(ctx) {
     const closeBtn = el(doc, 'button', 'of-icon-btn');
     closeBtn.type = 'button';
     closeBtn.dataset.action = 'close-drawer';
-    closeBtn.setAttribute('aria-label', '關閉房間檢視器');
+    closeBtn.setAttribute('aria-label', tr('office.panels.close_drawer'));
     closeBtn.append(makeIcon(doc, 'close', 14));
     closeBtn.addEventListener('click', closeRoomDrawer);
     head.append(titleWrap, closeBtn);
@@ -368,12 +372,12 @@ export function createOfficePanels(ctx) {
     const quickBar = el(doc, 'div', 'of-drawer-quick');
     const focusCamBtn = el(doc, 'button', 'of-btn of-btn-xs');
     focusCamBtn.type = 'button';
-    focusCamBtn.append(makeIcon(doc, 'compass', 12), el(doc, 'span', null, '鏡頭對焦'));
+    focusCamBtn.append(makeIcon(doc, 'compass', 12), el(doc, 'span', null, tr('office.cards.act.focus_camera')));
     focusCamBtn.addEventListener('click', () => flyCameraToRoom(info.roomId, 1.25));
 
     const walkHereBtn = el(doc, 'button', 'of-btn of-btn-xs');
     walkHereBtn.type = 'button';
-    walkHereBtn.append(makeIcon(doc, 'walk', 12), el(doc, 'span', null, '派老闆過來'));
+    walkHereBtn.append(makeIcon(doc, 'walk', 12), el(doc, 'span', null, tr('office.cards.act.send_boss')));
     walkHereBtn.addEventListener('click', () => {
       sim.commandBossToRoom(info.roomId);
       camera.followBoss = true;
@@ -388,11 +392,11 @@ export function createOfficePanels(ctx) {
         roomInfo: info,
       });
       if (hideCheck.eligible) {
-        const hideDeskBtn = el(doc, 'button', 'of-btn of-btn-xs', '隱藏空桌');
+        const hideDeskBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.panels.hide_desk', null, '隱藏空桌'));
         hideDeskBtn.type = 'button';
         hideDeskBtn.dataset.action = 'hide-empty-desk';
         hideDeskBtn.dataset.project = info.projectId;
-        hideDeskBtn.title = '保留歷史與派工設定，有新工作自動重現';
+        hideDeskBtn.title = tr('office.panels.hide_desk_tip');
         hideDeskBtn.addEventListener('click', () => {
           hideDeskBtn.disabled = true;
           hideEmptyProject(info.projectId, { roomInfo: info }).finally(() => {
@@ -400,22 +404,22 @@ export function createOfficePanels(ctx) {
           });
         });
         quickBar.append(hideDeskBtn);
-        emptyDeskHint = el(doc, 'div', 'of-drawer-quick of-muted', '0 未結且無活躍工作者 · 隱藏空桌僅暫離畫面，保留歷史與派工設定，有新工作自動重現。');
+        emptyDeskHint = el(doc, 'div', 'of-drawer-quick of-muted', tr('office.panels.hide_desk_hint'));
         emptyDeskHint.dataset.role = 'empty-desk-hint';
       }
     }
 
     if (info.roomId === 'boss') {
-      const openExecBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '開啟老闆指令台');
+      const openExecBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', tr('office.panels.open_deck'));
       openExecBtn.type = 'button';
       openExecBtn.addEventListener('click', () => openBossHud());
-      const openTrendsBtn = el(doc, 'button', 'of-btn of-btn-xs', '趨勢報表');
+      const openTrendsBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.hud.trends'));
       openTrendsBtn.type = 'button';
       openTrendsBtn.dataset.action = 'open-boss-trends';
       openTrendsBtn.addEventListener('click', () => openBossHud('trends'));
       quickBar.append(openExecBtn, openTrendsBtn);
       if (typeof state.options.onOpenModelSettings === 'function') {
-        const openModelBtn = el(doc, 'button', 'of-btn of-btn-xs', '全域模型');
+        const openModelBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('topbar.models'));
         openModelBtn.type = 'button';
         openModelBtn.dataset.action = 'open-model-settings';
         openModelBtn.addEventListener('click', () => state.options.onOpenModelSettings({ pipelineId: state.options.pipelineId, trigger: openModelBtn }));
@@ -431,9 +435,9 @@ export function createOfficePanels(ctx) {
       const meta = el(doc, 'div', 'of-agent-meta');
       const bossSp = getSpecialCharacter(sim.state.boss.avatar?.characterId);
       meta.append(
-        el(doc, 'strong', null, bossSp ? `老闆 · ${bossSp.label}` : '老闆 (BOSS)'),
-        el(doc, 'span', 'of-agent-loc', sim.state.boss.inBossSuite ? '老闆室坐鎮中' : '開放辦公區巡視中'),
-        el(doc, 'p', 'of-agent-quote', `「全公司運作中 ${info.summary?.totalWorking || 0}、待辦 ${info.summary?.totalQueued || 0}、卡住 ${info.summary?.totalBlocked || 0}」`),
+        el(doc, 'strong', null, bossSp ? tr('office.panels.boss_named', { name: specialCharLabel(bossSp) }) : tr('office.panels.boss_plain')),
+        el(doc, 'span', 'of-agent-loc', sim.state.boss.inBossSuite ? tr('office.panels.boss_in_suite') : tr('office.panels.boss_roaming')),
+        el(doc, 'p', 'of-agent-quote', tr('office.panels.boss_quote', { working: info.summary?.totalWorking || 0, queued: info.summary?.totalQueued || 0, blocked: info.summary?.totalBlocked || 0 })),
       );
       card.append(meta);
       rosterBox.append(card);
@@ -441,11 +445,11 @@ export function createOfficePanels(ctx) {
       const list = info.roomId === 'lounge' ? info.presentAgents : info.agents;
       rosterBox.classList.toggle('is-scrollable', list.length > 3);
       if (list.length === 0) {
-        rosterBox.append(el(doc, 'p', 'of-muted', info.roomId === 'lounge' ? '目前無人在中庭休息。' : '本空間尚無常駐人員。'));
+        rosterBox.append(el(doc, 'p', 'of-muted', info.roomId === 'lounge' ? tr('office.panels.lounge_empty') : tr('office.panels.room_empty')));
       } else {
         const charOptions = [
-          { value: '', label: '預設員工' },
-          ...SPECIAL_CHARACTERS.map((c) => ({ value: c.id, label: `${c.label} (${c.series})` })),
+          { value: '', label: tr('office.panels.default_staff') },
+          ...SPECIAL_CHARACTERS.map((c) => ({ value: c.id, label: `${specialCharLabel(c)} (${c.series})` })),
         ];
         for (const a of list) {
           const liveEntity = sim.state.agents.find((x) => x.id === a.id);
@@ -454,15 +458,16 @@ export function createOfficePanels(ctx) {
           card.dataset.agentId = a.id;
           card.append(buildAgentPortraitEl(doc, av, a.pose, false, 52, 0.72));
           const meta = el(doc, 'div', 'of-agent-meta');
-          const loc = a.inLounge ? '中庭休息區' : '在辦公室座位';
-          const quote = a.speechBubble ? `「${a.speechBubble}」` : `「${a.activityLabel || '待命中'}」`;
+          const loc = a.inLounge ? tr('office.panels.loc_lounge') : tr('office.panels.loc_desk');
+          const rawQuote = a.speechBubble ? (typeof a.speechBubble === 'object' ? a.speechBubble.text : a.speechBubble) : (a.activityLabel || tr('office.sim.standby'));
+          const quote = getLang() === 'en' ? `"${rawQuote}"` : `「${rawQuote}」`;
           const charRow = el(doc, 'div', 'of-agent-char-row');
-          charRow.append(el(doc, 'span', 'of-agent-char-label', '角色'));
+          charRow.append(el(doc, 'span', 'of-agent-char-label', tr('office.panels.char_label')));
           const safeAid = String(a.id).replace(/[^A-Za-z0-9_-]/g, '_');
           const charSel = createOfficeSelect({
             id: `of-agent-char-${safeAid}`,
             name: `agent_char_${safeAid}`,
-            ariaLabel: `${a.label} 角色選擇`,
+            ariaLabel: tr('office.panels.char_aria', { label: a.label }),
             options: charOptions,
             value: av.characterId || '',
             compact: true,
@@ -472,7 +477,7 @@ export function createOfficePanels(ctx) {
             doc,
             manager: selectManager,
             onChange(nextVal) {
-              const cid = typeof nextVal === 'string' && VALID_CHARACTER_ID_SET.has(nextVal) ? nextVal : '';
+              const cid = typeof nextVal === 'string' && isValidCharacterId(nextVal) ? nextVal : '';
               sim.setAgentCharacter(a.id, cid);
               const nextMap = { ...(state.prefs.agent_characters || {}) };
               if (cid) nextMap[a.id] = cid;
@@ -482,12 +487,12 @@ export function createOfficePanels(ctx) {
               renderRoomDrawer();
               const pickedSp = getSpecialCharacter(cid);
               if (state.handlers.onNotice) {
-                state.handlers.onNotice(pickedSp ? `已將 ${a.label} 切換為 ${pickedSp.label}` : `已將 ${a.label} 恢復為預設員工`);
+                state.handlers.onNotice(pickedSp ? tr('office.panels.char_picked', { label: a.label, char: specialCharLabel(pickedSp) }) : tr('office.panels.char_reset', { label: a.label }));
               }
             },
           });
           charRow.append(charSel.el);
-          const talkAgentBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '交代任務');
+          const talkAgentBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', tr('office.panels.talk_btn'));
           talkAgentBtn.type = 'button';
           talkAgentBtn.dataset.action = 'drawer-bot-talk';
           const talkRole = a.role === 'dispatcher'
@@ -505,11 +510,12 @@ export function createOfficePanels(ctx) {
           });
           charRow.append(talkAgentBtn);
           const roleLine = a.role === 'dispatcher'
-            ? '總指揮 · 受理／分流／派工'
-            : (a.role === 'commander' && info.hasDualSeats ? '指揮官 · 規劃與切 PR' : '');
+            ? `${tr('office.dispatcher_default')} · ${tr('office.dispatcher_sub')}`
+            : (a.role === 'commander' && info.hasDualSeats ? `${tr('office.commander_default')} · ${tr('office.commander_sub')}` : '');
+          const shortRoleTag = a.role === 'dispatcher' ? tr('office.panels.role_disp_short') : tr('office.panels.role_cmd_short');
           meta.append(
-            el(doc, 'strong', null, roleLine ? `${a.label}（${a.role === 'dispatcher' ? '受理派工' : '規劃切 PR'}）` : a.label),
-            el(doc, 'span', 'of-agent-loc', `${roleLine ? roleLine + ' · ' : loc + ' · '}${a.activityLabel || '待命中'}`),
+            el(doc, 'strong', null, roleLine ? (getLang() === 'en' ? `${a.label} (${shortRoleTag})` : `${a.label}（${shortRoleTag}）`) : a.label),
+            el(doc, 'span', 'of-agent-loc', `${roleLine ? roleLine + ' · ' : loc + ' · '}${a.activityLabel || tr('office.sim.standby')}`),
             el(doc, 'p', 'of-agent-quote', quote),
           );
           const boundTaskId = a.taskId || liveEntity?.taskId || null;
@@ -529,7 +535,7 @@ export function createOfficePanels(ctx) {
               if (agentReq) {
                 agentReq.dataset.boundTaskId = String(boundTask.id || '');
                 if (!isDemo && typeof state.handlers.onOpenTask === 'function') {
-                  const openReqBtn = el(doc, 'button', 'of-btn of-btn-xs', '詳情');
+                  const openReqBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.cards.detail'));
                   openReqBtn.type = 'button';
                   openReqBtn.addEventListener('click', () => state.handlers.onOpenTask(boundTask.id));
                   agentReq.append(openReqBtn);
@@ -666,7 +672,7 @@ export function createOfficePanels(ctx) {
     const drawerAsksHead = el(doc, 'div', 'of-drawer-asks-head');
     const drawerAsksCount = el(doc, 'span', 'of-exec-sec-count', '');
     drawerAsksCount.dataset.role = 'drawer-asks-count';
-    drawerAsksHead.append(el(doc, 'span', 'of-pill is-cat-owner', '有待答問題'), drawerAsksCount);
+    drawerAsksHead.append(el(doc, 'span', 'of-pill is-cat-owner', tr('office.panels.drawer_asks_pill')), drawerAsksCount);
     const drawerAskList = el(doc, 'div', 'of-ask-list');
     drawerAskList.dataset.role = 'ask-list';
     drawerAsks.append(drawerAsksHead, drawerAskList);
@@ -695,14 +701,21 @@ export function createOfficePanels(ctx) {
 
     const meta = el(doc, 'div', 'of-task-meta');
     if (t.project) meta.append(el(doc, 'span', 'of-chip', t.project));
-    if (t.state) meta.append(el(doc, 'span', 'of-chip', STATE_ZH[t.state] || t.state));
+    if (isSynthetic) {
+      meta.append(el(doc, 'span', 'of-chip', untrackedStageLabel(t)));
+      const untrackedChip = el(doc, 'span', 'of-chip', tr('office.panels.untracked_chip'));
+      untrackedChip.title = tr('office.cards.untracked_note');
+      meta.append(untrackedChip);
+    } else if (t.state) {
+      meta.append(el(doc, 'span', 'of-chip', trMap('office.state', t.state, STATE_ZH)));
+    }
     if (t.live_worker) meta.append(el(doc, 'span', 'of-chip is-work', t.live_worker));
     if (t.pr_ci && PR_CI_ZH[t.pr_ci]) {
       const bad = t.pr_ci === 'fail' || t.pr_ci === 'conflict';
-      meta.append(el(doc, 'span', 'of-chip' + (bad ? ' is-block' : ' is-work'), PR_CI_ZH[t.pr_ci]));
+      meta.append(el(doc, 'span', 'of-chip' + (bad ? ' is-block' : ' is-work'), trMap('office.pr_ci', t.pr_ci, PR_CI_ZH)));
     }
     if (Number.isFinite(Number(t.idle_mins)) && Number(t.idle_mins) > 0) {
-      meta.append(el(doc, 'span', 'of-chip', `靜默 ${t.idle_mins}m`));
+      meta.append(el(doc, 'span', 'of-chip', tr('office.panels.idle_mins', { mins: t.idle_mins })));
     } else if (Number.isFinite(Number(t.last_at)) && Number(t.last_at) > 0) {
       meta.append(el(doc, 'span', 'of-chip', formatRelativeZh(Number(t.last_at))));
     }
@@ -714,18 +727,18 @@ export function createOfficePanels(ctx) {
       const parents = extractUnmetParents(t);
       if (parents.length > 0) {
         const depRow = el(doc, 'div', 'of-dep-row');
-        depRow.append(makeIcon(doc, 'lock', 12), el(doc, 'span', 'of-dep-label', '等前置：'));
+        depRow.append(makeIcon(doc, 'lock', 12), el(doc, 'span', 'of-dep-label', tr('office.panels.dep_prefix')));
         for (const pid of parents) {
           const pill = el(doc, 'button', 'of-dep-pill', pid);
           pill.type = 'button';
           pill.dataset.parentTask = pid;
-          pill.title = `點擊鏡頭飛往前置任務 ${pid} 所在房間`;
+          pill.title = tr('office.panels.dep_fly_tip', { id: pid });
           pill.addEventListener('click', () => {
             const parentRoom = findRoomHoldingTaskId(pid);
             if (parentRoom) {
               flyCameraToRoom(parentRoom.id, 1.25);
               openRoomDrawer(parentRoom.id);
-              if (state.handlers.onNotice) state.handlers.onNotice(`鏡頭已定位至前置任務 ${pid}（${roomDisplayLabel(parentRoom)}）`);
+              if (state.handlers.onNotice) state.handlers.onNotice(tr('office.panels.dep_flew', { id: pid, room: roomDisplayLabel(parentRoom) }));
             } else if (!isDemo && typeof state.handlers.onOpenTask === 'function') {
               state.handlers.onOpenTask(pid);
             }
@@ -734,7 +747,7 @@ export function createOfficePanels(ctx) {
         }
         item.append(depRow);
       } else if (t.wait_for) {
-        item.append(el(doc, 'p', 'of-task-note', `等待：${t.wait_for}`));
+        item.append(el(doc, 'p', 'of-task-note', tr('office.panels.wait_prefix', { text: t.wait_for })));
       }
     } else if (t.next_action) {
       item.append(el(doc, 'p', 'of-task-note', String(t.next_action)));
@@ -744,7 +757,7 @@ export function createOfficePanels(ctx) {
     if (!isSynthetic) {
       const actions = el(doc, 'div', 'of-task-actions');
       if (!isDemo && typeof state.handlers.onOpenTask === 'function') {
-        const detailBtn = el(doc, 'button', 'of-btn of-btn-xs', '開詳情');
+        const detailBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.panels.open_detail'));
         detailBtn.type = 'button';
         detailBtn.addEventListener('click', () => state.handlers.onOpenTask(t.id));
         actions.append(detailBtn);
@@ -753,7 +766,7 @@ export function createOfficePanels(ctx) {
       if (bucket === 'working' && !isDemo) {
         if (typeof state.handlers.onNudge === 'function') {
           const nudged = state.options.nudgedIds && state.options.nudgedIds.has(t.id);
-          const nudgeBtn = el(doc, 'button', 'of-btn of-btn-xs' + (nudged ? ' is-done' : ''), nudged ? '已催辦' : '催辦');
+          const nudgeBtn = el(doc, 'button', 'of-btn of-btn-xs' + (nudged ? ' is-done' : ''), nudged ? tr('nudge.done') : tr('nudge.btn'));
           nudgeBtn.type = 'button';
           nudgeBtn.disabled = Boolean(nudged);
           nudgeBtn.addEventListener('click', () => state.handlers.onNudge(t, nudgeBtn));
@@ -769,13 +782,13 @@ export function createOfficePanels(ctx) {
           actions.append(advBtn);
         }
       } else if (bucket === 'queued' && !isDemo && typeof state.handlers.onTaskState === 'function') {
-        const startBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-accent', '開工');
+        const startBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-accent', tr('office.panels.start_work'));
         startBtn.type = 'button';
         startBtn.addEventListener('click', () => state.handlers.onTaskState(t, 'running', { btn: startBtn }));
         actions.append(startBtn);
       } else if (bucket === 'blocked' && !isDemo && typeof state.handlers.onNudge === 'function') {
         const nudged = state.options.nudgedIds && state.options.nudgedIds.has(t.id);
-        const nudgeBtn = el(doc, 'button', 'of-btn of-btn-xs', nudged ? '已催辦' : '催辦');
+        const nudgeBtn = el(doc, 'button', 'of-btn of-btn-xs', nudged ? tr('nudge.done') : tr('nudge.btn'));
         nudgeBtn.type = 'button';
         nudgeBtn.disabled = Boolean(nudged);
         nudgeBtn.addEventListener('click', () => state.handlers.onNudge(t, nudgeBtn));
@@ -813,7 +826,7 @@ export function createOfficePanels(ctx) {
       headers: { Accept: 'application/json' },
     });
     const parsed = await readJsonResponse(resp);
-    if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, '無法讀取趨勢報表資料');
+    if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, tr('office.err.trends_load'));
     if (parsed.invalidJson || !parsed.data || typeof parsed.data !== 'object') throw buildInvalidJsonError(parsed.status);
     return parsed.data;
   }
@@ -969,18 +982,18 @@ export function createOfficePanels(ctx) {
     const digest = bossHudEl.querySelector('[data-role="decisions-digest"]');
     if (digest) {
       digest.textContent = decisionsState.error
-        ? '決策記憶讀取失敗'
+        ? tr('office.panels.dec_digest_err')
         : decisionsState.available
-          ? `決策記憶 ${decisionsState.loaded ? decisionSummaryText() : '…'}`
-          : '決策記憶未掛載';
+          ? tr('office.panels.dec_digest_ok', { summary: decisionsState.loaded ? decisionSummaryText() : '…' })
+          : tr('office.panels.dec_digest_unmounted');
     }
     const countLabel = bossHudEl.querySelector('[data-role="decisions-summary"]');
     if (countLabel) {
       countLabel.textContent = decisionsState.error
         ? decisionsState.error
         : decisionsState.available
-          ? `顯示 ${decisionSummaryText()} 條決策規則`
-          : '尚未掛載決策資料庫';
+          ? tr('office.panels.dec_count_ok', { summary: decisionSummaryText() })
+          : tr('office.panels.dec_count_unmounted');
     }
   }
 
@@ -991,14 +1004,14 @@ export function createOfficePanels(ctx) {
     listWrap.replaceChildren();
 
     if (decisionsState.loading && !decisionsState.loaded) {
-      listWrap.append(el(doc, 'p', 'of-muted', '正在讀取決策記憶庫…'));
+      listWrap.append(el(doc, 'p', 'of-muted', tr('office.panels.dec_loading')));
       return;
     }
     if (decisionsState.error) {
       const errBox = el(doc, 'div', 'of-dec-unmounted');
       errBox.dataset.role = 'decisions-error';
       errBox.append(
-        el(doc, 'strong', null, '無法讀取決策記憶庫'),
+        el(doc, 'strong', null, tr('office.panels.dec_err_title')),
         el(doc, 'p', 'of-ask-error', decisionsState.error),
       );
       listWrap.append(errBox);
@@ -1007,14 +1020,14 @@ export function createOfficePanels(ctx) {
     if (!decisionsState.available) {
       const hintBox = el(doc, 'div', 'of-dec-unmounted');
       hintBox.append(
-        el(doc, 'strong', null, '尚未掛載決策資料庫'),
-        el(doc, 'p', 'of-muted', '可設定 TT_HUB_DB 環境變數或在 factory.toml 指定 SQLite 路徑以啟用唯讀決策記憶檢視（純選用、零鎖定）。'),
+        el(doc, 'strong', null, tr('office.panels.dec_count_unmounted')),
+        el(doc, 'p', 'of-muted', tr('office.panels.dec_unmounted_hint')),
       );
       listWrap.append(hintBox);
       return;
     }
     if (decisionsState.decisions.length === 0) {
-      listWrap.append(el(doc, 'p', 'of-muted', '沒有符合目前篩選條件的決策紀錄。'));
+      listWrap.append(el(doc, 'p', 'of-muted', tr('office.panels.dec_no_match')));
       return;
     }
     for (const d of decisionsState.decisions) {
@@ -1028,38 +1041,38 @@ export function createOfficePanels(ctx) {
         leftMeta.append(el(doc, 'span', 'of-dec-code', d.policy_code));
       }
       leftMeta.append(
-        el(doc, 'span', 'of-chip', DECISION_CAT_ZH[d.category] || d.category || '通用'),
+        el(doc, 'span', 'of-chip', trMap('office.dec.cat', d.category || 'general', DECISION_CAT_ZH)),
         el(doc, 'span', 'of-chip', d.scope || 'global'),
       );
       const rightMeta = el(doc, 'div', 'of-dec-right');
       if (d.authority) {
-        rightMeta.append(el(doc, 'span', `of-dec-auth is-${d.authority}`, DECISION_AUTH_ZH[d.authority] || d.authority));
+        rightMeta.append(el(doc, 'span', `of-dec-auth is-${d.authority}`, trMap('office.dec.auth', d.authority, DECISION_AUTH_ZH)));
       }
-      rightMeta.append(el(doc, 'span', 'of-dec-hits', `命中 ${d.hit_count || 0}`));
+      rightMeta.append(el(doc, 'span', 'of-dec-hits', tr('office.panels.dec_hits', { count: d.hit_count || 0 })));
       top.append(leftMeta, rightMeta);
 
-      const topicEl = el(doc, 'h4', 'of-dec-topic', d.topic || d.id || '未命名決策');
+      const topicEl = el(doc, 'h4', 'of-dec-topic', d.topic || d.id || tr('office.panels.dec_unnamed'));
       card.append(top, topicEl);
 
       const fields = el(doc, 'div', 'of-dec-fields');
       if (d.when_trigger) {
         const row = el(doc, 'div', 'of-dec-field');
-        row.append(el(doc, 'span', 'of-dec-flbl', '觸發條件'), el(doc, 'span', 'of-dec-fval', d.when_trigger));
+        row.append(el(doc, 'span', 'of-dec-flbl', tr('office.panels.dec_f_trigger')), el(doc, 'span', 'of-dec-fval', d.when_trigger));
         fields.append(row);
       }
       if (d.principle) {
         const row = el(doc, 'div', 'of-dec-field');
-        row.append(el(doc, 'span', 'of-dec-flbl', '核心原則'), el(doc, 'span', 'of-dec-fval', d.principle));
+        row.append(el(doc, 'span', 'of-dec-flbl', tr('office.panels.dec_f_principle')), el(doc, 'span', 'of-dec-fval', d.principle));
         fields.append(row);
       }
       if (d.default_action) {
         const row = el(doc, 'div', 'of-dec-field');
-        row.append(el(doc, 'span', 'of-dec-flbl', '預設動作'), el(doc, 'span', 'of-dec-fval', d.default_action));
+        row.append(el(doc, 'span', 'of-dec-flbl', tr('office.panels.dec_f_action')), el(doc, 'span', 'of-dec-fval', d.default_action));
         fields.append(row);
       }
       if (!d.when_trigger && !d.principle && !d.default_action && d.decision) {
         const row = el(doc, 'div', 'of-dec-field');
-        row.append(el(doc, 'span', 'of-dec-flbl', '決策內容'), el(doc, 'span', 'of-dec-fval', d.decision));
+        row.append(el(doc, 'span', 'of-dec-flbl', tr('office.panels.dec_f_decision')), el(doc, 'span', 'of-dec-fval', d.decision));
         fields.append(row);
       }
       card.append(fields);
@@ -1079,16 +1092,27 @@ export function createOfficePanels(ctx) {
     }
     if (state.handlers.onNotice) {
       const podLabel = getRoomPackMeta(getCurrentOfficePack(), { kind: 'project' }).label;
-      state.handlers.onNotice(`專案 ${label || projectId} 目前沒有${podLabel}（可能已篩選隱藏）`);
+      state.handlers.onNotice(tr('office.cmd.no_pod', { id: label || projectId, pod: podLabel }));
     }
     return false;
   }
 
   function renderBossHud() {
     if (!state.bossHudOpen) return;
-    // Never wipe form if user is actively typing or picking from a dropdown inside the deck!
-    if ((bossHudEl.contains(doc.activeElement) && isTypingTarget(doc.activeElement)) || selectManager.hasOpenInside(bossHudEl)) {
+    const curLang = getLang();
+    const sameLang = bossHudEl.dataset.bossLang === curLang;
+    const sameTab = bossHudEl.dataset.bossTab === bossHudTab;
+    // Never wipe form on same-language, same-tab background refreshes while user is typing or picking from a dropdown.
+    // On a language or tab switch, close open dropdowns, snapshot active input draft/focus/caret, and redraw immediately.
+    if (sameLang && sameTab && ((bossHudEl.contains(doc.activeElement) && isTypingTarget(doc.activeElement)) || selectManager.hasOpenInside(bossHudEl))) {
       return;
+    }
+    if (!sameLang || !sameTab) {
+      const liveTitleInp = bossHudEl.querySelector('.of-exec-dispatch input[name="title"]');
+      if (liveTitleInp) bossDispatchDraft.title = liveTitleInp.value;
+      const liveDecInp = bossHudEl.querySelector('input[data-role="decision-search"]');
+      if (liveDecInp) decisionsState.q = liveDecInp.value;
+      if (selectManager.hasOpenInside(bossHudEl)) selectManager.closeAll();
     }
 
     const dash = state.options.dashboard;
@@ -1119,20 +1143,20 @@ export function createOfficePanels(ctx) {
     const packLabels = getCounterLabels(activePack);
 
     bossHudEl.classList.toggle('is-trends-wide', bossHudTab === 'trends');
-    if (bossHudTab === 'trends' && bossHudEl.dataset.bossTab === 'trends' && bossTrendsHost && bossTrendsHost.parentNode === bossHudEl) {
+    if (sameLang && bossHudTab === 'trends' && bossHudEl.dataset.bossTab === 'trends' && bossTrendsHost && bossTrendsHost.parentNode === bossHudEl) {
       renderApprovals();
       syncDecisionCounters();
       syncBossTrendsLoad({ silent: true });
       return;
     }
-    if (bossHudTab === 'approvals' && bossHudEl.dataset.bossTab === 'approvals' && bossHudEl.querySelector('[data-role="approval-list"]')) {
+    if (sameLang && bossHudTab === 'approvals' && bossHudEl.dataset.bossTab === 'approvals' && bossHudEl.querySelector('[data-role="approval-list"]')) {
       const restoreApprovalScroll = captureScrollState(['.of-exec-grid'], { scope: bossHudEl });
       renderApprovals();
       syncDecisionCounters();
       restoreApprovalScroll(bossHudEl);
       return;
     }
-    if (bossHudEl.dataset.bossTab === bossHudTab && isEditingInside(bossHudEl)) {
+    if (sameLang && bossHudEl.dataset.bossTab === bossHudTab && isEditingInside(bossHudEl)) {
       syncDecisionCounters();
       return;
     }
@@ -1148,6 +1172,7 @@ export function createOfficePanels(ctx) {
 
     bossHudEl.replaceChildren();
     bossHudEl.dataset.bossTab = bossHudTab;
+    bossHudEl.dataset.bossLang = curLang;
     bossHudEl.classList.toggle('is-trends-wide', bossHudTab === 'trends');
 
     // Header (Row 1: full title + refresh/close so 420px width never clips 老闆指令台; Row 2: window & model controls)
@@ -1155,7 +1180,7 @@ export function createOfficePanels(ctx) {
     const headTop = el(doc, 'div', 'of-exec-head-top');
     const titleBox = el(doc, 'div', 'of-exec-title-box');
     const h2 = el(doc, 'h2', 'of-exec-title');
-    h2.append(makeIcon(doc, 'crown', 16), el(doc, 'span', null, '老闆指令台'));
+    h2.append(makeIcon(doc, 'crown', 16), el(doc, 'span', null, tr('office.panels.deck_title')));
     titleBox.append(h2);
 
     const controls = el(doc, 'div', 'of-exec-controls');
@@ -1164,9 +1189,9 @@ export function createOfficePanels(ctx) {
     if (bossHudTab === 'overview') {
       const winSeg = el(doc, 'div', 'of-seg');
       winSeg.setAttribute('role', 'group');
-      winSeg.setAttribute('aria-label', '統計天數');
+      winSeg.setAttribute('aria-label', tr('office.panels.days_aria'));
       for (const d of [7, 14, 30]) {
-        const b = el(doc, 'button', 'of-seg-btn', `${d} 天`);
+        const b = el(doc, 'button', 'of-seg-btn', tr('office.panels.days_btn', { days: d }));
         b.type = 'button';
         b.dataset.days = String(d);
         b.setAttribute('aria-pressed', String(state.dashboardDays === d));
@@ -1187,11 +1212,11 @@ export function createOfficePanels(ctx) {
     const refBtn = el(doc, 'button', 'of-btn of-btn-xs');
     refBtn.type = 'button';
     refBtn.title = bossHudTab === 'decisions'
-      ? '重新整理決策記憶庫'
+      ? tr('office.panels.ref_dec')
       : bossHudTab === 'trends'
-        ? '重新整理趨勢報表'
-        : '重新整理指令台';
-    refBtn.append(makeIcon(doc, 'refresh', 12), el(doc, 'span', null, '重整'));
+        ? tr('office.panels.ref_trends')
+        : tr('office.panels.ref_deck');
+    refBtn.append(makeIcon(doc, 'refresh', 12), el(doc, 'span', null, tr('office.panels.refresh')));
     refBtn.addEventListener('click', () => {
       if (bossHudTab === 'decisions') {
         fetchDecisions().catch(() => {});
@@ -1207,7 +1232,7 @@ export function createOfficePanels(ctx) {
     const closeBtn = el(doc, 'button', 'of-icon-btn');
     closeBtn.type = 'button';
     closeBtn.dataset.action = 'close-boss-hud';
-    closeBtn.setAttribute('aria-label', '收合老闆指令台');
+    closeBtn.setAttribute('aria-label', tr('office.panels.close_deck'));
     closeBtn.append(makeIcon(doc, 'close', 14));
     closeBtn.addEventListener('click', closeBossHud);
 
@@ -1215,8 +1240,8 @@ export function createOfficePanels(ctx) {
       const modelBtn = el(doc, 'button', 'of-btn of-btn-xs');
       modelBtn.type = 'button';
       modelBtn.dataset.action = 'open-model-settings';
-      modelBtn.title = '開啟全域流水線模型與備援設定';
-      modelBtn.append(makeIcon(doc, 'scene', 12), el(doc, 'span', null, '全域模型'));
+      modelBtn.title = tr('topbar.models_title');
+      modelBtn.append(makeIcon(doc, 'scene', 12), el(doc, 'span', null, tr('topbar.models')));
       modelBtn.addEventListener('click', () => state.options.onOpenModelSettings({ pipelineId: state.options.pipelineId, trigger: modelBtn }));
       subControls.append(modelBtn);
       hasSubControls = true;
@@ -1230,7 +1255,7 @@ export function createOfficePanels(ctx) {
     const tabBar = el(doc, 'div', 'of-exec-tabs');
     tabBar.setAttribute('role', 'tablist');
 
-    const overviewTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'overview' ? ' is-active' : ''}`, '指令台');
+    const overviewTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'overview' ? ' is-active' : ''}`, tr('office.panels.tab.overview'));
     overviewTabBtn.type = 'button';
     overviewTabBtn.dataset.bossTab = 'overview';
     overviewTabBtn.setAttribute('aria-pressed', String(bossHudTab === 'overview'));
@@ -1253,10 +1278,10 @@ export function createOfficePanels(ctx) {
     const decTotalAll = decisionsState.totalAll ?? decisionsState.total;
     const decBadge = el(doc, 'span', 'of-exec-tab-badge', decisionsState.loaded ? String(decTotalAll) : '…');
     decBadge.dataset.role = 'decisions-badge';
-    decTabBtn.append(el(doc, 'span', null, '決策記憶庫'), decBadge);
+    decTabBtn.append(el(doc, 'span', null, tr('office.panels.tab.decisions')), decBadge);
     decTabBtn.addEventListener('click', openDecisionsTab);
 
-    const approvalsTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'approvals' ? ' is-active' : ''}`, '待批准');
+    const approvalsTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'approvals' ? ' is-active' : ''}`, tr('office.panels.tab.approvals'));
     approvalsTabBtn.type = 'button';
     approvalsTabBtn.dataset.bossTab = 'approvals';
     approvalsTabBtn.setAttribute('aria-pressed', String(bossHudTab === 'approvals'));
@@ -1264,7 +1289,7 @@ export function createOfficePanels(ctx) {
     badge.dataset.role = 'approval-count';
     approvalsTabBtn.append(badge);
     approvalsTabBtn.addEventListener('click', () => openBossHud('approvals'));
-    const trendsTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'trends' ? ' is-active' : ''}`, '趨勢報表');
+    const trendsTabBtn = el(doc, 'button', `of-exec-tab${bossHudTab === 'trends' ? ' is-active' : ''}`, tr('office.panels.tab.trends'));
     trendsTabBtn.type = 'button';
     trendsTabBtn.dataset.bossTab = 'trends';
     trendsTabBtn.setAttribute('aria-pressed', String(bossHudTab === 'trends'));
@@ -1303,6 +1328,8 @@ export function createOfficePanels(ctx) {
       renderApprovals();
       syncDecisionCounters();
       grid.scrollTop = keepScrollTop;
+      if (restoreHudDetails) restoreHudDetails(bossHudEl);
+      if (savedHudFocus) restoreFocusTarget(bossHudEl, savedHudFocus);
       return;
     }
     if (bossHudTab === 'decisions') {
@@ -1313,7 +1340,7 @@ export function createOfficePanels(ctx) {
       searchInp.name = 'decision_q';
       searchInp.dataset.role = 'decision-search';
       searchInp.value = decisionsState.q;
-      searchInp.placeholder = '搜尋代碼、主題、原則…';
+      searchInp.placeholder = tr('office.panels.dec_search_ph');
       let searchTimer = null;
       searchInp.addEventListener('input', () => {
         const val = searchInp.value;
@@ -1335,7 +1362,7 @@ export function createOfficePanels(ctx) {
           doc,
           'button',
           `of-dec-chip${decisionsState.category === catKey ? ' is-active' : ''}`,
-          catKey ? (DECISION_CAT_ZH[catKey] || catKey) : '全部',
+          catKey ? trMap('office.dec.cat', catKey, DECISION_CAT_ZH) : tr('office.panels.all'),
         );
         cBtn.type = 'button';
         cBtn.dataset.decCategory = catKey;
@@ -1359,6 +1386,7 @@ export function createOfficePanels(ctx) {
       renderApprovals();
       updateBossDecisionResults();
       listWrap.scrollTop = keepScrollTop;
+      if (savedHudFocus) restoreFocusTarget(bossHudEl, savedHudFocus);
       return;
     }
 
@@ -1367,41 +1395,41 @@ export function createOfficePanels(ctx) {
     const kpiDefs = [
       {
         key: 'needs_owner',
-        label: '等你決定',
+        label: tr('office.panels.kpi.owner'),
         val: String(effectiveNeedsOwner),
         hint: effectiveNeedsOwner > 0
-          ? (summary.overdue_cards ? `${summary.overdue_cards} 卡逾期` : `${effectiveNeedsOwner} 項待決定`)
-          : '沒有待決定',
+          ? (summary.overdue_cards ? tr('office.panels.kpi.owner_overdue', { count: summary.overdue_cards }) : tr('office.panels.kpi.owner_some', { count: effectiveNeedsOwner }))
+          : tr('office.panels.kpi.owner_none'),
         tone: effectiveNeedsOwner > 0 ? 'is-gold' : '',
       },
       {
         key: 'blocked_total',
-        label: '卡住',
+        label: tr('office.panels.kpi.blocked'),
         val: String(effectiveBlocked),
         hint: effectiveBlocked > 0
-          ? `卡住 ${effectiveBlocked} 項`
-          : '流程皆暢通',
+          ? tr('office.panels.kpi.blocked_some', { count: effectiveBlocked })
+          : tr('office.panels.kpi.blocked_none'),
         tone: effectiveBlocked > 0 ? 'is-danger' : '',
       },
       {
         key: 'open_tasks',
-        label: '未結',
+        label: tr('office.panels.kpi.open'),
         val: String(summary.open_tasks ?? state.tasks.filter((t) => t.state !== 'closed').length),
-        hint: `執行中 ${summary.running ?? 0} 項`,
+        hint: tr('office.panels.kpi.open_hint', { count: summary.running ?? 0 }),
         tone: '',
       },
       {
         key: 'closed_count',
-        label: `${state.dashboardDays} 天交付`,
+        label: tr('office.panels.kpi.done', { days: state.dashboardDays }),
         val: String(throughput.closed_count ?? 0),
-        hint: `已合併 ${throughput.merged_count ?? 0} 項`,
+        hint: tr('office.panels.kpi.done_hint', { count: throughput.merged_count ?? 0 }),
         tone: 'is-ok',
       },
       {
         key: 'avg_dwell',
-        label: '停留',
+        label: tr('office.panels.kpi.dwell'),
         val: formatDurationZh(throughput.avg_open_dwell_sec),
-        hint: throughput.avg_lead_sec != null ? `平均交付 ${formatDurationZh(throughput.avg_lead_sec)}` : '進行中任務平均停留',
+        hint: throughput.avg_lead_sec != null ? tr('office.panels.kpi.dwell_lead', { dur: formatDurationZh(throughput.avg_lead_sec) }) : tr('office.panels.kpi.dwell_hint'),
         tone: '',
       },
     ];
@@ -1409,7 +1437,7 @@ export function createOfficePanels(ctx) {
       const card = el(doc, 'div', `of-kpi-card ${k.tone}`.trim());
       card.dataset.kpi = k.key;
       card.dataset.hint = k.hint;
-      card.title = `${k.label}：${k.val}（${k.hint}）`;
+      card.title = getLang() === 'en' ? `${k.label}: ${k.val} (${k.hint})` : `${k.label}：${k.val}（${k.hint}）`;
       card.append(
         el(doc, 'span', 'of-kpi-label', k.label),
         el(doc, 'strong', 'of-kpi-val', k.val),
@@ -1426,7 +1454,7 @@ export function createOfficePanels(ctx) {
       const panel = el(doc, 'section', 'of-exec-panel');
       panel.dataset.deckSection = key;
       const headRow = el(doc, 'div', 'of-exec-sec-head');
-      headRow.append(el(doc, 'h3', 'of-exec-sec-title', titleText));
+      headRow.append(el(doc, 'h3', 'of-exec-sec-title', tr(`office.deck.section.${key}`, null, titleText)));
       if (countText) headRow.append(el(doc, 'span', 'of-exec-sec-count', countText));
       panel.append(headRow);
       return { panel, headRow };
@@ -1435,11 +1463,11 @@ export function createOfficePanels(ctx) {
     // Section 1: 等你決定 (nudge or open details right here)
     const attnTotal = attention.length + hiddenAttention;
     const decideTotal = actionableCards.length + attnTotal;
-    const decide = makeSection('decide', '等你決定', `待處理 ${decideTotal} 項`);
+    const decide = makeSection('decide', '等你決定', tr('office.panels.sec_decide_meta', { count: decideTotal }));
     const digestBtn = el(doc, 'button', 'of-exec-digest', '');
     digestBtn.type = 'button';
     digestBtn.dataset.role = 'decisions-digest';
-    digestBtn.title = '開啟決策記憶庫';
+    digestBtn.title = tr('office.panels.open_dec_tip');
     digestBtn.addEventListener('click', openDecisionsTab);
     const asksCount = el(doc, 'span', 'of-exec-sec-count', '');
     asksCount.dataset.role = 'asks-count';
@@ -1480,7 +1508,7 @@ export function createOfficePanels(ctx) {
     pausedZone.append(pausedToggle, pausedList);
     decide.panel.append(pausedZone);
     if (attention.length === 0) {
-      const emptyNote = el(doc, 'p', 'of-muted', dash ? '目前沒有需要你決定的事。' : '正在同步資料…');
+      const emptyNote = el(doc, 'p', 'of-muted', dash ? tr('office.panels.decide_empty') : tr('office.panels.syncing'));
       emptyNote.dataset.role = 'decide-empty';
       decide.panel.append(emptyNote);
     } else {
@@ -1493,7 +1521,7 @@ export function createOfficePanels(ctx) {
         const info = el(doc, 'div', 'of-attn-info');
         const top = el(doc, 'div', 'of-attn-top');
         top.append(
-          el(doc, 'span', `of-pill is-cat-${a.category || 'owner'}`, ATTN_CAT_ZH[a.category] || '關注'),
+          el(doc, 'span', `of-pill is-cat-${a.category || 'owner'}`, a.category ? trMap('office.attn', a.category, ATTN_CAT_ZH) : tr('office.panels.attn_fallback')),
           el(doc, 'strong', 'of-attn-title', a.title || a.task_id),
         );
         const taskObj = state.tasks.find((x) => x.id === a.task_id) || { id: a.task_id, state: a.state };
@@ -1510,14 +1538,14 @@ export function createOfficePanels(ctx) {
         const acts = el(doc, 'div', 'of-attn-actions');
         if (!isDemo && typeof state.handlers.onNudge === 'function') {
           const nudged = state.options.nudgedIds && state.options.nudgedIds.has(a.task_id);
-          const nBtn = el(doc, 'button', 'of-btn of-btn-xs', nudged ? '已催辦' : '催辦');
+          const nBtn = el(doc, 'button', 'of-btn of-btn-xs', nudged ? tr('nudge.done') : tr('nudge.btn'));
           nBtn.type = 'button';
           nBtn.disabled = Boolean(nudged);
           nBtn.addEventListener('click', () => state.handlers.onNudge(taskObj, nBtn));
           acts.append(nBtn);
         }
         if (!isDemo && typeof state.handlers.onOpenTask === 'function') {
-          const dBtn = el(doc, 'button', 'of-btn of-btn-xs', '詳情');
+          const dBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.cards.detail'));
           dBtn.type = 'button';
           dBtn.addEventListener('click', () => state.handlers.onOpenTask(a.task_id));
           acts.append(dBtn);
@@ -1536,7 +1564,7 @@ export function createOfficePanels(ctx) {
       decide.panel.append(list);
       const beyondPreview = Math.max(attnTotal, attention.length) - DECK_ATTENTION_PREVIEW;
       if (beyondPreview > 0) {
-        const moreBtn = el(doc, 'button', 'of-exec-more', deckFoldOpen.attn ? '收合' : `還有 ${beyondPreview} 項`);
+        const moreBtn = el(doc, 'button', 'of-exec-more', deckFoldOpen.attn ? tr('office.hud.collapse') : tr('office.panels.more_items', { count: beyondPreview }));
         moreBtn.type = 'button';
         moreBtn.dataset.action = 'deck-attn-more';
         moreBtn.setAttribute('aria-expanded', String(Boolean(deckFoldOpen.attn)));
@@ -1555,15 +1583,15 @@ export function createOfficePanels(ctx) {
         tasks: state.tasks,
         options: state.options,
       });
-    const health = makeSection('health', '專案健康', dashProjects.length > 0 ? `${dashProjects.length} 個` : '');
+    const health = makeSection('health', '專案健康', dashProjects.length > 0 ? tr('office.panels.proj_cnt', { count: dashProjects.length }) : '');
     if (dashProjects.length === 0) {
       health.panel.append(el(
         doc,
         'p',
         'of-muted',
         hiddenEntries.length > 0
-          ? '目前空桌皆已隱藏，可於下方恢復顯示或直接快速開單自動重現。'
-          : '目前尚無專案統計資料。',
+          ? tr('office.panels.proj_all_hidden')
+          : tr('office.panels.proj_empty'),
       ));
     } else {
       const matrixGrid = el(doc, 'div', 'of-proj-matrix');
@@ -1576,19 +1604,19 @@ export function createOfficePanels(ctx) {
         const top = el(doc, 'div', 'of-proj-top');
         top.append(
           el(doc, 'strong', 'of-proj-name', p.label || p.id),
-          el(doc, 'span', `of-health-pill is-${healthKey}`, HEALTH_ZH[healthKey] || '正常'),
+          el(doc, 'span', `of-health-pill is-${healthKey}`, trMap('office.health', healthKey, HEALTH_ZH)),
         );
         const stats = el(
           doc,
           'div',
           'of-proj-stats',
-          `卡住 ${c.blocked || 0} · 進行 ${c.running || 0} · 未結 ${c.open || 0}`,
+          tr('office.panels.proj_stats', { blocked: c.blocked || 0, running: c.running || 0, open: c.open || 0 }),
         );
         btn.append(top, stats);
         if (p.health_reason) {
           btn.append(el(doc, 'span', 'of-proj-reason', unifyStatusTerms(p.health_reason)));
         }
-        btn.title = `鏡頭飛往 ${p.label || p.id}（近 ${state.dashboardDays} 天交付 ${c.closed_window || 0}）`;
+        btn.title = tr('office.panels.proj_fly_tip', { name: p.label || p.id, days: state.dashboardDays, closed: c.closed_window || 0 });
         btn.addEventListener('click', () => flyToProjectFromDeck(p.id, p.label));
         matrixGrid.append(btn);
       }
@@ -1598,8 +1626,8 @@ export function createOfficePanels(ctx) {
       const hiddenBox = el(doc, 'div', 'of-scene-group');
       hiddenBox.dataset.role = 'deck-hidden-desks';
       const hiddenHead = el(doc, 'div', 'of-exec-sec-head');
-      hiddenHead.append(el(doc, 'strong', 'of-scene-title', `已隱藏空桌 (${hiddenEntries.length})`));
-      const restoreAllBtn = el(doc, 'button', 'of-btn of-btn-xs', '全部恢復');
+      hiddenHead.append(el(doc, 'strong', 'of-scene-title', tr('office.panels.hidden_head', { count: hiddenEntries.length }, '已隱藏空桌')));
+      const restoreAllBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.panels.restore_all_btn', null, '全部恢復'));
       restoreAllBtn.type = 'button';
       restoreAllBtn.dataset.action = 'restore-all-hidden-desks';
       restoreAllBtn.addEventListener('click', () => {
@@ -1609,7 +1637,7 @@ export function createOfficePanels(ctx) {
         });
       });
       hiddenHead.append(restoreAllBtn);
-      const hiddenHint = el(doc, 'p', 'of-muted', '保留歷史與派工設定，有新工作自動重現。');
+      const hiddenHint = el(doc, 'p', 'of-muted', tr('office.panels.hidden_hint'));
       const hiddenList = el(doc, 'ul', 'of-attn-list');
       for (const entry of hiddenEntries) {
         const li = el(doc, 'li', 'of-attn-item');
@@ -1618,7 +1646,7 @@ export function createOfficePanels(ctx) {
         const displayName = entry.label && entry.label !== entry.id ? `${entry.label} (${entry.id})` : entry.id;
         infoBox.append(el(doc, 'strong', 'of-attn-title', displayName));
         const acts = el(doc, 'div', 'of-attn-actions');
-        const restoreBtn = el(doc, 'button', 'of-btn of-btn-xs', '恢復顯示');
+        const restoreBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.panels.restore_btn', null, '恢復顯示'));
         restoreBtn.type = 'button';
         restoreBtn.dataset.action = 'restore-hidden-desk';
         restoreBtn.dataset.project = entry.key;
@@ -1647,7 +1675,7 @@ export function createOfficePanels(ctx) {
       body.id = `of-deck-fold-${key}`;
       toggle.setAttribute('aria-controls', body.id);
       const caret = el(doc, 'span', 'of-exec-fold-caret', '');
-      toggle.append(caret, el(doc, 'span', 'of-exec-fold-title', titleText), el(doc, 'span', 'of-exec-sec-count', countText));
+      toggle.append(caret, el(doc, 'span', 'of-exec-fold-title', tr(`office.panels.fold.${key}`, null, titleText)), el(doc, 'span', 'of-exec-sec-count', countText));
       const apply = () => {
         const open = Boolean(deckFoldOpen[key]);
         toggle.setAttribute('aria-expanded', String(open));
@@ -1665,9 +1693,9 @@ export function createOfficePanels(ctx) {
       return wrap;
     };
 
-    const groupFold = makeFold('groups', '需求群組', `${activeGroups.length} 組`, (body) => {
+    const groupFold = makeFold('groups', '需求群組', tr('office.panels.fold.groups_cnt', { count: activeGroups.length }), (body) => {
       if (activeGroups.length === 0) {
-        body.append(el(doc, 'p', 'of-muted', '目前沒有進行中的需求群組。'));
+        body.append(el(doc, 'p', 'of-muted', tr('office.panels.fold.groups_empty')));
         return;
       }
       const gList = el(doc, 'div', 'of-grp-list');
@@ -1692,7 +1720,7 @@ export function createOfficePanels(ctx) {
         bar.append(fill);
         barWrap.append(bar, el(doc, 'span', 'of-grp-pct', `${merged}/${total} PR (${pct}%)`));
         const bnText = g.bottleneck?.reason_zh
-          ? `瓶頸：${unifyStatusTerms(g.bottleneck.reason_zh)}`
+          ? tr('group.bottleneck', { pos: '', reason: getLang() === 'en' ? (localizeBottleneckReason(g.bottleneck) || unifyStatusTerms(g.bottleneck.reason_zh)) : unifyStatusTerms(g.bottleneck.reason_zh) })
           : unifyStatusTerms(g.bottleneck_summary || '目前進度正常');
         row.append(headRow, barWrap, el(doc, 'span', 'of-grp-bn' + (g.bottleneck ? ' is-warn' : ''), bnText));
         row.addEventListener('click', () => {
@@ -1748,7 +1776,7 @@ export function createOfficePanels(ctx) {
     dispatchForm.noValidate = true;
     const dispHead = el(doc, 'div', 'of-exec-disp-head');
     const dLabel = el(doc, 'span', 'of-exec-disp-label');
-    dLabel.append(makeIcon(doc, 'bolt', 13), el(doc, 'span', null, '快速開單'));
+    dLabel.append(makeIcon(doc, 'bolt', 13), el(doc, 'span', null, tr('office.panels.quick_create', null, '快速開單')));
     dispHead.append(dLabel);
 
     const catalog = buildProjectCatalog(state.tasks, state.options);
@@ -1761,7 +1789,7 @@ export function createOfficePanels(ctx) {
     const pSel = createOfficeSelect({
       id: 'of-boss-dispatch-project',
       name: 'project',
-      ariaLabel: '專案',
+      ariaLabel: tr('filter.project'),
       options: catalog.map((p) => ({
         value: p.id,
         label: p.label && p.label !== p.id ? `${p.label} (${p.id})` : p.id,
@@ -1781,12 +1809,12 @@ export function createOfficePanels(ctx) {
     const prioSel = createOfficeSelect({
       id: 'of-boss-dispatch-priority',
       name: 'priority',
-      ariaLabel: '優先度',
+      ariaLabel: tr('filter.priority'),
       options: [
-        { value: '0', label: 'P0 緊急' },
-        { value: '1', label: 'P1 優先' },
-        { value: '2', label: 'P2 一般' },
-        { value: '3', label: 'P3 低' },
+        { value: '0', label: tr('priority.0') },
+        { value: '1', label: tr('priority.1') },
+        { value: '2', label: tr('priority.2') },
+        { value: '3', label: tr('priority.3') },
       ],
       value: bossDispatchDraft.priority || '1',
       compact: true,
@@ -1806,10 +1834,10 @@ export function createOfficePanels(ctx) {
     const destSel = createOfficeSelect({
       id: 'of-boss-dispatch-stage',
       name: 'stage',
-      ariaLabel: '派單目標',
+      ariaLabel: tr('office.panels.dest_aria'),
       options: [
-        { value: 'spec', label: `送${specRoomLabel}（規劃）` },
-        { value: 'dev', label: `直送${podRoomLabel}（開發）` },
+        { value: 'spec', label: tr('office.panels.dest_spec', { room: specRoomLabel }) },
+        { value: 'dev', label: tr('office.panels.dest_dev', { room: podRoomLabel }) },
       ],
       value: bossDispatchDraft.stage || 'spec',
       compact: true,
@@ -1828,13 +1856,14 @@ export function createOfficePanels(ctx) {
 
     const titleInp = el(doc, 'input', 'of-input of-input-grow');
     titleInp.name = 'title';
+    titleInp.dataset.role = 'boss-dispatch-title';
     titleInp.type = 'text';
     titleInp.maxLength = 120;
     titleInp.value = bossDispatchDraft.title || '';
-    titleInp.placeholder = '任務標題…';
-    titleInp.setAttribute('aria-label', '任務標題');
+    titleInp.placeholder = tr('office.panels.title_ph');
+    titleInp.setAttribute('aria-label', tr('office.panels.title_aria'));
 
-    const sendBtn = el(doc, 'button', 'of-btn of-btn-gold', '簽核派發');
+    const sendBtn = el(doc, 'button', 'of-btn of-btn-gold', tr('office.panels.sign_dispatch'));
     sendBtn.type = 'submit';
     sendBtn.disabled = isDemo;
 
@@ -1859,7 +1888,7 @@ export function createOfficePanels(ctx) {
       const priority = Number(prioSel.getValue());
       const stage = destSel.getValue() || 'spec';
       if (!title || !project) {
-        dispErr.textContent = '請先輸入任務標題';
+        dispErr.textContent = tr('office.panels.err_title_req');
         dispErr.hidden = false;
         titleInp.focus({ preventScroll: true });
         return;
@@ -1874,21 +1903,21 @@ export function createOfficePanels(ctx) {
         if (typeof state.handlers.onDispatch === 'function') {
           const res = await state.handlers.onDispatch({ project, title, priority, stage });
           if (res && res.ok === false) {
-            throw new Error(res.message || '開單失敗，請再試一次');
+            throw new Error(res.message || tr('office.panels.err_create'));
           }
         } else {
           triggerInstantDispatchCourier(project, stage, title, priority, null);
         }
         sim.celebrateBossSuccess();
         // The deck stays open after a sign-off: the next order is one line away
-        showFloorToast(`已簽核派發：${title}`);
+        showFloorToast(tr('office.panels.toast_dispatched', { title }));
       } catch (err) {
         if (!bossDispatchDraft.title) bossDispatchDraft.title = rawTitle;
         const liveInp = titleInp.isConnected !== false ? titleInp : bossHudEl.querySelector('.of-exec-dispatch input');
         if (liveInp && !liveInp.value) liveInp.value = rawTitle;
         const liveErr = dispErr.isConnected !== false ? dispErr : bossHudEl.querySelector('[data-role="boss-dispatch-error"]');
         if (liveErr) {
-          liveErr.textContent = err?.message || '開單失敗，請再試一次';
+          liveErr.textContent = err?.message || tr('office.panels.err_create');
           liveErr.hidden = false;
         }
       } finally {

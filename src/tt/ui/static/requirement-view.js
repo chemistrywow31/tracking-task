@@ -2,6 +2,8 @@
 // Pure native ES Module using strict DOM APIs (createElement / textContent) only.
 // Zero HTML string injection, zero Unicode So symbols, zero native <select>, zero external URLs.
 
+import { getLang, stateLabel, t } from './i18n.js';
+
 export const REQ_STATE_ZH = Object.freeze({
   draft: '草稿',
   waiting: '等待前置',
@@ -106,6 +108,22 @@ export function formatPrOrderLabel(input, total = null) {
   return text.startsWith('PR ') ? text : `PR ${text}`;
 }
 
+function reqStateLabel(st) {
+  if (!st) return t('state.unknown');
+  if (getLang() !== 'en') return REQ_STATE_ZH[st] || st;
+  return stateLabel(st);
+}
+
+function reqStatusLabel(st) {
+  const k = ['draft', 'active', 'done', 'archived'].includes(st) ? st : 'active';
+  return t(`group.status.${k}`);
+}
+
+function reqRoleLabel(role) {
+  const k = ['spec', 'impl', 'test', 'docs', 'ops', 'review', 'chore'].includes(role) ? role : '';
+  return k ? t(`group.role.${k}`) : '';
+}
+
 /**
  * Unified completion progress formatter, clearly distinct from PR k/n order badges.
  */
@@ -113,7 +131,7 @@ export function formatCompletionLabel(completedCount, totalCount) {
   const total = posInt(totalCount);
   if (!total) return '';
   const done = Math.min(total, Math.max(0, nonNegInt(completedCount) ?? 0));
-  return `已完成 ${done}/${total}`;
+  return t('req.completed', { done, total });
 }
 
 /**
@@ -357,7 +375,7 @@ export function renderRequirementBadge(doc, task, options = {}) {
     wrap.append(mk(doc, 'span', 'req-pr-pill mono', `#${req.pr}`));
   }
 
-  const titleText = showPrefix ? `原始需求：${req.title}` : req.title;
+  const titleText = showPrefix ? t('req.origin_prefix', { title: req.title }) : req.title;
   const titleEl = mk(doc, 'span', 'req-origin-title', titleText);
   titleEl.title = req.title;
   wrap.append(titleEl);
@@ -376,7 +394,7 @@ export function renderRequirementBadge(doc, task, options = {}) {
     const toggleBtn = mkBtn(
       doc,
       `req-expand-btn${isExpanded ? ' is-open' : ''}`,
-      isExpanded ? '收合同組' : '展開同組',
+      t(isExpanded ? 'req.expand_close' : 'req.expand_open'),
       (e) => {
         if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
         options.onToggleExpand(req, task);
@@ -408,7 +426,7 @@ export function renderRequirementExpandPanel(doc, task, options = {}) {
 
   if (req.splitRationale) {
     const rat = mk(doc, 'p', 'req-expand-rationale');
-    rat.append(mk(doc, 'span', 'req-field-label', '拆單理由：'), mk(doc, 'span', null, req.splitRationale));
+    rat.append(mk(doc, 'span', 'req-field-label', t('board.split_rationale_prefix')), mk(doc, 'span', null, req.splitRationale));
     panel.append(rat);
   }
 
@@ -417,14 +435,14 @@ export function renderRequirementExpandPanel(doc, task, options = {}) {
       doc,
       'p',
       'req-expand-note',
-      `直接兄弟序號 PR ${req.directOrderIndex}/${req.directOrderTotal} · 根需求共 ${req.orderTotal} 顆 PR`,
+      t('req.direct_sibling_note', { idx: req.directOrderIndex, directTotal: req.directOrderTotal, total: req.orderTotal }),
     ));
   }
 
   if (req.members.length > 0) {
     const head = mk(doc, 'div', 'req-expand-subhead');
     head.append(
-      mk(doc, 'span', 'req-field-label', '同組兄弟 PR'),
+      mk(doc, 'span', 'req-field-label', t('req.siblings_heading')),
       mk(doc, 'span', 'req-prog-pill mono', formatCompletionLabel(req.completedCount, req.orderTotal || req.members.length)),
     );
     panel.append(head);
@@ -449,9 +467,9 @@ export function renderRequirementExpandPanel(doc, task, options = {}) {
       } else {
         left.append(mk(doc, 'span', 'req-member-name', m.title));
       }
-      if (m.isCurrent) left.append(mk(doc, 'span', 'req-current-pill', '目前'));
+      if (m.isCurrent) left.append(mk(doc, 'span', 'req-current-pill', t('req.current')));
       const right = mk(doc, 'div', 'req-member-right');
-      right.append(mk(doc, 'span', `req-state-pill is-${m.state || 'ready'}`, REQ_STATE_ZH[m.state] || m.state || '未知'));
+      right.append(mk(doc, 'span', `req-state-pill is-${m.state || 'ready'}`, reqStateLabel(m.state)));
       li.append(left, right);
       ul.append(li);
     }
@@ -460,15 +478,15 @@ export function renderRequirementExpandPanel(doc, task, options = {}) {
 
   const foot = mk(doc, 'div', 'req-expand-foot');
   if (req.hasOriginalQuote) {
-    foot.append(mk(doc, 'span', 'req-quote-flag is-saved', '已保存原始需求原話（點開詳情查看）'));
+    foot.append(mk(doc, 'span', 'req-quote-flag is-saved', t('req.quote_saved')));
   } else if (req.parentId || req.rootTaskId) {
-    foot.append(mk(doc, 'span', 'req-quote-flag is-missing', '未保存原始需求全文'));
+    foot.append(mk(doc, 'span', 'req-quote-flag is-missing', t('req.quote_missing')));
     const directId = req.parentId || req.rootTaskId;
     const directTitle = req.parentId ? req.parentTitle : req.rootTaskTitle;
     const directExists = req.parentId ? req.parentExists : req.rootExists;
     if (directId) {
       if (directExists && onOpenTask) {
-        const pLink = mkBtn(doc, 'req-parent-link', `父任務：${directTitle || directId}`, (e) => {
+        const pLink = mkBtn(doc, 'req-parent-link', t('req.parent_label', { label: directTitle || directId }), (e) => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
           onOpenTask(directId);
         });
@@ -479,14 +497,14 @@ export function renderRequirementExpandPanel(doc, task, options = {}) {
           doc,
           'span',
           'grp-drawer-muted req-parent-missing',
-          directExists ? `父任務：${directTitle || directId}` : `父任務：${directId}（不存在）`,
+          directExists ? t('req.parent_label', { label: directTitle || directId }) : t('req.parent_missing', { id: directId }),
         );
         foot.append(pTxt);
       }
     }
     if (req.rootTaskId && req.parentId && req.rootTaskId !== req.parentId) {
       if (req.rootExists && onOpenTask) {
-        const rLink = mkBtn(doc, 'req-root-link', `根需求：${req.rootTaskTitle || req.rootTaskId}`, (e) => {
+        const rLink = mkBtn(doc, 'req-root-link', t('req.root_label', { label: req.rootTaskTitle || req.rootTaskId }), (e) => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
           onOpenTask(req.rootTaskId);
         });
@@ -497,7 +515,7 @@ export function renderRequirementExpandPanel(doc, task, options = {}) {
           doc,
           'span',
           'grp-drawer-muted req-root-missing',
-          req.rootExists ? `根需求：${req.rootTaskTitle || req.rootTaskId}` : `根需求：${req.rootTaskId}（不存在）`,
+          req.rootExists ? t('req.root_label', { label: req.rootTaskTitle || req.rootTaskId }) : t('req.root_missing', { id: req.rootTaskId }),
         ));
       }
     }
@@ -525,20 +543,20 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
   card.dataset.reqSource = req.source;
 
   const head = mk(doc, 'div', 'grp-drawer-head');
-  head.append(mk(doc, 'h3', null, req.source === 'formal' ? '所屬需求群組' : '所屬原始需求'));
+  head.append(mk(doc, 'h3', null, t(req.source === 'formal' ? 'req.detail_formal' : 'req.detail_split')));
   const headActs = mk(doc, 'div', 'req-detail-actions');
   if (req.source === 'formal' && onOpenGroup) {
-    headActs.append(mkBtn(doc, 'tt-btn grp-jump-btn', '查看此群組', () => onOpenGroup(req.id)));
+    headActs.append(mkBtn(doc, 'tt-btn grp-jump-btn', t('req.jump_group'), () => onOpenGroup(req.id)));
   }
   const directParentId = req.parentId || req.rootTaskId;
   const directParentExists = req.parentId ? req.parentExists : req.rootExists;
   if (directParentId && directParentExists && onOpenTask && directParentId !== String(task.id || '')) {
-    const pBtn = mkBtn(doc, 'tt-btn grp-jump-btn', '查看父任務', () => onOpenTask(directParentId));
+    const pBtn = mkBtn(doc, 'tt-btn grp-jump-btn', t('req.jump_parent'), () => onOpenTask(directParentId));
     pBtn.dataset.parentTaskJump = directParentId;
     headActs.append(pBtn);
   }
   if (req.rootTaskId && req.parentId && req.rootTaskId !== req.parentId && req.rootExists && onOpenTask && req.rootTaskId !== String(task.id || '')) {
-    const rBtn = mkBtn(doc, 'tt-btn grp-jump-btn', '查看根需求', () => onOpenTask(req.rootTaskId));
+    const rBtn = mkBtn(doc, 'tt-btn grp-jump-btn', t('req.jump_root'), () => onOpenTask(req.rootTaskId));
     rBtn.dataset.rootTaskJump = req.rootTaskId;
     headActs.append(rBtn);
   }
@@ -548,7 +566,7 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
   const titleRow = mk(doc, 'p', 'grp-drawer-title req-detail-title');
   titleRow.append(mk(doc, 'strong', null, req.title));
   if (req.project) titleRow.append(mk(doc, 'span', 'grp-proj', req.project));
-  if (req.status) titleRow.append(mk(doc, 'span', `grp-status st-${req.status}`, REQ_STATUS_ZH[req.status] || '推進中'));
+  if (req.status) titleRow.append(mk(doc, 'span', `grp-status st-${req.status}`, reqStatusLabel(req.status)));
   if (req.orderLabel) titleRow.append(mk(doc, 'span', 'req-order-pill mono', req.orderLabel));
   if (req.orderTotal > 0) {
     titleRow.append(mk(doc, 'span', 'req-prog-pill mono', formatCompletionLabel(req.completedCount, req.orderTotal)));
@@ -556,9 +574,9 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
   card.append(titleRow);
 
   const metaBits = [];
-  if (req.role && REQ_ROLE_ZH[req.role]) metaBits.push(`角色：${REQ_ROLE_ZH[req.role]}`);
+  if (req.role && REQ_ROLE_ZH[req.role]) metaBits.push(t('req.role_meta', { role: reqRoleLabel(req.role) }));
   if (req.directOrderIndex && req.directOrderTotal && req.orderTotal > 0 && req.directOrderTotal !== req.orderTotal) {
-    metaBits.push(`直接兄弟：PR ${req.directOrderIndex}/${req.directOrderTotal}`);
+    metaBits.push(t('req.direct_meta', { idx: req.directOrderIndex, total: req.directOrderTotal }));
   }
   if (req.pr) metaBits.push(`PR #${req.pr}`);
   if (metaBits.length > 0) {
@@ -567,12 +585,12 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
 
   if (req.splitRationale) {
     const p = mk(doc, 'p', 'grp-drawer-line');
-    p.append(mk(doc, 'span', 'grp-label', '拆單理由：'), mk(doc, 'span', null, req.splitRationale));
+    p.append(mk(doc, 'span', 'grp-label', t('board.split_rationale_prefix')), mk(doc, 'span', null, req.splitRationale));
     card.append(p);
   }
   if (req.splitCriteria) {
     const p = mk(doc, 'p', 'grp-drawer-line');
-    p.append(mk(doc, 'span', 'grp-label', '拆解基準：'), mk(doc, 'span', null, req.splitCriteria));
+    p.append(mk(doc, 'span', 'grp-label', t('req.criteria_prefix')), mk(doc, 'span', null, req.splitCriteria));
     card.append(p);
   }
 
@@ -581,19 +599,20 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
   if (req.originalQuote.trim()) {
     const det = mk(doc, 'details', 'grp-drawer-quote req-detail-quote');
     det.open = true;
-    det.append(mk(doc, 'summary', null, '原始需求原話'), mk(doc, 'blockquote', 'grp-quote-text', req.originalQuote));
+    det.append(mk(doc, 'summary', null, t('group.quote.head')), mk(doc, 'blockquote', 'grp-quote-text', req.originalQuote));
     quoteBox.append(det);
   } else {
     const missing = mk(doc, 'div', 'req-quote-missing');
     missing.dataset.quoteMissing = '1';
-    missing.append(mk(doc, 'span', 'req-quote-missing-text', '未保存原始需求全文'));
+    missing.append(mk(doc, 'span', 'req-quote-missing-text', t('req.quote_missing')));
     const directId = req.parentId || req.rootTaskId;
     const directTitle = req.parentId ? req.parentTitle : req.rootTaskTitle;
     const directExists = req.parentId ? req.parentExists : req.rootExists;
+    const paren = (titleStr, idStr) => (getLang() === 'en' ? `${titleStr} (${idStr})` : `${titleStr}（${idStr}）`);
     if (directId && directId !== String(task.id || '')) {
-      const parentLabel = directTitle ? `${directTitle}（${directId}）` : directId;
+      const parentLabel = directTitle ? paren(directTitle, directId) : directId;
       if (directExists && onOpenTask) {
-        const jump = mkBtn(doc, 'req-parent-link', `查看父任務：${parentLabel}`, () => onOpenTask(directId));
+        const jump = mkBtn(doc, 'req-parent-link', t('req.jump_parent_named', { label: parentLabel }), () => onOpenTask(directId));
         jump.dataset.parentTaskJump = directId;
         missing.append(jump);
       } else {
@@ -601,14 +620,14 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
           doc,
           'span',
           'grp-drawer-muted req-parent-missing',
-          directExists ? `父任務：${parentLabel}` : `父任務：${directId}（不存在）`,
+          directExists ? t('req.parent_label', { label: parentLabel }) : t('req.parent_missing', { id: directId }),
         ));
       }
     }
     if (req.rootTaskId && req.parentId && req.rootTaskId !== req.parentId && req.rootTaskId !== String(task.id || '')) {
-      const rootLabel = req.rootTaskTitle ? `${req.rootTaskTitle}（${req.rootTaskId}）` : req.rootTaskId;
+      const rootLabel = req.rootTaskTitle ? paren(req.rootTaskTitle, req.rootTaskId) : req.rootTaskId;
       if (req.rootExists && onOpenTask) {
-        const rJump = mkBtn(doc, 'req-root-link', `查看根需求：${rootLabel}`, () => onOpenTask(req.rootTaskId));
+        const rJump = mkBtn(doc, 'req-root-link', t('req.jump_root_named', { label: rootLabel }), () => onOpenTask(req.rootTaskId));
         rJump.dataset.rootTaskJump = req.rootTaskId;
         missing.append(rJump);
       } else {
@@ -616,7 +635,7 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
           doc,
           'span',
           'grp-drawer-muted req-root-missing',
-          req.rootExists ? `根需求：${rootLabel}` : `根需求：${req.rootTaskId}（不存在）`,
+          req.rootExists ? t('req.root_label', { label: rootLabel }) : t('req.root_missing', { id: req.rootTaskId }),
         ));
       }
     }
@@ -626,7 +645,7 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
 
   if (req.refinedSpec.trim()) {
     const specWrap = mk(doc, 'div', 'req-detail-spec');
-    specWrap.append(mk(doc, 'h4', 'req-section-sub', '精煉規格'));
+    specWrap.append(mk(doc, 'h4', 'req-section-sub', t('req.spec_heading')));
     const specBody = mk(doc, 'div', 'grp-md req-spec-body');
     if (renderMarkdown) renderMarkdown(specBody, req.refinedSpec);
     else specBody.textContent = req.refinedSpec;
@@ -638,7 +657,7 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
     const sibWrap = mk(doc, 'div', 'req-detail-members');
     const sibHead = mk(doc, 'div', 'req-detail-members-head');
     sibHead.append(
-      mk(doc, 'h4', 'req-section-sub', '同組兄弟 PR'),
+      mk(doc, 'h4', 'req-section-sub', t('req.siblings_heading')),
       mk(doc, 'span', 'req-prog-pill mono', formatCompletionLabel(req.completedCount, req.orderTotal || req.members.length)),
     );
     sibWrap.append(sibHead);
@@ -662,13 +681,13 @@ export function renderRequirementDetailCard(doc, task, options = {}) {
       } else {
         left.append(mk(doc, 'span', 'req-member-name', m.title));
       }
-      if (m.isCurrent) left.append(mk(doc, 'span', 'req-current-pill', '目前'));
+      if (m.isCurrent) left.append(mk(doc, 'span', 'req-current-pill', t('req.current')));
       const right = mk(doc, 'div', 'req-member-right');
-      right.append(mk(doc, 'span', `req-state-pill is-${m.state || 'ready'}`, REQ_STATE_ZH[m.state] || m.state || '未知'));
+      right.append(mk(doc, 'span', `req-state-pill is-${m.state || 'ready'}`, reqStateLabel(m.state)));
       top.append(left, right);
       li.append(top);
       if (m.splitRationale) {
-        li.append(mk(doc, 'p', 'req-member-rationale', `拆單理由：${m.splitRationale}`));
+        li.append(mk(doc, 'p', 'req-member-rationale', `${t('board.split_rationale_prefix')}${m.splitRationale}`));
       }
       ul.append(li);
     }

@@ -113,8 +113,12 @@ export function captureFocusTarget(root, doc = root?.ownerDocument) {
     agentId: agentWrap?.dataset?.agentId || '',
     bossTab: ds.bossTab || '',
     days: ds.days || '',
+    role: ds.role || '',
     tag: String(active.tagName || '').toUpperCase(),
-    name: typeof active.getAttribute === 'function' ? (active.getAttribute('name') || '') : '',
+    name: active.name || (typeof active.getAttribute === 'function' ? (active.getAttribute('name') || '') : ''),
+    selectionStart: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+    selectionEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+    selectionDirection: typeof active.selectionDirection === 'string' ? active.selectionDirection : null,
   };
 }
 
@@ -157,10 +161,21 @@ export function restoreFocusTarget(root, saved) {
       }
       return true;
     }
+    if (saved.tag === 'INPUT' || saved.tag === 'TEXTAREA') {
+      if (String(n.tagName || '').toUpperCase() !== saved.tag) return false;
+      if (saved.role && ds.role === saved.role) return true;
+      if (saved.name && (n.name || (typeof n.getAttribute === 'function' ? n.getAttribute('name') : '')) === saved.name) return true;
+      return false;
+    }
     return false;
   });
   if (match && typeof match.focus === 'function') {
     match.focus({ preventScroll: true });
+    if (saved.selectionStart !== null && typeof match.setSelectionRange === 'function') {
+      try {
+        match.setSelectionRange(saved.selectionStart, saved.selectionEnd ?? saved.selectionStart, saved.selectionDirection || undefined);
+      } catch { /* non-selectable input type */ }
+    }
     return true;
   }
   return false;

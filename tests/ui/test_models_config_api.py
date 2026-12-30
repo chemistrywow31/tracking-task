@@ -343,19 +343,19 @@ class ModelsApiTests(unittest.TestCase):
             codex_items[0],
             {
                 "runner": "codex",
-                "model": "gpt-6.3-astra",
+                "model": "gpt-5.4",
                 "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
             },
         )
 
-        # Save global config with codex/gpt-6.3-astra and agy + claude-code fallbacks
+        # Save global config with codex/gpt-5.4 and agy + gemini-cli fallbacks
         global_cfg = default_model_config()
         global_cfg["default"] = {
             "runner": "codex",
-            "model": "gpt-6.3-astra",
+            "model": "gpt-5.4",
             "effort": "high",
             "fallback": [
-                {"runner": "agy", "model": "gemini-4-neon", "effort": "medium"},
+                {"runner": "agy", "model": "gemini-2.5-pro", "effort": "medium"},
                 {"runner": "gemini-cli", "model": "gemini-2.5-pro", "effort": "default"},
             ],
         }
@@ -363,16 +363,16 @@ class ModelsApiTests(unittest.TestCase):
 
         expected_primary = {
             "agent": "codex",
-            "model": "gpt-6.3-astra",
+            "model": "gpt-5.4",
             "effort": "high",
-            "cli_args": ["--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high"],
+            "cli_args": ["--agent", "codex", "--model", "gpt-5.4", "--effort", "high"],
         }
         expected_fallbacks = [
             {
                 "agent": "antigravity",
-                "model": "gemini-4-neon",
+                "model": "gemini-2.5-pro",
                 "effort": "medium",
-                "cli_args": ["--agent", "antigravity", "--model", "gemini-4-neon", "--effort", "medium"],
+                "cli_args": ["--agent", "antigravity", "--model", "gemini-2.5-pro", "--effort", "medium"],
             },
             {
                 "agent": "gemini",
@@ -440,47 +440,91 @@ class ModelsApiTests(unittest.TestCase):
         self.assertEqual(restored["orca_launch"], expected_primary)
         self.assertEqual(restored["fallback_launches"], expected_fallbacks)
 
-    def test_h7_old_catalog_normalizes_codex_astra_first_with_six_efforts(self):
-        canonical_astra = {
-            "runner": "codex",
-            "model": "gpt-6.3-astra",
-            "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    def test_catalog_suggestions_across_missing_example_fixture_and_custom_sources(self):
+        internal_codenames = {
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gemini-4-neon",
+            "claude-opus-5-5",
         }
-        base_doc = json.loads(self.srv.catalog_path.read_text(encoding="utf-8"))
-        codex_harness = next(h for h in base_doc["harnesses"] if h["id"] == "codex")
-        astra_entry = next(m for m in codex_harness["models"] if m["id"] == "gpt-6.3-astra")
-        others = [m for m in codex_harness["models"] if m["id"] != "gpt-6.3-astra"]
+        example_path = BIN.parent / "examples" / "model-catalog.example.json"
+        orig_catalog_path = self.srv.catalog_path
 
-        scenarios = (
-            ("missing_astra", others),
-            ("astra_not_first", [others[0], astra_entry, *others[1:]]),
-            (
-                "astra_incomplete_efforts",
-                [
-                    {**astra_entry, "efforts": astra_entry["efforts"][:2]},
-                    *others,
+        # 1) Missing catalog -> built-in public mainstream suggestions (Codex first is gpt-5.4)
+        missing_path = self.root / "no-such-catalog.json"
+        self.srv.catalog_path = missing_path
+        no_cat = self.call(GLOBAL)
+        no_cat_codex = [item for item in no_cat["catalog"] if item["runner"] == "codex"]
+        self.assertEqual(no_cat_codex[0]["model"], "gpt-5.4")
+        self.assertTrue(internal_codenames.isdisjoint({item["model"] for item in no_cat["catalog"]}))
+
+        # 2) Standard --init-config template (examples/model-catalog.example.json)
+        example_copy = self.root / "example-catalog.json"
+        shutil.copyfile(example_path, example_copy)
+        example_copy.chmod(0o600)
+        self.srv.catalog_path = example_copy
+        ex_resp = self.call(GLOBAL)
+        self.assertEqual(ex_resp["legacy_catalog_status"], "ok")
+        self.assertEqual(ex_resp["catalog"], no_cat["catalog"])
+        self.assertTrue(internal_codenames.isdisjoint({item["model"] for item in ex_resp["catalog"]}))
+
+        # 3) Sandbox fixtures catalog (fixtures/catalog.sample.json)
+        self.srv.catalog_path = orig_catalog_path
+        fx_resp = self.call(GLOBAL)
+        self.assertEqual(fx_resp["legacy_catalog_status"], "ok")
+        self.assertEqual(fx_resp["catalog"], no_cat["catalog"])
+        self.assertTrue(internal_codenames.isdisjoint({item["model"] for item in fx_resp["catalog"]}))
+
+        # 4) User custom catalog -> custom IDs & order preserved verbatim, zero forced injection
+        custom_doc = json.loads(orig_catalog_path.read_text(encoding="utf-8"))
+        codex_harness = next(h for h in custom_doc["harnesses"] if h["id"] == "codex")
+        custom_models = [
+            {
+                "id": "custom-model-v2",
+                "label": "custom-model-v2",
+                "resolves_to": "custom-model-v2",
+                "verified": True,
+                "source": "custom",
+                "unavailable_until": None,
+                "unavailable_reason": None,
+                "efforts": [
+                    {"id": "low", "cli_model": "custom-model-v2", "cli_effort": "low", "verified": True, "source": "custom"},
+                    {"id": "high", "cli_model": "custom-model-v2", "cli_effort": "high", "verified": True, "source": "custom"},
                 ],
-            ),
+            },
+            {
+                "id": "custom-model-v1",
+                "label": "custom-model-v1",
+                "resolves_to": "custom-model-v1",
+                "verified": True,
+                "source": "custom",
+                "unavailable_until": None,
+                "unavailable_reason": None,
+                "efforts": [
+                    {"id": "medium", "cli_model": "custom-model-v1", "cli_effort": "medium", "verified": True, "source": "custom"},
+                ],
+            },
+        ]
+        codex_harness["models"] = custom_models
+        custom_doc["defaults"]["projects"] = {}
+        custom_path = self.root / "custom-catalog.json"
+        raw_before = json.dumps(custom_doc)
+        custom_path.write_text(raw_before, encoding="utf-8")
+        custom_path.chmod(0o600)
+        self.srv.catalog_path = custom_path
+        custom_resp = self.call(GLOBAL)
+        custom_codex = [item for item in custom_resp["catalog"] if item["runner"] == "codex"]
+        self.assertEqual(
+            custom_codex,
+            [
+                {"runner": "codex", "model": "custom-model-v2", "efforts": ["low", "high"]},
+                {"runner": "codex", "model": "custom-model-v1", "efforts": ["medium"]},
+            ],
         )
-        for label, codex_models in scenarios:
-            with self.subTest(scenario=label):
-                doc = json.loads(json.dumps(base_doc))
-                next(h for h in doc["harnesses"] if h["id"] == "codex")["models"] = codex_models
-                raw_before = json.dumps(doc)
-                self.srv.catalog_path.write_text(raw_before, encoding="utf-8")
-                self.srv.catalog_path.chmod(0o600)
-                resp = self.call(GLOBAL)
-                codex_items = [item for item in resp["catalog"] if item["runner"] == "codex"]
-                self.assertEqual(codex_items[0], canonical_astra)
-                self.assertEqual(
-                    sum(1 for item in codex_items if item["model"] == "gpt-6.3-astra"),
-                    1,
-                )
-                self.assertEqual(
-                    [item["model"] for item in codex_items[1:]],
-                    [m["id"] for m in others],
-                )
-                self.assertEqual(self.srv.catalog_path.read_text(encoding="utf-8"), raw_before)
+        self.assertTrue(internal_codenames.isdisjoint({item["model"] for item in custom_resp["catalog"]}))
+        self.assertEqual(custom_path.read_text(encoding="utf-8"), raw_before)
+        self.srv.catalog_path = orig_catalog_path
 
     def test_legacy_catalog_status_reports_ok_missing_invalid_and_permission(self):
         ok_resp = self.call(GLOBAL)

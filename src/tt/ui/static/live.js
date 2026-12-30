@@ -8,6 +8,7 @@
 // goes to onSense (the caller refetches /api/sense, a few hundred bytes) and never to onChanged.
 
 import { tryReadJsonResponse } from './http-json.js';
+import { formatWaitAge, t } from './i18n.js';
 
 export const POLL_MS = 15000;
 export const CHANGE_DEBOUNCE_MS = 500;
@@ -108,7 +109,6 @@ export function createHandoffFeed({ load, limit = 30, nowMs = () => Date.now() }
 }
 const MAX_BACKOFF_MS = 30000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const FULL_MESSAGE = '即時更新的連線已滿，畫面會改成每 15 秒自動更新。';
 
 // 2 s, 4 s, 8 s, 16 s, then 30 s at most, each with ±20% jitter.
 export function computeBackoffMs(attempt, rng = Math.random) {
@@ -117,7 +117,7 @@ export function computeBackoffMs(attempt, rng = Math.random) {
 }
 
 export function formatDisconnectMessage(seconds) {
-  return `即時更新斷線，${Math.max(0, Math.ceil(seconds))} 秒後重連。你正在編的內容都還在。`;
+  return t('live.disconnect', { seconds: Math.max(0, Math.ceil(seconds)) });
 }
 
 const pad = n => String(n).padStart(2, '0');
@@ -154,7 +154,7 @@ export function createAssetReloadGuard({
       reload();
       return true;
     }
-    onNotice('偵測到介面更新，正在載入新版…');
+    onNotice(t('live.asset_reloading'));
     timer = setTimeoutImpl(() => {
       timer = null;
       reload();
@@ -281,7 +281,7 @@ export function createLiveClient({
     senseTimer = win.setTimeout(flushSense, Math.max(0, senseDebounceMs));
   }
 
-  const status = extra => onStatus({ state, lastAt, ...(state === 'polling' ? { message: FULL_MESSAGE } : {}), ...extra });
+  const status = extra => onStatus({ state, lastAt, ...(state === 'polling' ? { message: t('live.full_message') } : {}), ...extra });
   const clearTimers = () => {
     for (const t of [retryTimer, countdownTimer, pollTimer, hiddenTimer]) if (t) win.clearTimeout(t);
     retryTimer = countdownTimer = pollTimer = hiddenTimer = null;
@@ -445,26 +445,28 @@ function reconnectIcon(doc) {
   return svg;
 }
 
-const PILL = {
-  idle: '即時更新未啟動', connecting: '連線中…', reconnecting: '重新連線中', polling: '每 15 秒更新', paused: '分頁在背景，已暫停',
-};
+const PILL_STATES = new Set(['idle', 'connecting', 'reconnecting', 'polling', 'paused']);
 
 // Top-bar pill and the page banner, from one status object.
 export function renderLiveChrome({ pillEl, bannerEl, state, onRetry }) {
   const doc = pillEl.ownerDocument;
   const s = state || { state: 'idle' };
   pillEl.dataset.state = s.state;
-  pillEl.textContent = s.state === 'live' ? `即時 ${s.lastAt ? formatClock(s.lastAt) : ''}`.trim() : PILL[s.state] || PILL.idle;
+  pillEl.textContent = s.state === 'live'
+    ? (s.lastAt ? t('live.pill.live', { time: formatClock(s.lastAt) }) : t('live.pill.live_bare'))
+    : t('live.pill.' + (PILL_STATES.has(s.state) ? s.state : 'idle'));
   if (!bannerEl) return;
   if (s.state === 'reconnecting' || s.state === 'polling') {
     const text = doc.createElement('span');
-    text.textContent = s.message || formatDisconnectMessage(s.seconds || 0);
+    text.textContent = s.state === 'polling'
+      ? t('live.full_message')
+      : (typeof s.seconds === 'number' ? formatDisconnectMessage(s.seconds) : (s.message || formatDisconnectMessage(0)));
     const parts = [text];
     if (s.state === 'reconnecting' && onRetry) {
       const button = doc.createElement('button');
       button.type = 'button';
       button.className = 'tt-btn';
-      button.append(reconnectIcon(doc), doc.createTextNode(' 立即重連'));
+      button.append(reconnectIcon(doc), doc.createTextNode(' ' + t('live.reconnect_now')));
       button.addEventListener('click', onRetry);
       parts.push(button);
     }
@@ -523,11 +525,11 @@ export function createApprovalFeed(get) {
   };
 }
 
+const APPROVAL_SOURCES = new Set(['runner_item', 'runner_gate', 'runner_worker', 'cli_session', 'tt_decision', 'tt_review', 'tt_owner_wait']);
+
 export function approvalSource(a) {
-  return ({
-    runner_item: 'Orca Needs you', runner_gate: 'Orca 決策關卡', runner_worker: 'Orca Worker',
-    cli_session: 'CLI Session', tt_decision: 'tt 決策', tt_review: 'tt 審核', tt_owner_wait: 'tt 待回覆',
-  })[a.source || a.kind] || 'tt 任務';
+  const key = a.source || a.kind;
+  return APPROVAL_SOURCES.has(key) ? t(`approval.source.${key}`) : t('approval.source.default');
 }
 
 export function approvalTarget(a) {
@@ -537,9 +539,5 @@ export function approvalTarget(a) {
 }
 
 export function approvalAge(since, now) {
-  if (!(since > 0)) return '等待時間未知';
-  const s = Math.max(0, Math.floor(now - since)), m = Math.floor(s / 60), h = Math.floor(m / 60);
-  if (h >= 24) return `已等 ${Math.floor(h / 24)} 天 ${h % 24} 時`;
-  if (h) return `已等 ${h} 時 ${m % 60} 分`;
-  return m ? `已等 ${m} 分 ${s % 60} 秒` : `已等 ${s} 秒`;
+  return formatWaitAge(since, now);
 }

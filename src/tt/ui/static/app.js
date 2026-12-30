@@ -1,5 +1,5 @@
 import {render as markdown} from './md.js';
-import {createRouter,DEFAULTS as ROUTE_DEFAULTS,navViewFor,sameScreen} from './router.js';
+import {createRouter,DEFAULTS as ROUTE_DEFAULTS,ENABLE_RPG_VIEW,navViewFor,sameScreen} from './router.js';
 import {createApprovalFeed,approvalSource,approvalTarget,approvalAge,createLiveClient,renderLiveChrome,createAssetReloadGuard,createHandoffFeed,withClientSenseAge} from './live.js';
 import {renderDashboard,renderDashboardSkeleton,renderDashboardError,formatQuotaNodes} from './dashboard.js';
 import {createTrendsController,buildSplitGroupSummary,formatPrOrderBadge} from './trends-report.js';
@@ -9,6 +9,7 @@ import {renderGroupsView,renderDrawerExtras,createGroupModal} from './groups.js'
 import {createGlobalModelSettingsController,createTaskModelTabController} from './model-settings.js';
 import {captureScrollState} from './scroll-guard.js';
 import {readJsonResponse,buildHttpError,buildInvalidJsonError} from './http-json.js';
+import {getLang,setLang,t as tr,onLangChange,localizeApiError,stateLabel,stageLabel,priorityLabel,complexityTitle,stallReasonLabel,liveStateLabel,prCiLabel,presetName,studioTransitionLabel,formatQuickDispatchToast} from './i18n.js';
 // 實況／辦公室／魔導公會三個重模組改為進入該視圖才下載：總覽、列表、看板首載不帶這些程式碼。
 // 載入成功後留在 viewModules（之後同步取用）；載入失敗不快取，下次進入視圖會重試。
 const VIEW_MODULE_LOADERS={
@@ -34,7 +35,7 @@ function applyTheme(next,persist=false){
   document.documentElement.dataset.theme=activeTheme;
   const dark=activeTheme==='bauhaus-dark',btn=$('themeToggle'),lbl=$('themeLabel'),ic=$('themeIcon');
   if(btn)btn.setAttribute('aria-pressed',String(dark));
-  if(lbl)lbl.textContent=dark?'淺色':'深色';
+  if(lbl)lbl.textContent=tr(dark?'topbar.theme_light':'topbar.theme_dark');
   if(ic){
     const path=document.createElementNS(THEME_SVG_NS,'path');
     path.setAttribute('fill','currentColor');
@@ -44,7 +45,16 @@ function applyTheme(next,persist=false){
   if(persist){try{localStorage.setItem(THEME_KEY,activeTheme)}catch{}}
 }
 function toggleTheme(){applyTheme(activeTheme==='bauhaus-dark'?'bauhaus-light':'bauhaus-dark',true)}
+function toggleLang(){setLang(getLang()==='en'?'zh-TW':'en')}
 try{const saved=localStorage.getItem(THEME_KEY);applyTheme(THEMES.has(saved)?saved:'bauhaus-light',false)}catch{applyTheme('bauhaus-light',false)}
+function bindStaticI18nAttrs(){
+  const nav=document.querySelector('header nav');
+  if(nav)nav.setAttribute('data-i18n-aria','nav.aria');
+  for(const [id,k] of [['navDashboard','nav.dashboard'],['navTrends','nav.trends'],['navStudio','nav.studio'],['navOffice','nav.office'],['list','nav.list'],['board','nav.board'],['scopeTab','drawer.tab_scope']]){
+    const el=$(id);if(el)el.setAttribute('data-i18n',k);
+  }
+  const se=$('scopeEditor');if(se)se.setAttribute('data-i18n-aria','drawer.tab_scope');
+}
 function markDrawerTab(active){
   for(const id of ['details','draft','models','scopeTab']){const el=$(id);if(el)el.setAttribute('aria-pressed',String(id===active))}
 }
@@ -74,7 +84,7 @@ function complexityBadge(t){
   const c=complexityKey(t);
   if(!c)return null;
   const b=node('span',c,'cx-badge is-'+c.toLowerCase());
-  b.dataset.complexity=c;b.title=COMPLEXITY_TITLES[c];
+  b.dataset.complexity=c;b.title=complexityTitle(c);
   return b;
 }
 function stageLabelZh(raw){
@@ -93,6 +103,7 @@ const officePendingHandoffs=[];
 const nudgedIds=new Set();
 const key='gg.tracking.ui.v1',defaults={project:[],state:[],stage:[],priority:[],search:'',view:'list'};
 let filters={...defaults},tasks=[],archivedProjects=[],projectMeta={},visible=[],selected=null,opened=null,drawerNavSeq=0,draft=null,editing=false;
+let draftSaveState={kind:'idle',savedAt:null,err:null};
 let debounce,inflight=null,pendingSave=null,toastTimer,dragged=null;
 let view='list',drill=null,router=null,groupModal=null;  // current screen (router state) and an overview drill-down applied to the list
 let groupsData=null,groupsLoaded=false,lastGroupsUrl='',tasksFull=false,showClosed=false,lastGroupIds=[];
@@ -134,19 +145,19 @@ function makeSenseSvg(kind){
   }
   return svg;
 }
-function stallReasonText(t){
-  const r=String(t?.stall_reason||'');
-  if(r&&STALL_REASON_ZH[r])return STALL_REASON_ZH[r];
-  if(t?.pr_ci==='fail')return 'CI 失敗';
-  if(t?.pr_ci==='conflict')return '合併衝突';
-  if(t?.live_state==='starved')return '專案閒置待開工';
-  return '需介入確認';
+function stallReasonText(tk){
+  const r=String(tk?.stall_reason||'');
+  if(r&&STALL_REASON_ZH[r])return stallReasonLabel(r);
+  if(tk?.pr_ci==='fail')return prCiLabel('fail');
+  if(tk?.pr_ci==='conflict')return prCiLabel('conflict');
+  if(tk?.live_state==='starved')return stallReasonLabel('starved_project_idle');
+  return tr('stall.fallback');
 }
 function formatSenseAgeText(data){
-  if(!data||data.last_sense_at==null)return '未感測';
+  if(!data||data.last_sense_at==null)return tr('sense.unsensed');
   const diff=Math.max(0,Math.floor(Date.now()/1000-Number(data.last_sense_at)));
-  const age=diff<60?`${diff}s 前`:diff<3600?`${Math.floor(diff/60)}m 前`:`${Math.floor(diff/3600)}h 前`;
-  return (data.stale_sensor||diff>180)?`過期 · ${age}`:age;
+  const age=diff<60?tr('sense.age_s',{n:diff}):diff<3600?tr('sense.age_m',{n:Math.floor(diff/60)}):tr('sense.age_h',{n:Math.floor(diff/3600)});
+  return (data.stale_sensor||diff>180)?tr('sense.age_stale',{age}):age;
 }
 function renderSenseBar(){
   const bar=$('senseBar');if(!bar)return;
@@ -165,49 +176,52 @@ function renderSenseBar(){
 
   const inner=node('div',null,'sense-bar-inner');
   const metrics=node('div',null,'sense-metrics');
+  const sep=getLang()==='en'?', ':'、';
 
   const livePill=node('span',null,'sense-pill is-pulse'+(active>0?' is-active':''));
-  livePill.append(node('span',null,'sense-dot'+(active>0?' is-live':'')),node('span','即時感知 · '+active+' 活躍'));
+  livePill.append(node('span',null,'sense-dot'+(active>0?' is-live':'')),node('span',tr('sense.pulse_active',{count:active})));
   if(stale&&lastActive>0){
     livePill.dataset.staleActive=String(lastActive);
-    livePill.title='感測已過期：上次讀數為 '+lastActive+' 活躍，目前無法確認';
+    livePill.title=tr('sense.stale_title',{count:lastActive});
   }else if(Array.isArray(d.active_workers)&&d.active_workers.length){
-    livePill.title='活躍執行器：'+d.active_workers.map(w=>typeof w==='string'?w:(w.worktree||w.worker||w.name||w.task_id||'')).filter(Boolean).join('、');
+    livePill.title=tr('sense.workers_title',{list:d.active_workers.map(w=>typeof w==='string'?w:(w.worktree||w.worker||w.name||w.task_id||'')).filter(Boolean).join(sep)});
   }
   metrics.append(livePill);
   if(activeBots>0){
     const botPill=node('span',null,'sense-pill is-bots');
     botPill.dataset.activeBots=String(activeBots);
-    botPill.append(node('span',null,'sense-dot is-bot'),node('span','協調中 '+activeBots));
+    botPill.append(node('span',null,'sense-dot is-bot'),node('span',tr('sense.bots_active',{count:activeBots})));
     if(Array.isArray(d.active_bots)&&d.active_bots.length){
       const lines=d.active_bots.map(b=>{
         if(typeof b==='string')return b;
         const nm=b.name||b.bot||'';
-        const pr=b.project?`（${b.project}）`:'';
-        return nm?nm+pr:'';
+        if(!nm)return '';
+        const meta=[b.project,b.label||b.stage].filter(Boolean).join(' · ');
+        const pr=meta?(getLang()==='en'?` (${meta})`:`（${meta}）`):'';
+        return nm+pr;
       }).filter(Boolean);
-      if(lines.length)botPill.title='活躍協調者：'+lines.join('、');
+      if(lines.length)botPill.title=tr('sense.bots_title',{list:lines.join(sep)});
     }
     metrics.append(botPill);
   }
   const stallPill=node('span',null,'sense-pill is-stall'+(Number(d.stalled_count)>0?' is-alert':stuck>0?' is-warn':''));
-  stallPill.append(makeSenseSvg('alert'),node('span',stuck+' 卡住'));
-  if(stuck>0)stallPill.title=`卡死 ${d.stalled_count||0} · 閒置待開工 ${d.starved_count||0}`;
+  stallPill.append(makeSenseSvg('alert'),node('span',tr('sense.stuck',{count:stuck})));
+  if(stuck>0)stallPill.title=tr('sense.stuck_title',{stalled:d.stalled_count||0,starved:d.starved_count||0});
 
   const mailPill=node('span',null,'sense-pill is-mail'+(mail>0?' has-items':''));
-  mailPill.append(makeSenseSvg('mail'),node('span',mail+' 待收信'));
+  mailPill.append(makeSenseSvg('mail'),node('span',tr('sense.mail',{count:mail})));
 
   const memPill=node('span',null,'sense-pill is-mem');
-  memPill.append(makeSenseSvg('mem'),node('span',mem+' 決策'));
+  memPill.append(makeSenseSvg('mem'),node('span',tr('sense.mem',{count:mem})));
 
   metrics.append(stallPill,mailPill,memPill);
-  if(d.mac_mini_online){metrics.append(node('span','Mac mini 線上','sense-pill is-node'))}
+  if(d.mac_mini_online){metrics.append(node('span',tr('sense.mac_mini_online'),'sense-pill is-node'))}
 
   const actions=node('div',null,'sense-actions');
   const ageEl=node('span',formatSenseAgeText(d),'sense-age'+(stale?' is-stale':''));
   ageEl.id='senseAgeText';
-  if(d.last_sense_at!=null)ageEl.title='上次感測：'+time(d.last_sense_at);
-  const runBtn=node('button',senseBusy?'感測中…':'立即感測','sense-run-btn');
+  if(d.last_sense_at!=null)ageEl.title=tr('sense.last_at',{time:time(d.last_sense_at)});
+  const runBtn=node('button',tr(senseBusy?'sense.running':'sense.run_now'),'sense-run-btn');
   runBtn.type='button';runBtn.id='senseRunBtn';runBtn.disabled=senseBusy;
   runBtn.onclick=run(()=>runSenseNow());
   actions.append(ageEl,runBtn);
@@ -229,7 +243,7 @@ async function loadSense(redrawStudio=false){
   }else if(redrawStudio&&view==='office'){
     const nextSig=senseSig(senseData);
     if(nextSig!==prevSig)drawOffice();
-  }else if(redrawStudio&&view==='rpg'){
+  }else if(ENABLE_RPG_VIEW&&redrawStudio&&view==='rpg'){
     const nextSig=senseSig(senseData);
     if(nextSig!==prevSig)drawRpg();
   }
@@ -243,66 +257,66 @@ async function runSenseNow(){
     await refresh();
     const s=senseData||{};
     const stuck=(Number(s.stalled_count)||0)+(Number(s.starved_count)||0);
-    notice(`已完成即時感測（${s.active_workers_count||0} 活躍 · ${stuck} 卡住）`);
+    notice(tr('sense.done_notice',{active:s.active_workers_count||0,stuck}));
   }finally{
     senseBusy=false;renderSenseBar();
   }
 }
-async function nudgeTask(t,btn){
-  if(!t||t.state==='closed')return;
-  if(btn){btn.disabled=true;btn.textContent='催辦中…'}
+async function nudgeTask(tk,btn){
+  if(!tk||tk.state==='closed')return;
+  if(btn){btn.disabled=true;btn.textContent=tr('nudge.busy')}
   try{
-    const res=await api(url(t.id)+'/nudge',{});
-    nudgedIds.add(t.id);
-    if(btn){btn.textContent='已催辦';btn.classList.add('is-nudged');btn.disabled=true}
-    notice(`已催辦 ${t.id} → ${res.target_bot}`);
+    const res=await api(url(tk.id)+'/nudge',{});
+    nudgedIds.add(tk.id);
+    if(btn){btn.textContent=tr('nudge.done');btn.classList.add('is-nudged');btn.disabled=true}
+    notice(tr('nudge.notice',{id:tk.id,bot:res.target_bot}));
     await Promise.all([loadSense(),refresh()]);
   }catch(e){
-    if(btn){btn.disabled=false;btn.textContent='催辦'}
+    if(btn){btn.disabled=false;btn.textContent=tr('nudge.btn')}
     throw e;
   }
 }
-function makeNudgeBtn(t){
-  const done=nudgedIds.has(t.id);
-  const b=node('button',done?'已催辦':'催辦','nudge-btn'+(done?' is-nudged':''));
-  b.type='button';b.disabled=done;b.dataset.nudgeTask=t.id;
+function makeNudgeBtn(tk){
+  const done=nudgedIds.has(tk.id);
+  const b=node('button',tr(done?'nudge.done':'nudge.btn'),'nudge-btn'+(done?' is-nudged':''));
+  b.type='button';b.disabled=done;b.dataset.nudgeTask=tk.id;
   for(const ev of ['mousedown','pointerdown','dragstart'])b.addEventListener(ev,e=>e.stopPropagation());
-  b.onclick=e=>{e.stopPropagation();run(()=>nudgeTask(t,b))()};
+  b.onclick=e=>{e.stopPropagation();run(()=>nudgeTask(tk,b))()};
   return b;
 }
-function renderTaskSenseRow(t){
+function renderTaskSenseRow(tk){
   const row=node('div',null,'sense-row');
-  if(t.state==='closed')return row;
+  if(tk.state==='closed')return row;
   let needsNudge=false;
-  if(t.live_state==='live'){
+  if(tk.live_state==='live'){
     const b=node('span',null,'sense-badge is-live');
-    b.append(node('span',null,'sense-dot is-live'),node('span',t.live_worker?'LIVE · '+t.live_worker:'LIVE'));
-    if(t.live_seen_at)b.title='最後感測：'+time(t.live_seen_at);
+    b.append(node('span',null,'sense-dot is-live'),node('span',tk.live_worker?'LIVE · '+tk.live_worker:'LIVE'));
+    if(tk.live_seen_at)b.title=tr('sense.last_seen',{time:time(tk.live_seen_at)});
     row.append(b);
-  }else if(t.live_state==='stalled'||t.live_state==='starved'){
-    const mins=Number.isFinite(Number(t.idle_mins))?Number(t.idle_mins):0;
-    const b=node('span',null,'sense-badge '+(t.live_state==='starved'?'is-starved':'is-stalled'));
-    b.append(makeSenseSvg('alert'),node('span',`卡住 ${mins}m · ${stallReasonText(t)}`));
+  }else if(tk.live_state==='stalled'||tk.live_state==='starved'){
+    const mins=Number.isFinite(Number(tk.idle_mins))?Number(tk.idle_mins):0;
+    const b=node('span',null,'sense-badge '+(tk.live_state==='starved'?'is-starved':'is-stalled'));
+    b.append(makeSenseSvg('alert'),node('span',tr('sense.badge_stuck',{mins,reason:stallReasonText(tk)})));
     row.append(b);
     needsNudge=true;
-  }else if(t.live_state==='queued'&&Array.isArray(t.unmet_deps)&&t.unmet_deps.length){
-    const first=t.unmet_deps[0],more=t.unmet_deps.length>1?` +${t.unmet_deps.length-1}`:'';
+  }else if(tk.live_state==='queued'&&Array.isArray(tk.unmet_deps)&&tk.unmet_deps.length){
+    const first=tk.unmet_deps[0],more=tk.unmet_deps.length>1?` +${tk.unmet_deps.length-1}`:'';
     const b=node('span',null,'sense-badge is-queued');
-    b.append(makeSenseSvg('hourglass'),node('span',`等前置 ${first}${more}`));
-    b.title='等待前置任務：'+t.unmet_deps.join('、');
+    b.append(makeSenseSvg('hourglass'),node('span',tr('sense.badge_queued',{dep:`${first}${more}`})));
+    b.title=tr('sense.badge_queued_title',{list:tk.unmet_deps.join(getLang()==='en'?', ':'、')});
     row.append(b);
-  }else if(t.stall_reason==='backlog_aging'){
-    const hrs=Math.max(1,Math.round((Number(t.idle_mins)||60)/60));
+  }else if(tk.stall_reason==='backlog_aging'){
+    const hrs=Math.max(1,Math.round((Number(tk.idle_mins)||60)/60));
     const b=node('span',null,'sense-badge is-aging');
-    b.append(makeSenseSvg('clock'),node('span',`待排 ${hrs}h`));
+    b.append(makeSenseSvg('clock'),node('span',tr('sense.badge_aging_h',{hrs})));
     row.append(b);
   }
-  const dupCi=needsNudge&&((t.pr_ci==='fail'&&t.stall_reason==='ci_failed')||(t.pr_ci==='conflict'&&t.stall_reason==='merge_conflict'));
-  if((t.pr_ci==='fail'||t.pr_ci==='conflict')&&!dupCi){
-    const ci=node('span',t.pr_ci==='fail'?'CI 失敗':'合併衝突','sense-badge is-ci-bad');
+  const dupCi=needsNudge&&((tk.pr_ci==='fail'&&tk.stall_reason==='ci_failed')||(tk.pr_ci==='conflict'&&tk.stall_reason==='merge_conflict'));
+  if((tk.pr_ci==='fail'||tk.pr_ci==='conflict')&&!dupCi){
+    const ci=node('span',prCiLabel(tk.pr_ci),'sense-badge is-ci-bad');
     row.append(ci);
   }
-  if(needsNudge)row.append(makeNudgeBtn(t));
+  if(needsNudge)row.append(makeNudgeBtn(tk));
   return row;
 }
 function clearDragState(){
@@ -318,7 +332,7 @@ function notice(text,undo){
   clearTimeout(toastTimer);
   const modal=document.querySelector('dialog[open]');
   (modal||document.body).append($('toast'));$('toast').replaceChildren(text);
-  if(undo)$('toast').append(button('復原',undo));
+  if(undo)$('toast').append(button(tr('toast.undo'),undo));
   toastTimer=setTimeout(()=>$('toast').replaceChildren(),8000);
 }
 const time=sec=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(sec*1000));
@@ -403,7 +417,7 @@ async function senseBeat(){
   drawnData.fprint='';drawnData.at=Date.now();
   if(view==='studio')drawStudio();
   else if(view==='office')drawOffice();
-  else if(view==='rpg')drawRpg();
+  else if(ENABLE_RPG_VIEW&&view==='rpg')drawRpg();
   else if(view==='list'||view==='board')draw();
 }
 async function refresh(opts={}){
@@ -431,7 +445,7 @@ async function refresh(opts={}){
   const knownProjs=[...new Set([...(data.projects||[]),...Object.keys(projectMeta).filter(k=>!projectMeta[k]?.archived)])].sort();
   $('projects').replaceChildren(...knownProjs.map(p=>node('option',p)));
   if(view==='office'){drawOffice(handoffs);return}
-  if(view==='rpg'){drawRpg();return}
+  if(ENABLE_RPG_VIEW&&view==='rpg'){drawRpg();return}
   draw();
 }
 function change(patch){
@@ -453,7 +467,7 @@ function updateListToolbar(grpMode){
   const closedCnt=grpMode
     ?((groupsData?.counts?.groups_done||0)+(groupsData?.counts?.ungrouped_closed_tasks||0))
     :tasks.filter(t=>t.state==='closed').length;
-  $('toggleClosed').textContent=closedCnt>0?'顯示已結案（'+closedCnt+'）':'顯示已結案';
+  $('toggleClosed').textContent=closedCnt>0?tr('tools.show_closed_count',{count:closedCnt}):tr('tools.show_closed');
   $('toggleClosed').setAttribute('aria-pressed',String(showClosed));
 }
 // 任務快捷鍵（Space／E／M／0–3／Enter）只作用在鍵盤焦點所在的任務列或任務卡；焦點不在任務上就回傳 null。
@@ -461,7 +475,7 @@ const keyTaskId=target=>target?.closest?.('#work .task[data-id]')?.dataset.id??n
 function draw(){
   if(view==='studio'){drawStudio();return}
   if(view==='office'){drawOffice();return}
-  if(view==='rpg'){drawRpg();return}
+  if(ENABLE_RPG_VIEW&&view==='rpg'){drawRpg();return}
   // 重繪會重建任務列／卡，鍵盤焦點與捲動位置要留在原地，避免 SSE／輪詢刷新彈回最上方。
   const keep=keyTaskId(document.activeElement);
   const workEl=$('work');
@@ -475,15 +489,15 @@ function drawWork(){
   const board=filters.view==='board',s=routeState(),grpMode=isGroupView();
   markNav();
   updateListToolbar(grpMode);
-  document.querySelector('main h2').textContent=board?'優先度看板':grpMode?'需求群組':'任務列表';
+  document.querySelector('main h2').textContent=tr(board?'view.board_heading':grpMode?'view.groups_heading':'view.list_heading');
   const projSet=new Set(tasks.map(t=>t.project));
   if(grpMode)for(const g of groupsData?.groups||[])projSet.add(g.project);
   $('filters').replaceChildren();
   const stageList=Object.keys(stageNames);
   for(const [field,label,values] of [['project','專案',[...projSet].sort()],['state','狀態',Object.keys(stateNames)],['stage','階段',stageList],['priority','優先度',[0,1,2,3]]]){
-    const row=node('div',null,'chips');row.append(node('span',label));
+    const row=node('div',null,'chips');row.append(node('span',tr('filter.'+field)||label));
     for(const v of values){const cur=Array.isArray(filters[field])?filters[field]:[];const on=cur.includes(v);
-      const text=field==='state'?stateNames[v]:field==='stage'?stageNames[v]:field==='priority'?'P'+v:v;
+      const text=field==='state'?stateLabel(v):field==='stage'?stageLabel(v):field==='priority'?'P'+v:v;
       const b=button(text,()=>change({[field]:on?cur.filter(x=>x!==v):[...cur,v]}));
       b.setAttribute('aria-pressed',on);
       if(field==='stage')b.dataset.stageFilter=v;
@@ -491,7 +505,7 @@ function drawWork(){
       if(field==='state'&&v==='draft'){
         const n=draftCount();
         b.id='draftsChip';b.dataset.count=String(n);
-        if(n>0){const badge=node('span',String(n),'chip-count');badge.setAttribute('aria-label',n+' 筆草稿');b.append(badge)}
+        if(n>0){const badge=node('span',String(n),'chip-count');badge.setAttribute('aria-label',tr('tools.draft_count_aria',{count:n}));b.append(badge)}
       }
       row.append(b)}
     $('filters').append(row)
@@ -499,12 +513,12 @@ function drawWork(){
   const focusGrp=s.group&&grpMode?(groupsData?.groups||[]).find(g=>g.id===s.group):null;
   const hasDrill=Boolean(drill||focusGrp);
   $('drill').hidden=!hasDrill;$('filters').hidden=$('clear').hidden=hasDrill;
-  if(drill)$('drillText').textContent='篩選：'+drill.label+'　';
-  else if(focusGrp)$('drillText').textContent='篩選：需求群組 · '+focusGrp.title+'　';
+  if(drill)$('drillText').textContent=tr('tools.drill_prefix',{label:drill.label==='草稿'?tr('state.draft'):drill.label});
+  else if(focusGrp)$('drillText').textContent=tr('tools.drill_prefix',{label:tr('tools.drill_group',{title:focusGrp.title})});
 
   if(grpMode){
     const stageVals=Array.isArray(filters.stage)?filters.stage:[];
-    const effDrill=stageVals.length?{label:stageVals.map(stageLabelZh).join('、'),test:t=>(!drill||drill.test(t))&&['project','state','priority'].every(k=>!filters[k].length||filters[k].includes(t[k]))&&stageVals.includes(taskStageKey(t))}:drill;
+    const effDrill=stageVals.length?{label:stageVals.map(stageLabel).join(getLang()==='en'?', ':'、'),test:tk=>(!drill||drill.test(tk))&&['project','state','priority'].every(k=>!filters[k].length||filters[k].includes(tk[k]))&&stageVals.includes(taskStageKey(tk))}:drill;
     const res=renderGroupsView($('work'),groupsData,{...groupUi,filters,drill:effDrill,focusGroupId:s.group,selectedTaskId:selected,nudgedIds},{
       onOpenTask:id=>run(()=>openTask(id))(),
       onSelectTask:id=>{selected=id;document.querySelector('.task.selected')?.classList.remove('selected');
@@ -522,27 +536,27 @@ function drawWork(){
       onNewGroup:trigger=>groupModal?.open({defaultProject:filters.project[0]||s.project||'',trigger}),
       onClearFilters:clear,
       onNewDraft:()=>run(newDraft)(),
-      onNudgeTask:(t,btn)=>run(()=>nudgeTask(t,btn))(),
+      onNudgeTask:(tk,btn)=>run(()=>nudgeTask(tk,btn))(),
     });
     lastGroupIds=res.visibleGroupIds;
     visible=res.visibleTaskIds.map(id=>task(id)).filter(Boolean);
-    if(!visible.some(t=>t.id===selected))selected=visible[0]?.id;
-    $('count').textContent=res.visibleGroupIds.length+' 個群組 · '+res.totalShownTasks+' 筆任務';
+    if(!visible.some(tk=>tk.id===selected))selected=visible[0]?.id;
+    $('count').textContent=tr('tools.count_groups',{groups:res.visibleGroupIds.length,tasks:res.totalShownTasks});
     $('toggleExpandAll').hidden=res.visibleGroupIds.length===0;
     const allOpen=res.visibleGroupIds.length>0&&res.visibleGroupIds.every(id=>groupUi.expandedGroups.has(id));
-    $('toggleExpandAll').textContent=allOpen?'全部收合':'展開全部';
+    $('toggleExpandAll').textContent=tr(allOpen?'tools.collapse_all':'tools.expand_all');
     return;
   }
 
-  const wait=t=>(t.unmet||[]).map(u=>u.parent+' '+u.needs).join('、')||t.wait_for||'';
+  const wait=tk=>(tk.unmet||[]).map(u=>u.parent+' '+u.needs).join(getLang()==='en'?', ':'、')||tk.wait_for||'';
   const hideClosed=!drill&&!wantsClosed();
   const stageVals=Array.isArray(filters.stage)?filters.stage:[];
-  visible=tasks.filter(t=>(!hideClosed||t.state!=='closed') &&
-    (drill?drill.test(t):(['project','state','priority'].every(k=>!filters[k].length||filters[k].includes(t[k]))&&(!stageVals.length||stageVals.includes(taskStageKey(t))))) &&
-    [t.id,t.project,t.title,t.driver,t.term,wait(t),t.next_action,t.group_title,t.group_id,t.parent,t.split_rationale,t.requirement?.title,t.requirement?.root_task_title,taskStageKey(t),stageLabelZh(taskStageKey(t))].some(v=>String(v??'').toLowerCase().includes(filters.search.toLowerCase())));
-  if(!visible.some(t=>t.id===selected))selected=visible[0]?.id;
-  $('count').textContent=visible.length+' / '+tasks.length+' 筆';const work=$('work');work.replaceChildren();work.className=board?'board':'';
-  if(!visible.length){work.append(button(tasks.length?'清除篩選':'新增草稿',tasks.length?clear:newDraft));return}
+  visible=tasks.filter(tk=>(!hideClosed||tk.state!=='closed') &&
+    (drill?drill.test(tk):(['project','state','priority'].every(k=>!filters[k].length||filters[k].includes(tk[k]))&&(!stageVals.length||stageVals.includes(taskStageKey(tk))))) &&
+    [tk.id,tk.project,tk.title,tk.driver,tk.term,wait(tk),tk.next_action,tk.group_title,tk.group_id,tk.parent,tk.split_rationale,tk.requirement?.title,tk.requirement?.root_task_title,taskStageKey(tk),stageLabelZh(taskStageKey(tk)),stageLabel(taskStageKey(tk))].some(v=>String(v??'').toLowerCase().includes(filters.search.toLowerCase())));
+  if(!visible.some(tk=>tk.id===selected))selected=visible[0]?.id;
+  $('count').textContent=tr('tools.count_flat',{shown:visible.length,total:tasks.length});const work=$('work');work.replaceChildren();work.className=board?'board':'';
+  if(!visible.length){work.append(button(tr(tasks.length?'tools.clear_filters':'tools.new_draft'),tasks.length?clear:newDraft));return}
   if(board){
     const grpSummary=buildSplitGroupSummary(visible);
     if(grpSummary.groups.length>0){
@@ -550,7 +564,7 @@ function drawWork(){
       bar.style.gridColumn='1 / -1';
       bar.dataset.role='board-split-groups';
       const bHead=node('div',null,'board-groups-head');
-      bHead.append(node('span',`原始需求拆單分組（${grpSummary.groups.length} 組）`,'board-groups-title'));
+      bHead.append(node('span',tr('board.split_groups_title',{count:grpSummary.groups.length}),'board-groups-title'));
       bar.append(bHead);
       const bList=node('div',null,'board-groups-list');
       for(const g of grpSummary.groups){
@@ -570,7 +584,7 @@ function drawWork(){
         const right=node('div',null,'tr-group-head-right');
         const mbar=node('span',null,'tr-mini-bar');
         const mfill=node('span',null,'tr-mini-bar-fill');mfill.style.width=pct+'%';mbar.append(mfill);
-        right.append(mbar,node('span',formatCompletionLabel(closedAll,allMembers.length)||`已完成 ${closedAll}/${allMembers.length}`,'tr-group-prog mono'));
+        right.append(mbar,node('span',formatCompletionLabel(closedAll,allMembers.length)||tr('req.completed',{done:closedAll,total:allMembers.length}),'tr-group-prog mono'));
         tog.append(left,right);
         box.append(tog);
         if(isOpen){
@@ -586,12 +600,12 @@ function drawWork(){
             const lnk=node('button',m.title||m.id,'tr-pr-link');lnk.type='button';lnk.onclick=run(()=>openTask(m.id));
             rl.append(lnk);
             const rr=node('div',null,'tr-pr-right');
-            rr.append(node('span',stateNames[m.state]||m.state,'tr-state is-'+m.state));
+            rr.append(node('span',stateLabel(m.state),'tr-state is-'+m.state));
             row.append(rl,rr);
             li.append(row);
             if(m.split_rationale){
               const rp=node('p',null,'tr-pr-rationale');
-              rp.append(node('span','拆單理由：','tr-pr-rat-lbl'),document.createTextNode(m.split_rationale));
+              rp.append(node('span',tr('board.split_rationale_prefix'),'tr-pr-rat-lbl'),document.createTextNode(m.split_rationale));
               li.append(rp);
             }
             ul.append(li);
@@ -605,14 +619,14 @@ function drawWork(){
     }
   }
   for(const p of [0,1,2,3]){
-    const lane=node('section',null,'lane p'+p),group=visible.filter(t=>t.priority===p);
-    lane.append(node('h3','P'+p+'　'+['緊急','優先','一般','低'][p]+'　·　'+group.length));
+    const lane=node('section',null,'lane p'+p),group=visible.filter(tk=>tk.priority===p);
+    lane.append(node('h3',tr('board.lane_title',{p,name:priorityLabel(p,true),count:group.length})));
     for(const t of group){
       const card=node('div',null,'task '+(board?'boardcard':'list')+(t.id===selected?' selected':''));card.tabIndex=0;card.dataset.id=t.id;
       card.onclick=run(()=>openTask(t.id));card.onfocus=()=>{selected=t.id;document.querySelector('.task.selected')?.classList.remove('selected');card.classList.add('selected')};
-      const handle=node('span',null,'handle');handle.title='按住拖曳調整優先度與順位';handle.draggable=true;
+      const handle=node('span',null,'handle');handle.title=tr('board.drag_title');handle.draggable=true;
       const gripMain=node('span',null,'handle-main');gripMain.append(makeGripSvg(),node('span',t.id,'handle-id mono'));
-      handle.append(gripMain,node('span','拖曳','handle-hint'));
+      handle.append(gripMain,node('span',tr('board.drag_hint'),'handle-hint'));
       handle.onclick=e=>e.stopPropagation();
       handle.ondragstart=e=>{dragged=t.id;e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',t.id);$('work').classList.add('is-dragging');card.classList.add('dragging')};
       handle.ondragend=clearDragState;
@@ -621,7 +635,7 @@ function drawWork(){
       const metaRow=node('div',null,'meta task-meta-row');
       const stKey=taskStageKey(t);
       if(stKey){
-        const stBadge=node('span',stageLabelZh(stKey),'stage-badge is-'+stKey);
+        const stBadge=node('span',stageLabel(stKey),'stage-badge is-'+stKey);
         stBadge.dataset.stage=stKey;
         metaRow.append(stBadge);
       }
@@ -655,33 +669,33 @@ function drawWork(){
           });
           if(expPanel)title.append(expPanel);
         }else if(t.split_rationale){
-          title.append(node('p','拆單理由：'+t.split_rationale,'split-pr-rat'));
+          title.append(node('p',tr('board.split_rationale_prefix')+t.split_rationale,'split-pr-rat'));
         }
       }
       const senseRow=renderTaskSenseRow(t);if(senseRow.childNodes.length)title.append(senseRow);
       const alertChips=chips(t);if(alertChips.childNodes.length)title.append(alertChips);
-      const status=node('div',stateNames[t.state], 'state '+t.state);if(t.paused&&t.state!=='closed')status.append(node('div','已暫停','paused'));
+      const status=node('div',stateLabel(t.state), 'state '+t.state);if(t.paused&&t.state!=='closed')status.append(node('div',tr('status.paused'),'paused'));
       card.append(handle,title,status);
       if(!board){
         const detail=node('div',null,'meta');const w=wait(t);
-        if(w&&t.state!=='closed')detail.append(node('div','等待 '+w));
+        if(w&&t.state!=='closed')detail.append(node('div',tr('board.waiting_prefix',{text:w})));
         detail.append(node('div',time(t.last_at)));card.append(detail);
       }
       card.append(node('div',t.next_action,'meta'));
       const controls=node('div',null,'itemhead');controls.onclick=e=>e.stopPropagation();
       if(t.state!=='closed'){
-        const menu=node('select');menu.setAttribute('aria-label',t.id+' 優先度與順位');
-        for(const val of [0,1,2,3,'up','down']){const opt=node('option',val==='up'?'向上移動':val==='down'?'向下移動':'P'+val);opt.value=val;menu.append(opt)}
+        const menu=node('select');menu.setAttribute('aria-label',tr('board.prio_order_aria',{id:t.id}));
+        for(const val of [0,1,2,3,'up','down']){const opt=node('option',val==='up'?tr('board.move_up'):val==='down'?tr('board.move_down'):'P'+val);opt.value=val;menu.append(opt)}
         menu.value=p;menu.onchange=run(async()=>{const val=menu.value;menu.value=p;const i=group.indexOf(t);
           if(val==='up'&&i>0)await reorder(t,p,group[i-1].id);
           else if(val==='down'&&i<group.length-1)await reorder(t,p,group[i+2]?.id??null);
           else if(!isNaN(val))await reorder(t,Number(val),null,'priority')});
-        controls.append(menu,button(t.paused?'恢復':'暫停',()=>pause(t)));
+        controls.append(menu,button(tr(t.paused?'status.resume':'status.pause'),()=>pause(t)));
       }
       card.append(controls);
       drop(card,p,t.id);lane.append(card);
     }
-    const end=node('div','拖曳至此移至欄末','end');drop(end,p,null);lane.append(end);work.append(lane);
+    const end=node('div',tr('board.drop_end'),'end');drop(end,p,null);lane.append(end);work.append(lane);
   }
 }
 function drop(el,p,before){
@@ -692,12 +706,13 @@ function drop(el,p,before){
 async function reorder(t,p,before,action='move'){
   const group=tasks.filter(x=>x.priority===t.priority),next=group[group.findIndex(x=>x.id===t.id)+1]?.id??null;
   const result=await write(t,action,action==='move'?{priority:p,before_id:before}:{priority:p});
-  await refresh();if(result.ui_rev!==t.ui_rev)notice('已更新順位',async()=>{
-    await write(t,'move',{priority:t.priority,before_id:next},result.ui_rev);await refresh();notice('已復原順位')
+  await refresh();if(result.ui_rev!==t.ui_rev)notice(tr('toast.order_updated'),async()=>{
+    await write(t,'move',{priority:t.priority,before_id:next},result.ui_rev);await refresh();notice(tr('toast.order_undone'))
   });
 }
-async function pause(t){await write(t,t.paused?'resume':'pause');await refresh();notice(t.paused?'已恢復':'已暫停')}
+async function pause(t){await write(t,t.paused?'resume':'pause');await refresh();notice(tr(t.paused?'status.resumed_notice':'status.paused_notice'))}
 function clear(){if(drill||routeState().group)return go(view==='board'?'board':'list',{keepProject:false});change({...defaults,view:filters.view})}
+const DETAIL_KEY_I18N={'狀態':'drawer.field.state','階段':'drawer.field.stage','複雜度':'drawer.field.complexity','優先度':'drawer.field.priority','負責人':'drawer.field.driver','終端':'drawer.field.term','等待條件':'drawer.field.wait_for','下一步':'drawer.field.next_action','最後動作':'drawer.field.last_action','台北時間':'drawer.field.time','草稿':'drawer.field.draft'};
 async function open(id,tab='detail'){
   const navSeq=++drawerNavSeq;
   invalidateModelLoads();
@@ -707,69 +722,88 @@ async function open(id,tab='detail'){
   try{t=await api(url(id))}catch(e){if(navSeq!==drawerNavSeq)return false;throw e}
   if(navSeq!==drawerNavSeq)return false;
   selected=opened=id;draft=null;editing=false;pendingSave=null;models=null;$('routing').hidden=true;
-  $('key').textContent=t.id+'　/　'+t.project;$('title').textContent=t.title;$('draft').disabled=!t.draft_status;
   $('detail').hidden=false;$('editor').hidden=true;$('scopeEditor').hidden=true;markDrawerTab('details');$('drawer').className='';applyDialogShell($('drawer'));$('issues').replaceChildren();
-  const extras=renderDrawerExtras(t,{
-    onOpenGroup:gid=>run(async()=>{await closeDrawer();router.drilldown({group:gid})})(),
-    onOpenTask:tid=>run(()=>openTask(tid))(),
-  },document);
-  const parts=[];
-  if(extras.groupCard)parts.push(extras.groupCard);
-  if(Array.isArray(t.open_cards)&&t.open_cards.length>0){
-    const cardBox=node('section',null,'drawer-open-cards');
-    cardBox.dataset.role='drawer-open-cards';
-    const cardHead=node('div',null,'drawer-open-cards-head');
-    cardHead.append(node('strong',`待你拍板（${t.open_cards.length}）`,'drawer-open-cards-title'));
-    const goBtn=button('前往待批准回覆',async()=>{await closeDrawer();goToApproval('tt_task:'+t.id)});
-    goBtn.dataset.action='goto-task-approval';
-    goBtn.className='drawer-open-cards-go';
-    cardHead.append(goBtn);
-    cardBox.append(cardHead);
-    for(const c of t.open_cards){
-      const item=node('div',null,'drawer-open-card');
-      if(c.reason)item.append(node('p',c.reason,'drawer-open-card-bg'));
-      if(c.question)item.append(node('p',c.question,'drawer-open-card-q'));
-      if(c.advice){const adv=String(c.advice).trim();const cleanAdv=adv.replace(/^(?:(?:推薦|建議)\s*[:：]\s*)+/,'').trim()||adv;item.append(node('p','推薦：'+cleanAdv,'drawer-open-card-rec'));}
-      if(Array.isArray(c.options)&&c.options.length>0){
-        const ul=node('ul',null,'drawer-open-card-opts');
-        for(const o of c.options){
-          const li=node('li',null,'drawer-open-card-opt'+(o.recommended?' is-rec':''));
-          li.append(node('strong',o.label+(o.recommended?'（推薦）':'')));
-          if(o.detail)li.append(node('span',o.detail,'drawer-open-card-opt-det'));
-          ul.append(li);
+  const drawDetail=()=>{
+    const _tr=(k,p,fb)=>typeof tr==='function'?tr(k,p):fb;
+    const _en=typeof getLang==='function'&&getLang()==='en';
+    const _st=s=>typeof stateLabel==='function'?stateLabel(s):(stateNames[s]||s);
+    const _stg=k=>typeof stageLabel==='function'?stageLabel(k):stageLabelZh(k);
+    const _cx=c=>typeof complexityTitle==='function'?complexityTitle(c):COMPLEXITY_TITLES[c];
+    const _pr=v=>typeof priorityLabel==='function'?priorityLabel(v):'P'+v+' '+['緊急','優先','一般','低'][v];
+    const _lv=v=>typeof liveStateLabel==='function'?liveStateLabel(v):(LIVE_STATE_ZH[v]||v);
+    const _sl=v=>typeof stallReasonLabel==='function'?stallReasonLabel(v):(STALL_REASON_ZH[v]||v);
+    const _ci=v=>typeof prCiLabel==='function'?prCiLabel(v):(PR_CI_ZH[v]||v);
+    $('key').textContent=t.id+'　/　'+t.project;$('title').textContent=t.title;$('draft').disabled=!t.draft_status;
+    const extras=renderDrawerExtras(t,{
+      onOpenGroup:gid=>run(async()=>{await closeDrawer();router.drilldown({group:gid})})(),
+      onOpenTask:tid=>run(()=>openTask(tid))(),
+    },document);
+    const parts=[];
+    if(extras.groupCard)parts.push(extras.groupCard);
+    if(Array.isArray(t.open_cards)&&t.open_cards.length>0){
+      const cardBox=node('section',null,'drawer-open-cards');
+      cardBox.dataset.role='drawer-open-cards';
+      const cardHead=node('div',null,'drawer-open-cards-head');
+      cardHead.append(node('strong',_tr('drawer.open_cards_title',{count:t.open_cards.length},`待你拍板（${t.open_cards.length}）`),'drawer-open-cards-title'));
+      const goBtn=button(_tr('drawer.goto_approval',null,'前往待批准回覆'),async()=>{await closeDrawer();goToApproval('tt_task:'+t.id)});
+      goBtn.dataset.action='goto-task-approval';
+      goBtn.className='drawer-open-cards-go';
+      cardHead.append(goBtn);
+      cardBox.append(cardHead);
+      for(const c of t.open_cards){
+        const item=node('div',null,'drawer-open-card');
+        if(c.reason)item.append(node('p',c.reason,'drawer-open-card-bg'));
+        if(c.question)item.append(node('p',c.question,'drawer-open-card-q'));
+        if(c.advice){const adv=String(c.advice).trim();const cleanAdv=adv.replace(/^(?:(?:推薦|建議)\s*[:：]\s*)+/,'').trim()||adv;item.append(node('p',_tr('drawer.recommend_prefix',null,'推薦：')+cleanAdv,'drawer-open-card-rec'));}
+        if(Array.isArray(c.options)&&c.options.length>0){
+          const ul=node('ul',null,'drawer-open-card-opts');
+          for(const o of c.options){
+            const li=node('li',null,'drawer-open-card-opt'+(o.recommended?' is-rec':''));
+            li.append(node('strong',o.label+(o.recommended?_tr('drawer.recommend_tag',null,'（推薦）'):'')));
+            if(o.detail)li.append(node('span',o.detail,'drawer-open-card-opt-det'));
+            ul.append(li);
+          }
+          item.append(ul);
         }
-        item.append(ul);
+        cardBox.append(item);
       }
-      cardBox.append(item);
+      parts.push(cardBox);
     }
-    parts.push(cardBox);
-  }
-  if(extras.metricsCard)parts.push(extras.metricsCard);
-  if(t.state!=='closed'){
-    const act=node('div',null,'grp-drawer-actions');
-    const prio=node('select');prio.setAttribute('aria-label',t.id+' 優先度');
-    for(const v of [0,1,2,3]){const o=node('option','P'+v+' '+['緊急','優先','一般','低'][v]);o.value=v;prio.append(o)}
-    prio.value=String(t.priority);
-    prio.onchange=run(async()=>{await reorder(t,Number(prio.value),null,'priority');if(opened===t.id)await open(t.id)});
-    const pBtn=button(t.paused?'恢復任務':'暫停任務',async()=>{await pause(t);if(opened===t.id)await open(t.id)});
-    act.append(prio,pBtn);
-    if(t.live_state==='stalled'||t.live_state==='starved'||t.pr_ci==='fail'||t.pr_ci==='conflict'||t.state==='blocked'){
-      act.append(makeNudgeBtn(t));
+    if(extras.metricsCard)parts.push(extras.metricsCard);
+    if(t.state!=='closed'){
+      const act=node('div',null,'grp-drawer-actions');
+      const prio=node('select');prio.setAttribute('aria-label',_tr('drawer.prio_aria',{id:t.id},t.id+' 優先度'));
+      for(const v of [0,1,2,3]){const o=node('option',_pr(v));o.value=v;prio.append(o)}
+      prio.value=String(t.priority);
+      prio.onchange=run(async()=>{await reorder(t,Number(prio.value),null,'priority');if(opened===t.id)await open(t.id)});
+      const pBtn=button(_tr(t.paused?'status.resume_task':'status.pause_task',null,t.paused?'恢復任務':'暫停任務'),async()=>{await pause(t);if(opened===t.id)await open(t.id)});
+      act.append(prio,pBtn);
+      if(t.live_state==='stalled'||t.live_state==='starved'||t.pr_ci==='fail'||t.pr_ci==='conflict'||t.state==='blocked'){
+        act.append(makeNudgeBtn(t));
+      }
+      parts.push(act);
     }
-    parts.push(act);
-  }
-  const senseFields={};
-  if(t.live_state&&t.live_state!=='idle')senseFields['即時感知']=(LIVE_STATE_ZH[t.live_state]||t.live_state)+(t.live_worker?' · '+t.live_worker:'');
-  if(t.stall_reason&&t.stall_reason!=='none')senseFields['停滯原因']=(STALL_REASON_ZH[t.stall_reason]||t.stall_reason)+(t.idle_mins>0?'（'+t.idle_mins+'m）':'');
-  if(t.pr_ci)senseFields['PR CI']=PR_CI_ZH[t.pr_ci]||t.pr_ci;
-  if(Array.isArray(t.unmet_deps)&&t.unmet_deps.length)senseFields['未達成前置']=t.unmet_deps.join('、');
-  const dl=node('dl');for(const [label,value] of Object.entries({'狀態':stateNames[t.state]+(t.paused?'　已暫停':''),'階段':stageLabelZh(taskStageKey(t)),...(complexityKey(t)?{'複雜度':COMPLEXITY_TITLES[complexityKey(t)]}:{}),...senseFields,'優先度':'P'+t.priority,'負責人':t.driver,'終端':t.term,'等待條件':t.wait_for,'下一步':t.next_action,'最後動作':t.last_action,'台北時間':time(t.last_at),'草稿':t.draft_status?'有草稿':'無草稿'})){
-    dl.append(node('dt',label),node('dd',value||'—'))}
-  parts.push(dl,node('h3','前置與後繼'));
-  $('detail').replaceChildren(...parts);
-  for(const d of t.dependencies)$('detail').append(node('p',(id===d.child?'前置 '+d.parent:'後繼 '+d.child)+' · '+d.needs+' / '+d.scope+' · '+(d.met?'已達成':'未達成')));
-  if(!t.dependencies.length)$('detail').append(node('p','無依賴'));
-  $('detail').append(node('h3','最近事件'));for(const ev of t.events)$('detail').append(node('p',time(ev.happened_at)+'　'+ev.kind+' · '+ev.source+(ev.summary?'　'+ev.summary:'')));
+    const senseFields={};
+    if(t.live_state&&t.live_state!=='idle')senseFields[_tr('drawer.field.sense',null,'即時感知')]=_lv(t.live_state)+(t.live_worker?' · '+t.live_worker:'');
+    if(t.stall_reason&&t.stall_reason!=='none')senseFields[_tr('drawer.field.stall_reason',null,'停滯原因')]=_sl(t.stall_reason)+(t.idle_mins>0?(_en?` (${t.idle_mins}m)`:`（${t.idle_mins}m）`):'');
+    if(t.pr_ci)senseFields[_tr('drawer.field.pr_ci',null,'PR CI')]=_ci(t.pr_ci);
+    if(Array.isArray(t.unmet_deps)&&t.unmet_deps.length)senseFields[_tr('drawer.field.unmet_deps',null,'未達成前置')]=t.unmet_deps.join(_en?', ':'、');
+    const dl=node('dl');
+    const baseRows={'狀態':_st(t.state)+(t.paused?'　'+_tr('status.paused',null,'已暫停'):''),'階段':stageLabelZh(taskStageKey(t)),...(complexityKey(t)?{'複雜度':COMPLEXITY_TITLES[complexityKey(t)]}:{}),...senseFields,'優先度':'P'+t.priority,'負責人':t.driver,'終端':t.term,'等待條件':t.wait_for,'下一步':t.next_action,'最後動作':t.last_action,'台北時間':time(t.last_at),'草稿':_tr(t.draft_status?'drawer.has_draft':'drawer.no_draft',null,t.draft_status?'有草稿':'無草稿')};
+    const keyMap=typeof DETAIL_KEY_I18N==='object'?DETAIL_KEY_I18N:{};
+    for(const [label,value] of Object.entries(baseRows)){
+      const displayLabel=keyMap[label]?_tr(keyMap[label],null,label):label;
+      const displayVal=label==='階段'?_stg(taskStageKey(t)):label==='複雜度'?_cx(complexityKey(t)):value;
+      dl.append(node('dt',displayLabel),node('dd',displayVal||'—'));
+    }
+    parts.push(dl,node('h3',_tr('drawer.deps_heading',null,'前置與後繼')));
+    $('detail').replaceChildren(...parts);
+    for(const d of t.dependencies)$('detail').append(node('p',(id===d.child?_tr('drawer.dep_pre',{id:d.parent},'前置 '+d.parent):_tr('drawer.dep_post',{id:d.child},'後繼 '+d.child))+' · '+d.needs+' / '+d.scope+' · '+_tr(d.met?'drawer.dep_met':'drawer.dep_unmet',null,d.met?'已達成':'未達成')));
+    if(!t.dependencies.length)$('detail').append(node('p',_tr('drawer.dep_none',null,'無依賴')));
+    $('detail').append(node('h3',_tr('drawer.events_heading',null,'最近事件')));for(const ev of t.events)$('detail').append(node('p',time(ev.happened_at)+'　'+ev.kind+' · '+ev.source+(ev.summary?'　'+ev.summary:'')));
+  };
+  drawDetail();
+  $('detail')._redraw=drawDetail;
   if(!$('drawer').open)$('drawer').showModal();
   if(tab==='draft'&&t.draft_status&&navSeq===drawerNavSeq)await showDraft();
   if(tab==='models'&&navSeq===drawerNavSeq)await showModels(t,true);
@@ -782,12 +816,29 @@ async function showDraft(){
   $('detail').hidden=true;$('routing').hidden=true;$('scopeEditor').hidden=true;markDrawerTab('draft');$('editor').hidden=false;$('body').value=draft.body;editing=draft.status==='editing';
   markdown($('preview'),draft.body);editorState();
 }
-function editorState(){
-  $('body').readOnly=!editing;$('retry').hidden=true;
+function renderDraftChrome(){
+  if(!draft)return;
+  $('body').readOnly=!editing;
   $('ready').disabled=draft.status==='ready'&&draft.claimed;
-  $('ready').textContent=draft.status==='ready'?(draft.claimed?'派工者已接手':'撤回'):editing?'標記完成（Ready）':'編輯新版本';
-  $('saved').textContent=draft.status==='ready'?(draft.claimed?'派工者已接手':'等待派工者領取')+' · v'+draft.ready_version:
-    draft.status==='consumed'&&!editing?'派工者已處理':'已儲存 '+time(draft.updated_at).slice(-5);
+  $('ready').textContent=draft.status==='ready'?tr(draft.claimed?'draft.btn_claimed':'draft.btn_withdraw'):tr(editing?'draft.btn_mark_ready':'draft.btn_edit_new');
+  $('retry').hidden=draftSaveState.kind!=='failed';
+  if(draftSaveState.kind==='unsaved'){
+    $('saved').textContent=tr('draft.unsaved');
+  }else if(draftSaveState.kind==='saving'){
+    $('saved').textContent=tr('draft.saving');
+  }else if(draftSaveState.kind==='failed'){
+    const e=draftSaveState.err||{};
+    const msg=(e.code||e.status)?localizeApiError(e.code,e.serverMessage,e.fallbackKey||'err.save_failed',e.status):(e.message||tr('err.save_failed'));
+    $('saved').textContent=tr('draft.unsaved_err',{msg});
+  }else{
+    const savedAt=draftSaveState.savedAt??draft.updated_at;
+    $('saved').textContent=draft.status==='ready'?tr(draft.claimed?'draft.saved_claimed':'draft.saved_waiting',{ver:draft.ready_version}):
+      draft.status==='consumed'&&!editing?tr('draft.saved_consumed'):tr('draft.saved_at',{time:time(savedAt).slice(-5)});
+  }
+}
+function editorState(){
+  draftSaveState={kind:'saved',savedAt:draft?.updated_at??null,err:null};
+  renderDraftChrome();
 }
 async function flush(){
   clearTimeout(debounce);
@@ -795,28 +846,49 @@ async function flush(){
   if(!draft||!editing||(!pendingSave&&$('body').value===draft.body))return;
   inflight=(async()=>{
     while(pendingSave||$('body').value!==draft.body){
-      $('saved').textContent='儲存中…';
+      draftSaveState={kind:'saving',savedAt:draft?.updated_at??null,err:null};
+      renderDraftChrome();
       pendingSave??={body:$('body').value,request_id:crypto.randomUUID(),expected_ui_rev:draft.ui_rev};
       draft=await api(url(opened)+'/draft/save',pendingSave);
       pendingSave=null;editorState();
     }
     await refresh()
-  })().catch(e=>{$('saved').textContent='尚未儲存・'+e.message;$('retry').hidden=false;throw e}).finally(()=>{inflight=null});
+  })().catch(e=>{
+    draftSaveState={
+      kind:'failed',
+      savedAt:draft?.updated_at??null,
+      err:{
+        code:e?.code||'',
+        serverMessage:e?.serverMessage??'',
+        message:e?.message||'',
+        status:Number.isInteger(e?.status)?e.status:0,
+        fallbackKey:e?.fallbackKey||'err.save_failed',
+      },
+    };
+    renderDraftChrome();
+    throw e;
+  }).finally(()=>{inflight=null});
   await inflight;
   if(draft && editing && $('body').value!==draft.body)return flush();
 }
-$('body').oninput=()=>{markdown($('preview'),$('body').value);$('saved').textContent='尚未儲存';clearTimeout(debounce);debounce=setTimeout(run(flush),600)};
+$('body').oninput=()=>{
+  markdown($('preview'),$('body').value);
+  draftSaveState={kind:'unsaved',savedAt:draft?.updated_at??null,err:null};
+  renderDraftChrome();
+  clearTimeout(debounce);
+  debounce=setTimeout(run(flush),600);
+};
 $('retry').onclick=run(flush);
 $('ready').onclick=run(async()=>{
   await flush();
   if(draft.status==='consumed'&&!editing){editing=true;editorState();$('body').focus();return}
   const withdraw=draft.status==='ready';
-  if(!withdraw&&!confirm('標記完成後，派工者會在下次領取草稿。'+(task(opened).paused?'任務已暫停，交稿後派工者仍可領取。':'')+'確定交稿？'))return;
+  if(!withdraw&&!confirm(tr(task(opened).paused?'draft.confirm_ready_paused':'draft.confirm_ready')))return;
   try{
     draft=await write(task(opened),withdraw?'draft/unready':'draft/ready',withdraw?{}:{draft_rev:draft.draft_rev,body_hash:draft.body_hash},draft.ui_rev);
     editing=draft.status==='editing';editorState();$('issues').replaceChildren();await refresh()
   }catch(e){
-    $('issues').replaceChildren(e.message);for(const issue of e.issues||[])$('issues').append(button(issue.type+'・第 '+issue.line+' 行',()=>{
+    $('issues').replaceChildren(e.message);for(const issue of e.issues||[])$('issues').append(button(tr('draft.issue_line',{type:issue.type,line:issue.line}),()=>{
       const lines=$('body').value.split('\n'),start=lines.slice(0,issue.line-1).reduce((n,s)=>n+s.length+1,0);
       $('body').focus();$('body').setSelectionRange(start,start+lines[issue.line-1].length)
     }));throw e
@@ -831,7 +903,7 @@ async function closeDrawer(opts){
   }
   drawerNavSeq+=1;
   invalidateModelLoads();
-  await flush();$('drawer').close();draft=null;opened=null;models=null;taskModelTab?.clear();
+  await flush();$('drawer').close();draft=null;draftSaveState={kind:'idle',savedAt:null,err:null};opened=null;$('detail')._redraw=null;models=null;taskModelTab?.clear();
   if(!(opts&&opts.fromRoute===true)&&router&&router.get().task)await router.closeTask();
 }
 function guardTaskModelLeave(fn){
@@ -909,7 +981,8 @@ $('newform').onsubmit=run(async e=>{
   $('new').close();form.reset();await refresh();await openTask(d.id,'draft')
 });
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=()=>b.closest('dialog').close();
-const commands=[['切換總覽',()=>go('dashboard')],['切換趨勢報表',()=>go('trends')],['前往工坊實況',()=>go('studio')],['前往公司辦公室',()=>go('office')],['前往魔導公會',()=>go('rpg')],['全域模型與備援設定',()=>openModelSettings()],['立即感測即時狀態',runSenseNow],['切換列表',()=>go('list')],['切換看板',()=>go('board')],['切換淺色／深色主題',toggleTheme],['新增草稿　N',newDraft],['搜尋任務　/',()=>$('search').focus()],['暫停／恢復　空白',()=>pause(task(selected))],['編輯草稿　E',()=>openTask(selected,'draft')],['編輯模型　M',()=>openTask(selected,'models')],['選取上一筆／下一筆　K / J',()=>{}],['設定優先度　0–3',()=>{}],['關閉面板　Esc',()=>{}]];
+const commands=[['切換總覽',()=>go('dashboard')],['切換趨勢報表',()=>go('trends')],['前往工坊實況',()=>go('studio')],['前往公司辦公室',()=>go('office')],...(ENABLE_RPG_VIEW?[['前往魔導公會',()=>go('rpg')]]:[]),['全域模型與備援設定',()=>openModelSettings()],['立即感測即時狀態',runSenseNow],['切換列表',()=>go('list')],['切換看板',()=>go('board')],['切換淺色／深色主題',toggleTheme],['切換介面語言（中／EN）',toggleLang],['新增草稿　N',newDraft],['搜尋任務　/',()=>$('search').focus()],['暫停／恢復　空白',()=>pause(task(selected))],['編輯草稿　E',()=>openTask(selected,'draft')],['編輯模型　M',()=>openTask(selected,'models')],['選取上一筆／下一筆　K / J',()=>{}],['設定優先度　0–3',()=>{}],['關閉面板　Esc',()=>{}]];
+const CMD_LABEL_KEY={'切換總覽':'cmd.dashboard','切換趨勢報表':'cmd.trends','前往工坊實況':'cmd.studio','前往公司辦公室':'cmd.office','前往魔導公會':'cmd.rpg','全域模型與備援設定':'cmd.models','立即感測即時狀態':'cmd.sense','切換列表':'cmd.list','切換看板':'cmd.board','切換淺色／深色主題':'cmd.theme','切換介面語言（中／EN）':'cmd.lang','新增草稿　N':'cmd.new_draft','搜尋任務　/':'cmd.search','暫停／恢復　空白':'cmd.pause','編輯草稿　E':'cmd.edit_draft','編輯模型　M':'cmd.edit_models','選取上一筆／下一筆　K / J':'cmd.nav_jk','設定優先度　0–3':'cmd.set_prio','關閉面板　Esc':'cmd.close_drawer'};
 // 視圖掛載時可以向指令面板註冊自己的動詞（辦公室：前往專案、派工給 Bot、切日夜、切樓層），卸載時傳 null 移除。
 // 註冊的是「現在有哪些指令」的函式，每次開面板或打字才問一次，所以專案、Bot、樓層數永遠是當下的。
 const paletteSources=new Map();
@@ -925,18 +998,35 @@ function paletteEntries(){
   }
   return [...dynamic,...commands];
 }
-function palette(){
-  $('find').value='';applyDialogShell($('palette'));commandsView();$('palette').showModal()
+let palettePrevFocus=null,palettePrevSel=null;
+function restorePaletteSelection(){
+  const el=palettePrevFocus,sel=palettePrevSel;
+  palettePrevFocus=null;palettePrevSel=null;
+  if(!el||el.isConnected===false)return;
+  if(typeof el.focus==='function')el.focus({preventScroll:true});
+  if(sel&&typeof el.setSelectionRange==='function'){
+    try{el.setSelectionRange(sel.start,sel.end,sel.dir)}catch{}
+  }
 }
+function palette(){
+  const active=document.activeElement;
+  palettePrevFocus=(active&&active!==document.body&&!$('palette')?.contains(active))?active:null;
+  palettePrevSel=(palettePrevFocus&&typeof palettePrevFocus.selectionStart==='number'&&typeof palettePrevFocus.selectionEnd==='number')
+    ?{start:palettePrevFocus.selectionStart,end:palettePrevFocus.selectionEnd,dir:palettePrevFocus.selectionDirection||'none'}
+    :null;
+  document.documentElement.dataset.ttPaletteOpening='1';
+  try{$('find').value='';applyDialogShell($('palette'));commandsView();$('palette').showModal()}finally{delete document.documentElement.dataset.ttPaletteOpening}
+}
+$('palette')?.addEventListener('close',()=>{if(palettePrevFocus)restorePaletteSelection()});
 function commandsView(){
   const q=$('find').value.trim().toLowerCase();
-  $('commands').replaceChildren(...paletteEntries().filter(([s])=>s.toLowerCase().includes(q)).map(([s,fn,group])=>{
-    const b=button(s,()=>{$('palette').close();return fn()});
+  $('commands').replaceChildren(...paletteEntries().map(([s,fn,group])=>[CMD_LABEL_KEY[s]?tr(CMD_LABEL_KEY[s]):s,fn,group]).filter(([s])=>s.toLowerCase().includes(q)).map(([s,fn,group])=>{
+    const b=button(s,()=>{$('palette').close();restorePaletteSelection();return fn()});
     if(group)b.dataset.group=group;
     return b;
   }))
 }
-$('find').oninput=commandsView;$('command').onclick=palette;$('create').onclick=run(newDraft);$('themeToggle')?.addEventListener('click',toggleTheme);$('modelSettingsBtn')?.addEventListener('click',run(()=>openModelSettings({trigger:$('modelSettingsBtn')})));
+$('find').oninput=commandsView;$('command').onclick=palette;$('create').onclick=run(newDraft);$('themeToggle')?.addEventListener('click',toggleTheme);$('langToggle')?.addEventListener('click',toggleLang);$('modelSettingsBtn')?.addEventListener('click',run(()=>openModelSettings({trigger:$('modelSettingsBtn')})));
 $('search').oninput=()=>change({search:$('search').value});$('clear').onclick=clear;
 for(const v of ['list','board'])$(v).onclick=()=>go(v);
 $('refresh').onclick=run(refresh);
@@ -972,7 +1062,7 @@ async function poll(){
     if(opened===id&&draft?.status==='ready'){draft=latest;editing=draft.status==='editing';$('body').value=draft.body;markdown($('preview'),draft.body);editorState()}
   }
 }
-setInterval(run(poll),10000);window.addEventListener('focus',run(async()=>{if(!((view==='studio'||view==='office'||view==='rpg')&&typing()))await refresh();await poll()}));
+setInterval(run(poll),10000);window.addEventListener('focus',run(async()=>{if(!((view==='studio'||view==='office'||(ENABLE_RPG_VIEW&&view==='rpg'))&&typing()))await refresh();await poll()}));
 
 
 // ---- 模型（§6）----
@@ -997,7 +1087,7 @@ async function catalogFor(project){
 function applyCatalogBanner(cat){
   const bad=Boolean(cat&&cat.status!=='ok'&&cat.status!=='fallback');
   $('catalogBanner').hidden=!bad;
-  if(bad)$('catalogBannerText').textContent='模型目錄無法讀取（'+cat.code+'）：'+cat.message+'。三段設定暫停編輯，既有設定與快照照常顯示。';
+  if(bad)$('catalogBannerText').textContent=typeof tr==='function'?tr('catalog.banner_err',{code:cat.code,msg:cat.message}):'模型目錄無法讀取（'+cat.code+'）：'+cat.message+'。三段設定暫停編輯，既有設定與快照照常顯示。';
 }
 async function loadGlobalCatalog(){
   const seq=++catalogLoadSeq;
@@ -1053,19 +1143,24 @@ function entry(cat,h,m,e){
   const H=cat?.harnesses?.find(x=>x.id===h),M=H?.models?.find(x=>x.id===m),E=M?.efforts?.find(x=>x.id===e);return {H,M,E};
 }
 function why(code,H,M){
-  if(code==='unverified')return '（未驗證）';
-  if(code==='unavailable'){const u=isoTime((M&&M.unavailable_until)||H?.unavailable_until);return u?'（'+u+' 前不可用）':'（暫停使用）'}
-  if(code==='harness_not_allowed')return H?.allowed_projects?.length?'（限 '+H.allowed_projects.join('、')+' 專案）':'（不開放給此專案）';
-  if(code==='no_models')return '（無已驗證模型）';
-  return code?'（不可選）':'';
+  const _tr=(k,p,fb)=>typeof tr==='function'?tr(k,p):fb;
+  const _sep=typeof getLang==='function'&&getLang()==='en'?', ':'、';
+  if(code==='unverified')return _tr('catalog.why.unverified',null,'（未驗證）');
+  if(code==='unavailable'){const u=isoTime((M&&M.unavailable_until)||H?.unavailable_until);return u?_tr('catalog.why.unavailable_until',{until:u},'（'+u+' 前不可用）'):_tr('catalog.why.unavailable',null,'（暫停使用）')}
+  if(code==='harness_not_allowed')return H?.allowed_projects?.length?_tr('catalog.why.not_allowed_projects',{projects:H.allowed_projects.join(_sep)},'（限 '+H.allowed_projects.join('、')+' 專案）'):_tr('catalog.why.not_allowed',null,'（不開放給此專案）');
+  if(code==='no_models')return _tr('catalog.why.no_models',null,'（無已驗證模型）');
+  return code?_tr('catalog.why.unselectable',null,'（不可選）'):'';
 }
 function reason(cat,code,h,m,e){
+  const _tr=(k,p,fb)=>typeof tr==='function'?tr(k,p):fb;
+  const _sep=typeof getLang==='function'&&getLang()==='en'?', ':'、';
   const {H,M}=entry(cat,h,m,e);
-  if(code==='unavailable'&&H){const u=isoTime((M&&M.unavailable_until)||H.unavailable_until);return u?(M?M.label:H.label)+' 在 '+u+' 前不可用':'暫停使用'}
-  if(code==='harness_not_allowed'&&H)return H.allowed_projects?.length?H.label+' 限 '+H.allowed_projects.join('、')+' 專案':H.label+' 不開放給此專案';
-  return {unverified:'未驗證',harness_unknown:'目錄沒有此廠牌',model_unknown:'目錄沒有此模型',effort_unknown:'目錄沒有此強度',
+  if(code==='unavailable'&&H){const u=isoTime((M&&M.unavailable_until)||H.unavailable_until);const name=M?M.label:H.label;return u?_tr('catalog.reason.unavailable_until',{name,until:u},name+' 在 '+u+' 前不可用'):_tr('catalog.reason.unavailable',null,'暫停使用')}
+  if(code==='harness_not_allowed'&&H)return H.allowed_projects?.length?_tr('catalog.reason.not_allowed_projects',{name:H.label,projects:H.allowed_projects.join(_sep)},H.label+' 限 '+H.allowed_projects.join('、')+' 專案'):_tr('catalog.reason.not_allowed',{name:H.label},H.label+' 不開放給此專案');
+  const fallbackMap={unverified:'未驗證',harness_unknown:'目錄沒有此廠牌',model_unknown:'目錄沒有此模型',effort_unknown:'目錄沒有此強度',
     no_valid_default:'無有效預設',catalog_missing:'模型目錄不存在',catalog_invalid:'模型目錄格式錯誤',catalog_permission:'模型目錄權限不符',
-    unavailable:'暫停使用'}[code]||code;
+    unavailable:'暫停使用'};
+  return fallbackMap[code]?_tr('catalog.reason.'+code,null,fallbackMap[code]):code;
 }
 function chips(t){
   const row=node('div',null,'routes');
@@ -1076,13 +1171,14 @@ function chips(t){
     const fb=t.route_fallback?.[seg],warn=r.claim_error||r.selectable===false;
     if(!warn&&!fb)continue;
     const chip=node('span',null,'chip'+(warn?' warn':'')+(fb?' fallback':''));
-    const label=fb?(fb.needs_manual?'備援需人工確認':'已切備援'):'模型受阻';
-    chip.textContent=segNames[seg]+' '+label;
+    const label=fb?tr(fb.needs_manual?'catalog.fallback_manual':'catalog.fallback_used'):tr('catalog.blocked');
+    const segLbl=tr('ms.task.adv_seg_'+seg)||segNames[seg];
+    chip.textContent=segLbl+' '+label;
     const titles=[];
     if(fb)titles.push(fallbackTitle(fb));
-    if(r.claim_error)titles.push('領取受阻：'+reason(globalCatalog,r.claim_error,r.harness,r.model,r.effort));
+    if(r.claim_error)titles.push(tr('catalog.claim_blocked',{reason:reason(globalCatalog,r.claim_error,r.harness,r.model,r.effort)}));
     if(r.selectable===false)titles.push(reason(globalCatalog,r.blocked_code,r.harness,r.model,r.effort));
-    if(titles.length)chip.title=titles.join('；');
+    if(titles.length)chip.title=titles.join(getLang()==='en'?'; ':'；');
     row.append(chip);
     break;
   }
@@ -1095,21 +1191,21 @@ function select(labelText,options,value,onchange){
   sel.value=value??'';sel.onchange=()=>onchange(sel.value);label.append(sel);return label;
 }
 function harnessOptions(cat,value){
-  const out=[{value:'',text:'請選廠牌',disabled:true}];
+  const out=[{value:'',text:tr('new_draft.pick_harness'),disabled:true}];
   for(const H of cat.harnesses)out.push({value:H.id,text:H.label+why(H.blocked_code,H),disabled:!H.selectable});
-  if(value&&!cat.harnesses.some(H=>H.id===value))out.push({value,text:value+'（目錄已無此項）',disabled:true});
+  if(value&&!cat.harnesses.some(H=>H.id===value))out.push({value,text:tr('new_draft.missing_in_catalog',{val:value}),disabled:true});
   return out;
 }
 function modelOptions(cat,h,value){
-  const H=cat.harnesses.find(x=>x.id===h),out=[{value:'',text:'請選模型',disabled:true}];
-  for(const M of H?.models||[])out.push({value:M.id,text:M.label+(M.deprecated?'（已棄用 → 改用 '+M.replaced_by+'）':'')+why(M.blocked_code,H,M),disabled:!M.selectable});
-  if(value&&!(H?.models||[]).some(M=>M.id===value))out.push({value,text:value+'（目錄已無此項）',disabled:true});
+  const H=cat.harnesses.find(x=>x.id===h),out=[{value:'',text:tr('new_draft.pick_model'),disabled:true}];
+  for(const M of H?.models||[])out.push({value:M.id,text:M.label+(M.deprecated?tr('new_draft.deprecated',{rep:M.replaced_by}):'')+why(M.blocked_code,H,M),disabled:!M.selectable});
+  if(value&&!(H?.models||[]).some(M=>M.id===value))out.push({value,text:tr('new_draft.missing_in_catalog',{val:value}),disabled:true});
   return out;
 }
 function effortOptions(cat,h,m,value){
-  const {H,M}=entry(cat,h,m),out=[{value:'',text:'請選強度',disabled:true}];
+  const {H,M}=entry(cat,h,m),out=[{value:'',text:tr('new_draft.pick_effort'),disabled:true}];
   for(const E of M?.efforts||[])out.push({value:E.id,text:E.id+why(E.blocked_code,H,M),disabled:!E.selectable});
-  if(value&&!(M?.efforts||[]).some(E=>E.id===value))out.push({value,text:value+'（目錄已無此項）',disabled:true});
+  if(value&&!(M?.efforts||[]).some(E=>E.id===value))out.push({value,text:tr('new_draft.missing_in_catalog',{val:value}),disabled:true});
   return out;
 }
 let modelCatalogSuggestions=null,modelLoadGen=0;
@@ -1201,21 +1297,23 @@ async function showModels(t=null,focus=false,quiet=false){
 const newRoutes=(()=>{
   let cat=null,rows={},timer,draftCatalogSeq=0;
   function render(){
+    const _tr=(k,p,fb)=>typeof tr==='function'?tr(k,p):fb;
     $('newrows').replaceChildren();const ok=cat&&cat.status==='ok';
     $('newcatalog').hidden=ok||!cat;$('newrows').hidden=!ok;
     if(!ok){
-      if(cat)$('newcatalog').textContent=cat.status==='fallback'?'沿用全域模型設定，建立後可在任務「模型」分頁調整':'模型目錄無法讀取，建立後再設定';
+      if(cat)$('newcatalog').textContent=_tr(cat.status==='fallback'?'new_draft.catalog_fallback':'new_draft.catalog_unavail',null,cat.status==='fallback'?'沿用全域模型設定，建立後可在任務「模型」分頁調整':'模型目錄無法讀取，建立後再設定');
       return;
     }
     for(const seg of SEGS){
+      const segLbl=_tr('ms.task.adv_seg_'+seg,null,segNames[seg]);
       const def=cat.defaults[seg],row=rows[seg]??={h:def.harness||null,m:def.model||null,e:def.effort||null,changed:false};
       if(!row.changed)Object.assign(row,{h:def.harness||null,m:def.model||null,e:def.effort||null});
-      const line=node('div',null,'newrow');line.append(node('span',segNames[seg]));
+      const line=node('div',null,'newrow');line.append(node('span',segLbl));
       const upd=patch=>{Object.assign(row,patch,{changed:true});render()};
-      line.append(select(segNames[seg]+'段 廠牌',harnessOptions(cat,row.h),row.h,v=>upd({h:v,m:null,e:null})),
-        select(segNames[seg]+'段 模型',modelOptions(cat,row.h,row.m),row.m,v=>{const {E}=entry(cat,row.h,v,row.e);upd({m:v,e:E&&E.selectable?row.e:null})}),
-        select(segNames[seg]+'段 強度',effortOptions(cat,row.h,row.m,row.e),row.e,v=>upd({e:v})),
-        node('small',row.changed?'已改':def.error?'無有效預設，請手動選':'預設（'+def.rule+'）'));
+      line.append(select(_tr('new_draft.seg_harness',{seg:segLbl},segLbl+'段 廠牌'),harnessOptions(cat,row.h),row.h,v=>upd({h:v,m:null,e:null})),
+        select(_tr('new_draft.seg_model',{seg:segLbl},segLbl+'段 模型'),modelOptions(cat,row.h,row.m),row.m,v=>{const {E}=entry(cat,row.h,v,row.e);upd({m:v,e:E&&E.selectable?row.e:null})}),
+        select(_tr('new_draft.seg_effort',{seg:segLbl},segLbl+'段 強度'),effortOptions(cat,row.h,row.m,row.e),row.e,v=>upd({e:v})),
+        node('small',row.changed?_tr('new_draft.changed',null,'已改'):def.error?_tr('new_draft.no_default',null,'無有效預設，請手動選'):_tr('new_draft.default_rule',{rule:def.rule},'預設（'+def.rule+'）')));
       $('newrows').append(line);
     }
   }
@@ -1235,9 +1333,9 @@ const newRoutes=(()=>{
     cat=next;
     render();
   }
-  return {load,reset(){draftCatalogSeq+=1;clearTimeout(timer);rows={};cat=null;$('newrows').replaceChildren();$('newcatalog').hidden=true},
+  return {load,rerender:render,reset(){draftCatalogSeq+=1;clearTimeout(timer);rows={};cat=null;$('newrows').replaceChildren();$('newcatalog').hidden=true},
     value(){if(!cat||cat.status!=='ok')return null;const out={};let any=false;
-      for(const seg of SEGS){const r=rows[seg];if(r&&r.changed){if(!(r.h&&r.m&&r.e))throw new Error(segNames[seg]+'段模型尚未選完');out[seg]={harness:r.h,model:r.m,effort:r.e};any=true}else out[seg]=null}
+      for(const seg of SEGS){const r=rows[seg];if(r&&r.changed){if(!(r.h&&r.m&&r.e))throw new Error(tr('new_draft.incomplete',{seg:tr('ms.task.adv_seg_'+seg)||segNames[seg]}));out[seg]={harness:r.h,model:r.m,effort:r.e};any=true}else out[seg]=null}
       return any?out:null}};
 })();
 
@@ -1249,16 +1347,18 @@ const zh=code=>reasonZh[code]||code||'—';
 const quotaZh={ok:'正常',low:'偏低',exhausted:'用完',unknown:'未知'};
 const hm=sec=>time(sec).slice(-5);
 function fallbackTitle(fb){
-  return fb.needs_manual?'額度查不到，照 '+fb.effective_label+' 開工，請確認'
-    :'已改用備援：'+fb.effective_label+'（原：'+fb.requested_label+'，原因：'+zh(fb.reason)+'）';
+  return fb.needs_manual?tr('catalog.fallback_title_manual',{label:fb.effective_label})
+    :tr('catalog.fallback_title_used',{eff:fb.effective_label,req:fb.requested_label,reason:getLang()==='en'?(fb.reason||'—'):zh(fb.reason)});
 }
 const poolNames={gemini:'Gemini','claude-gpt':'Claude-GPT'};
 const poolRank=p=>{const i=['default','gemini','claude-gpt'].indexOf(p);return i<0?9:i};
-async function loadQuota(){
-  const bar=$('quota');
-  let data;try{data=await api('/api/quota')}catch(e){bar.replaceChildren('額度：無法讀取（'+(e.message||'網路錯誤')+'）');bar.classList.add('is-empty');return}
-  quotaData=data;if(view==='dashboard'&&dash)renderDash();
-  if(!data.entries.length){bar.replaceChildren('額度：尚未查詢',node('small','　以 track quota check 更新'));bar.classList.add('is-empty');return}
+let quotaError=null;
+function renderQuotaBar(){
+  const bar=$('quota');if(!bar)return;
+  if(quotaError){bar.replaceChildren(tr('quota.err',{msg:quotaError||tr('quota.net_err')}));bar.classList.add('is-empty');return}
+  const data=quotaData;
+  if(!data){bar.replaceChildren(tr('topbar.quota_loading'));bar.classList.add('is-empty');return}
+  if(!data.entries.length){bar.replaceChildren(tr('quota.empty'),node('small',tr('quota.update_hint')));bar.classList.add('is-empty');return}
   bar.classList.remove('is-empty');
   const pick={};
   for(const e of data.entries){const k=e.harness+'\u0000'+e.pool,old=pick[k];
@@ -1266,18 +1366,24 @@ async function loadQuota(){
   const order=(globalCatalog?.harnesses||[]).map(h=>h.id),byHarness={};
   for(const e of Object.values(pick))(byHarness[e.harness]??=[]).push(e);
   const ids=Object.keys(byHarness).sort((a,b)=>((order.indexOf(a)+1)||99)-((order.indexOf(b)+1)||99)||a.localeCompare(b));
-  bar.replaceChildren('額度：');
+  bar.replaceChildren(tr('quota.prefix'));
   ids.forEach((h,i)=>{
-    if(i)bar.append('・');const H=globalCatalog?.harnesses?.find(x=>x.id===h);bar.append((H?.short||h)+' ');
+    if(i)bar.append(getLang()==='en'?' · ':'・');const H=globalCatalog?.harnesses?.find(x=>x.id===h);bar.append((H?.short||h)+' ');
     byHarness[h].sort((a,b)=>poolRank(a.pool)-poolRank(b.pool)||a.pool.localeCompare(b.pool)).forEach((e,j)=>{
-      if(j)bar.append('／');
+      if(j)bar.append(getLang()==='en'?' / ':'／');
       const state=e.stale?'unknown':e.effective_state,pct=state!=='unknown'&&e.remaining_fraction!=null?' '+Math.round(e.remaining_fraction*100)+'%':'';
-      const text=(e.pool!=='default'?(poolNames[e.pool]||e.pool)+' ':'')+(quotaZh[state]||state)+pct+(e.stale?'（過期）':'')+(e.origin==='manual'?'（人工）':'');
+      const stLbl=tr('quota.state.'+state)||quotaZh[state]||state;
+      const text=(e.pool!=='default'?(poolNames[e.pool]||e.pool)+' ':'')+stLbl+pct+(e.stale?tr('quota.stale'):'')+(e.origin==='manual'?tr('quota.manual'):'');
       bar.append(node('span',text,'q '+state));
     });
   });
   const checked=Math.max(...data.entries.map(e=>e.checked_at));
-  bar.append('（'+hm(checked)+' 查，'+Math.round(data.ttl_seconds/60)+' 分鐘內有效）',node('small','　以 track quota check 更新'));
+  bar.append(tr('quota.checked_meta',{time:hm(checked),mins:Math.round(data.ttl_seconds/60)}),node('small',tr('quota.update_hint')));
+}
+async function loadQuota(){
+  try{quotaData=await api('/api/quota');quotaError=null}catch(e){quotaError=e.message||tr('quota.net_err');renderQuotaBar();return}
+  if(view==='dashboard'&&dash)renderDash();
+  renderQuotaBar();
 }
 setInterval(run(loadQuota),60000);
 
@@ -1669,7 +1775,7 @@ let rpgViewInstance=null,latestAssetVer='';
 try{sessionStorage.removeItem('tt.rpg.scene.v1')}catch{}
 const officeUi={pipelineId:'software-factory'};
 let pipelinesData={version:1,default_pipeline:'software-factory',pipelines:[],project_bindings:{},builtin_ids:['software-factory','content-studio','ops-desk'],dispatcher_name:'',dispatcher_label:'總指揮'};
-const studioUi={pipelineId:'software-factory',pipeEditorOpen:false,stage:null,project:null,devFloor:0,demo:false,theater:false,dispatchOpen:false,dispatchStage:'dev',dispatchProject:null,openShelf:null,openEmpProject:null,rosterOpen:false,rosterQuery:'',sfx:null};
+const studioUi={pipelineId:'software-factory',pipeEditorOpen:false,stage:null,project:null,devFloor:0,demo:false,theater:false,dispatchOpen:false,dispatchStage:'dev',dispatchProject:null,registerTrack:null,openShelf:null,openEmpProject:null,rosterOpen:false,rosterQuery:'',sfx:null};
 const PRESET_NAMES={owner:'等你決定',blocked:'受阻',overdue:'逾期',idle:'閒置終端',ready_unblocked:'可派工',closed_window:'近期完成'};
 const STUDIO_TRANSITION_ZH={waiting:'已將任務移至待命',ready:'已將任務放上貨架',running:'已切回進行中',review:'已送交首席架構師審查',closed:'已標記交付！'};
 async function loadPipelines(){
@@ -1733,19 +1839,32 @@ async function quickDispatchStudio({project,title,priority,stage}){
   const normStage=normalizeStage(stage);
   const isNative=normStage==='dispatch'||normStage==='spec'||normStage==='dev';
   const dispatchStage=isNative?normStage:(['plan','intake','research','brief'].includes(normStage)?'spec':'dev');
-  const res=await api('/api/studio/dispatch',{request_id:crypto.randomUUID(),project,title,priority,stage:dispatchStage,wake:true});
-  if(res?.id&&normStage&&!isNative){
-    await api('/api/studio/task-state',{request_id:crypto.randomUUID(),task_id:res.id,state:'ready',stage:normStage});
+  const needsStageFollowUp=Boolean(normStage&&!isNative);
+  const res=await api('/api/studio/dispatch',{request_id:crypto.randomUUID(),project,title,priority,stage:dispatchStage,wake:!needsStageFollowUp});
+  let finalRes=res;
+  if(res?.id&&needsStageFollowUp){
+    const stageRes=await api('/api/studio/task-state',{request_id:crypto.randomUUID(),task_id:res.id,state:'ready',stage:normStage});
+    if(stageRes&&typeof stageRes==='object'&&stageRes.relay!==undefined){
+      finalRes={...res,relay:stageRes.relay};
+    }
   }
   await Promise.all([refresh(),loadStudioEvents()]);
-  const relay=res?.relay||{};
-  if(relay.relay_status==='dispatched'){
-    notice(`已上架並通知對應 Bot（${res.id} → ${relay.target_bot}）`);
-  }else if(relay.reason==='project_busy'){
-    notice(`已上架並排入貨架（${res.id}，該專案目前忙碌中）`);
-  }else{
-    notice(`已上架並通知對應 Bot（${res.id}）`);
-  }
+  notice(formatQuickDispatchToast(finalRes,{stage:normStage||dispatchStage}));
+  return finalRes;
+}
+async function registerStudioTrack({project,title,priority,stage,session_key,worktree,agent}){
+  const body={request_id:crypto.randomUUID(),project,title,priority};
+  if(stage)body.stage=stage;
+  if(session_key)body.session_key=session_key;
+  if(worktree)body.worktree=worktree;
+  if(agent)body.agent=agent;
+  const submittedKey=`${String(session_key||'').trim()}::${String(project||'').trim()}::${String(worktree||'').trim()}`;
+  const res=await api('/api/studio/register-track',body);
+  const curReg=studioUi.registerTrack;
+  const curKey=curReg?`${String(curReg.session_key||'').trim()}::${String(curReg.project||'').trim()}::${String(curReg.worktree||'').trim()}`:'';
+  if(curReg&&curKey===submittedKey)studioUi.registerTrack=null;
+  await Promise.all([refresh(),loadStudioEvents()]);
+  notice(tr(res?.bound?'toast.track_bound':'toast.track_plain',{id:res.id}));
   return res;
 }
 async function transitionStudioTaskState(t,nextState,opts={}){
@@ -1764,14 +1883,14 @@ async function transitionStudioTaskState(t,nextState,opts={}){
     const undoStage=res.prev_stage||prevStage;
     const targetStage=opts.stage||'';
     const canUndo=Boolean((prev&&prev!==nextState)||(targetStage&&undoStage&&undoStage!==targetStage));
-    const label=opts.toastText||STUDIO_TRANSITION_ZH[nextState]||'已更新任務狀態';
-    const parentNote=res.auto_closed_parent?`，已自動結案母單 ${res.auto_closed_parent}`:'';
-    notice(`${label}（${t.id}${parentNote}）`,canUndo?async()=>{
+    const label=opts.toastText||studioTransitionLabel(nextState);
+    const parentNote=res.auto_closed_parent?tr('toast.transition_parent_closed',{parent:res.auto_closed_parent}):'';
+    notice(getLang()==='en'?`${label} (${t.id}${parentNote})`:`${label}（${t.id}${parentNote}）`,canUndo?async()=>{
       const undoBody={request_id:crypto.randomUUID(),task_id:t.id,state:prev||t.state};
       if(undoStage)undoBody.stage=undoStage;
       await api('/api/studio/task-state',undoBody);
       await Promise.all([refresh(),loadStudioEvents()]);
-      notice(`已復原任務狀態（${t.id} → ${stateNames[prev]||prev}${undoStage?' / '+undoStage:''}）`);
+      notice(tr('toast.transition_undone',{id:t.id,state:stateLabel(prev),stage:undoStage?' / '+undoStage:''}));
     }:null);
     return res;
   }finally{
@@ -1784,22 +1903,23 @@ async function updateStudioProject(payload,opts={}){
   const proj=res?.project||{id:payload.id,label:payload.label||payload.id,archived:Boolean(payload.archived)};
   if(proj.archived&&studioUi.openEmpProject===proj.id)studioUi.openEmpProject=null;
   await Promise.all([refresh(),loadStudioEvents()]);
+  const pname=proj.label||proj.id;
   if(opts.action==='archive'||payload.archived===true){
-    notice(`已將 ${proj.label||proj.id} 移至下班隱藏`,async()=>{
+    notice(tr('toast.proj_archived',{name:pname}),async()=>{
       await api('/api/studio/project-update',{request_id:crypto.randomUUID(),id:proj.id,archived:false});
       await Promise.all([refresh(),loadStudioEvents()]);
-      notice(`已恢復 ${proj.label||proj.id} 上班執勤`);
+      notice(tr('toast.proj_restored',{name:pname}));
     });
   }else if(opts.action==='restore'||payload.archived===false){
-    notice(`已恢復 ${proj.label||proj.id} 上班執勤`,async()=>{
+    notice(tr('toast.proj_restored',{name:pname}),async()=>{
       await api('/api/studio/project-update',{request_id:crypto.randomUUID(),id:proj.id,archived:true});
       await Promise.all([refresh(),loadStudioEvents()]);
-      notice(`已將 ${proj.label||proj.id} 移回下班隱藏`);
+      notice(tr('toast.proj_rearchived',{name:pname}));
     });
   }else if(opts.action==='create'||payload.create){
-    notice(`已新增專案員工「${proj.label||proj.id}」並加入產線`);
+    notice(tr('toast.proj_created',{name:pname}));
   }else{
-    notice(`已更新 ${proj.id} 顯示名稱為「${proj.label||proj.id}」`);
+    notice(tr('toast.proj_renamed',{id:proj.id,name:pname}));
   }
   return res;
 }
@@ -1807,14 +1927,27 @@ async function promoteTaskP0(t){
   if(!t||t.state==='closed'||t.priority===0)return;
   await write(t,'priority',{priority:0});
   await refresh();
-  notice(`已升為 P0 插隊（${t.id}）`);
+  notice(tr('toast.p0_promoted',{id:t.id}));
 }
-const NAV_IDS={dashboard:'navDashboard',trends:'navTrends',studio:'navStudio',office:'navOffice',rpg:'navRpg',list:'list',board:'board'};
+const NAV_IDS={dashboard:'navDashboard',trends:'navTrends',studio:'navStudio',office:'navOffice',...(ENABLE_RPG_VIEW?{rpg:'navRpg'}:{}),list:'list',board:'board'};
 function markNav(){
   const on=NAV_IDS[navViewFor(view)];  // 舊的草稿視圖沒有自己的分頁，亮「列表」
   for(const id of Object.values(NAV_IDS)){
-    $(id).setAttribute('aria-pressed',id===on);if(id===on)$(id).setAttribute('aria-current','page');else $(id).removeAttribute('aria-current');
+    const el=$(id);if(!el)continue;
+    el.setAttribute('aria-pressed',id===on);if(id===on)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');
   }
+}
+function ensureRpgNavEntry(){
+  if(!ENABLE_RPG_VIEW)return null;
+  let btn=$('navRpg');
+  if(!btn&&$('navOffice')){
+    btn=node('button','魔導公會');
+    btn.id='navRpg';btn.type='button';
+    $('navOffice').insertAdjacentElement('afterend',btn);
+  }
+  const rpgSec=$('rpgView');
+  if(rpgSec&&!rpgSec.getAttribute('aria-label'))rpgSec.setAttribute('aria-label','魔導公會');
+  return btn;
 }
 function stopStudioTicker(){if(studioTimer){clearInterval(studioTimer);studioTimer=null}}
 function startStudioTicker(){
@@ -1832,13 +1965,13 @@ function drawStudio(){
     configuredProjects:Array.isArray(pipelinesData.configured_projects)?pipelinesData.configured_projects:undefined,
     defaultPipeline:pipelinesData.default_pipeline,
     dispatcherName:pipelinesData.dispatcher_name||senseData?.dispatcher_name||'',
-    dispatcherLabel:pipelinesData.dispatcher_label||senseData?.dispatcher_label||'總指揮',
+    dispatcherLabel:pipelinesData.dispatcher_label||senseData?.dispatcher_label||tr('studio.dispatcher_default'),
     nudgedIds,events:studioEvents,senseData,archivedProjects,projectMeta,
   },{
     onOpenTask:id=>run(()=>openTask(id,'detail'))(),
     onSelectPipeline:pid=>{
       studioUi.pipelineId=pid||pipelinesData.default_pipeline||'software-factory';
-      studioUi.stage=null;studioUi.project=null;studioUi.devFloor=0;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.dispatchStage=null;
+      studioUi.stage=null;studioUi.project=null;studioUi.devFloor=0;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.dispatchStage=null;studioUi.registerTrack=null;
       drawStudio();
     },
     onTogglePipeEditor:openFlag=>{
@@ -1863,14 +1996,16 @@ function drawStudio(){
     },
     onRosterQuery:q=>{studioUi.rosterQuery=String(q||'')},
     onClearFilters:()=>{studioUi.stage=null;studioUi.project=null;drawStudio()},
-    onToggleDemo:next=>{studioUi.demo=Boolean(next);studioUi.stage=null;studioUi.project=null;studioUi.devFloor=0;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.rosterOpen=false;studioUi.rosterQuery='';studioUi.pipeEditorOpen=false;drawStudio()},
+    onToggleDemo:next=>{studioUi.demo=Boolean(next);studioUi.stage=null;studioUi.project=null;studioUi.devFloor=0;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.rosterOpen=false;studioUi.rosterQuery='';studioUi.pipeEditorOpen=false;studioUi.registerTrack=null;drawStudio()},
     onToggleTheater:next=>{studioUi.theater=Boolean(next);drawStudio()},
     onToggleDispatch:(openFlag,stage,proj)=>{studioUi.dispatchOpen=Boolean(openFlag);if(stage)studioUi.dispatchStage=stage;if(proj!=null)studioUi.dispatchProject=proj;if(!openFlag)scheduleAssetReloadCheck()},
+    onToggleRegisterTrack:reg=>{studioUi.registerTrack=reg&&typeof reg==='object'?{...reg}:null;if(!reg)scheduleAssetReloadCheck()},
     onSelectShelf:idx=>{studioUi.openShelf=idx;if(idx==null)scheduleAssetReloadCheck()},
     onSelectEmp:proj=>{studioUi.openEmpProject=proj;if(proj==null)scheduleAssetReloadCheck()},
     onToggleRoster:openFlag=>{studioUi.rosterOpen=Boolean(openFlag);if(!openFlag){studioUi.rosterQuery='';scheduleAssetReloadCheck()}},
     onToggleSfx:next=>{studioUi.sfx=Boolean(next);drawStudio()},
     onQuickDispatch:payload=>quickDispatchStudio(payload),
+    onRegisterTrack:payload=>registerStudioTrack(payload),
     onTaskState:(t,st,opts)=>run(()=>transitionStudioTaskState(t,st,opts))(),
     onUpdateProject:(payload,opts)=>updateStudioProject(payload,opts),
     onPromoteP0:t=>run(()=>promoteTaskP0(t))(),
@@ -1932,7 +2067,7 @@ function drawOffice(newHandoffs=[]){
     configuredProjects:Array.isArray(pipelinesData.configured_projects)?pipelinesData.configured_projects:undefined,
     defaultPipeline:pipelinesData.default_pipeline,
     dispatcherName:pipelinesData.dispatcher_name||senseData?.dispatcher_name||'',
-    dispatcherLabel:pipelinesData.dispatcher_label||senseData?.dispatcher_label||'總指揮',
+    dispatcherLabel:pipelinesData.dispatcher_label||senseData?.dispatcher_label||tr('office.dispatcher_default'),
     pipelineId:officeUi.pipelineId,
     nudgedIds,
     senseData,
@@ -1993,6 +2128,7 @@ function unmountRpg(){
   }
 }
 function drawRpg(){
+  if(!ENABLE_RPG_VIEW)return;
   markNav();
   renderSenseBar();
   ensureRpgCss();
@@ -2016,18 +2152,27 @@ function drawRpg(){
 }
 // 切視圖：篩選全部還原，但目前聚焦的專案（project）跟著走；「清除篩選」走 keepProject:false，連專案一起清掉。
 function go(v,opts){return router.switchView(v,opts)}
+function drillLabelFor(s){
+  if(s.view==='drafts')return tr('state.draft');
+  const parts=[];
+  if(s.project)parts.push(s.project);
+  if(s.state)parts.push(stateLabel(s.state));
+  if(s.preset)parts.push(presetName(s.preset,s.days));
+  if(s.closed===0&&!s.preset)parts.push(tr('preset.open_unclosed'));
+  return parts.join(' · ');
+}
 async function drillFor(s){
   if(s.view==='drafts')return {label:'草稿',test:t=>t.state==='draft'};
-  const parts=[],tests=[];
-  if(s.project){parts.push(s.project);tests.push(t=>t.project===s.project)}
-  if(s.state){parts.push(stateNames[s.state]);tests.push(t=>t.state===s.state)}
+  const tests=[];
+  if(s.project){tests.push(t=>t.project===s.project)}
+  if(s.state){tests.push(t=>t.state===s.state)}
   if(s.preset){
     if(!dash||dash.window_days!==s.days)dash=await api('/api/dashboard?days='+s.days);
     const ids=new Set(dash.drill?.[s.preset]||[]);
-    parts.push(s.preset==='closed_window'?'近 '+s.days+' 天完成':PRESET_NAMES[s.preset]);tests.push(t=>ids.has(t.id));
+    tests.push(t=>ids.has(t.id));
   }
-  if(s.closed===0&&!s.preset){parts.push('未結案');tests.push(t=>t.state!=='closed')}
-  return tests.length?{label:parts.join(' · '),test:t=>tests.every(f=>f(t))}:null;
+  if(s.closed===0&&!s.preset){tests.push(t=>t.state!=='closed')}
+  return tests.length?{label:drillLabelFor(s),test:t=>tests.every(f=>f(t))}:null;
 }
 const dashHandlers={
   onDrilldown:params=>router.drilldown(params),
@@ -2037,10 +2182,11 @@ const dashHandlers={
   onNewProject:trigger=>projectModal.open({existingIds:(dash?.projects||[]).map(p=>p.id),projectsTable:dash?.capabilities?.projects_table!==false,trigger}),
   onNewDraft:()=>run(newDraft)(),
 };
+let dashError=null;
 async function loadDashboard(live=false){
   const box=$('dashboardView'),days=router.get().days;
-  if(!dash)renderDashboardSkeleton(box);
-  try{dash=await api('/api/dashboard?days='+days)}catch{if(view==='dashboard')renderDashboardError(box,()=>run(loadDashboard)());return}
+  if(!dash){dashError=null;renderDashboardSkeleton(box)}
+  try{dash=await api('/api/dashboard?days='+days);dashError=null}catch(err){dashError=err||new Error('dashboard_load_failed');if(view==='dashboard')renderDashboardError(box,()=>run(loadDashboard)());return}
   if(view!=='dashboard')return;
   if(sameAsDrawn('dashboard|'+days,dataFingerprint(dash),live===true))return;
   renderDash();
@@ -2076,12 +2222,13 @@ let showSeq=0;
 async function show(s){
   let v=s.view;
   if(v==='parallel'){router.navigate({view:'studio'},{replace:true});return}
+  if(!ENABLE_RPG_VIEW&&v==='rpg'){router.navigate({view:ROUTE_DEFAULTS.view},{replace:true});return}
   view=v;
   // 快速切換視圖時，只有最後一次 show() 可以在模組或資料到齊後掛畫面
   const seq=++showSeq,current=()=>seq===showSeq&&view===v;
-  $('dashboardView').hidden=v!=='dashboard';$('trendsView').hidden=v!=='trends';$('studioView').hidden=v!=='studio';$('officeView').hidden=v!=='office';$('rpgView').hidden=v!=='rpg';$('quota').hidden=v==='dashboard'||v==='trends'||v==='studio'||v==='office'||v==='rpg';
+  $('dashboardView').hidden=v!=='dashboard';$('trendsView').hidden=v!=='trends';$('studioView').hidden=v!=='studio';$('officeView').hidden=v!=='office';if($('rpgView'))$('rpgView').hidden=!(ENABLE_RPG_VIEW&&v==='rpg');$('quota').hidden=v==='dashboard'||v==='trends'||v==='studio'||v==='office'||(ENABLE_RPG_VIEW&&v==='rpg');
   document.body.classList.toggle('is-office-view',v==='office');
-  document.body.classList.toggle('is-rpg-view',v==='rpg');
+  document.body.classList.toggle('is-rpg-view',ENABLE_RPG_VIEW&&v==='rpg');
   if(v!=='studio'){studioUi.theater=false;studioUi.openShelf=null;studioUi.openEmpProject=null;studioUi.rosterOpen=false;studioUi.rosterQuery='';studioUi.pipeEditorOpen=false;stopStudioTicker();viewModules.studio?.destroyStudio($('studioView'))}
   if(v!=='office'){viewModules.office?.destroyOffice($('officeView'));registerPaletteCommands('office',null)}
   if(v!=='office')officeFeedLive=false;
@@ -2138,7 +2285,7 @@ async function show(s){
     if(current())drawOffice(Array.isArray(handoffs)?handoffs:[]);
     return;
   }
-  if(v==='rpg'){
+  if(ENABLE_RPG_VIEW&&v==='rpg'){
     document.querySelector('main .tools').hidden=true;$('work').hidden=true;markNav();
     const initTasks=!tasksFull?apiTasks().then(data=>{
       if(data&&typeof data.asset_ver==='string'){latestAssetVer=data.asset_ver;assetReload.handleAssetVersion(data.asset_ver)}
@@ -2166,8 +2313,9 @@ async function show(s){
 }
 const projectModal=createProjectModal({dialogEl:$('projectDialog'),apiPost:api,onCreated:()=>run(loadDashboard)(),onNotice:notice});
 groupModal=createGroupModal({dialogEl:$('groupDialog'),apiPost:api,onCreated:created=>run(async()=>{if(created?.id)groupUi.expandedGroups.add(created.id);await refresh()})(),onNotice:notice});
-router=createRouter({win:window,storage:localStorage,onChange:s=>{routeWork=run(()=>onRoute(s))()}});
-$('navDashboard').onclick=()=>go('dashboard');$('navTrends').onclick=()=>go('trends');$('navStudio').onclick=()=>go('studio');$('navOffice').onclick=()=>go('office');$('navRpg').onclick=()=>go('rpg');
+let safeStorage=null;try{safeStorage=window.localStorage}catch{}
+router=createRouter({win:window,storage:safeStorage,onChange:s=>{routeWork=run(()=>onRoute(s))()}});
+$('navDashboard').onclick=()=>go('dashboard');$('navTrends').onclick=()=>go('trends');$('navStudio').onclick=()=>go('studio');$('navOffice').onclick=()=>go('office');const navRpgBtn=ensureRpgNavEntry();if(navRpgBtn)navRpgBtn.onclick=()=>go('rpg');
 $('drillClear').onclick=()=>go(view==='board'?'board':'list',{keepProject:false});
 $('layoutGroups').onclick=()=>router.navigate({layout:null});
 $('layoutFlat').onclick=()=>router.navigate({layout:'flat'});
@@ -2209,7 +2357,7 @@ for(const dlg of document.querySelectorAll('dialog'))dlg.addEventListener('close
 // The strip stays mounted when changing views. Its buttons lead to the same
 // answer controls used by the Office, including any draft already in progress.
 const approvalFeed=createApprovalFeed(api);
-let openApprovalCenter=null,pendingApproval=null,approvalSignature='',serverOffset=0;
+let openApprovalCenter=null,pendingApproval=null,approvalSignature='',approvalSnapshot=null,serverOffset=0,liveStatus=null;
 function goToApproval(id=''){
   if(view==='office'&&openApprovalCenter){openApprovalCenter(id);return}
   pendingApproval=id;
@@ -2221,15 +2369,16 @@ function tickApprovals(){
     age.textContent=approvalAge(Number(age.dataset.approvalSince),now);
   }
 }
-$('approvalOpen').onclick=()=>goToApproval();
-approvalFeed.subscribe(data=>{
+function renderApprovalStrip(data,force=false){
+  if(!data)return;
+  approvalSnapshot=data;
   if(data.now&&!data.stale)serverOffset=data.now-Date.now()/1000;
   const rows=data.asks.filter(a=>a.approval!==false&&!a.snoozed&&!a.bot_paused);
-  const signature=JSON.stringify([rows,data.stale]);
-  if(signature===approvalSignature)return;
+  const signature=JSON.stringify([rows,data.stale,getLang()]);
+  if(!force&&signature===approvalSignature)return;
   approvalSignature=signature;
   $('approvalBar').hidden=!rows.length;
-  $('approvalOpen').textContent=`待批准 ${rows.length} ›`+(data.stale?' 離線':'');
+  $('approvalOpen').textContent=tr('approval.bar_open',{count:rows.length})+(data.stale?tr('approval.bar_offline'):'');
   $('approvalItems').replaceChildren(...rows.map(a=>{
     const b=node('button'), age=node('span');
     b.type='button';b.dataset.approvalId=a.ask_id;
@@ -2241,7 +2390,9 @@ approvalFeed.subscribe(data=>{
     return b;
   }));
   tickApprovals();
-});
+}
+$('approvalOpen').onclick=()=>goToApproval();
+approvalFeed.subscribe(data=>renderApprovalStrip(data));
 const loadApprovals=()=>{if(!document.hidden)approvalFeed.refresh()};
 document.addEventListener('visibilitychange',loadApprovals);
 setInterval(loadApprovals,4000); // Runner and process exits have no SQLite event.
@@ -2269,7 +2420,7 @@ const liveClient=createLiveClient({
       await refresh({live:true});
       return;
     }
-    if(view==='rpg'){
+    if(ENABLE_RPG_VIEW&&view==='rpg'){
       if(!typing())await refresh({live:true});
       else await loadSense();
       return;
@@ -2287,9 +2438,42 @@ const liveClient=createLiveClient({
   }),
   // 純心跳：只重抓 /api/sense，絕不重抓任務（見 senseBeat）
   onSense:run(()=>{loadApprovals();return senseBeat()}),
-  onStatus:st=>renderLiveChrome({pillEl:$('livePill'),bannerEl:$('liveBanner'),state:st,onRetry:()=>liveClient.reconnectNow()}),
+  onStatus:st=>{liveStatus=st;renderLiveChrome({pillEl:$('livePill'),bannerEl:$('liveBanner'),state:st,onRetry:()=>liveClient.reconnectNow()})},
+});
+bindStaticI18nAttrs();
+setLang(getLang(),{persist:false});
+applyTheme(activeTheme,false);
+onLangChange(()=>{
+  applyTheme(activeTheme,false);
+  if(liveStatus)renderLiveChrome({pillEl:$('livePill'),bannerEl:$('liveBanner'),state:liveStatus,onRetry:()=>liveClient.reconnectNow()});
+  applyCatalogBanner(globalCatalog);
+  renderSenseBar();
+  renderQuotaBar();
+  if(approvalSnapshot)renderApprovalStrip(approvalSnapshot,true);
+  drawnData.fprint='';
+  if(view==='dashboard'){
+    if(dashError)renderDashboardError($('dashboardView'),()=>run(loadDashboard)());
+    else if(dash)renderDash();
+  }
+  else if(view==='trends')trendsCtrl?.draw();
+  else if(view==='studio')drawStudio();
+  else if(view==='office')drawOffice();
+  else if(view==='list'||view==='board'||view==='drafts'){
+    if(drill&&router)drill={...drill,label:drillLabelFor(router.get())};
+    draw();
+  }
+  if($('drawer')?.open){
+    if(!$('detail').hidden&&$('detail')._redraw)$('detail')._redraw();
+    else if(!$('editor').hidden&&draft)renderDraftChrome();
+    else if(!$('routing').hidden)taskModelTab?.rerender?.();
+  }
+  if(modelSettingsModal?.isOpen())modelSettingsModal.rerender?.();
+  if($('palette')?.open)commandsView();
+  if($('projectDialog')?.open)projectModal?.rerender?.();
+  if($('groupDialog')?.open)groupModal?.rerender?.();
+  if($('new')?.open)newRoutes?.rerender?.();
 });
 setInterval(()=>{const el=$('senseAgeText');if(el&&!$('senseBar')?.hidden&&senseData){el.textContent=formatSenseAgeText(senseData)}},5000);
-setInterval(()=>{if(!document.hidden&&(view==='board'||view==='list'||view==='studio'||view==='office'||view==='rpg'))run(()=>loadSense(true))()},10000);
+setInterval(()=>{if(!document.hidden&&(view==='board'||view==='list'||view==='studio'||view==='office'||(ENABLE_RPG_VIEW&&view==='rpg')))run(()=>loadSense(true))()},10000);
 run(async()=>{await Promise.all([loadPipelines(),onRoute(router.get()),loadSense()]);if(!tasks.length&&!groupsLoaded)await refresh();await loadQuota()})();
 liveClient.start();

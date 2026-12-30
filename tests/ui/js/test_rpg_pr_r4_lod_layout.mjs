@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -407,11 +407,7 @@ function pngHeader(buf) {
 // 1. Art: the approved banner, byte for byte, registered and laid out at half size
 // ============================================================================
 
-test('PR-R4 art: project_banner_gray.png is the approved bytes (SHA-256, 128x256 RGBA) and the manifest registers it', () => {
-  const buf = readFileSync(resolve(ASSETS_DIR, BANNER_FILE));
-  assert.equal(createHash('sha256').update(buf).digest('hex'), BANNER_SHA256, 'not one pixel re-encoded');
-  assert.deepEqual(pngHeader(buf), { width: 128, height: 256, bitDepth: 8, colorType: 6 });
-
+test('PR-R4 manifest: project banner metadata and layout geometry stay intact after pruning disabled RPG PNGs', () => {
   const meta = MANIFEST.props.project_banner;
   assert.deepEqual(
     [meta.file, meta.width, meta.height, meta.scale, meta.anchorX, meta.anchorY],
@@ -420,8 +416,8 @@ test('PR-R4 art: project_banner_gray.png is the approved bytes (SHA-256, 128x256
   assert.deepEqual(meta.clearZone, { x: 32, y: 82, w: 64, h: 64 }, 'the 64x64 clear zone the count is written in');
   const resolved = resolveManifestAssets(MANIFEST);
   assert.equal(resolved.ok, true, resolved.missing.join(','));
-  assert.ok(resolved.files.includes(BANNER_FILE), 'the renderer loads it');
-  assert.ok(readdirSync(resolve(ASSETS_DIR, 'props')).includes('project_banner_gray.png'));
+  assert.ok(resolved.files.includes(BANNER_FILE), 'the manifest still registers the banner slot');
+  assert.equal(existsSync(resolve(ASSETS_DIR, BANNER_FILE)), false, 'disabled RPG banner PNG is pruned from repo');
   // A manifest that names the banner without a file is incomplete
   const broken = { ...MANIFEST, props: { ...MANIFEST.props, project_banner: { ...meta, file: '' } } };
   assert.deepEqual(resolveManifestAssets(broken).missing, ['props.project_banner.file']);
@@ -433,11 +429,6 @@ test('PR-R4 art: project_banner_gray.png is the approved bytes (SHA-256, 128x256
   assert.deepEqual([geo.countX, geo.countW, geo.countH], [1000, 32, 32]);
   assert.ok(Math.abs(geo.countY - (geo.top + (82 + 32) * 0.5)) < 1e-6);
   assert.deepEqual(resolveBannerGeometry({ x: 1000, y: 600 }, null), geo, 'the same without a manifest');
-
-  // One public-audit allowance for the new binary, and only one
-  const allow = readFileSync(resolve(REPO_DIR, '.audit-allow'), 'utf8').split('\n').filter((l) => l.includes('project_banner_gray.png'));
-  assert.equal(allow.length, 1);
-  assert.match(allow[0], /^binary\tsrc\/tt\/ui\/static\/assets\/rpg\/props\/project_banner_gray\.png\t/);
 });
 
 test('PR-R4 art: the banner cloth takes the project colour, the iron stays iron, and a colour is tinted once', async () => {

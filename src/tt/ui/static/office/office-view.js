@@ -6,6 +6,7 @@
 // controller lifecycle (renderOffice / destroyOffice), the DOM scaffolding, the rAF loop and the wiring of the
 // feature modules. Imports go one way: this file -> feature modules -> office-chrome-defs -> engine modules.
 
+import { getLang, localizeBuiltinPipeline, onLangChange, setLang, t as tr } from '../i18n.js';
 import {
   MAX_SEATS_PER_FLOOR,
   getRoomForTask,
@@ -14,6 +15,7 @@ import { readJsonResponse, tryReadJsonResponse, buildHttpError, buildInvalidJson
 import {
   preloadAvatarSprites,
   onAvatarSpritesReady,
+  setLocalSkins,
 } from './office-avatar.js';
 import {
   CAMERA_LIMITS,
@@ -38,11 +40,12 @@ import {
   mergeOfficePacks,
   getActivePack,
   getRoomPackMeta,
+  localizeBuiltinOfficePack,
 } from './office-packs.js';
 import {
   MINIMAP_W,
   MINIMAP_H,
-  VALID_CHARACTER_ID_SET,
+  isValidCharacterId,
   normalizeAgentCharactersPrefs,
   HOTKEYS_AUTO_HIDE_MS,
   HOTKEYS_FADE_MS,
@@ -68,6 +71,8 @@ import {
   saveSceneSnapshot,
   resolveSceneRestore,
   LIGHTING_MODE_ZH,
+  localizeLightingMode,
+  syncOfficeI18n,
   buildOfficeCommandVerbs,
   mergeHandoffHistory,
   createOfficeSelect,
@@ -129,6 +134,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   let loungeTvDraft = normalizeLoungeTvPrefs(prefs.lounge_tv);
   let officePacks = mergeOfficePacks(options.officePacks);
   let officePacksFetched = Boolean(Array.isArray(options.officePacks) && options.officePacks.length > 0);
+  let localSkinsFetched = false;
   let decisionsState = {
     loaded: false,
     loading: false,
@@ -258,7 +264,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   let lastBossFocusId = null;
 
   function getCurrentOfficePack() {
-    return getActivePack(officePacks, prefs, sim.state.floorIndex || 0);
+    return localizeBuiltinOfficePack(getActivePack(officePacks, prefs, sim.state.floorIndex || 0));
   }
 
   function readCsrfToken() {
@@ -282,6 +288,29 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     }
   }
 
+  async function fetchLocalSkinsIfNeeded() {
+    if (localSkinsFetched || typeof win.fetch !== 'function') return;
+    localSkinsFetched = true;
+    try {
+      const resp = await win.fetch('/api/office/local-skins', { headers: { Accept: 'application/json' } });
+      const payload = await tryReadJsonResponse(resp);
+      if (payload && Array.isArray(payload.skins)) {
+        setLocalSkins(payload.skins);
+        if (options.prefs && typeof options.prefs === 'object') {
+          prefs.boss_avatar = normalizeBossPrefs(options.prefs.boss_avatar);
+          prefs.agent_characters = normalizeAgentCharactersPrefs(options.prefs.agent_characters);
+          bossAvatarDraft = normalizeBossPrefs(prefs.boss_avatar);
+          sim.setBossAvatar(bossPrefsToAvatarOverrides(prefs.boss_avatar));
+          sim.setAgentCharacters(prefs.agent_characters);
+        }
+        if (state.drawerRoomId) renderRoomDrawer();
+        if (state.customizerOpen) renderCustomizerPopover();
+      }
+    } catch {
+      // Fallback safely to original characters only
+    }
+  }
+
   async function loadDecisionsPage({ q = '', category = '', limit = 100 } = {}) {
     if (typeof handlers.onLoadDecisions === 'function') {
       const data = await handlers.onLoadDecisions({ q, category, status: 'active', limit });
@@ -294,7 +323,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     if (category.trim()) params.set('category', category.trim());
     const resp = await win.fetch(`/api/office/decisions?${params.toString()}`, { headers: { Accept: 'application/json' } });
     const parsed = await readJsonResponse(resp);
-    if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, '載入決策記憶失敗');
+    if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, typeof tr === 'function' ? tr('office.err.decisions_load') : '載入決策記憶失敗');
     if (parsed.invalidJson || !parsed.data || typeof parsed.data !== 'object') throw buildInvalidJsonError(parsed.status);
     return parsed.data;
   }
@@ -329,7 +358,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     } catch (err) {
       if (seq !== decisionsReqSeq) return;
       decisionsState.loaded = true;
-      decisionsState.error = typeof err?.message === 'string' && err.message.trim() ? err.message.trim() : '載入決策記憶失敗';
+      decisionsState.error = typeof err?.message === 'string' && err.message.trim() ? err.message.trim() : (typeof tr === 'function' ? tr('office.err.decisions_load') : '載入決策記憶失敗');
       decisionsState.decisions = [];
     } finally {
       if (seq === decisionsReqSeq) decisionsState.loading = false;
@@ -348,7 +377,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
         task_id: `talk-${Date.now()}`,
         project: payload.project || 'general',
         target_role: payload.target_role || 'dev',
-        bot_reply: '收到，馬上處理！',
+        bot_reply: tr('office.sim.bot_reply_default'),
         relay: { mode: 'none', status: 'task_only', target: '' },
       };
     }
@@ -361,7 +390,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       body: JSON.stringify(payload),
     });
     const parsed = await readJsonResponse(resp);
-    if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, '交辦任務失敗');
+    if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, tr('office.err.bot_talk'));
     if (parsed.invalidJson || !parsed.data || typeof parsed.data !== 'object') throw buildInvalidJsonError(parsed.status);
     return parsed.data;
   }
@@ -412,7 +441,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
         const val = typeof cid === 'string' ? cid.trim() : '';
         if (!key) continue;
         if (!val) delete merged[key];
-        else if (VALID_CHARACTER_ID_SET.has(val)) merged[key] = val;
+        else if (isValidCharacterId(val)) merged[key] = val;
       }
       prefs.agent_characters = merged;
     }
@@ -431,7 +460,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     }
     if (typeof handlers.onSavePrefs === 'function') {
       return Promise.resolve(handlers.onSavePrefs(patch)).catch((err) => {
-        if (handlers.onNotice) handlers.onNotice(err?.message || '儲存辦公室設定失敗');
+        if (handlers.onNotice) handlers.onNotice(err?.message || tr('office.err.save_prefs'));
         return null;
       });
     }
@@ -448,6 +477,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
 
   // ---------------- DOM Scaffolding
 
+  const i18n = (n, k, tk, ak) => { if (k) n.dataset.i18n = k; if (tk) n.dataset.i18nTitle = tk; if (ak) n.dataset.i18nAria = ak; return n; };
   const root = el(doc, 'div', 'of-root');
   root.dataset.officeTheme = resolveRenderTheme();
   root.dataset.ofTheme = root.dataset.officeTheme === 'dark' ? 'night' : 'day';
@@ -456,9 +486,8 @@ function createOfficeController(container, initialTasks, initialOptions, initial
 
   // Full-bleed Canvas Viewport
   const stageWrap = el(doc, 'div', 'of-stage-wrap of-stage');
-  const stageCanvas = el(doc, 'canvas', 'of-canvas');
+  const stageCanvas = i18n(el(doc, 'canvas', 'of-canvas'), '', '', 'office.hud.stage_aria');
   stageCanvas.tabIndex = 0;
-  stageCanvas.setAttribute('aria-label', '公司辦公室互動世界');
 
   // Camera-synced World-Space YouTube Cinema TV DOM Overlay (clipped cleanly inside stageWrap, below menus/HUD)
   const ytOverlayEl = el(doc, 'div', 'office-yt-overlay');
@@ -468,38 +497,20 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   ytScreenEl.hidden = true;
   const ytFrameSlot = el(doc, 'div', 'office-yt-frame-slot');
   const ytTopBar = el(doc, 'div', 'office-yt-topbar');
-  const ytTitleEl = el(doc, 'span', 'office-yt-title', 'YouTube 劇院');
+  const ytTitleEl = i18n(el(doc, 'span', 'office-yt-title', 'YouTube 劇院'), 'office.hud.yt_title');
   const ytMiniBar = el(doc, 'div', 'office-yt-mini-bar');
 
-  const ytMiniChangeBtn = el(doc, 'button', 'office-yt-mini-btn', '換片');
-  ytMiniChangeBtn.type = 'button';
-  ytMiniChangeBtn.dataset.ytMini = 'config';
-  ytMiniChangeBtn.title = '切換 YouTube 影片或設定';
-  ytMiniChangeBtn.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    audio.unlock();
-    openTvPopover();
-  });
+  const ytMiniChangeBtn = i18n(el(doc, 'button', 'office-yt-mini-btn', '換片'), 'office.hud.yt_change', 'office.hud.yt_change_tip');
+  ytMiniChangeBtn.type = 'button'; ytMiniChangeBtn.dataset.ytMini = 'config';
+  ytMiniChangeBtn.addEventListener('click', (ev) => { ev.stopPropagation(); audio.unlock(); openTvPopover(); });
 
-  const ytMiniTheaterBtn = el(doc, 'button', 'office-yt-mini-btn', '放大');
-  ytMiniTheaterBtn.type = 'button';
-  ytMiniTheaterBtn.dataset.ytMini = 'theater';
-  ytMiniTheaterBtn.title = '開啟 16:9 劇院放大模式';
-  ytMiniTheaterBtn.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    audio.unlock();
-    openTheaterLightbox();
-  });
+  const ytMiniTheaterBtn = i18n(el(doc, 'button', 'office-yt-mini-btn', '放大'), 'office.hud.yt_zoom', 'office.hud.yt_zoom_tip');
+  ytMiniTheaterBtn.type = 'button'; ytMiniTheaterBtn.dataset.ytMini = 'theater';
+  ytMiniTheaterBtn.addEventListener('click', (ev) => { ev.stopPropagation(); audio.unlock(); openTheaterLightbox(); });
 
-  const ytMiniOffBtn = el(doc, 'button', 'office-yt-mini-btn is-danger', '關閉');
-  ytMiniOffBtn.type = 'button';
-  ytMiniOffBtn.dataset.ytMini = 'off';
-  ytMiniOffBtn.title = '關閉播放並切回 Lo-Fi 待機畫面';
-  ytMiniOffBtn.addEventListener('click', async (ev) => {
-    ev.stopPropagation();
-    audio.unlock();
-    await disableLoungeTvPlayback();
-  });
+  const ytMiniOffBtn = i18n(el(doc, 'button', 'office-yt-mini-btn is-danger', '關閉'), 'office.hud.yt_off', 'office.hud.yt_off_tip');
+  ytMiniOffBtn.type = 'button'; ytMiniOffBtn.dataset.ytMini = 'off';
+  ytMiniOffBtn.addEventListener('click', async (ev) => { ev.stopPropagation(); audio.unlock(); await disableLoungeTvPlayback(); });
 
   ytMiniBar.append(ytMiniChangeBtn, ytMiniTheaterBtn, ytMiniOffBtn);
   ytTopBar.append(ytTitleEl, ytMiniBar);
@@ -512,7 +523,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   const pipeSelect = createOfficeSelect({
     id: 'of-select-pipeline',
     name: 'pipeline',
-    ariaLabel: '產線藍圖',
+    ariaLabel: tr('office.hud.pipeline_aria'),
     options: [{ value: initialBlueprint.id, label: initialBlueprint.name || initialBlueprint.id }],
     value: initialBlueprint.id,
     compact: true,
@@ -531,13 +542,14 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       }
     },
   });
+  i18n(pipeSelect.trigger, '', '', 'office.hud.pipeline_aria'); i18n(pipeSelect.menu, '', '', 'office.hud.pipeline_aria');
 
   // Office Type Selector (Cozy Lo-Fi custom dropdown, per-floor pluggable Office Packs!)
   const officeTypeSelect = createOfficeSelect({
     id: 'of-select-office-type',
     name: 'office_type',
-    ariaLabel: '辦公室類型',
-    options: officePacks.map((p) => ({ value: p.id, label: p.name })),
+    ariaLabel: tr('office.hud.pack_aria'),
+    options: officePacks.map((p) => ({ value: p.id, label: localizeBuiltinOfficePack(p).name })),
     value: getCurrentOfficePack().id,
     compact: true,
     dropUp: false,
@@ -563,15 +575,15 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       if (bossHudOpen) renderBossHud();
       updateTelemetryAttrs();
       const active = getCurrentOfficePack();
-      showFloorToast(`F${fIdx + 1} 已切換為「${active.name}」`);
+      showFloorToast(tr('office.hud.pack_switched', { floor: fIdx + 1, name: active.name }));
     },
   });
+  i18n(officeTypeSelect.trigger, '', '', 'office.hud.pack_aria'); i18n(officeTypeSelect.menu, '', '', 'office.hud.pack_aria');
 
   // Scenic Elevator Floor Switcher Pill (mounted into the top HUD only while the office has more than one floor)
-  const floorSwitcherEl = el(doc, 'div', 'of-floor-switcher');
+  const floorSwitcherEl = i18n(el(doc, 'div', 'of-floor-switcher'), '', '', 'office.hud.floor_aria');
   floorSwitcherEl.dataset.control = 'floor-switcher';
   floorSwitcherEl.setAttribute('role', 'group');
-  floorSwitcherEl.setAttribute('aria-label', '景觀電梯樓層切換');
 
   const floorToastEl = el(doc, 'div', 'of-floor-toast');
   floorToastEl.dataset.role = 'floor-toast';
@@ -585,7 +597,8 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     floorToastEl.replaceChildren(text);
     floorToastEl.classList.toggle('has-action', hasAction);
     if (hasAction) {
-      const btn = el(doc, 'button', 'of-btn of-btn-xs of-floor-toast-btn', action.label);
+      const btnLbl = getLang() === 'en' && action.label === '查看任務' ? tr('office.talk.open_task') : action.label;
+      const btn = el(doc, 'button', 'of-btn of-btn-xs of-floor-toast-btn', btnLbl);
       btn.type = 'button';
       btn.dataset.action = action.name || 'toast-action';
       btn.addEventListener('click', () => {
@@ -626,7 +639,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       btn.type = 'button';
       btn.dataset.floor = String(i);
       btn.setAttribute('aria-pressed', String(i === cur));
-      btn.title = `切換至 F${i + 1} 開放辦公樓層`;
+      btn.title = tr('office.hud.floor_tip', { floor: i + 1 });
       btn.addEventListener('click', () => {
         audio.unlock();
         switchOfficeFloor(i, { fromElevator: false });
@@ -639,8 +652,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     const total = Math.max(1, sim.state.totalFloors || 1);
     const target = ((Math.floor(Number(nextIndex) || 0) % total) + total) % total;
     if (total <= 1) {
-      const msg = `景觀電梯 · 目前僅有 F1 樓層（每層 ${MAX_SEATS_PER_FLOOR} 席，超過時自動擴展 F2）`;
-      showFloorToast(msg);
+      showFloorToast(tr('office.hud.floor_single', { max: MAX_SEATS_PER_FLOOR }, `景觀電梯 · 目前僅有 F1 樓層（每層 ${MAX_SEATS_PER_FLOOR} 席，超過時自動擴展 F2）`));
       return;
     }
     cancelPendingTalk();
@@ -660,8 +672,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     updateRoomCard(true);
     audio.playSfx('chime');
     const occupiedPods = (sim.state.floorplan?.projectPods || []).filter((p) => !p.empty).length;
-    const msg = `景觀電梯已抵達 F${target + 1} / F${total}（顯示 ${occupiedPods} 席工作站）`;
-    showFloorToast(msg);
+    showFloorToast(tr('office.hud.floor_arrived', { cur: target + 1, total, pods: occupiedPods }));
   }
 
   const activeOnlyBtn = el(doc, 'button', 'of-btn');
@@ -675,31 +686,28 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     persistPrefs({ display: { active_projects_only: activeProjectsOnly } });
   });
 
-  const pathPreviewBtn = el(doc, 'button', 'of-btn');
+  const pathPreviewBtn = i18n(el(doc, 'button', 'of-btn'), '', 'office.hud.path_preview_tip');
   pathPreviewBtn.type = 'button';
   pathPreviewBtn.dataset.control = 'path-preview';
-  pathPreviewBtn.title = '顯示 4px 精密走道與旋轉家具碰撞邊界';
   pathPreviewBtn.addEventListener('click', () => {
     audio.unlock();
     showWalkways = !showWalkways;
     updateTopHudStates();
   });
 
-  const lightingSeg = el(doc, 'div', 'of-seg of-scene-seg');
+  const lightingSeg = i18n(el(doc, 'div', 'of-seg of-scene-seg'), '', '', 'office.lighting.aria');
   lightingSeg.dataset.control = 'lighting';
   lightingSeg.setAttribute('role', 'group');
-  lightingSeg.setAttribute('aria-label', '日夜燈光');
   const lightingChoices = [
     { mode: 'night', icon: 'moon', label: '夜間', title: '固定夜間燈光' },
     { mode: 'day', icon: 'sun', label: '日間', title: '固定日間燈光' },
     { mode: 'system', icon: 'sync', label: '跟隨全站主題', title: '跟隨全站淺色／深色主題' },
   ];
   const lightingBtns = lightingChoices.map((choice) => {
-    const btn = el(doc, 'button', 'of-seg-btn');
+    const btn = i18n(el(doc, 'button', 'of-seg-btn'), '', `office.lighting.${choice.mode}_title`);
     btn.type = 'button';
     btn.dataset.lighting = choice.mode;
-    btn.title = choice.title;
-    btn.append(makeIcon(doc, choice.icon, 13), el(doc, 'span', null, choice.label));
+    btn.append(makeIcon(doc, choice.icon, 13), i18n(el(doc, 'span', null, choice.label), `office.lighting.${choice.mode}`));
     btn.addEventListener('click', () => {
       audio.unlock();
       setLightingMode(choice.mode);
@@ -745,7 +753,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   const avatarBtn = el(doc, 'button', 'of-btn');
   avatarBtn.type = 'button';
   avatarBtn.dataset.control = 'avatar';
-  avatarBtn.append(makeIcon(doc, 'shirt', 14), el(doc, 'span', null, '老闆造型'));
+  avatarBtn.append(makeIcon(doc, 'shirt', 14), i18n(el(doc, 'span', null, '老闆造型'), 'office.hud.avatar'));
   avatarBtn.addEventListener('click', () => {
     audio.unlock();
     if (state.customizerOpen) {
@@ -767,7 +775,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   const signBtn = el(doc, 'button', 'of-btn');
   signBtn.type = 'button';
   signBtn.dataset.control = 'company-sign';
-  signBtn.append(makeIcon(doc, 'sign', 14), el(doc, 'span', null, '公司招牌'));
+  signBtn.append(makeIcon(doc, 'sign', 14), i18n(el(doc, 'span', null, '公司招牌'), 'office.hud.sign'));
   signBtn.addEventListener('click', () => {
     audio.unlock();
     if (state.signPopoverOpen) {
@@ -778,10 +786,9 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     }
   });
 
-  const tvBtn = el(doc, 'button', 'of-btn of-btn-tv');
+  const tvBtn = i18n(el(doc, 'button', 'of-btn of-btn-tv'), '', 'office.hud.tv_tip');
   tvBtn.type = 'button';
   tvBtn.dataset.control = 'lounge-tv';
-  tvBtn.title = '休息室 16:9 YouTube 電視牆設定';
   tvBtn.addEventListener('click', () => {
     audio.unlock();
     if (state.tvPopoverOpen) {
@@ -810,11 +817,10 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     syncOverlayVisibility();
   });
 
-  const tickerBtn = el(doc, 'button', 'of-ticker');
+  const tickerBtn = i18n(el(doc, 'button', 'of-ticker'), '', 'office.hud.ticker_tip');
   tickerBtn.type = 'button';
   tickerBtn.dataset.role = 'ticker';
   tickerBtn.hidden = true;
-  tickerBtn.title = '點擊鏡頭跳轉至最新動態房間';
   let latestTickerRoomId = null;
   tickerBtn.addEventListener('click', () => {
     audio.unlock();
@@ -824,12 +830,11 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   });
 
   // "Scene" gathers the occasional view / look / demo controls so the top HUD stays on a single row
-  const sceneBtn = el(doc, 'button', 'of-btn of-btn-scene');
+  const sceneBtn = i18n(el(doc, 'button', 'of-btn of-btn-scene'), '', 'office.scene.title_tip');
   sceneBtn.type = 'button';
   sceneBtn.dataset.control = 'scene';
-  sceneBtn.title = '場景設定：檢視、外觀、展示與進階';
   sceneBtn.setAttribute('aria-haspopup', 'dialog');
-  sceneBtn.append(makeIcon(doc, 'scene', 14), el(doc, 'span', null, '場景'));
+  sceneBtn.append(makeIcon(doc, 'scene', 14), i18n(el(doc, 'span', null, '場景'), 'office.scene.title'));
   sceneBtn.addEventListener('click', () => {
     audio.unlock();
     if (scenePopoverOpen) closeScenePopover();
@@ -847,46 +852,27 @@ function createOfficeController(container, initialTasks, initialOptions, initial
 
   // The label is the site palette button's own text, so the two never drift apart
   const paletteLabel = (doc.getElementById('command')?.textContent || '').trim() || 'Ctrl K';
-  const paletteBtn = el(doc, 'button', 'of-btn of-btn-palette', paletteLabel);
-  paletteBtn.type = 'button';
-  paletteBtn.dataset.control = 'palette';
-  paletteBtn.title = '指令面板 (Cmd/Ctrl + K)';
-  paletteBtn.setAttribute('aria-label', '開啟指令面板');
-  paletteBtn.addEventListener('click', () => {
-    audio.unlock();
-    clickSiteControl('command');
-  });
+  const paletteBtn = i18n(el(doc, 'button', 'of-btn of-btn-palette', paletteLabel), '', 'office.hud.palette_title', 'office.hud.palette_aria');
+  paletteBtn.type = 'button'; paletteBtn.dataset.control = 'palette';
+  paletteBtn.addEventListener('click', () => { audio.unlock(); clickSiteControl('command'); });
 
-  const siteThemeBtn = el(doc, 'button', 'of-btn');
-  siteThemeBtn.type = 'button';
-  siteThemeBtn.dataset.control = 'site-theme';
-  siteThemeBtn.title = '切換全站淺色／深色主題';
-  siteThemeBtn.append(makeIcon(doc, 'sync', 13), el(doc, 'span', null, '切換深淺色主題'));
-  siteThemeBtn.addEventListener('click', () => {
-    audio.unlock();
-    clickSiteControl('themeToggle');
-  });
+  const siteThemeBtn = i18n(el(doc, 'button', 'of-btn'), '', 'office.hud.site_theme_title');
+  siteThemeBtn.type = 'button'; siteThemeBtn.dataset.control = 'site-theme';
+  siteThemeBtn.append(makeIcon(doc, 'sync', 13), i18n(el(doc, 'span', null, '切換深淺色主題'), 'office.hud.site_theme'));
+  siteThemeBtn.addEventListener('click', () => { audio.unlock(); clickSiteControl('themeToggle'); });
 
-  const newDraftBtn = el(doc, 'button', 'of-btn');
-  newDraftBtn.type = 'button';
-  newDraftBtn.dataset.control = 'new-draft';
-  newDraftBtn.title = '新增草稿 (也可從指令面板)';
-  newDraftBtn.append(el(doc, 'span', null, '\uFF0B 新增草稿'));
-  newDraftBtn.addEventListener('click', () => {
-    audio.unlock();
-    closeScenePopover();
-    clickSiteControl('create');
-  });
+  const siteLangBtn = el(doc, 'button', 'of-btn', tr('office.site_lang_btn'));
+  siteLangBtn.type = 'button'; siteLangBtn.dataset.control = 'site-lang'; siteLangBtn.title = tr('office.site_lang_title');
+  siteLangBtn.addEventListener('click', () => { audio.unlock(); if (!clickSiteControl('langToggle')) setLang(getLang() === 'en' ? 'zh-TW' : 'en'); });
 
-  const trendsHudBtn = el(doc, 'button', 'of-btn', '趨勢報表');
-  trendsHudBtn.type = 'button';
-  trendsHudBtn.dataset.control = 'trends-report';
-  trendsHudBtn.title = '開啟開發趨勢與各專案 PR 報表';
-  trendsHudBtn.addEventListener('click', () => {
-    audio.unlock();
-    if (bossHudOpen && state.bossHudTab === 'trends') closeBossHud();
-    else openBossHud('trends');
-  });
+  const newDraftBtn = i18n(el(doc, 'button', 'of-btn'), '', 'office.hud.new_draft_title');
+  newDraftBtn.type = 'button'; newDraftBtn.dataset.control = 'new-draft';
+  newDraftBtn.append(i18n(el(doc, 'span', null, '\uFF0B 新增草稿'), 'office.hud.new_draft'));
+  newDraftBtn.addEventListener('click', () => { audio.unlock(); closeScenePopover(); clickSiteControl('create'); });
+
+  const trendsHudBtn = i18n(el(doc, 'button', 'of-btn', '趨勢報表'), 'office.hud.trends', 'office.hud.trends_title');
+  trendsHudBtn.type = 'button'; trendsHudBtn.dataset.control = 'trends-report';
+  trendsHudBtn.addEventListener('click', () => { audio.unlock(); if (bossHudOpen && state.bossHudTab === 'trends') closeBossHud(); else openBossHud('trends'); });
 
   // Top-right command strip: one pixel board holding both groups. The floor switcher joins hudLeft from
   // updateFloorSwitcher(), and only on multi-floor offices.
@@ -896,10 +882,9 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   const hudRight = el(doc, 'div', 'of-hud-group of-hud-right');
   hudRight.append(tickerBtn, bossHudBtn, audioBtn, paletteBtn);
 
-  const commandStrip = el(doc, 'div', 'of-command-strip');
+  const commandStrip = i18n(el(doc, 'div', 'of-command-strip'), '', '', 'office.hud.strip_aria');
   commandStrip.dataset.role = 'command-strip';
   commandStrip.setAttribute('role', 'toolbar');
-  commandStrip.setAttribute('aria-label', '辦公室指令板');
   commandStrip.append(hudLeft, hudRight);
 
   hudTop.append(commandStrip);
@@ -910,7 +895,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   const demoBadge = el(doc, 'span', 'of-demo-badge', 'DEMO 1/8');
   const demoText = el(doc, 'span', 'of-demo-text', '');
   demoText.id = 'ofDemoCaption';
-  const demoExitBtn = el(doc, 'button', 'of-btn of-btn-xs', '結束劇本');
+  const demoExitBtn = i18n(el(doc, 'button', 'of-btn of-btn-xs', '結束劇本'), 'office.hud.demo_exit');
   demoExitBtn.type = 'button';
   demoExitBtn.addEventListener('click', () => {
     sim.setDemoMode(false);
@@ -928,74 +913,44 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   roomCard.hidden = true;
 
   // Bottom-Left "?" toggle + Keybind Hint Strip (shown for 5s on entry, then folded away behind the toggle)
-  const controlsHint = el(
+  const controlsHint = i18n(el(
     doc,
     'div',
     'of-controls-hint is-open',
     'WASD/點擊移動 · E 詳情/互動 · F 全景 · Space 跟隨 · T 交代任務 · B 老闆指令台 · M 小地圖 · / 搜尋 · N 新草稿 · ? 收合說明',
-  );
+  ), 'office.hud.controls_hint');
   controlsHint.id = `of-hotkeys-${nextSelectUid()}`;
   controlsHint.dataset.role = 'hotkeys';
 
-  const helpBtn = el(doc, 'button', 'of-help-btn', '?');
-  helpBtn.type = 'button';
-  helpBtn.dataset.control = 'hotkeys';
-  helpBtn.title = '快捷鍵說明 (?)';
-  helpBtn.setAttribute('aria-label', '顯示或收合快捷鍵說明');
-  helpBtn.setAttribute('aria-controls', controlsHint.id);
-  helpBtn.setAttribute('aria-expanded', 'true');
-  helpBtn.addEventListener('click', () => {
-    audio.unlock();
-    setHotkeysOpen(!hotkeysOpen);
-  });
+  const helpBtn = i18n(el(doc, 'button', 'of-help-btn', '?'), '', 'office.hud.help_title', 'office.hud.help_aria');
+  helpBtn.type = 'button'; helpBtn.dataset.control = 'hotkeys';
+  helpBtn.setAttribute('aria-controls', controlsHint.id); helpBtn.setAttribute('aria-expanded', 'true');
+  helpBtn.addEventListener('click', () => { audio.unlock(); setHotkeysOpen(!hotkeysOpen); });
 
   // Bottom-Right Interactive Corner Minimap
   const minimapBox = el(doc, 'div', 'of-minimap-box');
   const minimapHead = el(doc, 'div', 'of-minimap-head');
-  const zoomOutBtn = el(doc, 'button', 'of-mini-btn of-mini-btn-glyph', '\u2212');
-  zoomOutBtn.type = 'button';
-  zoomOutBtn.title = '縮小 (-)';
-  zoomOutBtn.dataset.action = 'zoom-out';
-  zoomOutBtn.setAttribute('aria-label', '縮小');
+  const zoomOutBtn = i18n(el(doc, 'button', 'of-mini-btn of-mini-btn-glyph', '\u2212'), '', 'office.hud.zoom_out_title', 'office.hud.zoom_out');
+  zoomOutBtn.type = 'button'; zoomOutBtn.dataset.action = 'zoom-out';
   zoomOutBtn.addEventListener('click', () => zoomByFactor(1 / 1.18));
 
   const zoomLabel = el(doc, 'span', 'of-zoom-readout', '92%');
 
-  const zoomInBtn = el(doc, 'button', 'of-mini-btn of-mini-btn-glyph', '\uFF0B');
-  zoomInBtn.type = 'button';
-  zoomInBtn.title = '放大 (+)';
-  zoomInBtn.dataset.action = 'zoom-in';
-  zoomInBtn.setAttribute('aria-label', '放大');
+  const zoomInBtn = i18n(el(doc, 'button', 'of-mini-btn of-mini-btn-glyph', '\uFF0B'), '', 'office.hud.zoom_in_title', 'office.hud.zoom_in');
+  zoomInBtn.type = 'button'; zoomInBtn.dataset.action = 'zoom-in';
   zoomInBtn.addEventListener('click', () => zoomByFactor(1.18));
 
   // Text-only labels: five 24px-tall buttons plus the readout have to fit the 224px minimap width
-  const fitBtn = el(doc, 'button', 'of-mini-btn', '全景');
-  fitBtn.type = 'button';
-  fitBtn.title = '公司全景 (F)';
-  fitBtn.dataset.action = 'fit-all';
-  fitBtn.addEventListener('click', () => {
-    audio.unlock();
-    fitWorldCamera(camera, 0.96);
-    updateZoomReadout(true);
-  });
+  const fitBtn = i18n(el(doc, 'button', 'of-mini-btn', '全景'), 'office.hud.fit', 'office.hud.fit_title');
+  fitBtn.type = 'button'; fitBtn.dataset.action = 'fit-all';
+  fitBtn.addEventListener('click', () => { audio.unlock(); fitWorldCamera(camera, 0.96); updateZoomReadout(true); });
 
-  const followBtn = el(doc, 'button', 'of-mini-btn', '跟隨');
-  followBtn.type = 'button';
-  followBtn.title = '跟隨老闆 (Space)';
-  followBtn.dataset.action = 'follow-boss';
-  followBtn.addEventListener('click', () => {
-    audio.unlock();
-    camera.followBoss = true;
-    camera.targetX = sim.state.boss.x;
-    camera.targetY = sim.state.boss.y;
-    clampCameraTarget(camera);
-    updateZoomReadout(true);
-  });
+  const followBtn = i18n(el(doc, 'button', 'of-mini-btn', '跟隨'), 'office.hud.follow', 'office.hud.follow_title');
+  followBtn.type = 'button'; followBtn.dataset.action = 'follow-boss';
+  followBtn.addEventListener('click', () => { audio.unlock(); camera.followBoss = true; camera.targetX = sim.state.boss.x; camera.targetY = sim.state.boss.y; clampCameraTarget(camera); updateZoomReadout(true); });
 
-  const minimapToggleBtn = el(doc, 'button', 'of-mini-btn', '收合');
-  minimapToggleBtn.type = 'button';
-  minimapToggleBtn.dataset.action = 'toggle-minimap';
-  minimapToggleBtn.title = '收合或展開小地圖 (M)';
+  const minimapToggleBtn = i18n(el(doc, 'button', 'of-mini-btn', '收合'), '', 'office.hud.minimap_title');
+  minimapToggleBtn.type = 'button'; minimapToggleBtn.dataset.action = 'toggle-minimap';
   minimapToggleBtn.addEventListener('click', () => toggleMinimap());
 
   minimapHead.append(zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, followBtn, minimapToggleBtn);
@@ -1010,70 +965,46 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   minimapBox.append(minimapHead, minimapCanvasWrap);
 
   // Slide-over Panels & Popovers
-  const drawerEl = el(doc, 'aside', 'of-drawer');
-  drawerEl.dataset.panel = 'room-drawer';
-  drawerEl.setAttribute('aria-label', '房間與文件疊檢視器');
-  drawerEl.hidden = true;
+  const drawerEl = i18n(el(doc, 'aside', 'of-drawer'), '', '', 'office.hud.drawer_aria');
+  drawerEl.dataset.panel = 'room-drawer'; drawerEl.hidden = true;
 
-  const bossHudEl = el(doc, 'section', 'of-boss-hud');
-  bossHudEl.dataset.panel = 'boss-hud';
-  bossHudEl.dataset.dock = 'right';
-  bossHudEl.setAttribute('aria-label', '老闆指令台');
-  bossHudEl.hidden = true;
+  const bossHudEl = i18n(el(doc, 'section', 'of-boss-hud'), '', '', 'office.hud.deck_aria');
+  bossHudEl.dataset.panel = 'boss-hud'; bossHudEl.dataset.dock = 'right'; bossHudEl.hidden = true;
 
-  const customizerPopEl = el(doc, 'section', 'of-popover of-avatar-pop');
-  customizerPopEl.dataset.panel = 'avatar-pop';
-  customizerPopEl.setAttribute('aria-label', '老闆紙娃娃造型設定');
-  customizerPopEl.hidden = true;
+  const customizerPopEl = i18n(el(doc, 'section', 'of-popover of-avatar-pop'), '', '', 'office.hud.avatar_aria');
+  customizerPopEl.dataset.panel = 'avatar-pop'; customizerPopEl.hidden = true;
 
-  const signPopEl = el(doc, 'section', 'of-popover of-sign-pop');
-  signPopEl.dataset.panel = 'sign-pop';
-  signPopEl.setAttribute('aria-label', '公司招牌設定');
-  signPopEl.hidden = true;
+  const signPopEl = i18n(el(doc, 'section', 'of-popover of-sign-pop'), '', '', 'office.hud.sign_aria');
+  signPopEl.dataset.panel = 'sign-pop'; signPopEl.hidden = true;
 
-  const tvPopEl = el(doc, 'section', 'of-popover of-tv-pop');
-  tvPopEl.dataset.panel = 'lounge-tv-pop';
-  tvPopEl.setAttribute('aria-label', '休息室 YouTube 電視牆設定');
-  tvPopEl.hidden = true;
+  const tvPopEl = i18n(el(doc, 'section', 'of-popover of-tv-pop'), '', '', 'office.hud.tv_aria');
+  tvPopEl.dataset.panel = 'lounge-tv-pop'; tvPopEl.hidden = true;
 
-  const audioPopEl = el(doc, 'section', 'of-popover of-audio-pop');
-  audioPopEl.dataset.panel = 'audio-pop';
-  audioPopEl.setAttribute('aria-label', '辦公室音效與 Lo-Fi BGM 設定');
-  audioPopEl.hidden = true;
+  const audioPopEl = i18n(el(doc, 'section', 'of-popover of-audio-pop'), '', '', 'office.hud.audio_aria');
+  audioPopEl.dataset.panel = 'audio-pop'; audioPopEl.hidden = true;
 
-  const divergencePopEl = el(doc, 'section', 'of-divergence');
-  divergencePopEl.dataset.panel = 'divergence-pop';
-  divergencePopEl.setAttribute('role', 'dialog');
-  divergencePopEl.setAttribute('aria-modal', 'true');
-  divergencePopEl.setAttribute('aria-label', 'FGL 世界線探測儀');
-  divergencePopEl.hidden = true;
+  const divergencePopEl = i18n(el(doc, 'section', 'of-divergence'), '', '', 'office.hud.dm_aria');
+  divergencePopEl.dataset.panel = 'divergence-pop'; divergencePopEl.setAttribute('role', 'dialog'); divergencePopEl.setAttribute('aria-modal', 'true'); divergencePopEl.hidden = true;
 
-  const scenePopEl = el(doc, 'section', 'of-popover of-scene-pop');
-  scenePopEl.dataset.panel = 'scene-pop';
-  scenePopEl.setAttribute('role', 'dialog');
-  scenePopEl.setAttribute('aria-label', '場景設定');
-  scenePopEl.hidden = true;
+  const scenePopEl = i18n(el(doc, 'section', 'of-popover of-scene-pop'), '', '', 'office.scene.aria');
+  scenePopEl.dataset.panel = 'scene-pop'; scenePopEl.setAttribute('role', 'dialog'); scenePopEl.hidden = true;
   {
     const head = el(doc, 'div', 'of-pop-head');
     const title = el(doc, 'strong', 'of-pop-title-inline');
-    title.append(makeIcon(doc, 'scene', 14), el(doc, 'span', null, '場景'));
-    const closeBtn = el(doc, 'button', 'of-icon-btn');
-    closeBtn.type = 'button';
-    closeBtn.dataset.action = 'close-scene';
-    closeBtn.setAttribute('aria-label', '關閉場景設定');
+    title.append(makeIcon(doc, 'scene', 14), i18n(el(doc, 'span', null, '場景'), 'office.scene.title'));
+    const closeBtn = i18n(el(doc, 'button', 'of-icon-btn'), '', '', 'office.scene.close_aria');
+    closeBtn.type = 'button'; closeBtn.dataset.action = 'close-scene';
     closeBtn.append(makeIcon(doc, 'close', 13));
     closeBtn.addEventListener('click', closeScenePopover);
     head.append(title, closeBtn);
 
     const makeGroup = (key, label, rows) => {
-      const group = el(doc, 'div', 'of-scene-group');
-      group.dataset.sceneGroup = key;
-      group.setAttribute('role', 'group');
-      group.setAttribute('aria-label', label);
-      group.append(el(doc, 'div', 'of-scene-title', label));
+      const group = i18n(el(doc, 'div', 'of-scene-group'), '', '', `office.scene.group.${key}`);
+      group.dataset.sceneGroup = key; group.setAttribute('role', 'group');
+      group.append(i18n(el(doc, 'div', 'of-scene-title', label), `office.scene.group.${key}`));
       for (const row of rows) {
         const rowEl = el(doc, 'div', 'of-scene-row');
-        if (row.label) rowEl.append(el(doc, 'span', 'of-scene-label', row.label));
+        if (row.label) rowEl.append(i18n(el(doc, 'span', 'of-scene-label', row.label), row.label === '辦公室類型' ? 'office.scene.row.pack' : 'office.scene.row.lighting'));
         rowEl.append(...row.items);
         group.append(rowEl);
       }
@@ -1092,20 +1023,15 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       makeGroup('advanced', '進階', [{ items: [pathPreviewBtn] }]),
       makeGroup('site', '全站', [{ items: [siteThemeBtn, newDraftBtn] }]),
     );
+    siteThemeBtn.after(siteLangBtn);
     scenePopEl.append(head, body);
   }
 
-  const botDialogueEl = el(doc, 'section', 'of-bot-dialogue');
-  botDialogueEl.dataset.panel = 'bot-dialogue';
-  botDialogueEl.setAttribute('aria-label', '向員工快速交代任務');
-  botDialogueEl.hidden = true;
+  const botDialogueEl = i18n(el(doc, 'section', 'of-bot-dialogue'), '', '', 'office.hud.dialogue_aria');
+  botDialogueEl.dataset.panel = 'bot-dialogue'; botDialogueEl.hidden = true;
 
-  const tvLightboxEl = el(doc, 'section', 'office-yt-lightbox');
-  tvLightboxEl.dataset.panel = 'tv-lightbox';
-  tvLightboxEl.setAttribute('role', 'dialog');
-  tvLightboxEl.setAttribute('aria-modal', 'true');
-  tvLightboxEl.setAttribute('aria-label', '休息室 YouTube 劇院放大模式');
-  tvLightboxEl.hidden = true;
+  const tvLightboxEl = i18n(el(doc, 'section', 'office-yt-lightbox'), '', '', 'office.hud.lightbox_aria');
+  tvLightboxEl.dataset.panel = 'tv-lightbox'; tvLightboxEl.setAttribute('role', 'dialog'); tvLightboxEl.setAttribute('aria-modal', 'true'); tvLightboxEl.hidden = true;
   tvLightboxEl.addEventListener('click', (ev) => {
     if (ev.target === tvLightboxEl) {
       closeTheaterLightbox();
@@ -1223,7 +1149,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
 
   function syncMinimapCollapse() {
     minimapCanvasWrap.hidden = !minimapOpen;
-    minimapToggleBtn.textContent = minimapOpen ? '收合' : '展開';
+    minimapToggleBtn.textContent = minimapOpen ? tr('office.hud.collapse') : tr('office.hud.expand');
     minimapToggleBtn.setAttribute('aria-expanded', String(Boolean(minimapOpen)));
     minimapBox.classList.toggle('is-collapsed', !minimapOpen);
     stageWrap.classList.toggle('has-minimap-open', Boolean(minimapOpen));
@@ -1282,32 +1208,23 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   }
 
   function updatePipelineSelect() {
-    const list = Array.isArray(options.pipelines) && options.pipelines.length > 0
-      ? options.pipelines
-      : [DEFAULT_OFFICE_BLUEPRINT];
+    const list = (Array.isArray(options.pipelines) && options.pipelines.length > 0 ? options.pipelines : [DEFAULT_OFFICE_BLUEPRINT]).map(localizeBuiltinPipeline);
     const activeBp = resolveBlueprint(options);
-    const sig = list.map((p) => `${p.id}:${p.name || p.id}`).join('|') + '=>' + activeBp.id;
+    const sig = `${getLang()}|${list.map((p) => `${p.id}:${p.name || p.id}`).join('|')}=>${activeBp.id}`;
     if (pipeSelect.el.dataset.sig === sig) return;
     pipeSelect.el.dataset.sig = sig;
-    pipeSelect.setOptions(
-      list.map((bp) => ({ value: bp.id, label: bp.name || bp.id })),
-      activeBp.id,
-    );
+    pipeSelect.setOptions(list.map((bp) => ({ value: bp.id, label: bp.name || bp.id })), activeBp.id);
   }
 
   function updateOfficeTypeSelect() {
     const active = getCurrentOfficePack();
-    const sig = officePacks.map((p) => `${p.id}:${p.name}`).join('|') + '=>' + active.id;
+    const localized = officePacks.map(localizeBuiltinOfficePack);
+    const sig = `${getLang()}|${localized.map((p) => `${p.id}:${p.name}`).join('|')}=>${active.id}`;
     root.dataset.officeType = active.id;
-    if (root.style && active.theme_accent) {
-      root.style.setProperty('--of-pack-accent', active.theme_accent);
-    }
+    if (root.style && active.theme_accent) root.style.setProperty('--of-pack-accent', active.theme_accent);
     if (officeTypeSelect.el.dataset.sig === sig) return;
     officeTypeSelect.el.dataset.sig = sig;
-    officeTypeSelect.setOptions(
-      officePacks.map((p) => ({ value: p.id, label: p.name })),
-      active.id,
-    );
+    officeTypeSelect.setOptions(localized.map((p) => ({ value: p.id, label: p.name })), active.id);
   }
 
   function updateTopHudStates() {
@@ -1316,29 +1233,24 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     updateLightingSeg();
     sceneBtn.setAttribute('aria-expanded', String(scenePopoverOpen));
 
-    activeOnlyBtn.textContent = '僅顯示活躍專案';
+    activeOnlyBtn.textContent = tr('office.hud.active_only');
     activeOnlyBtn.setAttribute('aria-pressed', String(activeProjectsOnly));
 
-    pathPreviewBtn.textContent = '走道預覽';
+    pathPreviewBtn.textContent = tr('office.hud.path_preview');
     pathPreviewBtn.setAttribute('aria-pressed', String(showWalkways));
 
     const isDemo = Boolean(sim.state.demoMode);
-    demoBtn.replaceChildren(
-      makeIcon(doc, isDemo ? 'stop' : 'play', 13),
-      el(doc, 'span', null, isDemo ? '停止 Demo' : 'Demo 劇本'),
-    );
+    demoBtn.replaceChildren(makeIcon(doc, isDemo ? 'stop' : 'play', 13), el(doc, 'span', null, tr(isDemo ? 'office.hud.demo_stop' : 'office.hud.demo_start')));
     demoBtn.setAttribute('aria-pressed', String(isDemo));
 
     const urgentCount = dialogue.api.approvals(true).length;
-    bossHudBtn.replaceChildren(makeIcon(doc, 'crown', 14), el(doc, 'span', null, '指令台 (B)'));
-    if (urgentCount > 0) {
-      bossHudBtn.append(el(doc, 'span', 'of-hud-badge is-alert', String(urgentCount)));
-    }
+    bossHudBtn.replaceChildren(makeIcon(doc, 'crown', 14), el(doc, 'span', null, tr('office.hud.deck_btn')));
+    if (urgentCount > 0) bossHudBtn.append(el(doc, 'span', 'of-hud-badge is-alert', String(urgentCount)));
     bossHudBtn.setAttribute('aria-pressed', String(bossHudOpen));
     updateFloorSwitcher();
 
     const audioOn = Boolean(prefs.audio.sfx_enabled || prefs.audio.bgm_enabled);
-    const audioLabel = `音效與 Lo-Fi BGM 設定（目前${audioOn ? '音效開' : '靜音'}）`;
+    const audioLabel = tr(audioOn ? 'office.hud.audio_title_on' : 'office.hud.audio_title_off');
     audioBtn.replaceChildren(makeIcon(doc, audioOn ? 'sound' : 'soundOff', 16));
     audioBtn.dataset.audioOn = String(audioOn);
     audioBtn.title = audioLabel;
@@ -1349,13 +1261,8 @@ function createOfficeController(container, initialTasks, initialOptions, initial
 
     const tvState = getActiveLoungeTv();
     const tvLive = Boolean(tvState.enabled && tvState.video_id);
-    tvBtn.replaceChildren(
-      makeIcon(doc, 'tv', 14),
-      el(doc, 'span', null, '電視牆'),
-    );
-    if (tvLive) {
-      tvBtn.append(el(doc, 'span', 'of-tv-live-dot'));
-    }
+    tvBtn.replaceChildren(makeIcon(doc, 'tv', 14), el(doc, 'span', null, tr('office.hud.tv')));
+    if (tvLive) tvBtn.append(el(doc, 'span', 'of-tv-live-dot'));
     tvBtn.classList.toggle('is-tv-live', tvLive);
     tvBtn.setAttribute('aria-pressed', String(state.tvPopoverOpen || state.theaterLightboxOpen));
   }
@@ -1468,7 +1375,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       totalFloors: sim.state.totalFloors || 1,
       floorIndex: sim.state.floorIndex || 0,
       lightingMode,
-    }).map((verb) => ({ label: verb.label, group: '辦公室', run: () => runOfficeVerb(verb) }));
+    }).map((verb) => ({ label: verb.label, group: tr('office.cmd.group'), run: () => runOfficeVerb(verb) }));
   }
 
   function runOfficeVerb(verb) {
@@ -1483,7 +1390,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
         if (typeof handlers.onFocusProject === 'function') handlers.onFocusProject(verb.id);
       } else if (handlers.onNotice) {
         const podLabel = getRoomPackMeta(getCurrentOfficePack(), { kind: 'project' }).label;
-        handlers.onNotice(`專案 ${verb.id} 目前沒有${podLabel}（可能已篩選隱藏）`);
+        handlers.onNotice(tr('office.cmd.no_pod', { id: verb.id, pod: podLabel }));
       }
       if (typeof stageCanvas.focus === 'function') stageCanvas.focus({ preventScroll: true });
       return;
@@ -1491,7 +1398,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     if (verb.kind === 'talk') {
       const bot = sim.state.agents.find((a) => a.id === verb.id);
       if (!bot) {
-        if (handlers.onNotice) handlers.onNotice('這位 Bot 目前不在這層樓');
+        if (handlers.onNotice) handlers.onNotice(tr('office.cmd.bot_off_floor'));
         return;
       }
       audio.playSfx('chime');
@@ -1501,7 +1408,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
     }
     if (verb.kind === 'lighting') {
       setLightingMode(verb.next);
-      showFloorToast(`照明已切換為${LIGHTING_MODE_ZH[normalizeLightingMode(verb.next)]}`);
+      showFloorToast(tr('office.lighting.switched', { mode: localizeLightingMode(verb.next) }));
       return;
     }
     if (verb.kind === 'floor') {
@@ -1530,7 +1437,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
       (room.kind === 'terminal' || room.roomType === 'publish_gate') &&
       (room.stageKey === 'done' || room.label === '出貨口' || room.roomType === 'publish_gate')
     ) {
-      return 'SRE 玻璃機房';
+      return tr('office.room.sre');
     }
     return String(room.label || room.shortLabel || room.id);
   }
@@ -1959,6 +1866,19 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   installOfficeViewSnapshot(ctx);
 
   // Initial sync & kick off loop
+  const offLangChange = onLangChange(() => {
+    if (disposed) return;
+    sim.refreshLocale();
+    syncOfficeI18n({ root, siteLangBtn });
+    syncMinimapCollapse();
+    updateTopHudStates();
+    dialogue.api.refreshDialogueLocale();
+    popovers.api.refreshOpenPopovers();
+    if (state.drawerRoomId) renderRoomDrawer();
+    if (bossHudOpen) renderBossHud();
+    registerPaletteVerbs(true);
+  });
+  syncOfficeI18n({ root, siteLangBtn });
   applyLightingAttr();
   syncMinimapCollapse();
   syncHiddenEmptyProjects();
@@ -1981,6 +1901,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
   registerPaletteVerbs(true);
   updateTelemetryAttrs();
   fetchOfficePacksIfNeeded();
+  fetchLocalSkinsIfNeeded();
   const unsubscribeApprovals = handlers.approvalFeed?.subscribe(dialogue.api.acceptApprovals);
   handlers.onApprovalReady?.((askId) => {
     if (bossHudEl.contains(doc.activeElement)) doc.activeElement.blur();
@@ -2091,6 +2012,7 @@ function createOfficeController(container, initialTasks, initialOptions, initial
 
   function dispose() {
     if (disposed) return;
+    offLangChange();
     unsubscribeApprovals?.();
     handlers.onApprovalReady?.(null);
     // U5-2: remember the scene for the next visit, and take the office verbs back out of the palette

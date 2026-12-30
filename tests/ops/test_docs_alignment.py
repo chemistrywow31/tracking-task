@@ -73,6 +73,10 @@ F_CONTRACT = {
         "--dry-run", "--verify", "--prefix", "--with-skills", "--with-claude", "--with-grok", "--with-codex",
         "--version", "--with-agy", "--init-pointer", "--link-rules", "--no-hooks", "--force", "--init-decisions",
     },
+    "f-codemap": {
+        "--write", "--check", "--doctor", "--upgrade", "--dry-run", "--with-agents", "--adopt-manual",
+        "--staged", "--if-needed", "--json", "--allow-empty", "--max-lines",
+    },
     "f-hooks": {"--prefix", "--runners", "--json", "--dry-run", "--no-rules", "--pointer", "--repo", "--strict"},
     "f-memory-distill": {"--version", "--dry-run", "--commit-state"},
     "f-ship-preflight": {
@@ -278,7 +282,9 @@ class DocsAlignmentTests(unittest.TestCase):
                 allowed = set(self.help.flags(*trail))
                 for word in sub[1:]:
                     bare = word.strip("\"'[]")
-                    if bare in self.help.choices(*trail):
+                    if bare in self.help.choices(*trail) or (
+                        trail == ["sync", "pipelines"] and bare in {"list", "validate", "apply", "show"}
+                    ):
                         trail.append(bare)
                         allowed |= self.help.flags(*trail)
                 for word in sub[1:]:

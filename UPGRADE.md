@@ -13,6 +13,31 @@ Preview `./scripts/install-cli` and `tt onboard install` with `--dry-run` (for t
 Run `tt doctor --strict` until green, following [the repair guide](AGENT-README.md). Confirm `${XDG_CONFIG_HOME:-$HOME/.config}/tt/installed-version` matches `VERSION` with mode `0600`.
 The marker records the last successful installer step. Check all components even if it matches. Keep existing user settings and databases. No schedule is activated.
 
+## v0.4.1 → v0.4.2
+
+This patch release adds the MIT [LICENSE](LICENSE), moves Office World to 100% original recolorable characters with an optional local custom-skin plugin (`/api/office/local-skins`, `~/.local/share/tt/office-skins/custom/skins.json`, overridable via `TT_OFFICE_SKINS_DIR`), adds full Traditional Chinese / English (`zh-TW` / `en`) frontend i18n, hides the RPG guild entry by default (`ENABLE_RPG_VIEW = false`), addresses community issues #11 and #13 (active display and one-click `register-track` binding for unlinked sessions, honest quick-dispatch delivery status, and placeholder `owner_bot` checks in `tt doctor`), adds passive multi-bot collaborative sensing (`[projects.<slug>.collab_bots]`), delegates Code Map v2 checks in `tt doctor`, and adds four real sandbox screenshots plus local custom-skin guidance in [README.md](README.md) and [AGENT-README.md](AGENT-README.md).
+
+### Upgrade steps (`v0.4.1` → `v0.4.2`)
+
+1. **Update checkout, CLI wrappers, and receipt**:
+   No database schema migration is required between `v0.4.1` and `v0.4.2`.
+
+```bash
+./scripts/install-cli --init-config --with-skills && tt onboard install
+```
+
+2. **Restart any running Web UI process (required)**:
+   `v0.4.2` adds new static frontend modules (such as `/i18n.js`) and new endpoints (`/api/office/local-skins`, `/api/studio/register-track`). Restart your running UI service (`launchctl kickstart -k gui/$(id -u)/<label>`, `systemctl --user restart tt-serve.service`, or restart `tt serve` with your existing flags/env) and hard-reload the browser tab.
+
+| Upgrade checklist | Auto-applied idempotently | Manual / opt-in |
+|---|---|---|
+| New CLIs | None (`tt doctor` automatically gains Code Map v2 delegation and placeholder `owner_bot` diagnostics). | None |
+| New Skills | None | Paired users can run F-Team’s `factory-setup-doctor` in Upgrade Mode. |
+| New Hooks | None (`tt onboard install` preserves custom hooks). | None |
+| New Rules | Updated documentation for local custom skins, short-pointer mailbox workflow, and operational boundaries in [README.md](README.md), [AGENT-README.md](AGENT-README.md), and [LLM-TT-OPERATIONS.md](docs/LLM-TT-OPERATIONS.md). | None |
+| New DB Migrations | None (existing `v0.4.1` task ledger and Hub DB require no schema changes). | None |
+| New Config Keys | Optional `[projects.<slug>.collab_bots]` in `~/.config/tt/factory.toml` (defaults to empty). | **Required if Web UI is running**: restart the UI process after updating to `v0.4.2`. Optional: place custom character `.png` sprites and `skins.json` under `~/.local/share/tt/office-skins/custom/` (or set `TT_OFFICE_SKINS_DIR`) and add `[projects.<slug>.collab_bots]` entries as needed. |
+
 ## v0.4.0 → v0.4.1
 
 This patch release hardens Web UI error handling and opt-in reverse-proxy origin support (`TT_ALLOWED_ORIGINS`, community issue #8), automatically retires unanswered open `decision` cards when leaving `decision` state (community issue #9), makes `tt-sense` resolve cleanly under minimal `launchd` `PATH` once the UI process is restarted on `v0.4.1` without reinstalling plists (community issue #10), adds additive task-ledger migration `007_task_event_cursor.sql` with `tt sync events` and optimistic-concurrency `tt sync update` receipts, adds stepped stall-nudge backoff (with automatic `0600` pre-upgrade Hub backup before adding `nudge_cooldown` columns) and unified mailbox recipient validation, and improves Office World NPC diagonal routing.

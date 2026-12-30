@@ -51,9 +51,9 @@ def add_model_fixtures(path, now, catalog_path=None):
         for seg, value in DEFAULTS.items():
             setting('LAB-06', seg, *value)
         setting('LAB-06', 'dev', 'claude-code', 'sonnet', 'high', origin='ui')
-        # LAB-07: ship points at Gemini 4 Neon, unavailable until 2099 in the fixture catalog.
+        # LAB-07: ship points at Gemini 2.5 Pro, unavailable until 2099 in the fixture catalog.
         setting('LAB-07', 'spec', *DEFAULTS['spec'])
-        setting('LAB-07', 'ship', 'agy', 'gemini-4-neon', 'high', origin='ui')
+        setting('LAB-07', 'ship', 'agy', 'gemini-2.5-pro', 'high', origin='ui')
         if stage_c:
             add_stage_c(db, catalog_path, now)
         db.commit()

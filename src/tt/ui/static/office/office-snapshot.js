@@ -1,6 +1,7 @@
 // Office World (?view=office): the read-only inspection snapshot the real-browser E2E and diagnostics read
 // through root.getOfficeViewSnapshot(). It only reads: nothing in the office depends on it.
 
+import { t as tr } from '../i18n.js';
 import {
   worldToScreen,
 } from './office-camera.js';
@@ -124,7 +125,7 @@ export function installOfficeViewSnapshot(ctx) {
       },
       occupiedSeatCount: sim.state.occupiedSeatKeys ? sim.state.occupiedSeatKeys.size : 0,
       decoupledSeatCount: Array.isArray(sim.state.floorplan.decoupledSeats) ? sim.state.floorplan.decoupledSeats.length : 0,
-      dispatcherLabel: sim.state.dispatcherLabel || '總指揮',
+      dispatcherLabel: sim.state.dispatcherLabel || tr('office.dispatcher_default'),
       dispatcherActive: Boolean(sim.state.dispatcherActive),
       // Which live source the NPCs are following right now (see isTaskLiveNow in office-sim.js)
       sense: {

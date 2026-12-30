@@ -30,7 +30,7 @@ flowchart LR
 
     BOTS -->|"dispatch..done"| SYNC
     GATES -. "PreToolUse" .- SENSE
-    SENSE -->|"SSE <250ms"| UI
+    SENSE -->|"SSE live updates"| UI
     SYNC <--> UI
     BOTS <-->|"stdio / HTTP MCP"| HUB
     HUB <-->|"read-only ?mode=ro"| SRE
@@ -42,11 +42,11 @@ flowchart LR
 | Capability | `F-Team` Standalone | `F-Team` + `tracking-task` (`tt`) Paired |
 |---|---|---|
 | **Workflow & Governance** | C0–C3 complexity matrix, Pattern B rules, `task-loop`, `grill-me`, `ship-review`, `product-discovery`, Mode A/B/C [`GETTING-STARTED.md`](https://github.com/chemistrywow31/F-Team/blob/main/docs/GETTING-STARTED.md), 6-role Orca Bot `SOUL.md` templates | Same (owned by `F-Team`) |
-| **L1 Safety & L2 Quality** | `f-guard-safety.py` (`PreToolUse`), `f-pre-commit`, `f-check`, `f-ship-preflight` (incl. `--local-only`), `f-codemap`, `f-new-project` | Same + coexists cleanly with `tt-hook-ping.sh` (`SessionStart`/`PostToolUse`/`Stop`) |
+| **L1 Safety & L2 Quality** | `f-guard-safety.py` (`PreToolUse`), `f-pre-commit`, `f-check`, `f-ship-preflight` (incl. `--local-only`), `f-codemap` (v2 universal dynamic Code Map, `<=160` lines), `f-new-project` | Same + coexists cleanly with `tt-hook-ping.sh` (`SessionStart`/`PostToolUse`/`Stop`) and `tt doctor`'s read-only `codemap` check |
 | **Task Tracking & UI** | CLI-only 7-stage SQLite ledger (`f-task-sync`) | **Upgrades to** live loopback Web UI (`127.0.0.1:8764`), Requirement Groups Kanban, **8-bit Live Studio**, **Office World**, `--after` dependency chains & auto-relay (`tt sync` / `tt-sync`) |
 | **Live Worker Sensing** | Manual check or optional `f-task-sync` note | **Upgrades to** 0-token background stall/CI/dependency sensor (`tt sense`) + `<30ms` non-blocking multi-runner heartbeats (`tt-hook-ping`) |
 | **Decision Brain & Mailbox** | Local CLI policies (`f-decide`) & alert inbox (`f-notify`) | **Upgrades to** 6-step context-rot-proof `tt mem`, durable `pending -> claimed -> acked` `tt mail`, and 9-tool stdio/HTTP **MCP server** (`tt mcp`) |
-| **Cross-Machine SRE Deploy** | Reference pusher template (`templates/sre-webhook/`) + `bot:SRE` `SOUL.md` | **Upgrades to** production pure-stdlib `tt hubd`, 3-layer red-line `hub-webhook-pusher` LaunchAgent (`deploy/selfhost-hub/`), and `tt sre` (`dispatch\|start\|update\|block\|done`) local/remote writeback |
+| **Cross-Machine SRE Deploy** | Reference pusher template (`templates/sre-webhook/`) + `bot:DeployLead` `SOUL.md` | **Upgrades to** production pure-stdlib `tt hubd`, 3-layer red-line `hub-webhook-pusher` LaunchAgent (`deploy/selfhost-hub/`), and `tt sre` (`dispatch\|start\|update\|block\|done`) local/remote writeback |
 | **Custom Pipelines** | Static `templates/pipelines/default-7stage.json` | **Upgrades to** Schema v1 `~/.config/tt/pipelines.json` + SSE hot-reload + `skills/pipeline-builder` + `tt-sync pipelines` |
 | **Workstation Rebuild** | `f-bootstrap` + 100% read-only `f-verify` + workstation SSOT templates | Same + `./scripts/install-cli` idempotent CLI/config/skill linker for `tt` |
 
@@ -59,8 +59,9 @@ flowchart LR
 | **Safe Worktree GC** | `f-gc` | `tt gc` / `tt-gc` | Both are squash-merge-aware and **never** run `git worktree prune`. `tt gc` additionally checks live runner worktrees when `TT_RUNNER_CLI` is configured. |
 | **Decision Brain** | `f-decide` | `tt mem` / `tt-mem` | Use `tt mem` (or MCP `mem_match`) when paired so every runner and `tt hubd` share one policy store (`~/.local/state/tt/hub.sqlite3`). |
 | **Alerts & Handoffs** | `f-notify` | `tt mail` / `tt-mail` + `tt sense` | Keep `f-notify` for 30-min deduped owner alerts; use `tt mail` for durable agent-to-agent handoffs and `tt sense` for 0-token stall recovery. |
+| **Universal Dynamic Code Map (v2)** | `f-codemap` (`--doctor`, `--check`, `--write`, `--upgrade --dry-run`, `--upgrade --adopt-manual --dry-run`) | `tt doctor` (`codemap` check) | Unified `docs/CODEMAP.md` (`<=160` lines) with `CODEMAP_META schema=2` and optional `.codemap.json` (`"include"` globs and non-destructive `"mode": "sidecar"` coexistence). Inside any project repo (non-Git projects must run from the project root), `tt doctor` delegates read-only to `f-codemap <repo> --doctor --json` and prints freshness (`v2-fresh` / `v2-sidecar-fresh`) or non-destructive upgrade/coexistence guidance (reporting `SKIP` outside project directories and `WARN` if `f-codemap` is absent; run `f-codemap . --doctor` directly for full repo wiring, timeouts, or invalid-JSON diagnostics). |
 | **Multi-Runner Hooks** | `f-guard-safety.py` | `tt-hook-ping.sh` / `tt-hook-ping` | Zero overlap: `f-guard-safety.py` runs on `PreToolUse` (blocking guard); `tt-hook-ping.sh` runs on `SessionStart`/`PostToolUse`/`Stop` (always exits `0`). |
-| **SRE Deploy & Writeback** | `templates/sre-webhook/` + `bot:SRE` | `tt sre` / `tt-sre` + `deploy/selfhost-hub/` | `tt sre dispatch` writes `[tt-sre:dispatch]` into `hub.sqlite3` for `hub-webhook-pusher`; `tt sre start\|update\|block\|done` writes back locally or via `--remote` to `tt hubd`. |
+| **SRE Deploy & Writeback** | `templates/sre-webhook/` + `bot:DeployLead` | `tt sre` / `tt-sre` + `deploy/selfhost-hub/` | `tt sre dispatch` writes `[tt-sre:dispatch]` into `hub.sqlite3` for `hub-webhook-pusher`; `tt sre start\|update\|block\|done` writes back locally or via `--remote` to `tt hubd`. |
 | **`pipeline-builder` Skill** | `skills/pipeline-builder/` | `skills/pipeline-builder/` | When paired, `./scripts/install-cli --with-skills` automatically upgrades an F-Team-owned `pipeline-builder` symlink (`*/F-Team/skills/pipeline-builder`) to `tt`'s Schema v1 copy (printing `[upgrade]`), while still preserving all other foreign symlinks unless `--force` is passed. |
 
 ### 7-Stage Workflow Mapping (`F-Team` -> `tt` Live Board)
@@ -517,7 +518,7 @@ All commands below are exposed in `~/.local/bin` by `./scripts/install-cli` and 
 | `tt-serve` | `tt serve` (`bin/tt` / `bin/serve`) | Loopback Web UI, 8-bit Live Studio & Office World (`127.0.0.1:8764`) |
 | `tt-track` | `bin/track` | Direct core task-register CLI (`migrate`, `show`, `group`, `metrics`, ...) |
 | `tt-onboard` | `tt onboard` | Merge heartbeat hooks, Hub MCP and the rules block into runner configs without overwriting them (`install`, `doctor`, `rules`) |
-| `tt-doctor` | `tt doctor` | Read-only install check with sandboxed heartbeat / MCP / sync self-tests (exit `1` on `FAIL`) |
+| `tt-doctor` | `tt doctor` | Read-only install & workspace check (`codemap` delegates to `f-codemap --doctor --json` inside project repos) with sandboxed heartbeat / MCP / sync self-tests (exit `1` on `FAIL`) |
 | `tt-hub-webhook-pusher` | `deploy/selfhost-hub/hub-webhook-pusher` | Zero-restart read-only outbound HTTPS SRE webhook pusher sidecar |
 
 ### Config Templates & Installers

@@ -621,7 +621,7 @@ def _configured_factory_projects():
     slugs = {}
     try:
         from .. import config as config_module
-        cfg = config_module.load_factory_config()
+        cfg = config_module.load_config()
         for raw_slug in (cfg.projects or {}):
             slug = str(raw_slug or '').strip()
             if slug and PROJECT_SLUG_RE.fullmatch(slug) and not store_module.scan(slug):

@@ -3,6 +3,7 @@
 // ZERO innerHTML, ZERO outerHTML, ZERO script execution, ZERO native <select>, ZERO Unicode So.
 
 import { getCounterLabels, getRoomPackMeta } from './office-packs.js';
+import { getLang, t as tr } from '../i18n.js';
 import { buildSplitGroupSummary } from '../trends-report.js';
 import {
   formatCompletionLabel,
@@ -63,6 +64,33 @@ function isTaskStuck(task) {
   return true;
 }
 
+const UNTRACKED_STAGE_ZH = Object.freeze({
+  dispatch: '派工中',
+  spec: '規劃中',
+  dev: '開發中',
+  test: '測試中',
+  review: '審查中',
+  deploy: '部署中',
+});
+
+function directionLabel(dir) {
+  if (DIRECTION_ZH[dir]) return tr(`office.cards.dir.${dir}`, null, DIRECTION_ZH[dir]);
+  return tr('office.cards.dir.default');
+}
+
+function cardStateLabel(st, fallbackKey = 'ready') {
+  if (STATE_ZH[st]) return tr(`office.cards.st.${st}`, null, STATE_ZH[st]);
+  return st || tr(`office.cards.st.${fallbackKey}`);
+}
+
+function untrackedStageLabel(task) {
+  if (task && task._hasExplicitStage) {
+    const st = String(task._explicitStage || task.stage || '').trim().toLowerCase();
+    if (UNTRACKED_STAGE_ZH[st]) return tr(`office.stage.${st}`, null, UNTRACKED_STAGE_ZH[st]);
+  }
+  return tr('office.state.running');
+}
+
 export function describeTaskStatusBadge(task, bucket = 'queued') {
   const st = String(task?.state || '').trim().toLowerCase();
   const liveState = String(task?.live_state || '').trim().toLowerCase();
@@ -70,25 +98,28 @@ export function describeTaskStatusBadge(task, bucket = 'queued') {
   const noStall = !stall || stall === 'none';
 
   if (bucket === 'blocked' || isTaskStuck(task)) {
-    return { label: '卡住', pillCls: 'is-block', rowCls: 'is-blocked' };
+    return { label: tr('office.cards.st.blocked'), pillCls: 'is-block', rowCls: 'is-blocked' };
   }
   if (bucket === 'decision' || st === 'decision') {
-    return { label: '待拍板', pillCls: 'is-decision', rowCls: 'is-decision' };
+    return { label: tr('office.cards.st.decision'), pillCls: 'is-decision', rowCls: 'is-decision' };
   }
   if (bucket === 'working') {
-    return { label: STATE_ZH[st] || st || '進行', pillCls: 'is-work', rowCls: 'is-working' };
+    if (task?._untrackedLive || String(task?.id || '').startsWith('__live__:')) {
+      return { label: untrackedStageLabel(task), pillCls: 'is-work', rowCls: 'is-working' };
+    }
+    return { label: cardStateLabel(st, 'running'), pillCls: 'is-work', rowCls: 'is-working' };
   }
   if (Boolean(task?.paused)) {
-    return { label: '已暫停', pillCls: 'is-wait', rowCls: 'is-wait' };
+    return { label: tr('office.cards.st.paused'), pillCls: 'is-wait', rowCls: 'is-wait' };
   }
   if ((st === 'waiting' || liveState === 'queued' || taskHasUnmetDeps(task)) && noStall) {
     return {
-      label: taskHasUnmetDeps(task) ? '排隊中' : '等待中',
+      label: taskHasUnmetDeps(task) ? tr('office.cards.st.dep_queued') : tr('office.cards.st.waiting'),
       pillCls: 'is-wait',
       rowCls: 'is-wait',
     };
   }
-  return { label: STATE_ZH[st] || st || '排隊', pillCls: 'is-queue', rowCls: 'is-queued' };
+  return { label: cardStateLabel(st, 'ready'), pillCls: 'is-queue', rowCls: 'is-queued' };
 }
 
 const ACTION_LABELS = Object.freeze({
@@ -128,7 +159,7 @@ function makeCardShell(doc, type, title, accent) {
 }
 
 function renderKpiStrip(doc, spec, room, pack, ctx) {
-  const card = makeCardShell(doc, 'kpi_strip', spec.title || '空間指標', ctx.accent);
+  const card = makeCardShell(doc, 'kpi_strip', spec.title || tr('office.cards.kpi_title'), ctx.accent);
   const labels = getCounterLabels(pack);
   const info = ctx.inspectData || {};
   const summary = info.summary || ctx.companySummary || {};
@@ -146,7 +177,7 @@ function renderKpiStrip(doc, spec, room, pack, ctx) {
   if (decisionVal > 0) {
     const headEl = card.querySelector('.of-mcard-head');
     if (headEl) {
-      const decPill = mk(doc, 'span', 'of-pill is-decision', `待拍板 ${decisionVal}`);
+      const decPill = mk(doc, 'span', 'of-pill is-decision', tr('office.cards.dec_pill', { count: decisionVal }));
       decPill.dataset.metric = 'decision';
       headEl.append(decPill);
     }
@@ -156,9 +187,9 @@ function renderKpiStrip(doc, spec, room, pack, ctx) {
     working: { label: labels[0], val: workingVal, tone: workingVal > 0 ? 'is-work' : '' },
     queued: { label: labels[1], val: queuedVal, tone: queuedVal > 0 ? 'is-queue' : '' },
     blocked: { label: labels[2], val: blockedVal, tone: blockedVal > 0 ? 'is-block' : '' },
-    agents: { label: '人員', val: agentsVal, tone: agentsVal > 0 ? 'is-ok' : '' },
-    couriers: { label: '收發', val: couriersVal, tone: couriersVal > 0 ? 'is-queue' : '' },
-    projects: { label: '專案', val: projectsVal, tone: '' },
+    agents: { label: tr('office.cards.kpi.agents'), val: agentsVal, tone: agentsVal > 0 ? 'is-ok' : '' },
+    couriers: { label: tr('office.cards.kpi.couriers'), val: couriersVal, tone: couriersVal > 0 ? 'is-queue' : '' },
+    projects: { label: tr('office.cards.kpi.projects'), val: projectsVal, tone: '' },
   };
 
   const keys = Array.isArray(spec.metrics) && spec.metrics.length > 0
@@ -182,7 +213,7 @@ function renderKpiStrip(doc, spec, room, pack, ctx) {
 }
 
 function renderMetricBars(doc, spec, room, pack, ctx) {
-  const card = makeCardShell(doc, 'metric_bars', spec.title || '負載分佈', ctx.accent);
+  const card = makeCardShell(doc, 'metric_bars', spec.title || tr('office.cards.bars_title'), ctx.accent);
   const source = String(spec.source || 'stages');
   const rows = [];
 
@@ -220,7 +251,7 @@ function renderMetricBars(doc, spec, room, pack, ctx) {
 
   const body = mk(doc, 'div', 'of-mbars-list');
   if (rows.length === 0) {
-    body.append(mk(doc, 'p', 'of-mcard-empty', '目前無分佈統計資料。'));
+    body.append(mk(doc, 'p', 'of-mcard-empty', tr('office.cards.bars_empty')));
   } else {
     let maxVal = 1;
     for (const r of rows) {
@@ -255,7 +286,7 @@ export function orderTaskBuckets(specBuckets) {
 }
 
 function renderTaskList(doc, spec, room, pack, ctx) {
-  const card = makeCardShell(doc, 'task_list', spec.title || '任務清單', ctx.accent);
+  const card = makeCardShell(doc, 'task_list', spec.title || tr('office.cards.tasks_title'), ctx.accent);
   const info = ctx.inspectData || {};
   const buckets = orderTaskBuckets(spec.buckets);
   // The bucket the drawer was opened on (e.g. a blocked beacon) is only marked on the list: the order never moves
@@ -317,13 +348,13 @@ function renderTaskList(doc, spec, room, pack, ctx) {
       gBtn.setAttribute('aria-expanded', String(isOpen));
       const gLeft = mk(doc, 'div', 'of-sgrp-left');
       const caret = mk(doc, 'span', 'of-sgrp-caret', isOpen ? '\u2212' : '\uFF0B');
-      gLeft.append(caret, mk(doc, 'span', 'of-sgrp-tag', '原始需求'), mk(doc, 'strong', 'of-sgrp-title', g.title));
+      gLeft.append(caret, mk(doc, 'span', 'of-sgrp-tag', tr('office.cards.orig_req')), mk(doc, 'strong', 'of-sgrp-title', g.title));
       const gRight = mk(doc, 'div', 'of-sgrp-right');
       const bar = mk(doc, 'span', 'of-sgrp-bar');
       const fill = mk(doc, 'span', 'of-sgrp-bar-fill');
       if (fill.style) fill.style.width = `${pct}%`;
       bar.append(fill);
-      gRight.append(bar, mk(doc, 'span', 'of-sgrp-prog', formatCompletionLabel(doneCnt, members.length) || `已完成 ${doneCnt}/${members.length}`));
+      gRight.append(bar, mk(doc, 'span', 'of-sgrp-prog', formatCompletionLabel(doneCnt, members.length) || tr('req.completed', { done: doneCnt, total: members.length })));
       gBtn.append(gLeft, gRight);
 
       const gBody = mk(doc, 'div', 'of-sgrp-body');
@@ -342,7 +373,7 @@ function renderTaskList(doc, spec, room, pack, ctx) {
           ttl.addEventListener('click', () => ctx.onOpenTask(m.id));
         }
         const mSt = String(m.state || '').toLowerCase();
-        const stPill = mk(doc, 'span', `of-pill ${mSt === 'closed' ? 'is-ok' : mSt === 'blocked' ? 'is-block' : mSt === 'decision' ? 'is-decision' : 'is-queue'}`, STATE_ZH[mSt] || mSt);
+        const stPill = mk(doc, 'span', `of-pill ${mSt === 'closed' ? 'is-ok' : mSt === 'blocked' ? 'is-block' : mSt === 'decision' ? 'is-decision' : 'is-queue'}`, cardStateLabel(mSt, 'ready'));
         itemRow.append(ttl, stPill);
         gBody.append(itemRow);
       }
@@ -364,7 +395,7 @@ function renderTaskList(doc, spec, room, pack, ctx) {
   }
 
   if (combined.length === 0) {
-    list.append(mk(doc, 'p', 'of-mcard-empty', '本區目前沒有對應任務。'));
+    list.append(mk(doc, 'p', 'of-mcard-empty', tr('office.cards.tasks_empty')));
   } else {
     const expandedTaskReqs = ctx.expandedTaskReqs instanceof Set ? ctx.expandedTaskReqs : new Set();
     for (const entry of combined.slice(0, limit)) {
@@ -376,7 +407,7 @@ function renderTaskList(doc, spec, room, pack, ctx) {
       const top = mk(doc, 'div', 'of-mtask-top');
       top.append(
         mk(doc, 'span', `of-prio p${prio}`, `P${prio}`),
-        mk(doc, 'span', 'of-mtask-title', t.title || t.id || '未命名任務'),
+        mk(doc, 'span', 'of-mtask-title', t.title || t.id || tr('office.cards.unnamed_task')),
         mk(doc, 'span', `of-pill ${badge.pillCls}`, badge.label),
       );
       row.append(top);
@@ -416,7 +447,7 @@ function renderTaskList(doc, spec, room, pack, ctx) {
             });
             if (expPanel) children.push(expPanel);
           } else if (t.split_rationale) {
-            children.push(mk(doc, 'p', 'of-mtask-rationale', `拆單理由：${t.split_rationale}`));
+            children.push(mk(doc, 'p', 'of-mtask-rationale', tr('office.cards.rationale', { text: t.split_rationale })));
           }
           reqHost.replaceChildren(...children);
         };
@@ -425,14 +456,19 @@ function renderTaskList(doc, spec, room, pack, ctx) {
       }
 
       const isSynthetic = Boolean(t._untrackedLive) || String(t.id || '').startsWith('__live__:');
+      if (isSynthetic) {
+        const note = mk(doc, 'p', 'of-mtask-rationale', tr('office.cards.untracked_note'));
+        note.title = tr('office.cards.untracked_title');
+        row.append(note);
+      }
       if (!isDemo && !isSynthetic && typeof ctx.onOpenTask === 'function') {
         const foot = mk(doc, 'div', 'of-mtask-acts');
-        const detailBtn = mk(doc, 'button', 'of-btn of-btn-xs', '詳情');
+        const detailBtn = mk(doc, 'button', 'of-btn of-btn-xs', tr('office.cards.detail'));
         detailBtn.type = 'button';
         detailBtn.addEventListener('click', () => ctx.onOpenTask(t.id));
         foot.append(detailBtn);
         if (typeof ctx.onTaskState === 'function' && entry.bucket === 'queued') {
-          const runBtn = mk(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '啟動');
+          const runBtn = mk(doc, 'button', 'of-btn of-btn-xs of-btn-gold', tr('office.cards.start'));
           runBtn.type = 'button';
           runBtn.addEventListener('click', () => ctx.onTaskState(t, 'running'));
           foot.append(runBtn);
@@ -447,6 +483,7 @@ function renderTaskList(doc, spec, room, pack, ctx) {
     }
     if (combined.length > limit) {
       const more = mk(doc, 'p', 'of-mtask-more', `還有 ${combined.length - limit} 筆`);
+      if (getLang() === 'en') more.textContent = tr('office.cards.more_count', { count: combined.length - limit });
       more.dataset.role = 'mtask-more';
       list.append(more);
     }
@@ -456,7 +493,7 @@ function renderTaskList(doc, spec, room, pack, ctx) {
 }
 
 function renderDecisionFeed(doc, spec, room, pack, ctx) {
-  const card = makeCardShell(doc, 'decision_feed', spec.title || '相關決策記憶', ctx.accent);
+  const card = makeCardShell(doc, 'decision_feed', spec.title || tr('office.cards.dec_title'), ctx.accent);
   const limit = safeLimit(spec.limit, 4, 12);
   const available = ctx.decisionsAvailable !== false;
   const allDecisions = Array.isArray(ctx.decisions) ? ctx.decisions : [];
@@ -468,9 +505,9 @@ function renderDecisionFeed(doc, spec, room, pack, ctx) {
 
   const list = mk(doc, 'div', 'of-mdec-list');
   if (!available) {
-    list.append(mk(doc, 'p', 'of-mcard-empty', '尚未掛載決策資料庫（可設定 TT_HUB_DB 啟用）。'));
+    list.append(mk(doc, 'p', 'of-mcard-empty', tr('office.cards.dec_unmounted')));
   } else if (items.length === 0) {
-    list.append(mk(doc, 'p', 'of-mcard-empty', '目前無相關活躍決策紀錄。'));
+    list.append(mk(doc, 'p', 'of-mcard-empty', tr('office.cards.dec_empty')));
   } else {
     for (const d of items) {
       const row = mk(doc, 'div', 'of-mdec-item');
@@ -478,7 +515,7 @@ function renderDecisionFeed(doc, spec, room, pack, ctx) {
       if (d.policy_code) {
         top.append(mk(doc, 'span', 'of-dec-code', d.policy_code));
       }
-      top.append(mk(doc, 'strong', 'of-mdec-topic', d.topic || d.id || '決策'));
+      top.append(mk(doc, 'strong', 'of-mdec-topic', d.topic || d.id || tr('office.cards.dec_fallback')));
       row.append(top);
       const summary = d.default_action || d.principle || d.decision || '';
       if (summary) {
@@ -490,7 +527,7 @@ function renderDecisionFeed(doc, spec, room, pack, ctx) {
   card.append(list);
 
   if (typeof ctx.onAction === 'function') {
-    const moreBtn = mk(doc, 'button', 'of-btn of-btn-xs of-mcard-link', '開啟完整決策記憶庫');
+    const moreBtn = mk(doc, 'button', 'of-btn of-btn-xs of-mcard-link', tr('office.cards.dec_open_all'));
     moreBtn.type = 'button';
     moreBtn.dataset.cardAction = 'open_decisions';
     moreBtn.addEventListener('click', () => ctx.onAction('open_decisions'));
@@ -500,7 +537,7 @@ function renderDecisionFeed(doc, spec, room, pack, ctx) {
 }
 
 function renderQuickDispatch(doc, spec, room, pack, ctx) {
-  const card = makeCardShell(doc, 'quick_dispatch', spec.title || '快速派單', ctx.accent);
+  const card = makeCardShell(doc, 'quick_dispatch', spec.title || tr('office.cards.qd_title'), ctx.accent);
   const form = mk(doc, 'form', 'of-mdispatch-form');
   form.dataset.cardForm = 'quick_dispatch';
 
@@ -546,7 +583,7 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
     sel = ctx.createSelect({
       id: `of-mcard-proj-${String(room?.id || room?.roomId || 'room').replace(/[^A-Za-z0-9_-]/g, '_')}-${dispatchStage}`,
       name: 'project',
-      ariaLabel: '派單專案',
+      ariaLabel: tr('office.cards.qd_proj_aria'),
       options: catalog.map((p) => ({ value: p.id, label: p.label && p.label !== p.id ? `${p.label} (${p.id})` : p.id })),
       value: selectedProject,
       compact: true,
@@ -564,7 +601,7 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
 
   const prioGroup = mk(doc, 'div', 'of-mprio-group');
   prioGroup.setAttribute('role', 'group');
-  prioGroup.setAttribute('aria-label', '優先度');
+  prioGroup.setAttribute('aria-label', tr('office.cards.qd_prio_aria'));
   const prioBtns = [];
   const syncPrioButtons = (prioVal) => {
     for (const ob of prioBtns) {
@@ -596,13 +633,13 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
   inp.maxLength = 120;
   inp.required = true;
   inp.value = savedDraft?.title || '';
-  inp.placeholder = spec.placeholder || '輸入任務標題，立即派工…';
+  inp.placeholder = spec.placeholder || tr('office.cards.qd_ph');
   inp.addEventListener('input', () => {
     clearError();
     persistDraft({ title: inp.value, error: '' });
   });
 
-  const submitBtn = mk(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '派工');
+  const submitBtn = mk(doc, 'button', 'of-btn of-btn-xs of-btn-gold', tr('office.cards.qd_submit'));
   submitBtn.type = 'submit';
   submitBtn.disabled = isDemo;
   inputRow.append(inp, submitBtn);
@@ -654,8 +691,8 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
     } catch (err) {
       const rawMsg = String(err?.message || '').trim();
       const errMsg = rawMsg
-        ? (rawMsg.startsWith('派單失敗') ? rawMsg : `派單失敗：${rawMsg}`)
-        : '派單失敗，請再試一次';
+        ? (rawMsg.startsWith('派單失敗') || rawMsg.startsWith('Dispatch failed') ? rawMsg : tr('office.cards.qd_err_prefix', { msg: rawMsg }))
+        : tr('office.cards.qd_err_generic');
       const current = draftMap ? draftMap.get(draftKey) : null;
       const hasNewerDraft = Boolean(
         draftMap
@@ -691,7 +728,7 @@ function renderQuickDispatch(doc, spec, room, pack, ctx) {
 }
 
 function renderLiveStream(doc, spec, room, pack, ctx) {
-  const card = makeCardShell(doc, 'live_stream', spec.title || '即時動態流', ctx.accent);
+  const card = makeCardShell(doc, 'live_stream', spec.title || tr('office.cards.stream_title'), ctx.accent);
   const limit = safeLimit(spec.limit, 6, 15);
   const rawEvents = Array.isArray(ctx.recentEvents) ? ctx.recentEvents : [];
   const projId = room && room.projectId ? String(room.projectId).trim() : '';
@@ -703,13 +740,13 @@ function renderLiveStream(doc, spec, room, pack, ctx) {
 
   const list = mk(doc, 'div', 'of-mstream-list');
   if (items.length === 0) {
-    list.append(mk(doc, 'p', 'of-mcard-empty', projKey ? '本專案尚無近期收發或交接事件。' : '尚無近期收發或交接事件。'));
+    list.append(mk(doc, 'p', 'of-mcard-empty', projKey ? tr('office.cards.stream_empty_proj') : tr('office.cards.stream_empty')));
   } else {
     for (const ev of items) {
       const row = mk(doc, 'div', 'of-mstream-row');
       const dir = String(ev.direction || 'advance');
       row.append(
-        mk(doc, 'span', `of-mstream-tag is-${dir}`, DIRECTION_ZH[dir] || '動態'),
+        mk(doc, 'span', `of-mstream-tag is-${dir}`, directionLabel(dir)),
         mk(doc, 'span', 'of-mstream-text', ev.title || ev.summary || ev.task_id || ''),
       );
       list.append(row);
@@ -720,7 +757,7 @@ function renderLiveStream(doc, spec, room, pack, ctx) {
 }
 
 function renderActionBar(doc, spec, room, pack, ctx) {
-  const card = makeCardShell(doc, 'action_bar', spec.title || '快速操作', ctx.accent);
+  const card = makeCardShell(doc, 'action_bar', spec.title || tr('office.cards.act_title'), ctx.accent);
   const acts = Array.isArray(spec.actions) && spec.actions.length > 0
     ? spec.actions
     : ['focus_camera', 'send_boss'];
@@ -728,8 +765,8 @@ function renderActionBar(doc, spec, room, pack, ctx) {
   const bar = mk(doc, 'div', 'of-maction-bar');
   for (const act of acts) {
     const key = String(act || '');
-    const label = ACTION_LABELS[key];
-    if (!label) continue;
+    if (!ACTION_LABELS[key]) continue;
+    const label = tr(`office.cards.act.${key}`, null, ACTION_LABELS[key]);
     const btn = mk(doc, 'button', `of-btn of-btn-xs${key === 'open_boss_hud' || key === 'open_decisions' ? ' of-btn-gold' : ''}`, label);
     btn.type = 'button';
     btn.dataset.cardAction = key;
@@ -743,7 +780,7 @@ function renderActionBar(doc, spec, room, pack, ctx) {
 }
 
 function renderStatusMatrix(doc, spec, room, pack, ctx) {
-  const card = makeCardShell(doc, 'status_matrix', spec.title || '狀態矩陣', ctx.accent);
+  const card = makeCardShell(doc, 'status_matrix', spec.title || tr('office.cards.matrix_title'), ctx.accent);
   const labels = getCounterLabels(pack);
   const items = spec.source === 'rooms'
     ? (Array.isArray(ctx.allRooms) ? ctx.allRooms.filter((r) => r && r.kind !== 'boss' && r.kind !== 'lounge') : [])
@@ -751,7 +788,7 @@ function renderStatusMatrix(doc, spec, room, pack, ctx) {
 
   const grid = mk(doc, 'div', 'of-mmatrix-grid');
   if (items.length === 0) {
-    grid.append(mk(doc, 'p', 'of-mcard-empty', '目前無專案狀態資料。'));
+    grid.append(mk(doc, 'p', 'of-mcard-empty', tr('office.cards.matrix_empty')));
   } else {
     for (const item of items.slice(0, 12)) {
       const active = Number(item.activeCount ?? 0) || 0;
@@ -782,9 +819,9 @@ function renderStatusMatrix(doc, spec, room, pack, ctx) {
 
 function renderFallbackCard(doc, spec, accent) {
   const rawType = String(spec && spec.type ? spec.type : 'unknown').slice(0, 32);
-  const card = makeCardShell(doc, 'fallback', (spec && spec.title) || '擴充元件', accent);
+  const card = makeCardShell(doc, 'fallback', (spec && spec.title) || tr('office.cards.fallback_title'), accent);
   card.classList.add('is-fallback');
-  card.append(mk(doc, 'p', 'of-mcard-empty', `不支援的卡片元件類型（${rawType}）`));
+  card.append(mk(doc, 'p', 'of-mcard-empty', tr('office.cards.fallback_empty', { type: rawType })));
   return card;
 }
 

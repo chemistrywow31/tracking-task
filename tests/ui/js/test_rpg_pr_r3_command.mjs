@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -258,15 +258,8 @@ function mountView({ tasks = [], asks = [], registered = null } = {}) {
 // 1. Art: four approved files, byte for byte, all registered, none unused
 // ============================================================================
 
-test('PR-R3 art: the four prop PNGs are the approved bytes (SHA-256 + header size) and the manifest registers exactly them', () => {
-  for (const [rel, want] of Object.entries(PROP_ART)) {
-    const buf = readFileSync(resolve(ASSETS_DIR, rel));
-    assert.equal(createHash('sha256').update(buf).digest('hex'), want.sha256, `${rel} sha256`);
-    assert.deepEqual(pngSize(buf), { width: want.width, height: want.height }, `${rel} size`);
-  }
-  const onDisk = readdirSync(resolve(ASSETS_DIR, 'props')).sort();
-  // (the project banner PR-R4 added is pinned byte for byte in test_rpg_pr_r4_lod_layout.mjs)
-  assert.deepEqual(onDisk, ['beacon_alert.png', 'beacon_idle.png', 'beacon_mask.png', 'project_banner_gray.png', 'seal_stamp_sheet.png']);
+test('PR-R3 manifest: disabled RPG PNGs are pruned while manifest props schema and shared-command-defs stay intact', () => {
+  assert.equal(existsSync(resolve(ASSETS_DIR, 'props')), false, 'disabled RPG prop PNGs are pruned');
 
   const beacon = MANIFEST.props.emergency_beacon;
   const seal = MANIFEST.props.seal_stamp;
@@ -279,11 +272,9 @@ test('PR-R3 art: the four prop PNGs are the approved bytes (SHA-256 + header siz
 
   const resolved = resolveManifestAssets(MANIFEST);
   assert.equal(resolved.ok, true, resolved.missing.join(','));
-  for (const rel of Object.keys(PROP_ART)) assert.ok(resolved.files.includes(rel), `${rel} is loaded`);
-  // Every prop on disk is one the manifest loads (no dead PNG), the PR-R4 banner included
-  for (const name of onDisk) assert.ok(resolved.files.includes(`props/${name}`), `${name} is used`);
+  for (const rel of Object.keys(PROP_ART)) assert.ok(resolved.files.includes(rel), `${rel} is registered in manifest`);
   assert.equal(MANIFEST.props.project_banner.file, 'props/project_banner_gray.png');
-  // The nine painted foreground masks are untouched
+  // The nine painted foreground masks remain declared in manifest
   assert.equal(MANIFEST.masks.length, 9);
   // A manifest from before PR-R3 (no props section) is still complete
   const { props: _props, ...older } = MANIFEST;

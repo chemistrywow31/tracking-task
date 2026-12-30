@@ -1,6 +1,8 @@
 // "New project" dialog: plain-language checks while typing, POST /api/projects with a request id,
 // then the copyable terminal line from the response. isOpen()/isDirty() let live updates leave it alone.
 
+import { t } from './i18n.js';
+
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const RESERVED = new Set(['all', 'none', 'null', 'new', 'api', 'static', 'undefined']);
 const PATHLIKE = /\/\S|\\|\.\./;
@@ -17,27 +19,28 @@ export const MESSAGES = Object.freeze({
   needsMigration: '專案清單還沒啟用，請先在終端機完成資料庫升級後再新增專案。',
   failed: '建立失敗，請稍後再試。',
 });
+const msg = key => t(`proj.err.${key}`);
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
 
 function text(value, limit, tooLong, errors, name) {
   const v = String(value ?? '').trim();
   if (v.length > limit) errors[name] = tooLong;
-  else if (CONTROL.test(v)) errors[name] = MESSAGES.control;
-  else if (PATHLIKE.test(v)) errors[name] = MESSAGES.path;
+  else if (CONTROL.test(v)) errors[name] = msg('control');
+  else if (PATHLIKE.test(v)) errors[name] = msg('path');
   return v;
 }
 
 export function validateProjectForm(values, existingIds = []) {
   const fieldErrors = {};
   const id = String(values.id ?? '').trim();
-  if (!id) fieldErrors.id = MESSAGES.idRequired;
-  else if (!ID.test(id)) fieldErrors.id = MESSAGES.id;
-  else if (RESERVED.has(id.toLowerCase())) fieldErrors.id = MESSAGES.reserved;
-  else if (existingIds.some(x => String(x).toLowerCase() === id.toLowerCase())) fieldErrors.id = MESSAGES.exists;
-  const label = text(values.label, 80, MESSAGES.label, fieldErrors, 'label');
-  const description = text(values.description, 240, MESSAGES.description, fieldErrors, 'description');
+  if (!id) fieldErrors.id = msg('idRequired');
+  else if (!ID.test(id)) fieldErrors.id = msg('id');
+  else if (RESERVED.has(id.toLowerCase())) fieldErrors.id = msg('reserved');
+  else if (existingIds.some(x => String(x).toLowerCase() === id.toLowerCase())) fieldErrors.id = msg('exists');
+  const label = text(values.label, 80, msg('label'), fieldErrors, 'label');
+  const description = text(values.description, 240, msg('description'), fieldErrors, 'description');
   const alias = String(values.workspace_alias ?? '').trim();
-  if (alias && !ID.test(alias)) fieldErrors.workspace_alias = MESSAGES.alias;
+  if (alias && !ID.test(alias)) fieldErrors.workspace_alias = msg('alias');
   const normalized = { id, label, description };
   if (alias) normalized.workspace_alias = alias;
   return { ok: Object.keys(fieldErrors).length === 0, fieldErrors, normalized };
@@ -47,19 +50,19 @@ const newRequestId = () => (globalThis.crypto && globalThis.crypto.randomUUID ? 
   : 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replace(/x/g, () => Math.floor(Math.random() * 16).toString(16)));
 
 const FIELDS = [
-  ['id', '專案代號', '例如 web-app', true],
-  ['label', '顯示名稱', '畫面上顯示的名字', false],
-  ['description', '專案簡介', '一句話說明', false],
-  ['workspace_alias', '工作區代號', '英文代號', false],
+  ['id', true],
+  ['label', false],
+  ['description', false],
+  ['workspace_alias', false],
 ];
 
 export function createProjectModal({ dialogEl, apiPost, onCreated = () => {}, onNotice = () => {} }) {
   const doc = dialogEl.ownerDocument;
-  let opener = null, existing = [], dirty = false, requestId = null, busy = false, enabled = true;
-  const inputs = {}, errors = {};
+  let opener = null, existing = [], dirty = false, requestId = null, busy = false, enabled = true, doneProject = null;
+  const inputs = {}, errors = {}, captions = {};
 
   const node = (tag, cls, txt) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (txt != null) n.textContent = txt; return n; };
-  const title = node('h2', null, '新增專案');
+  const title = node('h2', null, t('proj.title'));
   title.id = 'ttProjectTitle';
   dialogEl.setAttribute('aria-labelledby', title.id);
   dialogEl.classList.add('tt-dialog');
@@ -69,12 +72,12 @@ export function createProjectModal({ dialogEl, apiPost, onCreated = () => {}, on
   banner.setAttribute('role', 'alert');
   banner.hidden = true;
   form.append(banner);
-  for (const [name, label, hint, required] of FIELDS) {
+  for (const [name, required] of FIELDS) {
     const wrap = node('label', 'tt-field');
-    const caption = node('span', 'tt-field-label', label + (required ? '' : '（選填）'));
+    const caption = node('span', 'tt-field-label', t(`proj.field.${name}`) + (required ? '' : t('proj.optional')));
     const input = node(name === 'description' ? 'textarea' : 'input');
     input.name = name;
-    input.placeholder = hint;
+    input.placeholder = t(`proj.hint.${name}`);
     input.autocomplete = 'off';
     if (name === 'description') input.rows = 2;
     const err = node('span', 'tt-field-error');
@@ -86,17 +89,31 @@ export function createProjectModal({ dialogEl, apiPost, onCreated = () => {}, on
     form.append(wrap);
     inputs[name] = input;
     errors[name] = err;
+    captions[name] = { el: caption, required };
   }
   const done = node('div', 'tt-done');
   done.hidden = true;
   const actions = node('div', 'tt-actions');
-  const cancel = node('button', 'tt-btn', '取消');
+  const cancel = node('button', 'tt-btn', t('proj.cancel'));
   cancel.type = 'button';
-  const submit = node('button', 'tt-btn tt-primary', '建立專案');
+  const submit = node('button', 'tt-btn tt-primary', t('proj.submit'));
   submit.type = 'submit';
   actions.append(cancel, submit);
   form.append(actions);
   dialogEl.replaceChildren(title, form, done);
+
+  function syncLabels() {
+    title.textContent = t('proj.title');
+    for (const [name, meta] of Object.entries(captions)) {
+      meta.el.textContent = t(`proj.field.${name}`) + (meta.required ? '' : t('proj.optional'));
+      inputs[name].placeholder = t(`proj.hint.${name}`);
+    }
+    cancel.textContent = t('proj.cancel');
+    submit.textContent = t('proj.submit');
+    if (!enabled) showBanner(msg('needsMigration'));
+    if (doneProject && !done.hidden) showDone(doneProject, false);
+    else check(false);
+  }
 
   function values() { return Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, v.value])); }
 
@@ -104,33 +121,34 @@ export function createProjectModal({ dialogEl, apiPost, onCreated = () => {}, on
     const result = validateProjectForm(values(), existing);
     for (const [name, err] of Object.entries(errors)) {
       const touched = showAll || inputs[name].value !== '';
-      const msg = touched ? result.fieldErrors[name] || '' : '';
-      err.textContent = msg;
-      inputs[name].setAttribute('aria-invalid', msg ? 'true' : 'false');
+      const errText = touched ? result.fieldErrors[name] || '' : '';
+      err.textContent = errText;
+      inputs[name].setAttribute('aria-invalid', errText ? 'true' : 'false');
     }
     submit.disabled = busy || !enabled;
     return result;
   }
 
-  function showBanner(msg) { banner.textContent = msg || ''; banner.hidden = !msg; }
+  function showBanner(textVal) { banner.textContent = textVal || ''; banner.hidden = !textVal; }
 
-  function showDone(project) {
+  function showDone(project, shouldFocus = true) {
+    doneProject = project;
     form.hidden = true;
     done.hidden = false;
     const line = node('code', 'tt-command', project.bind_command || '');
-    const copy = node('button', 'tt-btn', '複製指令');
+    const copy = node('button', 'tt-btn', t('proj.copy'));
     copy.type = 'button';
     copy.addEventListener('click', async () => {
-      try { await globalThis.navigator.clipboard.writeText(line.textContent); onNotice('已複製指令'); } catch { onNotice('無法複製，請手動選取指令'); }
+      try { await globalThis.navigator.clipboard.writeText(line.textContent); onNotice(t('proj.copied')); } catch { onNotice(t('proj.copy_failed')); }
     });
-    const close = node('button', 'tt-btn tt-primary', '完成');
+    const close = node('button', 'tt-btn tt-primary', t('proj.done_btn'));
     close.type = 'button';
     close.addEventListener('click', () => api.close());
     done.replaceChildren(
-      node('p', null, `已建立專案「${project.label || project.id}」。要讓它對應本機程式碼，請在終端機執行：`),
+      node('p', null, t('proj.done_msg', { name: project.label || project.id })),
       line, node('div', 'tt-actions'));
     done.lastChild.append(copy, close);
-    close.focus();
+    if (shouldFocus) close.focus();
   }
 
   form.addEventListener('submit', async event => {
@@ -151,8 +169,8 @@ export function createProjectModal({ dialogEl, apiPost, onCreated = () => {}, on
       showDone(project);
     } catch (e) {
       const field = e && e.code === 'exists' ? 'id' : null;
-      if (field) errors.id.textContent = MESSAGES.exists;
-      showBanner(field ? '' : (e && e.message) || MESSAGES.failed);
+      if (field) errors.id.textContent = msg('exists');
+      showBanner(field ? '' : (e && e.message) || msg('failed'));
       if (e && e.code === 'request_reused') requestId = newRequestId();
     } finally {
       busy = false;
@@ -173,15 +191,18 @@ export function createProjectModal({ dialogEl, apiPost, onCreated = () => {}, on
       opener = trigger || doc.activeElement;
       requestId = newRequestId();
       dirty = false;
+      doneProject = null;
       enabled = projectsTable !== false;
+      syncLabels();
       for (const input of Object.values(inputs)) { input.value = ''; input.disabled = !enabled; }
       form.hidden = false;
       done.hidden = true;
-      showBanner(enabled ? '' : MESSAGES.needsMigration);
+      showBanner(enabled ? '' : msg('needsMigration'));
       check(false);
       if (!dialogEl.open) dialogEl.showModal();
       (enabled ? inputs.id : cancel).focus();
     },
+    rerender: syncLabels,
     close() { if (dialogEl.open) dialogEl.close(); dirty = false; },
     isOpen: () => Boolean(dialogEl.open),
     isDirty: () => dirty,

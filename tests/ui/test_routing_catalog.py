@@ -5,7 +5,6 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-import runpy
 import sqlite3
 import stat
 import subprocess
@@ -40,10 +39,10 @@ SAFE_ROUTING = {
     "link_defaults": {
         "claude-code": {"spec": {"model": "opus", "effort": "high"}, "dev": {"model": "opus", "effort": "medium"},
                         "ship": {"model": "opus", "effort": "medium"}},
-        "codex": {"spec": {"model": "gpt-6.2-sol", "effort": "high"}, "dev": {"model": "gpt-6.2-sol", "effort": "medium"},
-                  "ship": {"model": "gpt-6.2-sol", "effort": "medium"}},
-        "agy": {"spec": {"model": "claude-opus-5-5", "effort": "high"}, "dev": {"model": "claude-opus-5-5", "effort": "medium"},
-                "ship": {"model": "claude-opus-5-5", "effort": "medium"}},
+        "codex": {"spec": {"model": "gpt-5.4", "effort": "high"}, "dev": {"model": "gpt-5.4", "effort": "medium"},
+                  "ship": {"model": "gpt-5.4", "effort": "medium"}},
+        "agy": {"spec": {"model": "claude-opus-4-6", "effort": "high"}, "dev": {"model": "claude-opus-4-6", "effort": "medium"},
+                "ship": {"model": "claude-opus-4-6", "effort": "medium"}},
     },
     "quota": {
         "ttl_seconds": 900, "timeout_seconds": 20, "low_below": 0.25, "exhausted_below": 0.10,
@@ -51,9 +50,8 @@ SAFE_ROUTING = {
         "adapters": {"claude-code": "claude", "codex": "codex", "agy": "agy", "grok": None, "gemini-cli": None},
         "cli_paths": {},
         "pools": {"agy": {
-            "gemini-4-neon": "gemini", "gemini-4-carbon": "gemini", "gemini-4-hydrogen": "gemini",
-            "gemini-pro-orchestrator-neon": "gemini", "gemini-pro-orchestrator": "gemini",
-            "gemini-pro-orchestrator-argon": "gemini", "claude-opus-5-5": "claude-gpt", "claude-sonnet-5-5": "claude-gpt"}},
+            "gemini-2.5-pro": "gemini", "gemini-2.5-flash": "gemini",
+            "claude-opus-4-6": "claude-gpt", "claude-sonnet-4-6": "claude-gpt"}},
     },
 }
 FOUR = [link('claude-code'), link('codex'), link('agy'), link('grok')]
@@ -155,7 +153,7 @@ class RoutingCatalogTests(Base):
             (lambda r: r['quota'].__setitem__('low_below', 0.05), '/routing/quota/low_below'),
             (lambda r: r['quota'].__setitem__('switch_on', ['low']), '/routing/quota/switch_on'),
             (set_global({'dev': [link('nope')]}), '/routing/fallback/global/dev/0/harness'),
-            (set_global({'spec': [link('agy'), link('agy', 'claude-opus-5-5', 'high')]}),
+            (set_global({'spec': [link('agy'), link('agy', 'claude-opus-4-6', 'high')]}),
              '/routing/fallback/global/spec/1/harness'),
             (set_global({'review': []}), '/routing/fallback/global/review'),
             (set_global('x'), '/routing/fallback/global'),
@@ -194,12 +192,12 @@ class RoutingCatalogTests(Base):
         resolved = cat_mod['resolve_default'](cat, 'demo', 'dev', T0)
         self.assertEqual((resolved['model'], resolved['warnings'][0]['code']), ('sonnet', 'deprecated'))
         chained = copy.deepcopy(data)
-        model_of(chained, 'claude-code', 'fable').update(deprecated=True)
-        model_of(chained, 'claude-code', 'sonnet')['replaced_by'] = 'fable'
-        self.assertEqual(self.invalid(chained), '/harnesses/0/models/1/replaced_by')
+        model_of(chained, 'claude-code', 'claude-sonnet-4-6').update(deprecated=True)
+        model_of(chained, 'claude-code', 'sonnet')['replaced_by'] = 'claude-sonnet-4-6'
+        self.assertEqual(self.invalid(chained), '/harnesses/0/models/3/replaced_by')
         dates = copy.deepcopy(data)
         model_of(dates, 'claude-code', 'sonnet').update(deprecated_since='2026-12-06', remove_after='2026-12-01')
-        self.assertEqual(self.invalid(dates), '/harnesses/0/models/1/remove_after')
+        self.assertEqual(self.invalid(dates), '/harnesses/0/models/3/remove_after')
 
     def test_k4_versions(self):
         key = cat_mod['version_key']
@@ -369,18 +367,18 @@ class CatalogWriteTests(Base):
             written.append(args[0])
             return out
 
-        write('add-model', 'codex', 'gpt-6.3-sol', '--efforts', 'low,medium', '--source', 't')
-        new = model_of(self.current(), 'codex', 'gpt-6.3-sol')
+        write('add-model', 'codex', 'custom-model-v1', '--efforts', 'low,medium', '--source', 't')
+        new = model_of(self.current(), 'codex', 'custom-model-v1')
         self.assertEqual([(e['id'], e['cli_model'], e['cli_effort']) for e in new['efforts']],
-                         [('low', 'gpt-6.3-sol', 'low'), ('medium', 'gpt-6.3-sol', 'medium')])
-        self.assertEqual(new, dict(id='gpt-6.3-sol', label='gpt-6.3-sol', resolves_to=None, verified=True, source='t',
+                         [('low', 'custom-model-v1', 'low'), ('medium', 'custom-model-v1', 'medium')])
+        self.assertEqual(new, dict(id='custom-model-v1', label='custom-model-v1', resolves_to=None, verified=True, source='t',
                                    unavailable_until=None, unavailable_reason=None, efforts=new['efforts']))
         write('add-model', 'agy', 'x', '--efforts', 'low', '--source', 't', '--cli-model-pattern', '{model}-{effort}')
         effort = model_of(self.current(), 'agy', 'x')['efforts'][0]
         self.assertEqual((effort['cli_model'], effort['cli_effort']), ('x-low', None))
-        self.refused('model_exists', 4, 'model', 'catalog', 'add-model', 'codex', 'gpt-6.3-sol', '--efforts', 'low',
+        self.refused('model_exists', 4, 'model', 'catalog', 'add-model', 'codex', 'custom-model-v1', '--efforts', 'low',
                      '--source', 't')
-        self.refused('not_deprecated', 4, 'model', 'catalog', 'remove-model', 'claude-code', 'fable')
+        self.refused('not_deprecated', 4, 'model', 'catalog', 'remove-model', 'claude-code', 'claude-sonnet-4-6')
         out = write('replace-refs', 'claude-code', 'opus', 'sonnet')
         self.assertIn('/defaults/global/spec/0', out['replaced'])
         self.assertIn('/routing/link_defaults/claude-code/spec', out['replaced'])
@@ -397,7 +395,8 @@ class CatalogWriteTests(Base):
         error = self.refused('model_in_use', 4, 'model', 'catalog', 'remove-model', 'claude-code', 'opus')
         self.assertEqual(len(error['detail']['tasks']), 1)
         write('remove-model', 'claude-code', 'opus', '--force')
-        self.assertEqual([m['id'] for m in self.current()['harnesses'][0]['models']], ['sonnet', 'fable'])
+        self.assertEqual([m['id'] for m in self.current()['harnesses'][0]['models']],
+                         ['claude-opus-4-6', 'claude-sonnet-4-6', 'sonnet'])
         events = self.audit_events()
         self.assertEqual(len(events), len(written))
         self.assertTrue(all(source == 'track-ui' and task is None for source, task, _ in events))
@@ -405,9 +404,9 @@ class CatalogWriteTests(Base):
         self.assertTrue(events[0][2].startswith('2026-12-06.1 → '+versions[1]+' sha='))
         # Undeprecate and set-model round out the table; a missing model is model_unknown.
         write('undeprecate', 'claude-code', 'sonnet')
-        write('set-model', 'claude-code', 'fable', '--label', 'Fable', '--unavailable-until', '2099-01-01T00:00:00+08:00')
-        fable = model_of(self.current(), 'claude-code', 'fable')
-        self.assertEqual((fable['label'], fable['unavailable_until']), ('Fable', '2099-01-01T00:00:00+08:00'))
+        write('set-model', 'claude-code', 'claude-sonnet-4-6', '--label', 'Claude Sonnet', '--unavailable-until', '2099-01-01T00:00:00+08:00')
+        sonnet46 = model_of(self.current(), 'claude-code', 'claude-sonnet-4-6')
+        self.assertEqual((sonnet46['label'], sonnet46['unavailable_until']), ('Claude Sonnet', '2099-01-01T00:00:00+08:00'))
         self.refused('model_unknown', 4, 'model', 'catalog', 'set-model', 'claude-code', 'nope', '--label', 'x')
         out = self.ok('model', 'catalog', 'replace-refs', 'claude-code', 'nope', 'sonnet')
         self.assertEqual((out['status'], out['replaced']), ('unchanged', []))

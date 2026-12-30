@@ -794,6 +794,64 @@ class DoctorTests(_BlankHome):
         proc = self.tt("doctor")
         self.assertNotIn("PRIVATE-PROFILE-VALUE", proc.stdout + proc.stderr)
 
+    def test_doctor_flags_placeholder_owner_bot_in_defaults_and_projects(self) -> None:
+        self.assertEqual(self.run_cmd(str(INSTALL_CLI), "--init-config").returncode, 0)
+        self.assertEqual(self.tt("onboard", "install", "--harness", "none").returncode, 0)
+        factory = self.home / ".config" / "tt" / "factory.toml"
+
+        # 1) Legacy 0.4.0 placeholder in [defaults]
+        factory.write_text('[defaults]\nowner_bot = "bot:Lead"\n', encoding="utf-8")
+        factory.chmod(0o600)
+        rc, report = self.doctor("--harness", "none", "--no-selftest")
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(report["result"], "WARN")
+        chk = self.by_name(report)["config:owner_bot"]
+        self.assertEqual(chk["status"], "WARN")
+        self.assertIn("[defaults] owner_bot='bot:Lead'", chk["detail"])
+        self.assertIn("factory.toml", chk["fix"])
+        rc_strict, strict_report = self.doctor("--harness", "none", "--no-selftest", "--strict")
+        self.assertEqual(rc_strict, 1, strict_report)
+        self.assertEqual(strict_report["result"], "FAIL")
+
+        # 2) Placeholders in both [defaults] and [projects.*]
+        factory.write_text(
+            '[defaults]\nowner_bot = "bot:Lead"\n\n'
+            '[projects.web]\nowner_bot = "bot:TBD"\n\n'
+            '[projects.api]\nowner_bot = "bot:<your-bot>"\n\n'
+            '[projects.real]\nowner_bot = "bot:RealLead"\n',
+            encoding="utf-8",
+        )
+        factory.chmod(0o600)
+        rc, report = self.doctor("--harness", "none", "--no-selftest")
+        self.assertEqual(rc, 0, report)
+        chk = self.by_name(report)["config:owner_bot"]
+        self.assertEqual(chk["status"], "WARN")
+        self.assertIn("[defaults] owner_bot='bot:Lead'", chk["detail"])
+        self.assertIn("[projects.web] owner_bot='bot:TBD'", chk["detail"])
+        self.assertIn("[projects.api] owner_bot='bot:<your-bot>'", chk["detail"])
+        self.assertNotIn("RealLead", chk["detail"])
+
+        # 3) Concrete real owner_bot passes cleanly without echoing private bot names
+        factory.write_text(
+            '[defaults]\nowner_bot = "bot:AlphaLead"\n\n'
+            '[projects.web]\nowner_bot = "bot:BetaLead"\n',
+            encoding="utf-8",
+        )
+        factory.chmod(0o600)
+        rc, report = self.doctor("--harness", "none", "--no-selftest", "--strict")
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(report["result"], "PASS")
+        chk = self.by_name(report)["config:owner_bot"]
+        self.assertEqual(chk["status"], "PASS")
+        self.assertNotIn("AlphaLead", chk["detail"])
+        self.assertNotIn("BetaLead", chk["detail"])
+
+    def test_doctor_owner_bot_skips_when_factory_toml_is_absent(self) -> None:
+        _, report = self.doctor("--harness", "none", "--no-selftest")
+        chk = self.by_name(report)["config:owner_bot"]
+        self.assertEqual(chk["status"], "SKIP")
+        self.assertIn("absent", chk["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

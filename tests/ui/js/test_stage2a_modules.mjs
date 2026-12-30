@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { VIEWS, parseQuery, buildQuery, resolveInitialState, savePrefs, loadPrefs, createRouter, PREF_KEY } from '../../../src/tt/ui/static/router.js';
+import { ENABLE_RPG_VIEW, VIEWS, parseQuery, buildQuery, resolveInitialState, savePrefs, loadPrefs, createRouter, PREF_KEY } from '../../../src/tt/ui/static/router.js';
 import { createApprovalFeed, approvalAge, computeBackoffMs, formatDisconnectMessage, createLiveClient, createAssetReloadGuard, ASSET_RELOAD_DELAY_MS, CHANGE_DEBOUNCE_MS, CHANGE_MAX_WAIT_MS, SENSE_DEBOUNCE_MS } from '../../../src/tt/ui/static/live.js';
 import { formatDurationZh, formatRelativeZh, formatQuotaText, drilldownParamsFor, renderDashboard } from '../../../src/tt/ui/static/dashboard.js';
 import { validateProjectForm } from '../../../src/tt/ui/static/projects.js';
@@ -36,14 +36,19 @@ class Storage {
 }
 
 class FakeWindow {
-  constructor(search = '') {
-    this.location = { search, origin: 'http://127.0.0.1:9' };
+  constructor(search = '', hash = '') {
+    this.location = { search, hash, origin: 'http://127.0.0.1:9' };
     this.stack = [];
     this.listeners = {};
     this.timers = [];
+    const applyUrl = (url) => {
+      const [pathQ, h = ''] = String(url).split('#');
+      this.location.search = pathQ.slice(1);
+      this.location.hash = h ? '#' + h : '';
+    };
     this.history = {
-      pushState: (_, __, url) => { this.stack.push(['push', url]); this.location.search = url.slice(1); },
-      replaceState: (_, __, url) => { this.stack.push(['replace', url]); this.location.search = url.slice(1); },
+      pushState: (_, __, url) => { this.stack.push(['push', url]); applyUrl(url); },
+      replaceState: (_, __, url) => { this.stack.push(['replace', url]); applyUrl(url); },
     };
   }
   addEventListener(name, fn) { this.listeners[name] = fn; }
@@ -1391,10 +1396,11 @@ test('studio: live multi-worker concurrency (×2 badge, worktree list, live-only
   assert.ok(alphaPin);
   assert.ok(alphaPin.findAll(n => n.className === 'st-pin-multi' && n.textContent === '×2').length === 1);
 
-  // Nova live-only pin is NOT standby and says 開發
+  // Nova live-only pin (unlinked, no stage keyword) is NOT standby and says 進行中 (not 開發中)
   const novaPin = root.findAll(n => n.dataset && n.dataset.agentId === 'proj:nova')[0];
   assert.ok(novaPin && !novaPin.className.includes('is-standby'));
-  assert.ok(novaPin.textContent.includes('開發'));
+  assert.ok(novaPin.textContent.includes('進行中'));
+  assert.ok(!novaPin.textContent.includes('開發'));
 
   // Shelf 1 popover holds both beta starved tasks with amber 待開工 badge & ZERO red siren in Bay 1 header
   const pop = root.findAll(n => n.className.includes('st-shelf-popover'))[0];
@@ -3051,19 +3057,21 @@ test('studio: projectUntrackedLiveWorkers projects dev/review live workers onto 
   // Non-sensing workspace returns []
   assert.deepEqual(projectUntrackedLiveWorkers(rawWorkers, matched, wsProjects, BUILTIN_BLUEPRINTS['content-studio']), []);
 
-  // 2) Full renderStudio check: lights up Bay 1 (gamma) & Bay 3 Architect (beta-rev-pr42) with read-only cards & quick-create button
+  // 2) Full renderStudio check: lights up Bay 1 (gamma) & Bay 3 Architect (beta-rev-pr42) with read-only cards & register-only track button
   let dispatchLog = null;
+  let registerLog = null;
   const root = renderStudio(container, [], {
     senseData: {
       last_sense_at: now - 4,
       active_workers_count: 2,
       active_workers: [
-        { worktree: 'gamma-feat-sync', project: 'gamma', agent: 'codex', age_text: '3m' },
-        { worktree: 'beta-rev-pr42', project: 'beta', agent: 'claude', pr_num: 42, age_text: '1m' },
+        { worktree: 'gamma-feat-sync', project: 'gamma', agent: 'codex', session_key: 'codex:s-gamma', age_text: '3m' },
+        { worktree: 'beta-rev-pr42', project: 'beta', agent: 'claude', session_key: 'claude:s-beta', pr_num: 42, age_text: '1m' },
       ],
     },
   }, {
     onToggleDispatch: (open, stage, proj) => { dispatchLog = { open, stage, proj }; },
+    onToggleRegisterTrack: reg => { registerLog = reg; },
   }, now);
 
   // Bay 3 Architect lights up for beta-rev-pr42!
@@ -3074,27 +3082,39 @@ test('studio: projectUntrackedLiveWorkers projects dev/review live workers onto 
   const revBayHead = root.findAll(n => n.dataset && n.dataset.bayKey === 'review')[0];
   assert.equal(revBayHead.findAll(n => n.className === 'st-bay-num')[0].textContent, '1');
 
-  // Bay 1 gamma project bot lights up!
+  // Bay 1 gamma project bot lights up with generic '進行中' (not falsely '開發' since unlinked & no stage keyword)!
   const gammaPin = root.findAll(n => n.dataset && n.dataset.agentId === 'proj:gamma')[0];
-  assert.ok(gammaPin && !gammaPin.className.includes('is-standby') && gammaPin.textContent.includes('開發'));
+  assert.ok(gammaPin && !gammaPin.className.includes('is-standby') && gammaPin.textContent.includes('進行中'));
+  assert.ok(!gammaPin.textContent.includes('開發'));
 
-  // Bottom floor renders 2 compact read-only cards with '即時感測 · 未建單', 0 pause/close buttons, and '＋ 補建追蹤單'
+  // Bottom floor renders 2 compact read-only cards with '即時感測 · 未建單', non-error copy, 0 pause/close buttons, and '＋ 補建追蹤單'
   const liveCards = root.findAll(n => n.dataset && n.dataset.untrackedLive === '1');
   assert.equal(liveCards.length, 2);
+  const gammaCard = liveCards.find(c => c.dataset.project === 'gamma');
+  const betaCard = liveCards.find(c => c.dataset.project === 'beta');
+  assert.ok(gammaCard && gammaCard.textContent.includes('進行中') && !gammaCard.textContent.includes('開發中'));
+  assert.ok(betaCard && betaCard.textContent.includes('審查中'));
   for (const card of liveCards) {
     assert.ok(card.textContent.includes('即時感測 · 未建單'));
+    assert.ok(card.textContent.includes('未建單不是錯誤'));
+    assert.ok(card.textContent.includes('可以不處理'));
     assert.equal(card.findAll(n => n.dataset && (n.dataset.cardPause || n.dataset.cardClose || n.dataset.cardNudge)).length, 0);
   }
 
-  // Clicking '＋ 補建追蹤單' on beta-rev-pr42 opens Quick Dispatch Bar pre-filled with project='beta', stage='review'
+  // Clicking '＋ 補建追蹤單' on beta-rev-pr42 opens Register-Only Bar (NOT Quick Dispatch Bar!) pre-filled with project='beta', stage='review', session_key
   const createBtn = root.findAll(n => n.dataset && n.dataset.untrackedCreate === 'beta-rev-pr42')[0];
   assert.ok(createBtn && createBtn.textContent === '＋ 補建追蹤單');
   createBtn.click();
   const dispBar = root.findAll(n => n.id === 'studioDispatchBar')[0];
-  assert.equal(dispBar.hidden, false);
-  assert.deepEqual(dispatchLog, { open: true, stage: 'review', proj: 'beta' });
-  assert.equal(root.findAll(n => n.className === 'st-df-proj')[0].value, 'beta');
-  assert.equal(root.findAll(n => n.className === 'st-df-stage')[0].value, 'review');
+  const regBar = root.findAll(n => n.id === 'studioRegisterBar')[0];
+  assert.equal(dispBar.hidden, true);
+  assert.equal(dispatchLog, null);
+  assert.ok(regBar && regBar.hidden === false);
+  assert.equal(registerLog.project, 'beta');
+  assert.equal(registerLog.stage, 'review');
+  assert.equal(registerLog.session_key, 'claude:s-beta');
+  assert.equal(root.findAll(n => n.className.includes('st-rf-proj'))[0].value, 'beta');
+  assert.equal(root.findAll(n => n.className.includes('st-rf-stage'))[0].value, 'review');
   destroyStudio(container);
 });
 
@@ -3286,10 +3306,16 @@ test('studio: Quick Dispatch Bauhaus custom project picker lists all active proj
   destroyStudio(container);
 });
 
-test('router & nav: ?view=parallel redirects cleanly to ?view=studio (replace: true) and top nav keeps 6 tabs only', () => {
-  assert.deepEqual(VIEWS, ['dashboard', 'trends', 'studio', 'office', 'rpg', 'list', 'board', 'drafts']);
-  assert.equal(parseQuery('?view=rpg').view, 'rpg');
-  assert.equal(buildQuery({ view: 'rpg', days: 7 }), '/?view=rpg');
+test('router & nav: ?view=parallel redirects to studio, disabled ?view=rpg / #rpg falls back cleanly to dashboard, and top nav keeps 6 active tabs', () => {
+  assert.equal(ENABLE_RPG_VIEW, false);
+  assert.deepEqual(VIEWS, ['dashboard', 'trends', 'studio', 'office', 'list', 'board', 'drafts']);
+  assert.equal(parseQuery('?view=rpg').view, 'dashboard');
+  assert.equal(parseQuery('?view=rpg&project=clay&days=14').view, 'dashboard');
+  assert.equal(parseQuery('?view=rpg&project=clay&days=14').project, 'clay');
+  assert.equal(parseQuery('?view=rpg&project=clay&days=14').days, 14);
+  assert.equal(resolveInitialState('?view=rpg', new Storage()).view, 'dashboard');
+  assert.equal(buildQuery({ view: 'rpg', days: 7 }), '/');
+  assert.equal(buildQuery({ view: 'rpg', project: 'clay', days: 7 }), '/?project=clay');
   assert.equal(parseQuery('?view=parallel').view, 'studio');
   assert.equal(resolveInitialState('?view=parallel', new Storage()).view, 'studio');
   assert.equal(buildQuery({ view: 'parallel', days: 7 }), '/?view=studio');
@@ -3310,15 +3336,56 @@ test('router & nav: ?view=parallel redirects cleanly to ?view=studio (replace: t
   assert.equal(win.location.search, '?view=studio');
   assert.deepEqual(win.stack.at(-1), ['replace', '/?view=studio']);
 
-  // Programmatic navigation to parallel also normalizes to studio with replace: true.
+  // Programmatic navigation and switchView to retired parallel/pipeline aliases also normalize with replace: true.
   const navRes = router.navigate({ view: 'parallel' });
   assert.equal(navRes.view, 'studio');
   assert.equal(win.location.search, '?view=studio');
   assert.deepEqual(win.stack.at(-1), ['replace', '/?view=studio']);
+  assert.equal(router.switchView('parallel').view, 'studio');
+  assert.deepEqual(win.stack.at(-1), ['replace', '/?view=studio']);
+  assert.equal(router.switchView('pipeline').view, 'studio');
+  assert.deepEqual(win.stack.at(-1), ['replace', '/?view=studio']);
   router.destroy();
 
-  // Top nav bar in index.html exposes strictly 6 tabs (including office & rpg, no parallel button; PR-5a U5-7 moved
-  // 草稿 into the list's status chips) and app.js drops startup capabilities probe.
+  // Direct open of ?view=rpg (and ?view=rpg&project=clay) replaces history entry back to default dashboard URL.
+  const rpgWin = new FakeWindow('?view=rpg');
+  const rpgSeen = [];
+  const rpgRouter = createRouter({ win: rpgWin, storage: new Storage(), onChange: s => rpgSeen.push(s) });
+  assert.equal(rpgRouter.get().view, 'dashboard');
+  assert.equal(rpgWin.location.search, '');
+  assert.deepEqual(rpgWin.stack.at(-1), ['replace', '/']);
+
+  // popstate to ?view=rpg&project=clay strips view=rpg while keeping valid project param.
+  rpgWin.location.search = '?view=rpg&project=clay';
+  rpgWin.listeners.popstate();
+  assert.equal(rpgRouter.get().view, 'dashboard');
+  assert.equal(rpgRouter.get().project, 'clay');
+  assert.equal(rpgSeen.at(-1).view, 'dashboard');
+  assert.equal(rpgWin.location.search, '?project=clay');
+  assert.deepEqual(rpgWin.stack.at(-1), ['replace', '/?project=clay']);
+
+  // Programmatic navigate/switchView to rpg normalizes to dashboard with replaceState.
+  assert.equal(rpgRouter.navigate({ view: 'rpg' }).view, 'dashboard');
+  assert.equal(rpgWin.location.search, '?project=clay');
+  assert.deepEqual(rpgWin.stack.at(-1), ['replace', '/?project=clay']);
+  assert.equal(rpgRouter.switchView('rpg').view, 'dashboard');
+  assert.deepEqual(rpgWin.stack.at(-1), ['replace', '/?project=clay']);
+  rpgRouter.destroy();
+
+  // Direct open and popstate of /#rpg clears hash via replaceState back to '/'.
+  const hashWin = new FakeWindow('', '#rpg');
+  const hashRouter = createRouter({ win: hashWin, storage: new Storage(), onChange: () => {} });
+  assert.equal(hashRouter.get().view, 'dashboard');
+  assert.equal(hashWin.location.hash, '');
+  assert.deepEqual(hashWin.stack.at(-1), ['replace', '/']);
+  hashWin.location.hash = '#rpg';
+  hashWin.listeners.popstate();
+  assert.equal(hashWin.location.hash, '');
+  assert.deepEqual(hashWin.stack.at(-1), ['replace', '/']);
+  hashRouter.destroy();
+
+  // Top nav bar in index.html exposes strictly 6 active tabs (no parallel, drafts, or disabled rpg entry)
+  // and drops eager rpg.css link & 魔導公會 text from the shell DOM.
   const html = readFileSync(new URL('../../../src/tt/ui/static/index.html', import.meta.url), 'utf8');
   const navMatch = html.match(/<nav aria-label="主要畫面">(.*?)<\/nav>/);
   assert.ok(navMatch, 'main nav must exist in index.html');
@@ -3328,16 +3395,106 @@ test('router & nav: ?view=parallel redirects cleanly to ?view=studio (replace: t
     ['navTrends', '趨勢報表'],
     ['navStudio', '實況'],
     ['navOffice', '辦公室'],
-    ['navRpg', '魔導公會'],
     ['list', '列表'],
     ['board', '看板'],
   ]);
   assert.ok(!html.includes('navParallel'));
   assert.ok(!html.includes('navDrafts'));
+  assert.ok(!html.includes('navRpg'));
+  assert.ok(!html.includes('rpgCssLink'));
+  assert.ok(!html.includes('魔導公會'));
 
   const appJs = readFileSync(new URL('../../../src/tt/ui/static/app.js', import.meta.url), 'utf8');
   assert.ok(!appJs.includes('/api/parallel/capabilities'));
   assert.ok(!appJs.includes('navParallel'));
+});
+
+test('app.js H1 dual-state: ENABLE_RPG_VIEW=false keeps 6 tabs with zero guild entry; flipping to true restores #navRpg after #navOffice and #rpgView aria-label', () => {
+  const appJs = readFileSync(new URL('../../../src/tt/ui/static/app.js', import.meta.url), 'utf8');
+  const from = appJs.indexOf('const NAV_IDS=');
+  const to = appJs.indexOf('function stopStudioTicker(', from);
+  assert.ok(from > 0 && to > from, 'NAV_IDS / markNav / ensureRpgNavEntry block must exist in app.js');
+  assert.ok(appJs.includes("const navRpgBtn=ensureRpgNavEntry();if(navRpgBtn)navRpgBtn.onclick=()=>go('rpg');"));
+  const block = appJs.slice(from, to);
+
+  function makeHarness(flag) {
+    const byId = new Map();
+    const navChildren = [];
+    const makeEl = (tag, id = '', text = '') => {
+      const attrs = new Map();
+      const el = {
+        tagName: tag.toUpperCase(),
+        textContent: text,
+        type: '',
+        onclick: null,
+        get id() { return this._id || ''; },
+        set id(v) { this._id = v; if (v) byId.set(v, this); },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        removeAttribute(k) { attrs.delete(k); },
+        insertAdjacentElement(pos, child) {
+          assert.equal(pos, 'afterend');
+          const idx = navChildren.indexOf(this);
+          assert.ok(idx >= 0, 'target must be inside nav');
+          navChildren.splice(idx + 1, 0, child);
+          return child;
+        },
+      };
+      if (id) el.id = id;
+      return el;
+    };
+    for (const [tag, id, text] of [
+      ['button', 'navDashboard', '總覽'],
+      ['button', 'navTrends', '趨勢報表'],
+      ['span', '', ''],
+      ['button', 'navStudio', '實況'],
+      ['button', 'navOffice', '辦公室'],
+      ['span', '', ''],
+      ['button', 'list', '列表'],
+      ['button', 'board', '看板'],
+    ]) navChildren.push(makeEl(tag, id, text));
+    const rpgView = makeEl('section', 'rpgView', '');
+    const navViewFor = (v) => (v === 'drafts' ? 'list' : (flag ? ['dashboard', 'trends', 'studio', 'office', 'rpg', 'list', 'board'] : ['dashboard', 'trends', 'studio', 'office', 'list', 'board']).includes(v) ? v : 'dashboard');
+    const real = new Function('ENABLE_RPG_VIEW', '$', 'node', 'navViewFor', `
+      let view = 'dashboard';
+      ${block}
+      return { NAV_IDS, ensureRpgNavEntry, markNav, setView: (v) => { view = v; }, getView: () => view };
+    `)(flag, (id) => byId.get(id) || null, (tag, text) => makeEl(tag, '', text || ''), navViewFor);
+    return { real, byId, navChildren, rpgView };
+  }
+
+  // 1. Flag OFF (default): strictly 6 nav buttons, zero #navRpg, zero aria-label on #rpgView
+  const off = makeHarness(false);
+  assert.equal(off.real.ensureRpgNavEntry(), null);
+  assert.deepEqual(
+    off.navChildren.filter(n => n.tagName === 'BUTTON').map(b => [b.id, b.textContent]),
+    [['navDashboard', '總覽'], ['navTrends', '趨勢報表'], ['navStudio', '實況'], ['navOffice', '辦公室'], ['list', '列表'], ['board', '看板']],
+  );
+  assert.equal(off.byId.get('navRpg'), undefined);
+  assert.equal(off.rpgView.getAttribute('aria-label'), null);
+  assert.equal('rpg' in off.real.NAV_IDS, false);
+
+  // 2. Flag ON: inserts 7th button #navRpg directly after #navOffice, sets #rpgView aria-label, clicks to 'rpg' and marks aria-current="page"
+  const on = makeHarness(true);
+  const btn = on.real.ensureRpgNavEntry();
+  assert.ok(btn, 'enabled flag must create #navRpg');
+  assert.equal(btn.id, 'navRpg');
+  assert.equal(btn.type, 'button');
+  assert.equal(btn.textContent, '魔導公會');
+  assert.equal(on.real.ensureRpgNavEntry(), btn, 'idempotent: second call does not duplicate #navRpg');
+  assert.deepEqual(
+    on.navChildren.filter(n => n.tagName === 'BUTTON').map(b => [b.id, b.textContent]),
+    [['navDashboard', '總覽'], ['navTrends', '趨勢報表'], ['navStudio', '實況'], ['navOffice', '辦公室'], ['navRpg', '魔導公會'], ['list', '列表'], ['board', '看板']],
+  );
+  assert.equal(on.rpgView.getAttribute('aria-label'), '魔導公會');
+  const navigated = [];
+  btn.onclick = () => { navigated.push('rpg'); on.real.setView('rpg'); on.real.markNav(); };
+  btn.onclick();
+  assert.deepEqual(navigated, ['rpg']);
+  assert.equal(btn.getAttribute('aria-current'), 'page');
+  assert.equal(btn.getAttribute('aria-pressed'), 'true');
+  assert.equal(on.byId.get('navDashboard').getAttribute('aria-current'), null);
+  assert.equal(on.byId.get('navOffice').getAttribute('aria-pressed'), 'false');
 });
 
 test('studio-scene: downstream --after / unmet_deps ready tasks never land on Shelf 0 even when tagged spec', () => {
@@ -4177,7 +4334,7 @@ test('app.js PR-4b B3: a heartbeat refetches /api/sense only, keeps each task\'s
   let next = null;
   let fail = false;
   let typingNow = false;
-  const env = new Function('Date', 'api', 'renderSenseBar', 'task', 'typing', 'drawStudio', 'drawOffice', 'drawRpg', 'draw', `
+  const env = new Function('Date', 'api', 'renderSenseBar', 'task', 'typing', 'drawStudio', 'drawOffice', 'drawRpg', 'draw', 'ENABLE_RPG_VIEW', `
     let senseData = null, view = 'studio';
     ${senseSetter}
     ${appJs.slice(from, to)}
@@ -4188,6 +4345,7 @@ test('app.js PR-4b B3: a heartbeat refetches /api/sense only, keeps each task\'s
     id => tasks.find(t => t.id === id),
     () => typingNow,
     () => drawn.push('studio'), () => drawn.push('office'), () => drawn.push('rpg'), () => drawn.push('list'),
+    ENABLE_RPG_VIEW,
   );
   const beat = async (data) => { next = data; calls.length = 0; drawn.length = 0; await env.senseBeat(); return { calls: [...calls], drawn: [...drawn] }; };
 
@@ -4216,7 +4374,7 @@ test('app.js PR-4b B3: a heartbeat refetches /api/sense only, keeps each task\'s
   assert.deepEqual(r.drawn, ['studio'], 'two more workers on the list is a real change');
 
   // 2. The live list really changes (a worker gone, a worker on another task): the current view is redrawn, once
-  for (const [view, want] of [['studio', 'studio'], ['office', 'office'], ['rpg', 'rpg'], ['list', 'list'], ['board', 'list']]) {
+  for (const [view, want] of [['studio', 'studio'], ['office', 'office'], ['list', 'list'], ['board', 'list']]) {
     env.setView(view);
     env.setSense(sense(w1(1_800_000_060, '1s'), w2(1_800_000_070, '1s')));
     r = await beat(sense(w1(1_800_000_080, '0s')));
@@ -4229,6 +4387,12 @@ test('app.js PR-4b B3: a heartbeat refetches /api/sense only, keeps each task\'s
     assert.equal(tasks[2].live_seen_at, 1_800_000_095);
     tasks[2].live_seen_at = null;
   }
+  // Disabled rpg view never calls drawRpg() on a heartbeat when ENABLE_RPG_VIEW === false
+  env.setView('rpg');
+  env.setSense(sense(w1(1_800_000_060, '1s'), w2(1_800_000_070, '1s')));
+  r = await beat(sense(w1(1_800_000_085, '0s')));
+  assert.deepEqual(r.calls, ['/api/sense', 'bar']);
+  assert.deepEqual(r.drawn, []);
   // The overview has nothing drawn from the live list
   env.setView('dashboard');
   env.setSense(sense(w1(1_800_000_060, '1s'), w2(1_800_000_070, '1s')));
@@ -4340,4 +4504,248 @@ test('approval clock distinguishes unknown timestamps and tolerates clock skew',
   assert.equal(approvalAge(310, 300), '已等 0 秒');
   assert.equal(approvalAge(100, 161), '已等 1 分 1 秒');
   assert.equal(approvalAge(100, 90100), '已等 1 天 1 時');
+});
+
+test('issue #11: unlinked default stage (進行中 vs 開發中), non-error copy, and register-only track submission (zero dispatch)', async () => {
+  // 1) Bidirectional inferWorkerStage checks: fallback='' for unlinked vs default 'dev' for tracked
+  assert.equal(inferWorkerStage('my-workspace', { fallback: '' }), '');
+  assert.equal(inferWorkerStage('my-workspace'), 'dev');
+  assert.equal(inferWorkerStage('beta-rev-pr42', { fallback: '' }), 'review');
+  assert.equal(inferWorkerStage('alpha-dev-pr12', { fallback: '' }), 'dev');
+  assert.equal(inferWorkerStage('gamma-qa-smoke', { fallback: '' }), 'test');
+
+  // 2) Render both a tracked task (開發中) and unlinked generic session (進行中) + unlinked review session (審查中)
+  const { container } = makeFakeDoc();
+  const now = 1_800_000_000;
+  const dispatchCalls = [];
+  const registerCalls = [];
+  const trackedTasks = [
+    {
+      id: 'alpha-1', project: 'alpha', title: '既有追蹤單', state: 'running', segment: 'dev', priority: 1,
+      live_state: 'live', live_worker: 'alpha-main', live_seen_at: now - 5, last_at: now - 30,
+      next_action: '持續推進', last_action: '',
+    },
+  ];
+  const root = renderStudio(container, trackedTasks, {
+    senseData: {
+      last_sense_at: now - 3,
+      active_workers_count: 3,
+      active_workers: [
+        { worktree: 'alpha-main', project: 'alpha', task_id: 'alpha-1', stage: 'dev', agent: 'claude', session_key: 'claude:s-alpha' },
+        { worktree: 'gamma-notes', project: 'gamma', task_id: null, stage: '', agent: 'codex', session_key: 'codex:s-gamma', age_text: '2m' },
+        { worktree: 'beta-review-pr9', project: 'beta', task_id: null, stage: 'review', agent: 'claude', session_key: 'claude:s-beta', age_text: '1m' },
+      ],
+    },
+  }, {
+    onQuickDispatch: async payload => { dispatchCalls.push(payload); },
+    onRegisterTrack: async payload => { registerCalls.push(payload); },
+  }, now);
+
+  // Tracked alpha card keeps '開發中'; unlinked gamma card shows '進行中' (not '開發中'); unlinked beta card shows '審查中'
+  const trackedCard = root.findAll(n => n.dataset && n.dataset.id === 'alpha-1')[0];
+  assert.ok(trackedCard && trackedCard.textContent.includes('開發中'));
+  const gammaCard = root.findAll(n => n.dataset && n.dataset.untrackedLive === '1' && n.dataset.project === 'gamma')[0];
+  assert.ok(gammaCard && gammaCard.textContent.includes('進行中') && !gammaCard.textContent.includes('開發中'));
+  assert.ok(gammaCard.textContent.includes('未建單不是錯誤'));
+  assert.ok(gammaCard.textContent.includes('可以不處理'));
+  const betaCard = root.findAll(n => n.dataset && n.dataset.untrackedLive === '1' && n.dataset.project === 'beta')[0];
+  assert.ok(betaCard && betaCard.textContent.includes('審查中'));
+
+  // Clicking '＋ 補建追蹤單' on gamma-notes opens Register-Only Bar and submits via onRegisterTrack (ZERO dispatchCalls!)
+  const createBtn = gammaCard.findAll(n => n.dataset && n.dataset.untrackedCreate === 'gamma-notes')[0];
+  createBtn.click();
+  const regBar = root.findAll(n => n.id === 'studioRegisterBar')[0];
+  const dispBar = root.findAll(n => n.id === 'studioDispatchBar')[0];
+  assert.equal(regBar.hidden, false);
+  assert.equal(dispBar.hidden, true);
+  assert.ok(regBar.textContent.includes('只登記不派工'));
+
+  const regForm = regBar.findAll(n => n.className && n.className.includes('st-register-form'))[0];
+  const regProj = regBar.findAll(n => n.className.includes('st-rf-proj'))[0];
+  const regTitle = regBar.findAll(n => n.className.includes('st-rf-title'))[0];
+  const regStage = regBar.findAll(n => n.className.includes('st-rf-stage'))[0];
+  assert.equal(regProj.value, 'gamma');
+  assert.equal(regProj.readOnly, true);
+  assert.equal(regStage.value, '');
+  regTitle.value = '盤點快取過期原因';
+
+  for (const fn of (regForm.listeners.submit || [])) {
+    await fn({ preventDefault() {} });
+  }
+  assert.equal(dispatchCalls.length, 0, 'register-track MUST NOT call onQuickDispatch');
+  assert.equal(registerCalls.length, 1);
+  assert.deepEqual(registerCalls[0], {
+    project: 'gamma',
+    title: '盤點快取過期原因',
+    priority: 2,
+    stage: '',
+    session_key: 'codex:s-gamma',
+    worktree: 'gamma-notes',
+    agent: 'codex',
+  });
+  assert.equal(regBar.hidden, true);
+
+  // Quick Dispatch button still works independently via onQuickDispatch
+  const dispatchToggle = root.findAll(n => n.className && n.className.includes('st-dispatch-toggle'))[0];
+  dispatchToggle.click();
+  assert.equal(dispBar.hidden, false);
+  assert.equal(regBar.hidden, true);
+  const dispForm = dispBar.findAll(n => n.className === 'st-dispatch-form')[0];
+  const dispTitle = dispBar.findAll(n => n.className === 'st-df-title')[0];
+  dispTitle.value = '新派工任務';
+  for (const fn of (dispForm.listeners.submit || [])) {
+    await fn({ preventDefault() {} });
+  }
+  assert.equal(dispatchCalls.length, 1);
+  assert.equal(dispatchCalls[0].title, '新派工任務');
+
+  destroyStudio(container);
+});
+
+test('issue #11 H5/M1/L1: employee card inner labels, stage filter exclusion, register crate label, Esc & concurrent switch guard', async () => {
+  const { doc, container } = makeFakeDoc();
+  doc.listeners = {};
+  doc.addEventListener = (k, fn) => { (doc.listeners[k] ||= []).push(fn); };
+  doc.removeEventListener = (k, fn) => { doc.listeners[k] = (doc.listeners[k] || []).filter(x => x !== fn); };
+  const now = 1_800_000_000;
+  const trackedTasks = [
+    {
+      id: 'alpha-1', project: 'alpha', title: '既有追蹤單', state: 'running', segment: 'dev', priority: 1,
+      live_state: 'live', live_worker: 'alpha-main', live_seen_at: now - 5, last_at: now - 30,
+      next_action: '持續開發', last_action: '',
+    },
+  ];
+  let resolveFirstSubmit = null;
+  const submittedPayloads = [];
+  const root = renderStudio(container, trackedTasks, {
+    openEmpProject: 'gamma',
+    senseData: {
+      last_sense_at: now - 3,
+      active_workers_count: 3,
+      active_workers: [
+        { worktree: 'alpha-main', project: 'alpha', task_id: 'alpha-1', stage: 'dev', agent: 'claude', session_key: 'claude:s-a' },
+        { worktree: 'gamma-notes', project: 'gamma', task_id: null, stage: '', agent: 'codex', session_key: 'codex:s-g', age_text: '2m' },
+        { worktree: 'delta-scratch', project: 'delta', task_id: null, stage: '', agent: 'claude', session_key: 'claude:s-d', age_text: '1m' },
+      ],
+    },
+  }, {
+    onRegisterTrack: payload => {
+      submittedPayloads.push(payload);
+      return new Promise(resolve => { resolveFirstSubmit = resolve; });
+    },
+  }, now);
+
+  // H5: gamma employee card header AND inner worker strip both say '進行中' (NEVER 'LIVE · 開發' or '開發 · gamma-notes')
+  const empPop = root.findAll(n => n.className && n.className.includes('st-emp-popover'))[0];
+  assert.ok(empPop && !empPop.hidden);
+  assert.ok(empPop.textContent.includes('進行中'));
+  assert.ok(empPop.textContent.includes('LIVE · 進行中'));
+  assert.ok(empPop.textContent.includes('進行中 · gamma-notes'));
+  assert.ok(!empPop.textContent.includes('LIVE · 開發'));
+  assert.ok(!empPop.textContent.includes('開發 · gamma-notes'));
+
+  // L1: '開發中' stage filter pill counts ONLY tracked alpha-1 (1), NOT generic unlinked gamma-notes / delta-scratch!
+  const devFilterPill = root.findAll(n => n.dataset && n.dataset.stageFilter === 'dev')[0];
+  assert.ok(devFilterPill);
+  assert.equal(devFilterPill.findAll(n => n.className === 'st-sp-num')[0].textContent, '1');
+
+  // M1: Open register bar on gamma-notes, Esc closes and restores focus to trigger button
+  const gammaBtn = root.findAll(n => n.dataset && n.dataset.untrackedCreate === 'gamma-notes')[0];
+  const deltaBtn = root.findAll(n => n.dataset && n.dataset.untrackedCreate === 'delta-scratch')[0];
+  assert.ok(gammaBtn.title.includes('直接綁定'));
+  let restoredFocus = false;
+  gammaBtn.focus = () => { restoredFocus = true; };
+  gammaBtn.click();
+  const regBar = root.findAll(n => n.id === 'studioRegisterBar')[0];
+  assert.equal(regBar.hidden, false);
+  for (const fn of (doc.listeners.keydown || [])) fn({ key: 'Escape' });
+  assert.equal(regBar.hidden, true);
+  assert.equal(restoredFocus, true);
+
+  // M1 + L3: After an SSE redraw while registerBar is open, Esc restores focus to the re-rendered button;
+  //          untracked worker without session_key has register-only button title (no bind promise)
+  const rootRedraw = renderStudio(container, trackedTasks, {
+    registerTrack: {
+      project: 'delta',
+      worktree: 'delta-scratch',
+      session_key: '',
+      stage: '',
+      draftTitle: '重繪前草稿',
+      draftPriority: '2',
+      draftStage: '',
+    },
+    senseData: {
+      last_sense_at: now - 2,
+      active_workers_count: 2,
+      active_workers: [
+        { worktree: 'alpha-main', project: 'alpha', task_id: 'alpha-1', stage: 'dev', agent: 'claude', session_key: 'claude:s-a' },
+        { worktree: 'delta-scratch', project: 'delta', task_id: null, stage: '', agent: 'claude', age_text: '1m' },
+      ],
+    },
+  }, {}, now);
+  const redrawnDeltaBtn = rootRedraw.findAll(n => n.dataset && n.dataset.untrackedCreate === 'delta-scratch')[0];
+  assert.ok(redrawnDeltaBtn.title.includes('未綁定工作階段'));
+  assert.ok(!redrawnDeltaBtn.title.includes('直接綁定'));
+  let redrawnFocused = false;
+  redrawnDeltaBtn.focus = () => { redrawnFocused = true; };
+  const redrawnRegBar = rootRedraw.findAll(n => n.id === 'studioRegisterBar')[0];
+  assert.equal(redrawnRegBar.hidden, false);
+  assert.equal(redrawnRegBar.findAll(n => n.className.includes('st-rf-title'))[0].value, '重繪前草稿');
+  for (const fn of (doc.listeners.keydown || [])) fn({ key: 'Escape' });
+  assert.equal(redrawnRegBar.hidden, true);
+  assert.equal(redrawnFocused, true);
+
+  // Restore original render with gamma + delta for concurrent submit test
+  const root2 = renderStudio(container, trackedTasks, {
+    openEmpProject: 'gamma',
+    senseData: {
+      last_sense_at: now - 3,
+      active_workers_count: 3,
+      active_workers: [
+        { worktree: 'alpha-main', project: 'alpha', task_id: 'alpha-1', stage: 'dev', agent: 'claude', session_key: 'claude:s-a' },
+        { worktree: 'gamma-notes', project: 'gamma', task_id: null, stage: '', agent: 'codex', session_key: 'codex:s-g', age_text: '2m' },
+        { worktree: 'delta-scratch', project: 'delta', task_id: null, stage: '', agent: 'claude', session_key: 'claude:s-d', age_text: '1m' },
+      ],
+    },
+  }, {
+    onRegisterTrack: payload => {
+      submittedPayloads.push(payload);
+      return new Promise(resolve => { resolveFirstSubmit = resolve; });
+    },
+  }, now);
+  const gammaBtn2 = root2.findAll(n => n.dataset && n.dataset.untrackedCreate === 'gamma-notes')[0];
+  const deltaBtn2 = root2.findAll(n => n.dataset && n.dataset.untrackedCreate === 'delta-scratch')[0];
+  const regBar2 = root2.findAll(n => n.id === 'studioRegisterBar')[0];
+
+  // M1: Concurrent target switch during in-flight submit must NOT clear the newly opened target
+  gammaBtn2.click();
+  const regForm = regBar2.findAll(n => n.className && n.className.includes('st-register-form'))[0];
+  const regTitle = regBar2.findAll(n => n.className.includes('st-rf-title'))[0];
+  const regProj = regBar2.findAll(n => n.className.includes('st-rf-proj'))[0];
+  regTitle.value = '先送 gamma';
+  const submitPromise = Promise.all((regForm.listeners.submit || []).map(fn => fn({ preventDefault() {} })));
+  assert.equal(submittedPayloads.length, 1);
+  assert.equal(submittedPayloads[0].project, 'gamma');
+  // Switch to delta while gamma submit is in flight
+  deltaBtn2.click();
+  regTitle.value = '正在寫 delta';
+  resolveFirstSubmit({ ok: true, id: 'gamma-new', bound: true });
+  await submitPromise;
+  assert.equal(regBar2.hidden, false, 'completing gamma submit must not close delta register bar');
+  assert.equal(regProj.value, 'delta');
+  assert.equal(regTitle.value, '正在寫 delta');
+
+  // L1: diffTaskTransitions labels newly registered task crate as '登記→開發', not '派工→開發'
+  const newRegTask = {
+    id: 'gamma-reg-1', project: 'gamma', title: '純登記追蹤', state: 'running', segment: 'dev', priority: 2,
+    live_state: 'live', live_worker: 'gamma-notes', last_action: '補建追蹤單（純登記）',
+  };
+  const nextActive = [{ task: newRegTask, stage: 'dev' }];
+  const lay = computeStageLayout(nextActive, { projects: ['gamma'], allTasks: [newRegTask] });
+  const diff = diffTaskTransitions(new Map(), nextActive, [newRegTask], lay, { hydrated: true });
+  assert.equal(diff.transitions.length, 1);
+  assert.equal(diff.transitions[0].label, 'gamma 登記→開發');
+  assert.ok(!diff.transitions[0].label.includes('派工'));
+
+  destroyStudio(container);
 });

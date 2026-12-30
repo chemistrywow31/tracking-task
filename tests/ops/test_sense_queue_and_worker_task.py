@@ -247,6 +247,42 @@ class ActiveWorkersCarryTaskIdTests(_SenseSandbox):
 
         self.assertEqual((summary["active_workers"], summary["active_workers_count"]), ([], 0))
 
+    def test_issue11_unlinked_worker_omits_dev_default_while_tracked_and_keyword_keep_stage(self) -> None:
+        self.add_task("api-t", "running", "pr=11")
+
+        summary = self.sense(
+            _worker("api-pr11", "my-api", pr=11)
+            + _worker("spare-notes", "my-web-app")
+            + _worker("web-rev-pr7", "my-web-app")
+        )
+
+        workers = self.workers(summary)
+        self.assertEqual(workers[("my-api", "api-pr11")]["task_id"], "api-t")
+        self.assertEqual(workers[("my-api", "api-pr11")]["stage"], "dev")
+        self.assertEqual(workers[("my-web-app", "spare-notes")]["task_id"], "")
+        self.assertEqual(workers[("my-web-app", "spare-notes")]["stage"], "")
+        self.assertEqual(workers[("my-web-app", "web-rev-pr7")]["task_id"], "")
+        self.assertEqual(workers[("my-web-app", "web-rev-pr7")]["stage"], "review")
+
+    def test_issue11_h1_hub_summary_attaches_unique_direct_session_key_and_binding(self) -> None:
+        from tt import migrate
+        migrate.ensure_ai_native(self.tasks_db)
+        with sync_cli.connect_tasks_db(self.tasks_db) as conn:
+            conn.execute(
+                """INSERT INTO hook_delivery(
+                     harness, dedupe_key, raw_event, canonical_event, task_id,
+                     external_session_id, status, detail_code, occurred_at, seen_at
+                   ) VALUES ('codex', 'k1', 'spare-notes', 'heartbeat_active', NULL,
+                             'codex:s-spare', 'applied', 'my-web-app:', ?, ?)""",
+                (NOW - 5, NOW - 5),
+            )
+            conn.commit()
+        summary = self.sense(_worker("spare-notes", "my-web-app"))
+        w = self.workers(summary)[("my-web-app", "spare-notes")]
+        self.assertEqual(w.get("session_key"), "codex:s-spare")
+        self.assertEqual(w.get("stage"), "")
+        self.assertEqual(w.get("task_id"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

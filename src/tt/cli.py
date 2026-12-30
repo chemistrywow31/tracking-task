@@ -1855,7 +1855,7 @@ def model_main(a):
 
 
 def parse_links(spec):
-    """`codex,agy:claude-opus-5-5:high,grok` → links; '' → [] (explicitly no fallback)."""
+    """`codex,agy:claude-opus-4-6:high,grok` → links; '' → [] (explicitly no fallback)."""
     if spec=='':
         return []
     links = []

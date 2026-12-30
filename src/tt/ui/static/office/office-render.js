@@ -12,6 +12,7 @@
 //             Particles & Speech Bubbles
 //   - Screen pass: project beacons (zoom < 0.6), off-screen blocked arrows and the empty-floor hint
 
+import { getLang, t as tr } from '../i18n.js';
 import {
   TILE_SIZE,
   NAV_CELL,
@@ -132,9 +133,6 @@ const V2_PROP_KEYS = Object.freeze([
   ...BOSS_INBOX_PROP_KEYS,
   'war_command_screen',
   'holo_conference_table',
-  // Side table with the 8-tube divergence meter clock by the Boss suite doorway (96 x 84, drawn 1:1)
-  'divergence_table_day',
-  'divergence_table_night',
 ]);
 
 function buildPropManifest() {
@@ -533,12 +531,12 @@ function roomDisplayName(room, isSoftwareFactory, officePack = null) {
       return meta.label;
     }
   }
-  if (room.kind === 'boss') return '老闆室';
-  if (room.kind === 'lounge') return '休憩電視區';
-  if (room.wing === 'top_left') return isSoftwareFactory ? '戰略會議室' : (room.label || '戰略會議室');
-  if (room.wing === 'top_right') return isSoftwareFactory ? '審查設計室' : (room.label || '審查設計室');
+  if (room.kind === 'boss') return tr('office.room.boss');
+  if (room.kind === 'lounge') return tr('office.room.lounge');
+  if (room.wing === 'top_left') return isSoftwareFactory ? tr('office.room.war_room') : (room.label || tr('office.room.war_room'));
+  if (room.wing === 'top_right') return isSoftwareFactory ? tr('office.room.review') : (room.label || tr('office.room.review'));
   if (room.kind === 'terminal' || room.wing === 'bottom_right') {
-    return isSoftwareFactory ? 'SRE 玻璃機房' : (room.label || '發布機房');
+    return isSoftwareFactory ? tr('office.room.sre') : (room.label || tr('office.room.publish'));
   }
   return room.label || room.shortLabel || room.id;
 }
@@ -1260,7 +1258,7 @@ function renderWarRoomFlatDisplay(ctx, fplan, stats, tick, isDark, view, showTex
       ctx.font = SCENE_TEXT_FONT;
       ctx.textAlign = 'left';
       ctx.fillStyle = '#dbe4f0';
-      ctx.fillText(row.label, px0, ry + 6);
+      ctx.fillText(tr(`office.render.legend.${row.key}`, null, row.label), px0, ry + 6);
       ctx.font = SCENE_NUM_FONT;
       ctx.textAlign = 'right';
       ctx.fillStyle = row.color;
@@ -1310,7 +1308,7 @@ export function resolveReviewBoardEntries(fplan, simState, limit = REVIEW_BOARD_
       if (!t || typeof t !== 'object') continue;
       out.total += 1;
       if (out.entries.length < limit) {
-        out.entries.push({ taskId: String(t.id ?? ''), project: String(t.project || '').trim() || '未分類', state });
+        out.entries.push({ taskId: String(t.id ?? ''), project: String(t.project || '').trim() || tr('office.render.unclassified'), state });
       }
     }
   }
@@ -1351,8 +1349,8 @@ function renderReviewWhiteboardFx(ctx, fplan, board, tick, isDark, view, showTex
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = inkText;
-    const more = board.total > entries.length ? ` · 顯示 ${entries.length}` : '';
-    ctx.fillText(`待審 ${board.total}${more}`, bx + 2, by + 8);
+    const more = board.total > entries.length ? tr('office.render.board_more', { shown: entries.length }) : '';
+    ctx.fillText(tr('office.render.board_head', { total: board.total, more }), bx + 2, by + 8);
   }
   ctx.fillStyle = ink;
   ctx.fillRect(bx, by + 16, bw, 1);
@@ -1363,7 +1361,7 @@ function renderReviewWhiteboardFx(ctx, fplan, board, tick, isDark, view, showTex
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = 'rgba(51, 65, 85, 0.78)';
-      ctx.fillText('目前無待審 · 待命', bx + bw * 0.5, by + 52);
+      ctx.fillText(tr('office.render.board_empty'), bx + bw * 0.5, by + 52);
     }
   } else {
     // Flow connectors between the nodes that exist
@@ -2146,11 +2144,11 @@ function renderPass3YSortedLayer(ctx, fplan, palette, simState, ui, litRooms, ti
 }
 
 // ============================================================================
-// Divergence Meter Side Table (8 Nixie tubes) by the Boss suite doorway
+// Studio Nixie Clock Side Table (8 Nixie tubes) by the Boss suite doorway
 // ============================================================================
 
-// Prop-local geometry of the eight tubes in divergence_table_{day,night}.png: glass columns, and the 3 x 5 digit cell
-// inside each. The art carries a painted reading; the live one is drawn over it pixel for pixel.
+// Prop-local geometry of the eight tubes on the 96 x 84 geometric side table: glass columns, and the 3 x 5 digit cell
+// inside each. Drawn procedurally with crisp pixel-art geometry (zero external image asset).
 const DIVERGENCE_TUBE_COLS = Object.freeze([[20, 24], [27, 32], [34, 39], [42, 46], [49, 53], [56, 61], [63, 68], [71, 75]]);
 const DIVERGENCE_DIGIT_X = Object.freeze([21, 28, 35, 43, 50, 57, 64, 72]);
 const DIVERGENCE_DIGIT_Y = 11;
@@ -2170,37 +2168,71 @@ const DIVERGENCE_GLYPHS = Object.freeze({
 });
 const DIVERGENCE_READING_RE = /^\d\.\d{6}$/;
 
-// The table and its clock. `ui.divergenceMeter` is what the meter really shows right now ({ mode, reading, still }):
-// the local time as 0.HHMMSS or the last observed worldline. Without it only the painted art is drawn. The tubes
-// are a lit clock, so their glow is always on; it breathes gently unless the user asked for reduced motion.
-function drawDivergenceMeterTable(ctx, rect, isDark, ui, tick, assets, frame = null) {
-  const key = `divergence_table_${isDark ? 'night' : 'day'}`;
-  const img = assets ? assets.getProp(key) : null;
-  const drawn = Boolean(img && typeof ctx.drawImage === 'function');
-  if (drawn) ctx.drawImage(img, rect.x, rect.y, rect.w, rect.h);
-
+// The side table and its 8-tube Nixie clock. `ui.divergenceMeter` carries the live reading ({ mode, reading, still }):
+// the local time as 0.HHMMSS or the last calibrated signal reading. Drawn cleanly with original pixel geometry.
+function drawDivergenceMeterTable(ctx, rect, isDark, ui, tick, _assets, frame = null) {
+  const key = isDark ? 'nixie_clock_night' : 'nixie_clock_day';
+  const drawn = typeof ctx.fillRect === 'function';
   const meter = ui && ui.divergenceMeter && typeof ui.divergenceMeter === 'object' ? ui.divergenceMeter : null;
   const reading = meter && DIVERGENCE_READING_RE.test(String(meter.reading || '')) ? String(meter.reading) : '';
   const breath = meter && meter.still ? 1 : 0.84 + 0.16 * Math.sin(tick * 0.05);
   const hovered = Boolean(ui && ui.hoverDivergenceMeter);
 
   if (drawn) {
+    const x = rect.x;
+    const y = rect.y;
+    const w = rect.w;
+    const h = rect.h;
+    // Ground contact shadow under the side table
+    ctx.fillStyle = isDark ? 'rgba(6, 10, 20, 0.45)' : 'rgba(15, 23, 42, 0.22)';
+    ctx.fillRect(x + 8, y + h - 8, w - 16, 7);
+    // Four walnut legs & lower shelf
+    const legCol = isDark ? '#3a291f' : '#6e4c36';
+    const woodTop = isDark ? '#694934' : '#a97955';
+    const woodEdge = isDark ? '#4a3324' : '#7f583d';
+    ctx.fillStyle = legCol;
+    ctx.fillRect(x + 12, y + 40, 5, h - 46);
+    ctx.fillRect(x + w - 17, y + 40, 5, h - 46);
+    ctx.fillRect(x + 18, y + 54, 4, h - 62);
+    ctx.fillRect(x + w - 22, y + 54, 4, h - 62);
+    ctx.fillStyle = woodEdge;
+    ctx.fillRect(x + 15, y + 60, w - 30, 5);
+    // Side-table top surface + front apron
+    ctx.fillStyle = woodTop;
+    ctx.fillRect(x + 8, y + 26, w - 16, 14);
+    ctx.fillStyle = woodEdge;
+    ctx.fillRect(x + 8, y + 40, w - 16, 6);
+    drawStrokeBox(ctx, x + 8, y + 26, w - 16, 20, INK_DARK, 1);
+    // Nixie instrument chassis & brass deck
+    ctx.fillStyle = isDark ? '#1e2124' : '#32363c';
+    ctx.fillRect(x + 15, y + 21, w - 30, 12);
+    ctx.fillStyle = isDark ? '#704921' : '#8f5e2c';
+    ctx.fillRect(x + 17, y + 19, w - 34, 4);
+    drawStrokeBox(ctx, x + 15, y + 19, w - 30, 14, INK_DARK, 1);
+    // Eight smoked-glass Nixie tubes
+    for (let i = 0; i < DIVERGENCE_TUBE_COLS.length; i += 1) {
+      const col = DIVERGENCE_TUBE_COLS[i];
+      const tw = col[1] - col[0] + 1;
+      ctx.fillStyle = isDark ? '#4a3126' : '#5e4538';
+      ctx.fillRect(x + col[0], y + 8, tw, 11);
+      ctx.fillStyle = isDark ? 'rgba(255, 224, 181, 0.16)' : 'rgba(255, 240, 220, 0.22)';
+      ctx.fillRect(x + col[0], y + 8, 1, 10);
+    }
     // Soft halo around the tube row and its bounce on the tabletop
-    drawRadialGlow(ctx, rect.x + 48, rect.y + 13, 30, rgbaHex('#ff7418', (isDark ? 0.26 : 0.1) * breath));
-    drawRadialGlow(ctx, rect.x + 48, rect.y + 25, 22, rgbaHex('#ffc072', (isDark ? 0.14 : 0.05) * breath));
+    drawRadialGlow(ctx, x + 48, y + 13, 30, rgbaHex('#ff7418', (isDark ? 0.26 : 0.1) * breath));
+    drawRadialGlow(ctx, x + 48, y + 25, 22, rgbaHex('#ffc072', (isDark ? 0.14 : 0.05) * breath));
     if (reading && frame && frame.tier === 'detail') {
       for (let i = 0; i < DIVERGENCE_TUBE_COLS.length; i += 1) {
         const col = DIVERGENCE_TUBE_COLS[i];
         const glyph = DIVERGENCE_GLYPHS[reading[i]];
-        // Unlit tube interior over the painted numeral, then the cathode glow and the lit numeral
         ctx.fillStyle = isDark ? '#6a4332' : '#75543e';
-        ctx.fillRect(rect.x + col[0], rect.y + DIVERGENCE_DIGIT_Y - 1, col[1] - col[0] + 1, 7);
+        ctx.fillRect(x + col[0], y + DIVERGENCE_DIGIT_Y - 1, col[1] - col[0] + 1, 7);
         ctx.fillStyle = rgbaHex('#ff7418', (isDark ? 0.5 : 0.36) * breath);
-        ctx.fillRect(rect.x + col[0], rect.y + DIVERGENCE_DIGIT_Y - 1, col[1] - col[0] + 1, 7);
+        ctx.fillRect(x + col[0], y + DIVERGENCE_DIGIT_Y - 1, col[1] - col[0] + 1, 7);
         ctx.fillStyle = isDark ? '#ffd9a0' : '#ffc072';
         for (let row = 0; row < 5; row += 1) {
           for (let bit = 0; bit < 3; bit += 1) {
-            if (glyph[row] & (4 >> bit)) ctx.fillRect(rect.x + DIVERGENCE_DIGIT_X[i] + bit, rect.y + DIVERGENCE_DIGIT_Y + row, 1, 1);
+            if (glyph[row] & (4 >> bit)) ctx.fillRect(x + DIVERGENCE_DIGIT_X[i] + bit, y + DIVERGENCE_DIGIT_Y + row, 1, 1);
           }
         }
       }
@@ -2222,7 +2254,7 @@ function drawDivergenceMeterTable(ctx, rect, isDark, ui, tick, assets, frame = n
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#ffc072';
-      ctx.fillText('世界線探測儀', tagX + tagW * 0.5, tagY + 7);
+      ctx.fillText(tr('office.render.dm_tag'), tagX + tagW * 0.5, tagY + 7);
     }
   }
   if (frame) {
@@ -2683,10 +2715,10 @@ function drawLoungeCinemaTv(ctx, fplan, palette, simState, ui, tick, view) {
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#cbd5e1';
-      ctx.fillText(`LO-FI CINEMA · 進行 ${activeTotal} · 待辦 ${queuedTotal}`, sx + 18, sy + 9.2);
+      ctx.fillText(tr('office.render.lofi_bar', { active: activeTotal, queued: queuedTotal }), sx + 18, sy + 9.2);
 
       // Bottom CTA pill
-      const ctaText = 'YouTube 劇院電視 · 點擊播放';
+      const ctaText = tr('office.render.lofi_cta');
       ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
       const pillW = typeof ctx.measureText === 'function'
         ? Math.min(sw - 16, Math.max(146, ctx.measureText(ctaText).width + 20))
@@ -3031,9 +3063,9 @@ function renderWarRoomDeskNameplates(ctx, fplan, palette, simState, ui, tick, vi
 
   if (!showText) return;
 
-  const dispLabel = String(
-    dispatcherAgent?.label || simState?.dispatcherLabel || '總指揮',
-  ).trim() || '總指揮';
+  const defaultDisp = tr('office.dispatcher_default');
+  const rawDisp = String(dispatcherAgent?.label || simState?.dispatcherLabel || '').trim();
+  const dispLabel = (!rawDisp || rawDisp === '總指揮' || rawDisp === 'Chief Dispatcher') ? defaultDisp : rawDisp;
 
   const plates = [
     {
@@ -3044,7 +3076,7 @@ function renderWarRoomDeskNameplates(ctx, fplan, palette, simState, ui, tick, vi
       accent: '#f59e0b',
       subColor: dispActive ? '#fde68a' : '#cbd5e1',
       title: dispLabel,
-      subtitle: '受理・分流・派工',
+      subtitle: tr('office.dispatcher_sub'),
       active: dispActive,
       selected: Boolean(dispatcherAgent && selectedAgentId && selectedAgentId === dispatcherAgent.id),
       hovered: Boolean(dispatcherAgent && hoverAgentId && hoverAgentId === dispatcherAgent.id),
@@ -3056,8 +3088,8 @@ function renderWarRoomDeskNameplates(ctx, fplan, palette, simState, ui, tick, vi
       h: 25,
       accent: '#38bdf8',
       subColor: cmdActive ? '#bae6fd' : '#cbd5e1',
-      title: '指揮官',
-      subtitle: '規劃・切 PR',
+      title: tr('office.commander_default'),
+      subtitle: tr('office.commander_sub'),
       active: cmdActive,
       selected: Boolean(commanderAgent && selectedAgentId && selectedAgentId === commanderAgent.id),
       hovered: Boolean(commanderAgent && hoverAgentId && hoverAgentId === commanderAgent.id),
@@ -3396,7 +3428,7 @@ function renderRoomHeadersAndHighlights(ctx, fplan, palette, simState, ui, litRo
 
     // Dedicated Outdoor Night Skyline Balcony plaque
     if (r.kind === 'lounge' && r.balcony && r.balcony.plaqueAnchor) {
-      const balcTitle = officePack ? (getRoomPackMeta(officePack, { kind: 'balcony' }).label || '景觀陽台') : '景觀陽台';
+      const balcTitle = officePack ? (getRoomPackMeta(officePack, { kind: 'balcony' }).label || tr('office.room.balcony')) : tr('office.room.balcony');
       drawRoomPlaque(ctx, r.balcony.plaqueAnchor, balcTitle, {
         statusColor: '#fbbf24',
         isDark,
@@ -3417,15 +3449,17 @@ function renderCharacterOverlays(ctx, overlayEntities, palette, simState = null)
     const bubbleOffset = pose === 'nap' ? 48 : isCourier ? 100 : isSit ? 102 : (isBoss ? 112 : 108);
 
     if (isCourier && entity.carrying && (entity.rework || entity.direction === 'rework')) {
-      drawRoundedBox(ctx, x - 16, y - 104, 32, 13, 3.5, '#b91c1c', '#fca5a5', 0.9);
+      const reworkTag = tr('office.render.rework_tag');
       ctx.font = '700 8px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const rw = typeof ctx.measureText === 'function' ? Math.max(32, ctx.measureText(reworkTag).width + 10) : 32;
+      drawRoundedBox(ctx, Math.round(x - rw * 0.5), y - 104, rw, 13, 3.5, '#b91c1c', '#fca5a5', 0.9);
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#fffdf7';
-      ctx.fillText('退件', x, y - 97.2);
+      ctx.fillText(reworkTag, x, y - 97.2);
     }
 
-    const rawBubble = entity.approvalCount ? { text: `待批准 ${entity.approvalCount}`, tone: 'warn' }
+    const rawBubble = entity.approvalCount ? { text: tr('office.render.approval_bubble', { count: entity.approvalCount }), tone: 'warn' }
       : entity.speechBubble || entity.bubble || entity.speech || entity.statusBubble;
     if (rawBubble) {
       const bText = typeof rawBubble === 'object' ? String(rawBubble.text || '') : String(rawBubble);
@@ -3450,7 +3484,7 @@ function renderCharacterOverlays(ctx, overlayEntities, palette, simState = null)
 
     // Crisp floating world prompt pill `[T] 交代任務` right beside sim.nearbyBot!
     if (!isBoss && !isCourier && nearbyBotId && String(entity.id) === nearbyBotId) {
-      const promptText = '[T] 交代任務';
+      const promptText = tr('office.render.talk_prompt');
       ctx.font = '700 9px ui-monospace, SFMono-Regular, Menlo, monospace';
       const pw = typeof ctx.measureText === 'function' ? Math.max(76, ctx.measureText(promptText).width + 14) : 84;
       const px = Math.round(x - pw * 0.5);
@@ -3583,7 +3617,7 @@ export function computeScreenBeacons(input) {
     if (onScreen && tier !== 'panorama') continue;
 
     const label = fitLabel(room.shortLabel || room.projectId || room.label || room.id);
-    const countText = blocked > 0 ? `卡${blocked}` : '';
+    const countText = blocked > 0 ? tr('office.render.beacon_blocked', { count: blocked }) : '';
     const labelW = Math.ceil(widthOf(label));
     const chipW = countText ? Math.ceil(widthOf(countText)) + 8 : 0;
     const base = {
@@ -3719,7 +3753,7 @@ export function computeScreenBeacons(input) {
     });
   }
 
-  if (taskTotal === 0 && projectRooms === 0) out.emptyHint = OFFICE_EMPTY_HINT;
+  if (taskTotal === 0 && projectRooms === 0) out.emptyHint = getLang() === 'en' ? tr('office.render.empty_hint') : OFFICE_EMPTY_HINT;
   return out;
 }
 

@@ -88,6 +88,26 @@ MCP_TOOL_COUNT = 9
 HEARTBEAT_TABLES = ("harness_session", "hook_delivery")
 REQUIRED_LINKS = ("tt", "tt-sync", "tt-sense", "tt-mcp", HOOK_SCRIPT)
 CONFIG_FILES = ("factory.toml", "local.json", "pipelines.json")
+CODEMAP_GIT_TIMEOUT_SEC = 5
+CODEMAP_CMD_TIMEOUT_SEC = 10
+_CODEMAP_MAX_PATH_LEN = 200
+_GIT_PATHSPEC_CHARS = frozenset("*?[]")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_ESCAPED_CTRL_RE = re.compile(r"\\(?:[rnt]|x[0-9a-fA-F]{2})")
+_RM_FORCE_RE = re.compile(r"(?i)\brm\s+-[a-z]*f[a-z]*\b")
+_CODEMAP_FAIL_STATES = frozenset(
+    {
+        "uncovered",
+        "broken-markers",
+        "empty-head-root",
+        "invalid-sidecar",
+        "unreadable-sidecar",
+        "non-sidecar-target",
+        "symlink-target",
+        "git-error",
+    }
+)
 RULES_BEGIN = "<!-- tt:rules:begin (managed by `tt onboard install --rules-file`; edit outside this block) -->"
 RULES_END = "<!-- tt:rules:end -->"
 RULES_BODY = """## tt task ledger (operating rules)
@@ -744,6 +764,44 @@ def _doctor_configs() -> list[dict[str, str]]:
     return checks
 
 
+def _doctor_owner_bots(cfg: Any) -> dict[str, str]:
+    """Check factory.toml [defaults] and [projects.*] owner_bot against the mailbox recipient SSOT."""
+    if cfg is None or not cfg.config_loaded:
+        path = cfg.config_path if cfg is not None else (config_dir() / "factory.toml")
+        return _check("config:owner_bot", SKIP, f"{path} is absent")
+
+    from ..hub import store as hub_store
+
+    entries: list[tuple[str, str]] = []
+    if cfg.default_owner_bot:
+        entries.append(("[defaults] owner_bot", cfg.default_owner_bot))
+    for slug in sorted(cfg.projects):
+        bot = cfg.projects[slug].owner_bot
+        if bot:
+            entries.append((f"[projects.{slug}] owner_bot", bot))
+
+    if not entries:
+        return _check("config:owner_bot", PASS, f"{cfg.config_path}: no owner_bot overrides configured")
+
+    hits: list[str] = []
+    for loc, value in entries:
+        try:
+            hub_store.validate_mail_recipient(value, config=cfg)
+        except ValueError as exc:
+            if "reserved placeholder name" in str(exc):
+                hits.append(f"{loc}={value!r} (placeholder)")
+            else:
+                hits.append(f"{loc} (invalid recipient format)")
+    if hits:
+        return _check(
+            "config:owner_bot",
+            WARN,
+            f"{cfg.config_path}: invalid or placeholder owner_bot at {', '.join(hits)}",
+            f"edit {cfg.config_path} and set owner_bot to a real bot name (e.g. bot:MyLead)",
+        )
+    return _check("config:owner_bot", PASS, f"{cfg.config_path}: {len(entries)} owner_bot setting(s) valid")
+
+
 def _doctor_db(name: str, path: Path, tables: tuple[str, ...], fix: str) -> dict[str, str]:
     try:
         present = _table_names(path)
@@ -837,6 +895,257 @@ def _doctor_heartbeat_store(cfg: Any, checks: list[dict[str, str]]) -> list[dict
     return out
 
 
+def _sanitize_codemap_text(value: Any, *, limit: int = 180) -> str:
+    """Collapse ANSI/control/escaped-newline sequences to spaces, scrub rm -f tokens, and bound length."""
+    text = _ANSI_CSI_RE.sub(" ", str(value))
+    text = _CTRL_RE.sub(" ", text)
+    text = _ESCAPED_CTRL_RE.sub(" ", text)
+    text = " ".join(text.split())
+    text = _RM_FORCE_RE.sub("[redacted-rm]", text)
+    if len(text) > limit:
+        return text[: max(0, limit - 3)].rstrip() + "..."
+    return text
+
+
+def _is_safe_path_text(raw: str) -> bool:
+    """True when ``raw`` is free of control/escape/rm-f sequences and short enough to emit intact."""
+    if not raw or raw != raw.strip() or len(raw) > _CODEMAP_MAX_PATH_LEN:
+        return False
+    if _ANSI_CSI_RE.search(raw) or _CTRL_RE.search(raw) or _ESCAPED_CTRL_RE.search(raw):
+        return False
+    return _RM_FORCE_RE.search(raw) is None
+
+
+def _safe_sidecar_quoted(raw: Any) -> str | None:
+    """Return a shell-quoted repo-relative sidecar path when safe and complete, else ``None``."""
+    if not isinstance(raw, str) or not _is_safe_path_text(raw):
+        return None
+    if raw.startswith(("/", ":")) or "\\" in raw or any(ch in _GIT_PATHSPEC_CHARS for ch in raw):
+        return None
+    parts = raw.split("/")
+    if any(p in ("", ".", "..", ".git") for p in parts):
+        return None
+    return shlex.quote(raw)
+
+
+def _format_repo_cmd(subcmd: str, repo_root: Path, work_dir: Path, *, inline: bool = True) -> str:
+    """Format ``subcmd`` anchored to ``repo_root`` when called from a subdirectory."""
+    try:
+        at_root = work_dir.resolve() == repo_root.resolve()
+    except OSError:
+        at_root = work_dir == repo_root
+    if at_root:
+        return f"`{subcmd}`" if inline else subcmd
+    root_text = str(repo_root)
+    if _is_safe_path_text(root_text):
+        full = f"cd {shlex.quote(root_text)} && {subcmd}"
+        return f"`{full}`" if inline else full
+    return f"`{subcmd}` (from the project root)" if inline else f"from the project root, run: {subcmd}"
+
+
+def _detect_codemap_repo(work_dir: Path) -> Path | None:
+    """Return the project root when inside a git repo or a directory with docs/CODEMAP.md or .codemap.json."""
+    proc: subprocess.CompletedProcess[bytes] | None = None
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(work_dir),
+            capture_output=True,
+            timeout=CODEMAP_GIT_TIMEOUT_SEC,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        proc = None
+    if proc is not None and proc.returncode == 0 and proc.stdout:
+        top = os.fsdecode(proc.stdout.removesuffix(b"\r\n" if os.name == "nt" else b"\n"))
+        if top:
+            return Path(top)
+    if os.path.lexists(work_dir / "docs" / "CODEMAP.md") or os.path.lexists(work_dir / ".codemap.json"):
+        return work_dir
+    return None
+
+
+def _doctor_codemap(cwd: Path | None = None) -> dict[str, str]:
+    """Lightweight read-only delegation to `f-codemap <repo> --doctor --json` when inside a project repo."""
+    work_dir = Path(cwd) if cwd is not None else Path.cwd()
+    repo_root = _detect_codemap_repo(work_dir)
+    if repo_root is None:
+        return _check("codemap", SKIP, "not inside a project repository (no git root, docs/CODEMAP.md, or .codemap.json)")
+
+    def cmd(subcmd: str, *, inline: bool = True) -> str:
+        return _format_repo_cmd(subcmd, repo_root, work_dir, inline=inline)
+
+    cmd_doctor = cmd("f-codemap . --doctor")
+
+    f_codemap_bin = shutil.which("f-codemap")
+    if not f_codemap_bin:
+        return _check(
+            "codemap",
+            WARN,
+            "f-codemap not found on PATH (universal Code Map check unavailable)",
+            f"install paired F-Team to enable dynamic Code Map checks ({cmd_doctor})",
+        )
+
+    try:
+        proc = subprocess.run(
+            [f_codemap_bin, str(repo_root), "--doctor", "--json"],
+            capture_output=True,
+            timeout=CODEMAP_CMD_TIMEOUT_SEC,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return _check(
+            "codemap",
+            WARN,
+            f"f-codemap --doctor timed out after {CODEMAP_CMD_TIMEOUT_SEC}s",
+            f"run {cmd_doctor} directly to inspect the repository",
+        )
+    except OSError as exc:
+        return _check(
+            "codemap",
+            WARN,
+            f"failed to invoke f-codemap: {_sanitize_codemap_text(exc, limit=120)}",
+            f"verify `f-codemap` is executable on PATH, then run {cmd_doctor}",
+        )
+
+    # Check exit 2 before trusting stdout or echoing untrusted stderr values (config/usage failure).
+    if proc.returncode == 2:
+        return _check(
+            "codemap",
+            FAIL,
+            "invalid .codemap.json or f-codemap usage error (exit 2)",
+            f"inspect .codemap.json and run {cmd_doctor}",
+        )
+
+    try:
+        raw_stdout = (proc.stdout or b"").decode("utf-8")
+    except UnicodeDecodeError:
+        return _check(
+            "codemap",
+            WARN,
+            f"f-codemap --doctor returned non-UTF-8 output (exit {proc.returncode})",
+            f"run {cmd_doctor} to inspect output",
+        )
+
+    try:
+        data = json.loads(raw_stdout) if raw_stdout.strip() else None
+        if not isinstance(data, dict):
+            raise TypeError("expected JSON object")
+    except (ValueError, TypeError, RecursionError):
+        stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace")
+        snippet = _sanitize_codemap_text(stderr_text or raw_stdout or f"exit {proc.returncode}", limit=120)
+        return _check(
+            "codemap",
+            WARN,
+            f"f-codemap --doctor returned invalid JSON ({snippet})",
+            f"run {cmd_doctor} to inspect output",
+        )
+
+    ok = data.get("ok") is True
+    raw_state = data.get("state")
+    exact_fresh = isinstance(raw_state, str) and raw_state in ("v2-fresh", "v2-sidecar-fresh")
+    state = _sanitize_codemap_text(raw_state or "unknown", limit=60) or "unknown"
+    reason = _sanitize_codemap_text(data.get("reason") or "", limit=160)
+    mode = _sanitize_codemap_text(data.get("mode") or "managed", limit=24)
+
+    if proc.returncode == 0 and ok and exact_fresh:
+        src = data.get("source_count")
+        src_str = str(src) if isinstance(src, int) and not isinstance(src, bool) else "?"
+        langs_raw = data.get("langs")
+        langs_list = [_sanitize_codemap_text(item, limit=24) for item in langs_raw[:8] if item is not None] if isinstance(langs_raw, list) else []
+        langs_str = ",".join(item for item in langs_list if item) or "none"
+        wiring = data.get("wiring") if isinstance(data.get("wiring"), dict) else {}
+        agents_wiring = _sanitize_codemap_text(wiring.get("agents_md") or "unknown", limit=40) or "unknown"
+        detail = f"{raw_state} (source_count={src_str}, langs={langs_str}, agents_wiring={agents_wiring})"
+        if agents_wiring in ("missing", "missing-codemap-rule"):
+            detail += f"; tip: add docs/CODEMAP.md rule to AGENTS.md ({cmd('f-codemap . --upgrade --with-agents')})"
+        return _check("codemap", PASS, detail)
+
+    if proc.returncode != 0 and ok:
+        return _check(
+            "codemap",
+            WARN,
+            f"f-codemap --doctor exited {proc.returncode} despite reporting {state}",
+            f"run {cmd_doctor} to inspect output",
+        )
+
+    if ok and not exact_fresh:
+        return _check(
+            "codemap",
+            WARN,
+            f"f-codemap --doctor reported non-exact state {state!r}",
+            f"run {cmd_doctor} to inspect output",
+        )
+
+    if state == "legacy-v1":
+        detail = f"legacy-v1: {reason}" if reason else "legacy-v1: docs/CODEMAP.md uses legacy v1 format"
+        return _check(
+            "codemap",
+            WARN,
+            detail,
+            f"preview {cmd('f-codemap . --upgrade --dry-run')}, then run {cmd('f-codemap . --upgrade')} (creates out-of-tree backup)",
+        )
+
+    if state == "project-managed":
+        detail = f"project-managed: {reason}" if reason else "project-managed: docs/CODEMAP.md is maintained outside f-codemap"
+        return _check(
+            "codemap",
+            WARN,
+            detail,
+            f'coexist non-destructively with {{"mode": "sidecar"}} in .codemap.json + {cmd("f-codemap . --write")}, '
+            f"or for pure MANUAL_NOTES maps preview {cmd('f-codemap . --upgrade --adopt-manual --dry-run')}",
+        )
+
+    sidecar_quoted = _safe_sidecar_quoted(data.get("sidecar_path"))
+    if sidecar_quoted is not None:
+        sidecar_stage_fix = cmd(f"f-codemap . --write && git add -- {sidecar_quoted}", inline=False)
+    else:
+        sidecar_stage_fix = (
+            f"verify `sidecar_path` in .codemap.json, run {cmd('f-codemap . --write')}, "
+            "and stage that configured sidecar file"
+        )
+
+    missing_codemap_in_sidecar = (
+        state == "missing"
+        and mode == "sidecar"
+        and not os.path.lexists(repo_root / "docs" / "CODEMAP.md")
+    )
+    if missing_codemap_in_sidecar:
+        missing_fix = f"create or populate a non-empty docs/CODEMAP.md first, then run {cmd('f-codemap . --write')} if needed"
+    elif state == "missing" and mode == "sidecar":
+        missing_fix = sidecar_stage_fix
+    else:
+        missing_fix = cmd("f-codemap . --write", inline=False)
+
+    fixes = {
+        "stale": sidecar_stage_fix if mode == "sidecar" else cmd("f-codemap . --write", inline=False),
+        "missing": missing_fix,
+        "missing-from-index": cmd("f-codemap . --write && git add -- docs/CODEMAP.md", inline=False),
+        "empty-codemap": f"create or populate a non-empty docs/CODEMAP.md first, then run {cmd('f-codemap . --write')} if needed",
+        "empty-source-tree": f"{cmd('f-codemap . --write --allow-empty', inline=False)} (for an intentionally 0-source scaffold)",
+        "over-budget": f"{cmd('f-codemap . --write', inline=False)} (or move deep notes to docs/codemap/ or raise max_lines in .codemap.json)",
+        "untracked-sidecar": sidecar_stage_fix,
+        "unstaged-sidecar": sidecar_stage_fix,
+        "uncovered": f"run {cmd_doctor} to inspect uncovered files or exclude non-source files in .codemap.json",
+        "broken-markers": f"repair MANUAL_NOTES_START / MANUAL_NOTES_END markers in docs/CODEMAP.md, then run {cmd('f-codemap . --check')}",
+        "empty-head-root": "run `f-codemap` inside an active worktree, or pass `--allow-empty` for an intentionally empty repo",
+        "invalid-sidecar": f"run {cmd_doctor} to inspect `.codemap.json` (`sidecar_path`) and the existing file, or point `sidecar_path` to a dedicated state JSON path",
+        "unreadable-sidecar": f"run {cmd_doctor} to inspect permissions on the configured `sidecar_path` in `.codemap.json`",
+        "non-sidecar-target": f"run {cmd_doctor} and point `sidecar_path` in `.codemap.json` to a dedicated state JSON path",
+        "symlink-target": f"replace the symlinked CODEMAP/sidecar target with a regular file inside the repo, then run {cmd('f-codemap . --check')}",
+        "git-error": f"inspect git repository status and re-run {cmd_doctor}",
+    }
+    status = FAIL if state in _CODEMAP_FAIL_STATES else WARN
+    if mode == "sidecar" and sidecar_quoted is None and data.get("sidecar_path") is not None and not missing_codemap_in_sidecar:
+        detail = f"{state}: check sidecar_path in .codemap.json"
+    else:
+        detail = f"{state}: {reason}" if reason else f"codemap state: {state}"
+    fix = fixes.get(state, f"run {cmd_doctor} and apply its non-destructive remediation")
+    return _check("codemap", status, detail, fix)
+
+
 def _selftest_heartbeat(prefix: str | None, sandbox: Path) -> dict[str, str]:
     """Fire one heartbeat the way a harness would and confirm a row lands in a throwaway database."""
     from .. import migrate as migrate_mod
@@ -928,6 +1237,7 @@ def run_doctor(args: argparse.Namespace) -> list[dict[str, str]]:
     except Exception as exc:  # noqa: BLE001 - a broken config is a finding, not a crash
         checks.append(_check("db:tasks", FAIL, f"factory config does not load: {str(exc)[:120]}", "fix ~/.config/tt/factory.toml"))
     else:
+        checks.append(_doctor_owner_bots(cfg))
         checks.append(_doctor_db("db:tasks", cfg.tasks_db, ("task", "event", "dep"), "tt onboard install (or the first `tt-sync board`)"))
         checks.append(_doctor_db("db:hub", cfg.hub_db, ("decisions", "mailbox"), "tt onboard install (or the first `tt-mem` / `tt-mail` call)"))
 
@@ -956,6 +1266,8 @@ def run_doctor(args: argparse.Namespace) -> list[dict[str, str]]:
             checks.append(_check(f"rules:{path.name}", PASS, f"{path}: rules block current"))
         else:
             checks.append(_check(f"rules:{path.name}", WARN, f"{path}: rules block {'missing' if state == 'added' else 'out of date'}", fix))
+
+    checks.append(_doctor_codemap())
 
     if not args.no_selftest:
         with tempfile.TemporaryDirectory(prefix="tt-doctor-") as tmp:

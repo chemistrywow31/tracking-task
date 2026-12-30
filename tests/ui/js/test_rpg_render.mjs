@@ -195,7 +195,7 @@ test('walkmask.json decodes rle_pairs cleanly and connects all 10 stations & 5 h
 // 3. Manifest Completeness Across All Paper-Doll Enums, 16 Species & 9 Masks
 // ============================================================================
 
-test('manifest.json resolves every paper-doll enum, 16 monster species, overlord, chest, and 9 masks on disk', () => {
+test('manifest.json resolves every paper-doll enum, 16 monster species, overlord, chest, and 9 masks while disabled RPG PNGs are pruned', () => {
   const manifest = JSON.parse(readFileSync(resolve(ASSETS_DIR, 'manifest.json'), 'utf8'));
   const resolved = resolveManifestAssets(manifest);
 
@@ -209,9 +209,11 @@ test('manifest.json resolves every paper-doll enum, 16 monster species, overlord
   assert.equal(AWAKENING_OVERLAYS.length, 5);
   assert.equal(MONSTER_SPECIES_IDS.length, 16);
 
+  assert.equal(existsSync(resolve(ASSETS_DIR, 'walkmask.json')), true, 'walkmask.json stays intact');
   for (const relFile of resolved.files) {
-    const full = resolve(ASSETS_DIR, relFile);
-    assert.equal(existsSync(full), true, `Manifest asset missing on disk: ${relFile}`);
+    if (relFile.endsWith('.png')) {
+      assert.equal(existsSync(resolve(ASSETS_DIR, relFile)), false, `Disabled RPG PNG should be pruned: ${relFile}`);
+    }
   }
 });
 

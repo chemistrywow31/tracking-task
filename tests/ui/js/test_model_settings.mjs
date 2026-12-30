@@ -1554,9 +1554,9 @@ test('fallback chain inline edit: edits existing row in place, cancels cleanly, 
   const dialogEl = doc.createElement('dialog');
   const snap = makeGlobalResponse({
     catalog: [
-      { runner: 'codex', model: 'gpt-6.3-astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
-      { runner: 'codex', model: 'gpt-6.2-sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
-      { runner: 'agy', model: 'gemini-4-neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+      { runner: 'codex', model: 'gpt-5.4', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+      { runner: 'codex', model: 'gpt-5.3-codex', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+      { runner: 'agy', model: 'gemini-2.5-pro', efforts: ['low', 'medium', 'high', 'xhigh'] },
       { runner: 'claude-code', model: 'opus', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
     ],
     config: {
@@ -1567,8 +1567,8 @@ test('fallback chain inline edit: edits existing row in place, cancels cleanly, 
         model: 'opus',
         effort: 'high',
         fallback: [
-          { runner: 'codex', model: 'gpt-6.2-sol', effort: 'medium' },
-          { runner: 'agy', model: 'gemini-4-neon', effort: 'low' },
+          { runner: 'codex', model: 'gpt-5.3-codex', effort: 'medium' },
+          { runner: 'agy', model: 'gemini-2.5-pro', effort: 'low' },
         ],
       },
       stages: {},
@@ -1598,7 +1598,7 @@ test('fallback chain inline edit: edits existing row in place, cancels cleanly, 
   // 2. Selecting a catalog model in add row auto-links runner from blank -> codex
   const addRunnerInp = findAll(findAll(defSec, (n) => n.dataset?.field === 'fallback-runner')[0], (n) => n.tagName === 'INPUT')[0];
   const addModelInp = findAll(findAll(defSec, (n) => n.dataset?.field === 'fallback-model')[0], (n) => n.tagName === 'INPUT')[0];
-  addModelInp.value = 'gpt-6.3-astra';
+  addModelInp.value = 'gpt-5.4';
   addModelInp.dispatch('input');
   assert.equal(addRunnerInp.value, 'codex', 'selecting unique catalog model auto-links runner');
   assert.equal(errEl.hidden, true, 'typing clears previous inline error');
@@ -1606,7 +1606,7 @@ test('fallback chain inline edit: edits existing row in place, cancels cleanly, 
   // Duplicate candidate attempt on add row is blocked with explicit duplicate message (M3)
   addRunnerInp.value = 'agy';
   addRunnerInp.dispatch('input');
-  addModelInp.value = 'gemini-4-neon';
+  addModelInp.value = 'gemini-2.5-pro';
   addModelInp.dispatch('input');
   const addEffTrigger = findAll(findAll(defSec, (n) => n.dataset?.field === 'fallback-effort')[0], (n) => n.tagName === 'BUTTON')[0];
   addEffTrigger.click();
@@ -1615,15 +1615,15 @@ test('fallback chain inline edit: edits existing row in place, cancels cleanly, 
   assert.equal(errEl.hidden, false);
   assert.equal(errEl.textContent, '備援鏈中已存在相同候選');
 
-  // 3. Edit existing #1 fallback row (codex / gpt-6.2-sol | medium) -> gpt-6.3-astra | high
+  // 3. Edit existing #1 fallback row (codex / gpt-5.3-codex | medium) -> gpt-5.4 | high
   findAll(defSec, (n) => n.dataset?.action === 'fallback-edit')[0].click();
   const editModelInp = findAll(findAll(defSec, (n) => n.dataset?.field === 'fallback-edit-model')[0], (n) => n.tagName === 'INPUT')[0];
-  editModelInp.value = 'gpt-6.3-astra';
+  editModelInp.value = 'gpt-5.4';
   editModelInp.dispatch('input');
 
   // Cancel restores original item untouched
   findAll(defSec, (n) => n.dataset?.action === 'fallback-edit-cancel')[0].click();
-  assert.equal(ctrl.getState().draftConfig.default.fallback[0].model, 'gpt-6.2-sol');
+  assert.equal(ctrl.getState().draftConfig.default.fallback[0].model, 'gpt-5.3-codex');
 
   // Edit again and test empty validation on save
   findAll(defSec, (n) => n.dataset?.action === 'fallback-edit')[0].click();
@@ -1634,20 +1634,20 @@ test('fallback chain inline edit: edits existing row in place, cancels cleanly, 
   assert.equal(errEl.hidden, false);
   assert.equal(errEl.textContent, '請先選擇或輸入模型 ID');
 
-  // Fill valid gpt-6.3-astra and save in place -> preserves order (#1 edited, #2 unchanged)
-  editModelInp2.value = 'gpt-6.3-astra';
+  // Fill valid gpt-5.4 and save in place -> preserves order (#1 edited, #2 unchanged)
+  editModelInp2.value = 'gpt-5.4';
   editModelInp2.dispatch('input');
   findAll(defSec, (n) => n.dataset?.action === 'fallback-edit-save')[0].click();
   assert.equal(errEl.hidden, true);
   assert.deepEqual(ctrl.getState().draftConfig.default.fallback, [
-    { runner: 'codex', model: 'gpt-6.3-astra', effort: 'medium' },
-    { runner: 'agy', model: 'gemini-4-neon', effort: 'low' },
+    { runner: 'codex', model: 'gpt-5.4', effort: 'medium' },
+    { runner: 'agy', model: 'gemini-2.5-pro', effort: 'low' },
   ]);
 
   findAll(dialogEl, (n) => n.dataset?.action === 'ms-save')[0].click();
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(savedPayload.config.default.fallback[0].model, 'gpt-6.3-astra');
-  assert.equal(savedPayload.config.default.fallback[1].model, 'gemini-4-neon');
+  assert.equal(savedPayload.config.default.fallback[0].model, 'gpt-5.4');
+  assert.equal(savedPayload.config.default.fallback[1].model, 'gemini-2.5-pro');
   ctrl.dispose();
 });
 
@@ -1657,13 +1657,13 @@ test('auto runner hint and auto-link on Global Default + SSE silent reload prese
   let serverRev = 2;
   const makeSnap = (rev) => makeGlobalResponse({
     catalog: [
-      { runner: 'codex', model: 'gpt-6.3-astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
-      { runner: 'agy', model: 'gemini-4-neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+      { runner: 'codex', model: 'gpt-5.4', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+      { runner: 'agy', model: 'gemini-2.5-pro', efforts: ['low', 'medium', 'high', 'xhigh'] },
     ],
     config: {
       version: 1,
       revision: rev,
-      default: { runner: 'auto', model: 'gemini-4-neon', effort: 'medium', fallback: [] },
+      default: { runner: 'auto', model: 'gemini-2.5-pro', effort: 'medium', fallback: [] },
       stages: {},
     },
   });
@@ -1673,7 +1673,7 @@ test('auto runner hint and auto-link on Global Default + SSE silent reload prese
   });
   await ctrl.open();
 
-  // Existing auto + gemini-4-neon displays clear guidance hint for agy
+  // Existing auto + gemini-2.5-pro displays clear guidance hint for agy
   const defSec = findAll(dialogEl, (n) => n.dataset?.section === 'global-default')[0];
   const hint = findAll(defSec, (n) => n.dataset?.role === 'auto-runner-hint')[0];
   assert.equal(hint.hidden, false);
@@ -1689,10 +1689,10 @@ test('auto runner hint and auto-link on Global Default + SSE silent reload prese
   assert.equal(bodyAfterSame, bodyEl, 'unchanged silent reload must not rebuild modal DOM');
   assert.equal(bodyAfterSame.scrollTop, 260, 'scrollTop must stay 260');
 
-  // Make dirty edit by picking gpt-6.3-astra -> auto-links runner to codex & clears auto hint
+  // Make dirty edit by picking gpt-5.4 -> auto-links runner to codex & clears auto hint
   const defModelInp = findAll(findAll(defSec, (n) => n.dataset?.field === 'global-default-model')[0], (n) => n.tagName === 'INPUT')[0];
   const defRunnerInp = findAll(findAll(defSec, (n) => n.dataset?.field === 'global-default-runner')[0], (n) => n.tagName === 'INPUT')[0];
-  defModelInp.value = 'gpt-6.3-astra';
+  defModelInp.value = 'gpt-5.4';
   defModelInp.dispatch('input');
   assert.equal(defRunnerInp.value, 'codex');
   assert.equal(hint.hidden, true);
@@ -1701,7 +1701,7 @@ test('auto runner hint and auto-link on Global Default + SSE silent reload prese
   // Silent SSE reload with NEW revision while dirty: must NOT overwrite draft or reset scrollTop
   serverRev = 3;
   await ctrl.reload({ silent: true });
-  assert.equal(ctrl.getState().draftConfig.default.model, 'gpt-6.3-astra');
+  assert.equal(ctrl.getState().draftConfig.default.model, 'gpt-5.4');
   assert.equal(ctrl.getState().draftConfig.default.runner, 'codex');
   assert.equal(bodyEl.scrollTop, 260);
   ctrl.dispose();
@@ -1712,7 +1712,7 @@ test('task model tab: quiet background refresh skips DOM rebuild when unchanged 
   const root = doc.createElement('div');
   root.scrollTop = 180;
   const cat = [
-    { runner: 'codex', model: 'gpt-6.3-astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+    { runner: 'codex', model: 'gpt-5.4', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
   ];
   const taskObj = makeTaskDetail();
   const ctrl = createTaskModelTabController({ container: root, api: async () => ({}) });
@@ -1730,7 +1730,7 @@ test('task model tab: quiet background refresh skips DOM rebuild when unchanged 
 test('H2 regression: focused clean task tab defers r4/v4 without poisoning lastRenderedSig and applies on blur', async () => {
   const { doc } = createFakeDocument();
   const root = doc.createElement('div');
-  const cat = [{ runner: 'codex', model: 'gpt-6.3-astra', efforts: ['low', 'medium', 'high'] }];
+  const cat = [{ runner: 'codex', model: 'gpt-5.4', efforts: ['low', 'medium', 'high'] }];
   const makeVer = (rev, modelName) => ({
     ...makeTaskDetail(),
     effective_model_config: {
@@ -1801,21 +1801,21 @@ test('H3 regression: stale silent GET (r2) arriving after save (r3) never rolls 
   const stalePromise = ctrl.reload({ silent: true });
   assert.ok(resolveStaleGet);
 
-  // User edits model to gpt-6.3-astra and saves -> reaches r3
+  // User edits model to gpt-5.4 and saves -> reaches r3
   const defSec = findAll(dialogEl, (n) => n.dataset?.section === 'global-default')[0];
   const defModelInp = findAll(findAll(defSec, (n) => n.dataset?.field === 'global-default-model')[0], (n) => n.tagName === 'INPUT')[0];
-  defModelInp.value = 'gpt-6.3-astra';
+  defModelInp.value = 'gpt-5.4';
   defModelInp.dispatch('input');
   findAll(dialogEl, (n) => n.dataset?.action === 'ms-save')[0].click();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(ctrl.getState().loadedRevision, 3);
-  assert.equal(ctrl.getState().draftConfig.default.model, 'gpt-6.3-astra');
+  assert.equal(ctrl.getState().draftConfig.default.model, 'gpt-5.4');
 
   // Stale r2 GET now resolves late -> MUST be dropped by loadGen
   resolveStaleGet(snapR2);
   await stalePromise;
   assert.equal(ctrl.getState().loadedRevision, 3);
-  assert.equal(ctrl.getState().draftConfig.default.model, 'gpt-6.3-astra');
+  assert.equal(ctrl.getState().draftConfig.default.model, 'gpt-5.4');
   ctrl.dispose();
 });
 
@@ -1825,7 +1825,7 @@ test('H6 + M1 + M2 regressions: addDraft survives blur+refresh, model switch res
   let serverRev = 1;
   const cat = [
     { runner: 'gemini-cli', model: 'gemini-2.5-pro', efforts: ['default'] },
-    { runner: 'codex', model: 'gpt-6.3-astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+    { runner: 'codex', model: 'gpt-5.4', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
   ];
   const makeSnap = (rev) => makeGlobalResponse({
     catalog: cat,
@@ -1834,7 +1834,7 @@ test('H6 + M1 + M2 regressions: addDraft survives blur+refresh, model switch res
       revision: rev,
       default: {
         runner: 'codex',
-        model: 'gpt-6.3-astra',
+        model: 'gpt-5.4',
         effort: 'high',
         fallback: [{ runner: 'auto', model: 'gemini-2.5-pro', effort: 'default' }],
       },
@@ -2063,7 +2063,7 @@ test('H3 & M1 interleaving: draft initial load vs project input never hits /api/
   const s1 = h.loadModelCatalogSuggestions(true);
   const s2 = h.loadModelCatalogSuggestions(true);
   assert.equal(resolvers.length, 2);
-  const newer = [{ runner: 'codex', model: 'gpt-6.3-astra', efforts: ['high'] }];
+  const newer = [{ runner: 'codex', model: 'gpt-5.4', efforts: ['high'] }];
   const stale = [{ runner: 'old-runner', model: 'old-model', efforts: ['low'] }];
   resolvers[1](makeGlobalResponse({ catalog: newer }));
   assert.deepEqual(await s2, newer);
@@ -2168,7 +2168,7 @@ test('H3 unknown-state failure: initial /api/config/models failure never probes 
 
 test('M1 cross-loader ordering: earlier loadGlobalCatalog never invalidates or overwrites newer loadModelCatalogSuggestions in either completion order', async () => {
   const stale = [{ runner: 'old-runner', model: 'old-model', efforts: ['low'] }];
-  const newer = [{ runner: 'codex', model: 'gpt-6.3-astra', efforts: ['high'] }];
+  const newer = [{ runner: 'codex', model: 'gpt-5.4', efforts: ['high'] }];
 
   // Order A (早回): earlier loadGlobalCatalog resolves BEFORE newer loadModelCatalogSuggestions
   {

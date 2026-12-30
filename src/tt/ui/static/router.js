@@ -5,14 +5,17 @@
 // Retired '?view=parallel' links redirect cleanly to 'studio' via replaceState.
 // 'drafts' has no tab of its own any more (it is the first status chip of the list), but old '?view=drafts' links
 // still open the drafts-only list.
-export const VIEWS = ['dashboard', 'trends', 'studio', 'office', 'rpg', 'list', 'board', 'drafts'];
+export const ENABLE_RPG_VIEW = false;
+export const VIEWS = ENABLE_RPG_VIEW
+  ? ['dashboard', 'trends', 'studio', 'office', 'rpg', 'list', 'board', 'drafts']
+  : ['dashboard', 'trends', 'studio', 'office', 'list', 'board', 'drafts'];
 // Other names the factory line is asked for by: the retired parallel tab and "pipeline". Both open the studio
 // and the address bar is rewritten to ?view=studio, so the URL never names one view while another is shown.
 const STUDIO_ALIASES = Object.freeze(['parallel', 'pipeline']);
-// The seven tabs of the top bar, in three groups: overview & trends | the three live lenses | the two work lists.
+// The active tabs of the top bar, in three groups: overview & trends | live lenses | work lists.
 export const NAV_GROUPS = Object.freeze([
   Object.freeze(['dashboard', 'trends']),
-  Object.freeze(['studio', 'office', 'rpg']),
+  Object.freeze(ENABLE_RPG_VIEW ? ['studio', 'office', 'rpg'] : ['studio', 'office']),
   Object.freeze(['list', 'board']),
 ]);
 // Which tab is lit for a view (the legacy drafts view lights the list tab).
@@ -22,7 +25,8 @@ export function navViewFor(view) {
 // What a tab switch resets to: every filter goes back to its default, the window and the project in focus stay.
 export function viewSwitchState(current, view, { keepProject = true } = {}) {
   const from = current || DEFAULTS;
-  return { ...DEFAULTS, days: from.days ?? DEFAULTS.days, project: keepProject ? (from.project ?? null) : null, view };
+  const nextView = clean('view', view) ?? DEFAULTS.view;
+  return { ...DEFAULTS, days: from.days ?? DEFAULTS.days, project: keepProject ? (from.project ?? null) : null, view: nextView };
 }
 // True when two states show the same screen and differ at most in the task panel (task / tab).
 export function sameScreen(a, b) {
@@ -139,6 +143,12 @@ function isRetiredParallelQuery(search) {
   return STUDIO_ALIASES.includes(new URLSearchParams(search || '').get('view'));
 }
 
+function isDisabledRpgUrl(loc) {
+  if (ENABLE_RPG_VIEW || !loc) return false;
+  if (new URLSearchParams(loc.search || '').get('view') === 'rpg') return true;
+  return String(loc.hash || '').toLowerCase() === '#rpg';
+}
+
 export function createRouter({ win, storage, onChange }) {
   let current = resolveInitialState(win.location.search, storage);
   let backWaiters = [];
@@ -149,10 +159,10 @@ export function createRouter({ win, storage, onChange }) {
   };
   const entryState = () => { try { return win.history.state || null; } catch { return null; } };
   const settleBack = () => { const waiting = backWaiters; backWaiters = []; for (const done of waiting) done(); };
-  if (isRetiredParallelQuery(win.location.search)) write(current, true);
+  if (isRetiredParallelQuery(win.location.search) || isDisabledRpgUrl(win.location)) write(current, true);
   const onPop = () => {
     current = resolveInitialState(win.location.search, storage);
-    if (isRetiredParallelQuery(win.location.search)) write(current, true);
+    if (isRetiredParallelQuery(win.location.search) || isDisabledRpgUrl(win.location)) write(current, true);
     settleBack();
     emit();
   };
@@ -161,15 +171,20 @@ export function createRouter({ win, storage, onChange }) {
     get: () => ({ ...current }),
     navigate(patch, { replace = false, state = null } = {}) {
       const retiredParallel = STUDIO_ALIASES.includes(patch.view);
-      current = { ...current, ...patch, ...(retiredParallel ? { view: 'studio' } : {}) };
+      const disabledRpg = !ENABLE_RPG_VIEW && patch.view === 'rpg';
+      const nextView = retiredParallel ? { view: 'studio' } : disabledRpg ? { view: DEFAULTS.view } : {};
+      current = { ...current, ...patch, ...nextView };
       if (!current.task) current.tab = null;
       if (patch.days !== undefined && clean('days', patch.days) !== null) savePrefs(storage, { days: current.days });
-      write(current, replace || retiredParallel, state);
+      write(current, replace || retiredParallel || disabledRpg, state);
       emit();
       return router.get();
     },
     // A tab switch: filters reset, the project in focus travels along.
-    switchView(view, opts) { return router.navigate(viewSwitchState(current, view, opts)); },
+    switchView(view, opts) {
+      const forceReplace = STUDIO_ALIASES.includes(view) || (!ENABLE_RPG_VIEW && view === 'rpg');
+      return router.navigate(viewSwitchState(current, view, opts), forceReplace ? { replace: true } : undefined);
+    },
     // A drill-down starts a fresh list view: earlier filters do not leak into it.
     drilldown(params) {
       return router.navigate({ ...DEFAULTS, days: current.days, view: 'list', ...params });

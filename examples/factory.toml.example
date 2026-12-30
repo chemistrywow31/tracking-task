@@ -46,6 +46,18 @@ aliases = ["finance", "fin-app"]
 confidential = true
 redline_note = "Confidential project: keep all work local-only; do not auto-push, auto-merge, or sync off-machine."
 
+# Optional: non-software or multi-specialist pipeline with passive 0-token sensing
+# (single ledger owner runs `tt-sync`; specialist collab bots need zero `tt` commands).
+# [projects.video-studio]
+# owner_bot = "bot:studio-lead"
+#
+# [projects.video-studio.collab_bots]
+# "bot:researcher" = "brief"
+# "bot:lookdev-artist" = "lookdev"
+# "bot:storyboard-director" = { stage = "storyboard", label = "Script & Prompts" }
+# "bot:qc-reviewer" = { stage = "gate", label = "QC Gate" }
+# "bot:audio-specialist" = "audio"
+
 [confidential]
 scopes = ["confidential", "project:private-finance-app"]
 blocked_agents = ["bot:FinanceLead"]
@@ -67,9 +79,11 @@ max_nudges = 2
 stop_after_escalation = true
 
 [hub_sync]
-# Point to your always-on LAN/Tailscale self-hosted tt hubd instance.
-url = "http://100.64.0.10:8780"
-token_file = "~/.config/tt-hub/token"
+# Optional: leave commented out/empty for strictly local-only operation.
+# Set your own self-hosted LAN/Tailscale `tt hubd` endpoint and 0600 token file
+# only if you want `tt sense` / `tt hub-sync` to sync across machines.
+# url = "http://100.64.0.10:8780"
+# token_file = "~/.config/tt-hub/token"
 # Mixed-version bridge: while the hub above still runs a release that only knows the `permanent` and
 # `seasonal` TTL classes, send `evergreen` as `permanent` and `temporary` as `seasonal` (local rows keep
 # their class). Remove once the hub is upgraded.

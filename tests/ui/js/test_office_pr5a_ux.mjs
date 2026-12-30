@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DEFAULTS,
+  ENABLE_RPG_VIEW,
   NAV_GROUPS,
   TASK_BACK_WAIT_MS,
   TASK_ENTRY_KEY,
@@ -134,18 +135,21 @@ class HistoryWindow {
 
 // ---------------------------------------------------------------- U5-7 three nav groups
 
-test('U5-7 nav: six tabs in three groups split by two separators; 草稿 left the top bar but ?view=drafts still opens', () => {
+test('U5-7 nav: six tabs in three groups split by two separators; 草稿 left the top bar and disabled rpg is omitted', () => {
+  assert.equal(ENABLE_RPG_VIEW, false);
   const nav = INDEX_HTML.match(/<nav aria-label="主要畫面">(.*?)<\/nav>/);
   assert.ok(nav, 'main nav exists');
-  // 總覽・趨勢報表 | 實況・辦公室・魔導公會 | 列表・看板, read straight off the markup
+  // 總覽・趨勢報表 | 實況・辦公室 | 列表・看板, read straight off the markup
   const groups = nav[1].split('<span class="nav-sep" aria-hidden="true"></span>')
     .map((part) => [...part.matchAll(/<button id="([^"]+)">([^<]+)<\/button>/g)].map((m) => m[2]));
-  assert.deepEqual(groups, [['總覽', '趨勢報表'], ['實況', '辦公室', '魔導公會'], ['列表', '看板']]);
+  assert.deepEqual(groups, [['總覽', '趨勢報表'], ['實況', '辦公室'], ['列表', '看板']]);
   assert.equal((nav[1].match(/class="nav-sep"/g) || []).length, 2);
   assert.ok(!INDEX_HTML.includes('navDrafts'));
+  assert.ok(!INDEX_HTML.includes('navRpg'));
+  assert.ok(!INDEX_HTML.includes('魔導公會'));
 
-  assert.deepEqual(NAV_GROUPS.map((g) => [...g]), [['dashboard', 'trends'], ['studio', 'office', 'rpg'], ['list', 'board']]);
-  assert.equal(NAV_GROUPS.flat().length, 7);
+  assert.deepEqual(NAV_GROUPS.map((g) => [...g]), [['dashboard', 'trends'], ['studio', 'office'], ['list', 'board']]);
+  assert.equal(NAV_GROUPS.flat().length, 6);
   // The legacy drafts view keeps its route and lights the list tab
   assert.ok(VIEWS.includes('drafts'));
   assert.equal(parseQuery('?view=drafts').view, 'drafts');
@@ -153,10 +157,10 @@ test('U5-7 nav: six tabs in three groups split by two separators; 草稿 left th
   assert.equal(navViewFor('drafts'), 'list');
   for (const v of NAV_GROUPS.flat()) assert.equal(navViewFor(v), v);
 
-  // app.js: the nav ids match the six tabs, nothing still reaches for the removed button, drafts still drills
+  // app.js: the nav ids match the six active tabs, nothing still reaches for the removed button, drafts still drills
   const ids = APP_JS.match(/^const NAV_IDS=(\{.*\});$/m);
   assert.ok(ids, 'NAV_IDS exists');
-  assert.deepEqual(Object.keys(new Function(`return ${ids[1]}`)()), NAV_GROUPS.flat());
+  assert.deepEqual(Object.keys(new Function('ENABLE_RPG_VIEW', `return ${ids[1]}`)(ENABLE_RPG_VIEW)), NAV_GROUPS.flat());
   assert.ok(APP_JS.includes('const on=NAV_IDS[navViewFor(view)];'));
   assert.ok(!APP_JS.includes('navDrafts'));
   assert.ok(APP_JS.includes("if(s.view==='drafts')return {label:'草稿',test:t=>t.state==='draft'};"));
@@ -194,8 +198,10 @@ test('U5-1 router: a tab switch keeps the project in focus and resets every othe
   assert.equal(buildQuery(next), '/?view=office&project=clay&days=14');
   // Clearing a drill-down goes through the same switch with keepProject off: the project goes too
   assert.deepEqual(viewSwitchState(from, 'list', { keepProject: false }), { ...DEFAULTS, view: 'list', days: 14 });
-  // No project in focus: nothing appears out of thin air
-  assert.equal(buildQuery(viewSwitchState({ ...DEFAULTS, view: 'list' }, 'rpg')), '/?view=rpg');
+  // No project in focus: nothing appears out of thin air; disabled rpg falls back to dashboard
+  assert.equal(buildQuery(viewSwitchState({ ...DEFAULTS, view: 'list' }, 'studio')), '/?view=studio');
+  assert.deepEqual(viewSwitchState(from, 'rpg'), { ...DEFAULTS, view: 'dashboard', project: 'clay', days: 14 });
+  assert.equal(buildQuery(viewSwitchState({ ...DEFAULTS, view: 'list' }, 'rpg')), '/');
 
   const win = new HistoryWindow('?view=list&project=clay&state=blocked');
   const seen = [];
@@ -203,7 +209,10 @@ test('U5-1 router: a tab switch keeps the project in focus and resets every othe
   router.switchView('office');
   assert.equal(win.location.search, '?view=office&project=clay');
   router.switchView('rpg');
-  assert.equal(win.location.search, '?view=rpg&project=clay');
+  assert.equal(router.get().view, 'dashboard');
+  assert.equal(win.location.search, '?project=clay');
+  router.switchView('studio');
+  assert.equal(win.location.search, '?view=studio&project=clay');
   router.switchView('list', { keepProject: false });
   assert.equal(win.location.search, '?view=list');
   router.destroy();
@@ -282,7 +291,7 @@ test('U5-8 router: opening a task pushes one marked entry; closing steps back ov
 });
 
 test('U5-8 router: a deep link opened directly has nothing behind it, so closing rewrites its own entry', async () => {
-  for (const view of ['office', 'rpg', 'list']) {
+  for (const view of ['office', 'studio', 'list']) {
     const win = new HistoryWindow(`?view=${view}&task=T-9`);
     const router = createRouter({ win, storage: new Storage(), onChange: () => {} });
     assert.equal(router.get().task, 'T-9', view);
@@ -292,6 +301,16 @@ test('U5-8 router: a deep link opened directly has nothing behind it, so closing
     assert.equal(win.entries.length, 1);
     router.destroy();
   }
+  // Disabled rpg deep link normalizes view=rpg away on boot while keeping task, then closes cleanly to '/'
+  const rpgWin = new HistoryWindow('?view=rpg&task=T-9');
+  const rpgRouter = createRouter({ win: rpgWin, storage: new Storage(), onChange: () => {} });
+  assert.equal(rpgRouter.get().view, 'dashboard');
+  assert.equal(rpgRouter.get().task, 'T-9');
+  assert.deepEqual(rpgWin.log, [['replace', '/?task=T-9']]);
+  await rpgRouter.closeTask();
+  assert.deepEqual(rpgWin.log.at(-1), ['replace', '/']);
+  assert.equal(rpgWin.entries.length, 1);
+  rpgRouter.destroy();
   // A history that cannot go back (no popstate arrives): after the wait the entry is rewritten instead
   const win = new HistoryWindow('?view=office');
   const router = createRouter({ win, storage: new Storage(), onChange: () => {} });
@@ -966,13 +985,14 @@ test('app.js senseBeat: a heartbeat redraw drops the drawn fingerprint, so a lat
   let clock = 9_000_000;
   let next = null;
   const drawn = [];
-  const env = new Function('Date', 'api', 'renderSenseBar', 'task', 'typing', 'drawStudio', 'drawOffice', 'drawRpg', 'draw', `
+  const env = new Function('Date', 'api', 'renderSenseBar', 'task', 'typing', 'drawStudio', 'drawOffice', 'drawRpg', 'draw', 'ENABLE_RPG_VIEW', `
     let senseData = null, view = 'office';
     ${senseSetter}
     ${APP_JS.slice(from, to)}
     return { senseBeat, sameAsDrawn, dataFingerprint, drawnData, setSense: v => { senseData = v; }, getSense: () => senseData };`)(
     { now: () => clock }, async () => next, () => {}, () => null, () => false,
     () => drawn.push('studio'), () => drawn.push('office'), () => drawn.push('rpg'), () => drawn.push('list'),
+    ENABLE_RPG_VIEW,
   );
   const worker = (id) => ({ worktree: id, project: 'web', task_id: null, seen_at: 1_800_000_000, age_text: '1s' });
   const sense = (...ids) => ({ ok: true, last_sense_at: 1_800_000_000, active_workers_count: ids.length, active_workers: ids.map(worker) });

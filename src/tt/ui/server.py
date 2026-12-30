@@ -50,6 +50,7 @@ RESOURCES = {'/': ('index.html','text/html'), '/app.css': ('app.css','text/css')
              '/studio.css': ('studio.css','text/css'), '/studio.js': ('studio.js','text/javascript'),
              '/studio-scene.js': ('studio-scene.js','text/javascript'),
              '/router.js': ('router.js','text/javascript'), '/live.js': ('live.js','text/javascript'),
+             '/i18n.js': ('i18n.js','text/javascript'),
              '/http-json.js': ('http-json.js','text/javascript'),
              '/projects.js': ('projects.js','text/javascript'),
              '/favicon.svg': ('favicon.svg','image/svg+xml'),
@@ -306,7 +307,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_office(parts, host)
         if parts.path.startswith('/api/rpg/'):
             return self._handle_rpg(parts, host)
-        if parts.path in ('/api/studio/dispatch', '/api/studio/events', '/api/studio/task-state', '/api/studio/project-update'):
+        if parts.path in ('/api/studio/dispatch', '/api/studio/register-track', '/api/studio/events', '/api/studio/task-state', '/api/studio/project-update'):
             return self._handle_studio(parts, host)
         if parts.path in V2:
             return self._handle_v2(parts,host)
@@ -350,6 +351,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.not_modified(validators,cache=STATIC_CACHE)
                 raw = fh.read()
             return self.reply(200,raw,mime,headers=validators,cache=STATIC_CACHE)
+        if parts.path.startswith('/assets/local-skins/'):
+            return self._serve_local_skin_asset(parts)
         if any(parts.path.startswith(prefix) for prefix, _, _ in STATIC_SUBDIRS):
             return self._serve_static_subdir(parts)
         if parts.path=='/api/quota':
@@ -745,10 +748,36 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, b'', mime, content_length=len(data))
         return self.reply(200, data, mime)
 
+    def _serve_local_skin_asset(self, parts):
+        """GET|HEAD /assets/local-skins/<relpath> with strict realpath, symlink & .png allowlist guards."""
+        require(self.command in ('GET', 'HEAD'), 405, 'method_not_allowed', '不支援的方法')
+        require(not parts.fragment and '#' not in self.path, 400, 'invalid', '靜態資源不允許片段')
+        if '?' in self.path or parts.query:
+            require(
+                self.path.count('?') == 1 and bool(_ASSET_VER_QUERY_RE.fullmatch(parts.query)),
+                400, 'invalid', '資源僅允許版本查詢參數',
+            )
+        prefix = '/assets/local-skins/'
+        tail_raw = parts.path[len(prefix):]
+        require(bool(tail_raw), 404, 'missing', '找不到皮膚資源')
+        require(
+            '\\' not in tail_raw and '\x00' not in tail_raw and not _FORBIDDEN_ENCODED_RE.search(tail_raw),
+            400, 'invalid', '不合法的皮膚資源路徑',
+        )
+        rel_path = unquote(tail_raw)
+        data, mime = office_module.resolve_local_skin_asset(
+            rel_path,
+            skins_dir=getattr(self.server, 'office_skins_dir', None),
+        )
+        if self.command == 'HEAD':
+            return self.reply(200, b'', mime, content_length=len(data), cache=STATIC_CACHE)
+        return self.reply(200, data, mime, cache=STATIC_CACHE)
+
     def _handle_office(self, parts, host):
-        """Office World API: prefs, handoffs, packs, pack-asset, decisions, bot-talk, and blocked asks
+        """Office World API: prefs, handoffs, packs, pack-asset, local-skins, decisions, bot-talk, and blocked asks
         (the list of everything that waits on the owner, read by every view)."""
         packs_dir = getattr(self.server, 'office_packs_dir', None)
+        skins_dir = getattr(self.server, 'office_skins_dir', None)
         if parts.path == '/api/office/blocked-asks':
             # On-demand and cached: never part of the first paint (/api/tasks, /api/dashboard)
             require(self.command == 'GET', 405, 'method_not_allowed', '不支援的方法')
@@ -800,13 +829,18 @@ class Handler(BaseHTTPRequestHandler):
             require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
             prefs_path = office_module.default_prefs_path(getattr(self.server, 'office_prefs_path', None))
             if self.command == 'GET':
-                return self.reply(200, office_module.load_prefs(prefs_path, packs_dir=packs_dir))
+                return self.reply(200, office_module.load_prefs(prefs_path, packs_dir=packs_dir, skins_dir=skins_dir))
             require(self.command == 'POST', 404, 'missing', '找不到操作')
             data = self.json_body(host)
-            result = office_module.update_prefs(prefs_path, data, packs_dir=packs_dir)
+            result = office_module.update_prefs(prefs_path, data, packs_dir=packs_dir, skins_dir=skins_dir)
             if not result.get('replayed'):
                 self._poke_events()
             return self.reply(200, result)
+
+        if parts.path == '/api/office/local-skins':
+            require(self.command == 'GET', 405, 'method_not_allowed', '不支援的方法')
+            require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
+            return self.reply(200, office_module.list_local_skins(skins_dir=skins_dir))
 
         if parts.path == '/api/office/packs':
             require(self.command == 'GET', 405, 'method_not_allowed', '不支援的方法')
@@ -976,13 +1010,18 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(status, payload)
 
     def _handle_studio(self, parts, host):
-        """Studio routes: GET /api/studio/events, POST /api/studio/dispatch|task-state|project-update."""
+        """Studio routes: GET /api/studio/events, POST /api/studio/dispatch|register-track|task-state|project-update."""
         require(not parts.query and '?' not in self.path and '#' not in self.path, 404, 'missing', '找不到頁面')
         if parts.path == '/api/studio/events':
             require(self.command == 'GET', 404, 'missing', '找不到操作')
             return self.reply(200, sense_module.list_studio_events(self.server.database, limit=15))
         require(self.command == 'POST', 404, 'missing', '找不到操作')
         data = self.json_body(host)
+        if parts.path == '/api/studio/register-track':
+            status, payload = sense_module.register_studio_track(self.server.database, data)
+            if status == 201:
+                self._poke_events()
+            return self.reply(status, payload)
         if parts.path == '/api/studio/task-state':
             status, payload = sense_module.update_studio_task_state(self.server.database, data)
             if status == 200 and not payload.get('replayed'):
@@ -1112,6 +1151,8 @@ class Handler(BaseHTTPRequestHandler):
             port = self.server.server_port
             require(self.header('Host') in (f'127.0.0.1:{port}',f'localhost:{port}'),403,'host','主機不符')
             parts = urlsplit(self.path)
+            if parts.path.startswith('/assets/local-skins/'):
+                return self._serve_local_skin_asset(parts)
             if any(parts.path.startswith(prefix) for prefix, _, _ in STATIC_SUBDIRS):
                 return self._serve_static_subdir(parts)
             if parts.path.startswith('/api/office/pack-asset/'):
@@ -1414,6 +1455,8 @@ def run(args):
                 http.state_root = root
                 http.config_dir = root / 'config'
                 http.pipelines_path = os.environ.get('TT_PIPELINES_PATH') or root / 'config' / 'pipelines.json'
+                if not os.environ.get('TT_OFFICE_SKINS_DIR', '').strip():
+                    http.office_skins_dir = root / 'office-skins'
             else:
                 if effective_state_root:
                     http.state_root = Path(effective_state_root).expanduser()

@@ -2,6 +2,7 @@
 // when the controller boots and unbinds them when it is disposed.
 // Feature module of office-view.js: createOfficeInput(ctx) is built once per controller and closes over ctx.
 
+import { t as tr } from '../i18n.js';
 import {
   clampCameraTarget,
   wheelZoomFactor,
@@ -293,7 +294,7 @@ export function createOfficeInput(ctx) {
               openRoomDrawer(hit.room.id, 'blocked');
               flyCameraToRoom(parentRoom.id, 1.25);
               if (state.handlers.onNotice) {
-                state.handlers.onNotice(`鏡頭已飛往卡住它的前置房間（${roomDisplayLabel(parentRoom)}）`);
+                state.handlers.onNotice(tr('office.panels.dep_flew_parent', { room: roomDisplayLabel(parentRoom) }));
               }
               return;
             }

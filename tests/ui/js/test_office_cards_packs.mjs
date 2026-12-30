@@ -20,10 +20,14 @@ import {
 import {
   CARD_WIDGET_TYPES,
   TASK_BUCKET_ORDER,
+  describeTaskStatusBadge,
   orderTaskBuckets,
   renderCardWidget,
   renderRoomModularCards,
 } from '../../../src/tt/ui/static/office/office-cards.js';
+import { createOfficeSim } from '../../../src/tt/ui/static/office/office-sim.js';
+import { untrackedStageLabel } from '../../../src/tt/ui/static/office/office-chrome-defs.js';
+import { BUILTIN_BLUEPRINTS } from '../../../src/tt/ui/static/studio-scene.js';
 import { OFFICE_VIEW_FAMILY } from './office_view_family.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -427,6 +431,50 @@ test('office-cards task_list: bucket order is fixed blocked -> working -> queued
   assert.equal(rowsOf({}, { limit: 8 }).more.length, 0);
   // One status word for stuck work
   assert.ok(cut.pills.includes('卡住') && !cut.pills.includes('受阻'));
+});
+
+test('issue #11 H5: Office role cards and drawer badges match actual stage across all 5 untracked worker kinds', () => {
+  const bp = BUILTIN_BLUEPRINTS['software-factory'];
+  const sim = createOfficeSim({ blueprint: bp, projects: ['alpha', 'beta', 'gamma', 'delta', 'eps'] });
+  const now = 1_800_000_000;
+  sim.syncWorldData({
+    blueprint: bp,
+    projects: ['alpha', 'beta', 'gamma', 'delta', 'eps'],
+    tasks: [],
+    senseData: {
+      last_sense_at: now - 3,
+      stale_sensor: false,
+      active_workers_count: 5,
+      active_workers: [
+        { worktree: 'alpha-notes', project: 'alpha', stage: '', agent: 'codex', session_key: 'codex:a' },
+        { worktree: 'beta-rev-pr42', project: 'beta', stage: 'review', agent: 'claude', session_key: 'claude:b' },
+        { worktree: 'gamma-qa-smoke', project: 'gamma', stage: 'test', agent: 'claude', session_key: 'claude:g' },
+        { worktree: 'delta-deploy-prod', project: 'delta', stage: 'deploy', agent: 'grok', session_key: 'grok:d' },
+        { worktree: 'eps-dev-pr9', project: 'eps', stage: 'dev', agent: 'codex', session_key: 'codex:e' },
+      ],
+    },
+  });
+
+  const synthByWt = new Map();
+  for (const room of sim.state.floorplan.rooms) {
+    const info = sim.getRoomInspectData(room.id);
+    for (const t of (info?.workingTasks || [])) {
+      if (t._untrackedLive) synthByWt.set(t.live_worker, t);
+    }
+  }
+  const cases = [
+    ['alpha-notes', '進行中'],
+    ['beta-rev-pr42', '審查中'],
+    ['gamma-qa-smoke', '測試中'],
+    ['delta-deploy-prod', '部署中'],
+    ['eps-dev-pr9', '開發中'],
+  ];
+  for (const [wt, expectedLabel] of cases) {
+    const synth = synthByWt.get(wt);
+    assert.ok(synth, `expected untracked synthetic task for ${wt}`);
+    assert.equal(describeTaskStatusBadge(synth, 'working').label, expectedLabel, `role card badge for ${wt}`);
+    assert.equal(untrackedStageLabel(synth), expectedLabel, `drawer chip label for ${wt}`);
+  }
 });
 
 test('office-packs & office-cards & office-view hygiene: zero innerHTML, zero Unicode So emoji, zero native <select>, zero external URLs', () => {

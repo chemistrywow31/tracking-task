@@ -21,26 +21,9 @@ export const SEAT_EMOTIONS = Object.freeze([
   'rock',
 ]);
 
-export const CHAIR_ACTION_CHARS = Object.freeze([
+export const CHAIR_ACTION_CHARS = [
   'base',
-  'cloud',
-  'tifa',
-  'mj',
-  'heisenberg',
-  'saul',
-  'kurisu',
-  'kyouma',
-  'gon',
-  'killua',
-  'hisoka',
-  'chrollo',
-  'eren',
-  'mikasa',
-  'levi',
-  'gojo',
-  'yuji',
-  'bikini_fish',
-]);
+];
 
 export const CHAIR_ACTION_DIRS = Object.freeze([
   'down',
@@ -81,9 +64,9 @@ export const EMPTY_CHAIR_MANIFEST = Object.freeze({
 
 // Complete Unified Hand-Drawn Chair-Actor Manifest (/assets/office/sprites/chair_actions/**)
 // - Base recolorable: 5 emotions x 2 dirs x (base + _z) = 20 PNGs
-// - 17 Special Chars (CHAIR_ACTION_CHARS without 'base'): 17 chars x 5 emotions x 2 dirs = 170 PNGs
-// - Left-facing Window-Column seated Chair-Actors (base + 17 special chars): 18 PNGs
+// - Left-facing Window-Column seated Chair-Actor (base): 1 PNG
 // - Default Boss recolorable: 7 actions x (base + _z) = 14 PNGs
+// Optional local custom skins register their own /assets/local-skins/... chair-action sheets dynamically.
 function buildChairActionManifest() {
   const out = {};
   for (let ei = 0; ei < SEAT_EMOTIONS.length; ei += 1) {
@@ -93,17 +76,9 @@ function buildChairActionManifest() {
       const baseStem = `base_${emotion}_${dir}`;
       out[`chair_actions/${baseStem}`] = `/assets/office/sprites/chair_actions/${baseStem}.png`;
       out[`chair_actions/${baseStem}_z`] = `/assets/office/sprites/chair_actions/${baseStem}_z.png`;
-      for (let ci = 1; ci < CHAIR_ACTION_CHARS.length; ci += 1) {
-        const cid = CHAIR_ACTION_CHARS[ci];
-        const stem = `${cid}_${emotion}_${dir}`;
-        out[`chair_actions/${stem}`] = `/assets/office/sprites/chair_actions/${stem}.png`;
-      }
     }
   }
-  for (let ci = 0; ci < CHAIR_ACTION_CHARS.length; ci += 1) {
-    const cid = CHAIR_ACTION_CHARS[ci];
-    out[`chair_actions/${cid}_work_left`] = `/assets/office/sprites/chair_actions/${cid}_work_left.png`;
-  }
+  out['chair_actions/base_work_left'] = '/assets/office/sprites/chair_actions/base_work_left.png';
   for (let bi = 0; bi < BOSS_CHAIR_ACTIONS.length; bi += 1) {
     const stem = `boss_${BOSS_CHAIR_ACTIONS[bi]}_down`;
     out[`chair_actions/${stem}`] = `/assets/office/sprites/chair_actions/${stem}.png`;
@@ -121,26 +96,9 @@ export const OFFICE_RIG_MANIFEST = Object.freeze({
 
 const RIG_ASSET_KEYS = Object.freeze(Object.keys(OFFICE_RIG_MANIFEST));
 
-// Declarative Special Character Skin Registry (v8 Cohesive Chair-Actors & 4-Dir Sprites)
-export const OFFICE_RIG_SKINS = Object.freeze({
-  cloud: Object.freeze({ id: 'cloud', chairPrefix: 'chair_actions/cloud', spritePrefix: 'cloud' }),
-  tifa: Object.freeze({ id: 'tifa', chairPrefix: 'chair_actions/tifa', spritePrefix: 'tifa' }),
-  mj: Object.freeze({ id: 'mj', chairPrefix: 'chair_actions/mj', spritePrefix: 'mj' }),
-  heisenberg: Object.freeze({ id: 'heisenberg', chairPrefix: 'chair_actions/heisenberg', spritePrefix: 'heisenberg' }),
-  saul: Object.freeze({ id: 'saul', chairPrefix: 'chair_actions/saul', spritePrefix: 'saul' }),
-  kurisu: Object.freeze({ id: 'kurisu', chairPrefix: 'chair_actions/kurisu', spritePrefix: 'kurisu' }),
-  kyouma: Object.freeze({ id: 'kyouma', chairPrefix: 'chair_actions/kyouma', spritePrefix: 'kyouma' }),
-  gon: Object.freeze({ id: 'gon', chairPrefix: 'chair_actions/gon', spritePrefix: 'gon' }),
-  killua: Object.freeze({ id: 'killua', chairPrefix: 'chair_actions/killua', spritePrefix: 'killua' }),
-  hisoka: Object.freeze({ id: 'hisoka', chairPrefix: 'chair_actions/hisoka', spritePrefix: 'hisoka' }),
-  chrollo: Object.freeze({ id: 'chrollo', chairPrefix: 'chair_actions/chrollo', spritePrefix: 'chrollo' }),
-  eren: Object.freeze({ id: 'eren', chairPrefix: 'chair_actions/eren', spritePrefix: 'eren' }),
-  mikasa: Object.freeze({ id: 'mikasa', chairPrefix: 'chair_actions/mikasa', spritePrefix: 'mikasa' }),
-  levi: Object.freeze({ id: 'levi', chairPrefix: 'chair_actions/levi', spritePrefix: 'levi' }),
-  gojo: Object.freeze({ id: 'gojo', chairPrefix: 'chair_actions/gojo', spritePrefix: 'gojo' }),
-  yuji: Object.freeze({ id: 'yuji', chairPrefix: 'chair_actions/yuji', spritePrefix: 'yuji' }),
-  bikini_fish: Object.freeze({ id: 'bikini_fish', chairPrefix: 'chair_actions/bikini_fish', spritePrefix: 'bikini_fish' }),
-});
+// Dynamic Optional Local Custom Skin Registry (empty by default in clean public installs)
+export const OFFICE_RIG_SKINS = {};
+const dynamicRigUrls = Object.create(null);
 
 // Baseline luminances calibrated to base_*_down/up.png in chair_actions/
 // (zone 0 = dark-charcoal swivel chair, dark ink outlines, anime eyes & pink blush — 100% untouched!).
@@ -187,27 +145,78 @@ export function onRigAssetsReady(fn) {
   return () => rigBank.listeners.delete(fn);
 }
 
+function loadRigImageKey(key, url) {
+  if (typeof globalThis === 'undefined' || typeof globalThis.Image !== 'function') return;
+  if (!url || Object.prototype.hasOwnProperty.call(rigBank.images, key)) return;
+  const img = new globalThis.Image();
+  img.decoding = 'async';
+  img.onload = notifyRigListeners;
+  img.onerror = () => {
+    rigBank.images[key] = null;
+  };
+  img.src = url;
+  rigBank.images[key] = img;
+}
+
+export function registerLocalRigSkins(skins = []) {
+  for (const existing of Object.keys(OFFICE_RIG_SKINS)) {
+    delete OFFICE_RIG_SKINS[existing];
+  }
+  for (const dynKey of Object.keys(dynamicRigUrls)) {
+    delete dynamicRigUrls[dynKey];
+    delete rigBank.images[dynKey];
+  }
+  CHAIR_ACTION_CHARS.splice(1);
+
+  if (!Array.isArray(skins)) return;
+  for (let i = 0; i < skins.length; i += 1) {
+    const sk = skins[i];
+    const cid = typeof sk?.id === 'string' ? sk.id.trim() : '';
+    const base = typeof sk?.chair_actions_base === 'string' ? sk.chair_actions_base.replace(/\/+$/, '') : '';
+    if (!cid || cid === 'base' || !base.startsWith('/assets/local-skins/')) continue;
+    if (Object.prototype.hasOwnProperty.call(OFFICE_RIG_SKINS, cid)) continue;
+    OFFICE_RIG_SKINS[cid] = Object.freeze({
+      id: cid,
+      chairPrefix: `chair_actions/${cid}`,
+      spritePrefix: cid,
+      chairActionsBase: base,
+    });
+    CHAIR_ACTION_CHARS.push(cid);
+    for (let ei = 0; ei < SEAT_EMOTIONS.length; ei += 1) {
+      const emotion = SEAT_EMOTIONS[ei];
+      for (let di = 0; di < CHAIR_ACTION_DIRS.length; di += 1) {
+        const dir = CHAIR_ACTION_DIRS[di];
+        const key = `chair_actions/${cid}_${emotion}_${dir}`;
+        const url = `${base}/${cid}_${emotion}_${dir}.png`;
+        dynamicRigUrls[key] = url;
+        if (rigBank.started) loadRigImageKey(key, url);
+      }
+    }
+    const leftKey = `chair_actions/${cid}_work_left`;
+    const leftUrl = `${base}/${cid}_work_left.png`;
+    dynamicRigUrls[leftKey] = leftUrl;
+    if (rigBank.started) loadRigImageKey(leftKey, leftUrl);
+  }
+}
+
 export function preloadRigAssets() {
+  const dynamicKeys = Object.keys(dynamicRigUrls);
+  const totalCount = RIG_ASSET_KEYS.length + dynamicKeys.length;
   if (typeof globalThis === 'undefined' || typeof globalThis.Image !== 'function') {
-    return { supported: false, count: RIG_ASSET_KEYS.length };
+    return { supported: false, count: totalCount };
   }
-  if (rigBank.started) {
-    return { supported: true, count: RIG_ASSET_KEYS.length };
+  if (!rigBank.started) {
+    rigBank.started = true;
+    for (let i = 0; i < RIG_ASSET_KEYS.length; i += 1) {
+      const key = RIG_ASSET_KEYS[i];
+      loadRigImageKey(key, OFFICE_RIG_MANIFEST[key]);
+    }
   }
-  rigBank.started = true;
-  const ImgCtor = globalThis.Image;
-  for (let i = 0; i < RIG_ASSET_KEYS.length; i += 1) {
-    const key = RIG_ASSET_KEYS[i];
-    const img = new ImgCtor();
-    img.decoding = 'async';
-    img.onload = notifyRigListeners;
-    img.onerror = () => {
-      rigBank.images[key] = null;
-    };
-    img.src = OFFICE_RIG_MANIFEST[key];
-    rigBank.images[key] = img;
+  for (let i = 0; i < dynamicKeys.length; i += 1) {
+    const key = dynamicKeys[i];
+    loadRigImageKey(key, dynamicRigUrls[key]);
   }
-  return { supported: true, count: RIG_ASSET_KEYS.length };
+  return { supported: true, count: totalCount };
 }
 
 export function getRigAsset(key, injectedBank = null) {
@@ -217,6 +226,9 @@ export function getRigAsset(key, injectedBank = null) {
   }
   if (!rigBank.started && typeof globalThis !== 'undefined' && typeof globalThis.Image === 'function') {
     preloadRigAssets();
+  }
+  if (!Object.prototype.hasOwnProperty.call(rigBank.images, key) && dynamicRigUrls[key]) {
+    loadRigImageKey(key, dynamicRigUrls[key]);
   }
   const img = rigBank.images[key];
   return isImgReady(img) ? img : null;

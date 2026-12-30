@@ -3,7 +3,7 @@
 > Single portable rulebook for this repository (`CLAUDE.md` references `@AGENTS.md`). Machine-local paths, external bot rosters, and personal pointers live strictly outside Git in user-level rules.
 
 ## 1. Architecture, Scope & Frozen Boundaries
-- **Code map (`docs/CODEMAP.md`)**: Read `docs/CODEMAP.md` before exploring to locate active modules, reusable helpers, and frozen boundaries; refresh it whenever modules or entrypoints move.
+- **Code map (`docs/CODEMAP.md`, `<=160` lines)**: Read `docs/CODEMAP.md` before exploring to locate active modules, reusable helpers, and frozen boundaries. With paired `F-Team`, verify freshness with `f-codemap . --check` (or `f-codemap . --doctor` / `tt doctor`) and refresh with `f-codemap . --write` whenever modules or entrypoints change; for legacy or custom maps use `f-codemap . --upgrade --dry-run` / `f-codemap . --upgrade --adopt-manual --dry-run` or `.codemap.json` (`"include"` globs and non-destructive `"mode": "sidecar"` coexistence).
 - **Core scope**: Local-first task ledger (`tt sync` / `tt-sync`), 0-token live sensing (`tt sense`, `tt hook-ping`), Shared Decision Brain & Mailbox (`tt mem`, `tt mail`, `tt mcp`, `tt hubd`, `tt hub-sync`), cross-machine SRE writeback (`tt sre`), and loopback Web UI (`127.0.0.1:8764`, Kanban + 8-bit Live Studio + Office World). Pure Python 3.9+ stdlib + local SQLite WAL, zero third-party runtime dependencies.
 - **Daily multi-runner CLI**:
   - Inspect open work: `tt-sync board <project>`

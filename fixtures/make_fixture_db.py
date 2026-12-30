@@ -1,4 +1,5 @@
 """Create synthetic tracker data inside a caller-owned temporary directory."""
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -50,6 +51,50 @@ def make_fixture_db(directory):
                 db.execute("INSERT INTO event VALUES ('fixture',?,?,?,'merged',?,?,NULL)",(f'{key}:mrg',key,f'r-{i+1}',now-i*600,now))
                 db.execute("INSERT INTO milestone VALUES (?,'MERGED','main',?,?)",(key,f'{0xa1b2c30+i:07x}',now-i*600))
         db.execute("INSERT INTO dep VALUES ('LAB-02','LAB-01','試作完成','紙船')")
+        decision_cards = [
+            (
+                'card-lab-08',
+                'LAB-08',
+                'decision',
+                '星圖下輪展示要採高對比深海藍，還是柔和米白紙感配色？',
+                json.dumps([
+                    {'label': '深海藍高對比', 'detail': '夜間看板與遠距離檢視辨識度最高，與現有星軌圖標最協調', 'recommended': True},
+                    {'label': '暖米白紙感', 'detail': '適合印刷展板，但深色介面下卡片邊界較柔和', 'recommended': False},
+                    {'label': '雙主題同時輸出', 'detail': '需多一輪校色與樣本驗收，時程增加半天', 'recommended': False},
+                ], ensure_ascii=False),
+                '深海藍高對比',
+                '基準座標已完成歸檔，星圖樣品印刷檢核（LAB-17）與原型比對（LAB-05）皆等待主視覺配色定案後才能進入量產樣張。',
+                '若未於期限前拍板，先暫緩印刷打樣並保留既有基準配色。',
+                'open',
+                None,
+                now + 7200,
+                1,
+                None,
+            ),
+            (
+                'card-lab-18',
+                'LAB-18',
+                'decision',
+                '陶坊第二批釉色試作要優先送測高溫霧面釉，還是雙釉並行燒製？',
+                json.dumps([
+                    {'label': '優先高溫霧面釉', 'detail': '單爐風險低，今天內就能拿到第一批耐溫曲線數據', 'recommended': True},
+                    {'label': '霧面＋亮面並行', 'detail': '一次比較兩組釉色，但窯位排程需往後順延一天', 'recommended': False},
+                ], ensure_ascii=False),
+                '優先高溫霧面釉',
+                '第一批窯溫交接筆記已保存，實驗窯空檔可安排下一輪測試，需先決定送測批次策略。',
+                '逾期未確認則先排入下一工作日標準單釉試燒。',
+                'open',
+                None,
+                now + 10800,
+                1,
+                None,
+            ),
+        ]
+        db.executemany(
+            'INSERT INTO card(id,task_id,action_scope,question,options,advice,reason,fallback,status,answer,due_at,rev,used_at) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            decision_cards,
+        )
         for i,status in enumerate(('editing','ready','ready','consumed'),1):
             body = store['TEMPLATE']+'確認虛構樣本的展示順序。\n'
             key = f'LAB-{i:02}'

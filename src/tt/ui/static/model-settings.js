@@ -3,6 +3,7 @@
 // zero Unicode So emoji, zero native select elements, zero external URLs.
 
 import { captureScrollState, isEditingInside } from './scroll-guard.js';
+import { getLang, localizeBuiltinPipeline, stageLabel as i18nStageLabel, t as tr } from './i18n.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -137,43 +138,52 @@ export function formatSpecShort(spec) {
   return `${r} / ${m}${e}`;
 }
 
+const localizedEffortOptions = () => EFFORT_OPTIONS.map((o) => ({ value: o.value, label: tr(`ms.effort.${o.value}`) }));
+
 export function describeEffectiveSource(effective) {
   const sources = effective?.sources || {};
   const p = sources.primary || 'global.default';
   const f = sources.fallback || p;
   if (p === 'task_override' || f === 'task_override') {
-    return { key: 'task_override', label: SOURCE_LABELS.task_override, tone: 'accent' };
+    return { key: 'task_override', label: tr('ms.source.task_override'), tone: 'accent' };
   }
   if (p === 'legacy_task' || f === 'legacy_task') {
-    return { key: 'legacy_task', label: SOURCE_LABELS.legacy_task, tone: 'warn' };
+    return { key: 'legacy_task', label: tr('ms.source.legacy_task'), tone: 'warn' };
   }
   if (p === 'global.stage' || f === 'global.stage') {
-    return { key: 'global.stage', label: SOURCE_LABELS['global.stage'], tone: 'info' };
+    return { key: 'global.stage', label: tr('ms.source.global.stage'), tone: 'info' };
   }
-  return { key: 'global.default', label: SOURCE_LABELS['global.default'], tone: 'neutral' };
+  return { key: 'global.default', label: tr('ms.source.global.default'), tone: 'neutral' };
 }
 
 export function describeExecutionStatus(status) {
-  return EXECUTION_STATUS_META[status] || EXECUTION_STATUS_META.configured;
+  const key = Object.prototype.hasOwnProperty.call(EXECUTION_STATUS_META, status) ? status : 'configured';
+  return {
+    label: tr(`ms.exec.${key}.label`),
+    tone: EXECUTION_STATUS_META[key].tone,
+    desc: tr(`ms.exec.${key}.desc`),
+  };
 }
 
 export function describeDiagnostic(diag) {
   if (!diag || typeof diag !== 'object') return '';
-  if (diag.code && DIAGNOSTIC_LABELS[diag.code]) return DIAGNOSTIC_LABELS[diag.code];
+  if (diag.code && Object.prototype.hasOwnProperty.call(DIAGNOSTIC_LABELS, diag.code)) {
+    return tr(`ms.diag.${diag.code}`);
+  }
   if (diag.message) return String(diag.message);
-  return String(diag.code || '設定診斷訊息');
+  return String(diag.code || tr('ms.diag.default'));
 }
 
 export function validateModelSpec(spec, { allowPartial = false } = {}) {
   const runner = typeof spec?.runner === 'string' ? spec.runner.trim() : '';
   const model = typeof spec?.model === 'string' ? spec.model.trim() : '';
   const effort = typeof spec?.effort === 'string' ? spec.effort.trim() : '';
-  if (!allowPartial && !runner) return '請先選擇或輸入執行器';
-  if (runner && !RUNNER_RE.test(runner)) return '執行器 ID 格式無效（限英數與 _.-，最長 64 字）';
-  if (!allowPartial && !model) return '請先選擇或輸入模型 ID';
-  if (model && !MODEL_RE.test(model)) return '模型 ID 格式無效（限英數與 _./:+-，最長 128 字）';
-  if (!allowPartial && !effort) return '請選擇推理強度';
-  if (effort && !EFFORT_SET.has(effort)) return '推理強度必須為 default/low/medium/high/xhigh/ultra/max';
+  if (!allowPartial && !runner) return tr('ms.val.runner_req');
+  if (runner && !RUNNER_RE.test(runner)) return tr('ms.val.runner_fmt');
+  if (!allowPartial && !model) return tr('ms.val.model_req');
+  if (model && !MODEL_RE.test(model)) return tr('ms.val.model_fmt');
+  if (!allowPartial && !effort) return tr('ms.val.effort_req');
+  if (effort && !EFFORT_SET.has(effort)) return tr('ms.val.effort_fmt');
   return '';
 }
 
@@ -218,14 +228,15 @@ export function extractCatalogSuggestions(catalog) {
       return '';
     },
     effortsFor(runner, model, currentEffort = '', { includeCurrent = true } = {}) {
+      const allOpts = localizedEffortOptions();
       const k = `${String(runner || '').trim()}\u0000${String(model || '').trim()}`;
       const hit = effortsByKey.get(k);
       if (hit && hit.length) {
         const set = new Set(['default', ...hit]);
         if (includeCurrent && currentEffort && EFFORT_SET.has(currentEffort)) set.add(currentEffort);
-        return EFFORT_OPTIONS.filter((o) => set.has(o.value));
+        return allOpts.filter((o) => set.has(o.value));
       }
-      return [...EFFORT_OPTIONS];
+      return allOpts;
     },
   };
 }
@@ -252,9 +263,9 @@ export function describeAutoRunnerHint(runner, model, catalogHelper) {
     ? catalogHelper.uniqueRunnerForModel(m)
     : '';
   if (inferred) {
-    return `目前執行器為 auto，派工將不自動帶入 --agent；建議切換為 ${inferred}`;
+    return tr('ms.auto_hint.inferred', { runner: inferred });
   }
-  return '目前執行器為 auto，派工將不自動帶入 --agent；請指定具體執行器';
+  return tr('ms.auto_hint.generic');
 }
 
 export function nonTerminalStages(pipeline) {
@@ -403,7 +414,7 @@ export function createCustomSelect({
 
   const syncLabel = () => {
     const hit = items.find((o) => o.value === currentValue);
-    labelSpan.textContent = hit ? hit.label : (currentValue || '請選擇');
+    labelSpan.textContent = hit ? hit.label : (currentValue || tr('ms.select.placeholder'));
   };
 
   const renderOptions = () => {
@@ -573,7 +584,7 @@ export function createComboPicker({
   const toggleBtn = el(doc, 'button', 'ms-combo-toggle');
   toggleBtn.type = 'button';
   toggleBtn.disabled = Boolean(disabled);
-  toggleBtn.setAttribute('aria-label', `展開${ariaLabel || '建議清單'}`);
+  toggleBtn.setAttribute('aria-label', tr('ms.combo.expand', { label: ariaLabel || tr('ms.combo.suggestions') }));
   toggleBtn.append(makeModelIcon(doc, 'chevronDown', 12));
 
   row.append(input, toggleBtn);
@@ -606,7 +617,7 @@ export function createComboPicker({
     filtered = q ? allSuggestions.filter((s) => s.toLowerCase().includes(q)) : [...allSuggestions];
     listbox.replaceChildren();
     if (filtered.length === 0) {
-      const hint = el(doc, 'div', 'ms-option-empty', '無符合目錄建議，將使用您輸入的自訂 ID');
+      const hint = el(doc, 'div', 'ms-option-empty', tr('ms.combo.no_match'));
       listbox.append(hint);
       activeIdx = -1;
       return;
@@ -750,10 +761,10 @@ function buildFallbackChainEditor({
     const err = validateModelSpec(cand, { allowPartial: false });
     if (err) return err;
     if (primarySpec && specEquals(cand, primarySpec)) {
-      return '備援候選與目前主力相同，請選擇其他模型或強度';
+      return tr('ms.fb.same_primary');
     }
     if (items.some((x, i) => i !== skipIdx && specEquals(x, cand))) {
-      return '備援鏈中已存在相同候選';
+      return tr('ms.fb.duplicate');
     }
     return '';
   }
@@ -761,7 +772,7 @@ function buildFallbackChainEditor({
   function renderList() {
     listWrap.replaceChildren();
     if (items.length === 0) {
-      listWrap.append(el(doc, 'p', 'ms-muted ms-chain-empty', '目前未設定備援候選（主力不可用時不自動降級）'));
+      listWrap.append(el(doc, 'p', 'ms-muted ms-chain-empty', tr('ms.fb.empty')));
       return;
     }
     const ol = el(doc, 'ol', 'ms-chain-list');
@@ -774,7 +785,7 @@ function buildFallbackChainEditor({
         const topRow = el(doc, 'div', 'ms-chain-edit-head');
         topRow.append(
           el(doc, 'span', 'ms-chain-rank mono', `#${idx + 1}`),
-          el(doc, 'span', 'ms-muted', '編輯備援候選'),
+          el(doc, 'span', 'ms-muted', tr('ms.fb.editing')),
         );
 
         const editGrid = el(doc, 'div', 'ms-chain-edit-grid');
@@ -800,8 +811,8 @@ function buildFallbackChainEditor({
         const editRunnerPicker = createComboPicker({
           doc,
           manager,
-          ariaLabel: `${scopeLabel} 編輯第 ${idx + 1} 備援執行器`,
-          placeholder: '執行器 (如 codex)',
+          ariaLabel: tr('ms.fb.edit_runner_aria', { scope: scopeLabel, n: idx + 1 }),
+          placeholder: tr('ms.fb.runner_ph'),
           suggestions: catalogHelper.runners.filter((r) => r !== 'auto'),
           value: editDraft.runner,
           disabled,
@@ -820,8 +831,8 @@ function buildFallbackChainEditor({
         editModelPicker = createComboPicker({
           doc,
           manager,
-          ariaLabel: `${scopeLabel} 編輯第 ${idx + 1} 備援模型`,
-          placeholder: '模型 ID (如 gpt-6.3-astra)',
+          ariaLabel: tr('ms.fb.edit_model_aria', { scope: scopeLabel, n: idx + 1 }),
+          placeholder: tr('ms.fb.model_ph'),
           suggestions: catalogHelper.modelsFor(editDraft.runner).filter((m) => m !== 'default'),
           value: editDraft.model,
           disabled,
@@ -843,7 +854,7 @@ function buildFallbackChainEditor({
         editEffortSel = createCustomSelect({
           doc,
           manager,
-          ariaLabel: `${scopeLabel} 編輯第 ${idx + 1} 備援推理強度`,
+          ariaLabel: tr('ms.fb.edit_effort_aria', { scope: scopeLabel, n: idx + 1 }),
           options: catalogHelper.effortsFor(editDraft.runner, editDraft.model, editDraft.effort, { includeCurrent: true }),
           value: editDraft.effort || 'default',
           disabled,
@@ -862,8 +873,8 @@ function buildFallbackChainEditor({
         saveBtn.type = 'button';
         saveBtn.dataset.action = 'fallback-edit-save';
         saveBtn.disabled = disabled;
-        saveBtn.setAttribute('aria-label', `${scopeLabel} 儲存第 ${idx + 1} 備援修改`);
-        saveBtn.append(makeModelIcon(doc, 'check', 12), el(doc, 'span', null, '儲存'));
+        saveBtn.setAttribute('aria-label', tr('ms.fb.save_aria', { scope: scopeLabel, n: idx + 1 }));
+        saveBtn.append(makeModelIcon(doc, 'check', 12), el(doc, 'span', null, tr('ms.fb.save')));
         saveBtn.addEventListener('click', () => {
           const cand = {
             runner: editRunnerPicker.getValue(),
@@ -887,8 +898,8 @@ function buildFallbackChainEditor({
         cancelBtn.type = 'button';
         cancelBtn.dataset.action = 'fallback-edit-cancel';
         cancelBtn.disabled = disabled;
-        cancelBtn.setAttribute('aria-label', `${scopeLabel} 取消編輯第 ${idx + 1} 備援`);
-        cancelBtn.append(el(doc, 'span', null, '取消'));
+        cancelBtn.setAttribute('aria-label', tr('ms.fb.cancel_aria', { scope: scopeLabel, n: idx + 1 }));
+        cancelBtn.append(el(doc, 'span', null, tr('ms.fb.cancel')));
         cancelBtn.addEventListener('click', () => {
           editingIdx = -1;
           editDraft = null;
@@ -915,8 +926,8 @@ function buildFallbackChainEditor({
       editBtn.type = 'button';
       editBtn.dataset.action = 'fallback-edit';
       editBtn.disabled = disabled;
-      editBtn.setAttribute('aria-label', `${scopeLabel} 編輯第 ${idx + 1} 備援`);
-      editBtn.append(makeModelIcon(doc, 'edit', 12), el(doc, 'span', null, '編輯'));
+      editBtn.setAttribute('aria-label', tr('ms.fb.edit_aria', { scope: scopeLabel, n: idx + 1 }));
+      editBtn.append(makeModelIcon(doc, 'edit', 12), el(doc, 'span', null, tr('ms.fb.edit')));
       editBtn.addEventListener('click', () => {
         editingIdx = idx;
         editDraft = { runner: item.runner, model: item.model, effort: item.effort || 'default' };
@@ -928,8 +939,8 @@ function buildFallbackChainEditor({
       upBtn.type = 'button';
       upBtn.dataset.action = 'fallback-up';
       upBtn.disabled = disabled || idx === 0;
-      upBtn.setAttribute('aria-label', `${scopeLabel} 第 ${idx + 1} 備援上移`);
-      upBtn.append(makeModelIcon(doc, 'arrowUp', 12), el(doc, 'span', null, '上移'));
+      upBtn.setAttribute('aria-label', tr('ms.fb.up_aria', { scope: scopeLabel, n: idx + 1 }));
+      upBtn.append(makeModelIcon(doc, 'arrowUp', 12), el(doc, 'span', null, tr('ms.fb.up')));
       upBtn.addEventListener('click', () => {
         if (idx <= 0) return;
         const [moved] = items.splice(idx, 1);
@@ -945,8 +956,8 @@ function buildFallbackChainEditor({
       downBtn.type = 'button';
       downBtn.dataset.action = 'fallback-down';
       downBtn.disabled = disabled || idx === items.length - 1;
-      downBtn.setAttribute('aria-label', `${scopeLabel} 第 ${idx + 1} 備援下移`);
-      downBtn.append(makeModelIcon(doc, 'arrowDown', 12), el(doc, 'span', null, '下移'));
+      downBtn.setAttribute('aria-label', tr('ms.fb.down_aria', { scope: scopeLabel, n: idx + 1 }));
+      downBtn.append(makeModelIcon(doc, 'arrowDown', 12), el(doc, 'span', null, tr('ms.fb.down')));
       downBtn.addEventListener('click', () => {
         if (idx >= items.length - 1) return;
         const [moved] = items.splice(idx, 1);
@@ -962,8 +973,8 @@ function buildFallbackChainEditor({
       delBtn.type = 'button';
       delBtn.dataset.action = 'fallback-remove';
       delBtn.disabled = disabled;
-      delBtn.setAttribute('aria-label', `${scopeLabel} 移除第 ${idx + 1} 備援`);
-      delBtn.append(makeModelIcon(doc, 'trash', 12), el(doc, 'span', null, '移除'));
+      delBtn.setAttribute('aria-label', tr('ms.fb.remove_aria', { scope: scopeLabel, n: idx + 1 }));
+      delBtn.append(makeModelIcon(doc, 'trash', 12), el(doc, 'span', null, tr('ms.fb.remove')));
       delBtn.addEventListener('click', () => {
         items.splice(idx, 1);
         if (editingIdx === idx) {
@@ -1004,8 +1015,8 @@ function buildFallbackChainEditor({
     const runnerPicker = createComboPicker({
       doc,
       manager,
-      ariaLabel: `${scopeLabel} 新增備援執行器`,
-      placeholder: '執行器 (如 claude-code)',
+      ariaLabel: tr('ms.fb.add_runner_aria', { scope: scopeLabel }),
+      placeholder: tr('ms.fb.runner_ph_add'),
       suggestions: catalogHelper.runners.filter((r) => r !== 'auto'),
       value: addDraft.runner,
       disabled: disabled || full,
@@ -1021,8 +1032,8 @@ function buildFallbackChainEditor({
     modelPicker = createComboPicker({
       doc,
       manager,
-      ariaLabel: `${scopeLabel} 新增備援模型`,
-      placeholder: '模型 ID (如 gpt-6.3-astra)',
+      ariaLabel: tr('ms.fb.add_model_aria', { scope: scopeLabel }),
+      placeholder: tr('ms.fb.model_ph'),
       suggestions: catalogHelper.modelsFor(addDraft.runner).filter((m) => m !== 'default'),
       value: addDraft.model,
       disabled: disabled || full,
@@ -1043,7 +1054,7 @@ function buildFallbackChainEditor({
     effortSel = createCustomSelect({
       doc,
       manager,
-      ariaLabel: `${scopeLabel} 新增備援推理強度`,
+      ariaLabel: tr('ms.fb.add_effort_aria', { scope: scopeLabel }),
       options: catalogHelper.effortsFor(addDraft.runner, addDraft.model, addDraft.effort, { includeCurrent: true }),
       value: addDraft.effort,
       disabled: disabled || full,
@@ -1058,10 +1069,10 @@ function buildFallbackChainEditor({
     addBtn.type = 'button';
     addBtn.dataset.action = 'fallback-add';
     addBtn.disabled = disabled || full;
-    addBtn.append(makeModelIcon(doc, 'plus', 12), el(doc, 'span', null, full ? '已達 8 層上限' : '加入備援'));
+    addBtn.append(makeModelIcon(doc, 'plus', 12), el(doc, 'span', null, tr(full ? 'ms.fb.limit_btn' : 'ms.fb.add_btn')));
     addBtn.addEventListener('click', () => {
       if (items.length >= MAX_FALLBACK_ITEMS) {
-        showErr('備援鏈最多可設定 8 層候選');
+        showErr(tr('ms.fb.limit_err'));
         return;
       }
       const cand = {
@@ -1240,7 +1251,7 @@ export function createGlobalModelSettingsController({
       }
       if (silent && (dirty || isEditingInside(dialogEl) || hasPendingFallbackAddDraft())) {
         const incomingRev = Number.isInteger(data?.revision) ? data.revision : loadedConfig.revision;
-        backgroundUpdateNotice = `偵測到全域模型設定已在背景更新（版本 r${incomingRev}），為保護目前編輯與焦點未覆寫表單；完成後可點選「重新載入」。`;
+        backgroundUpdateNotice = tr('ms.global.bg_updated', { rev: incomingRev });
         const footStatus = dialogEl.querySelector?.('.ms-foot .ms-status');
         if (footStatus) footStatus.textContent = backgroundUpdateNotice;
         return;
@@ -1266,7 +1277,7 @@ export function createGlobalModelSettingsController({
       }
       if (silent) render();
     } catch (err) {
-      if (reqGen === loadGen && !silent) errorMessage = err?.message || '無法讀取全域模型設定';
+      if (reqGen === loadGen && !silent) errorMessage = err?.message || tr('ms.global.load_err');
     } finally {
       if (reqGen === loadGen && !silent) {
         loading = false;
@@ -1277,25 +1288,25 @@ export function createGlobalModelSettingsController({
 
   function validateDraft() {
     const defErr = validateModelSpec(draftConfig.default, { allowPartial: false });
-    if (defErr) return `全域保底預設：${defErr}`;
+    if (defErr) return tr('ms.global.val_default', { err: defErr });
     for (const [stageKey, rule] of Object.entries(draftConfig.stages || {})) {
-      if (!STAGE_KEY_RE.test(stageKey)) return `無效站點鍵：${stageKey}`;
+      if (!STAGE_KEY_RE.test(stageKey)) return tr('ms.global.val_stage_key', { key: stageKey });
       const rErr = validateModelSpec(rule, { allowPartial: true });
-      if (rErr) return `站點 ${stageKey}：${rErr}`;
+      if (rErr) return tr('ms.global.val_stage', { key: stageKey, err: rErr });
       if (Array.isArray(rule.fallback)) {
         if (getStageFallbackMode(stageKey) === 'custom' && rule.fallback.length === 0) {
-          return `站點 ${stageKey} 選擇了「此站自訂備援」但尚未加入任何備援候選；請加入候選或改選「沿用保底備援／停用備援」`;
+          return tr('ms.global.val_stage_fb_empty', { key: stageKey });
         }
-        if (rule.fallback.length > MAX_FALLBACK_ITEMS) return `站點 ${stageKey} 備援鏈超過 8 層上限`;
+        if (rule.fallback.length > MAX_FALLBACK_ITEMS) return tr('ms.global.val_stage_fb_limit', { key: stageKey });
         for (const fb of rule.fallback) {
           const fbErr = validateModelSpec(fb, { allowPartial: false });
-          if (fbErr) return `站點 ${stageKey} 備援：${fbErr}`;
+          if (fbErr) return tr('ms.global.val_stage_fb', { key: stageKey, err: fbErr });
         }
       }
     }
     for (const [stageKey, mode] of stageFallbackModes.entries()) {
       if (mode === 'custom' && !(Array.isArray(draftConfig.stages?.[stageKey]?.fallback) && draftConfig.stages[stageKey].fallback.length > 0)) {
-        return `站點 ${stageKey} 選擇了「此站自訂備援」但尚未加入任何備援候選；請加入候選或改選「沿用保底備援／停用備援」`;
+        return tr('ms.global.val_stage_fb_empty', { key: stageKey });
       }
     }
     return '';
@@ -1313,7 +1324,7 @@ export function createGlobalModelSettingsController({
     }
     saving = true;
     loadGen += 1;
-    statusMessage = '儲存中…';
+    statusMessage = tr('ms.global.saving');
     render();
     const payloadConfig = canonicalizeGlobalConfig(draftConfig, loadedConfig.revision);
     payloadConfig.revision = loadedConfig.revision;
@@ -1338,20 +1349,20 @@ export function createGlobalModelSettingsController({
       backgroundUpdateNotice = '';
       dirty = false;
       pendingRequestId = null;
-      statusMessage = `已儲存全域設定（版本 r${nextRev}）`;
-      onNotice(`已儲存全域模型設定（版本 r${nextRev}）`);
+      statusMessage = tr('ms.global.saved_status', { rev: nextRev });
+      onNotice(tr('ms.global.saved_notice', { rev: nextRev }));
       await Promise.resolve(onSaved(res));
     } catch (err) {
       statusMessage = '';
       if (err?.code === 'revision_conflict' || err?.status === 409) {
         if (err?.code === 'invalid_model_config') {
-          errorMessage = DIAGNOSTIC_LABELS.invalid_model_config;
+          errorMessage = tr('ms.diag.invalid_model_config');
         } else {
-          conflictMessage = '設定版本衝突：其他分頁或終端已更新全域模型設定，本次尚未寫入。';
+          conflictMessage = tr('ms.global.conflict');
           pendingRequestId = null;
         }
       } else {
-        errorMessage = err?.message || '儲存全域模型設定失敗';
+        errorMessage = err?.message || tr('ms.global.save_err');
         if (err?.code !== 'busy') pendingRequestId = null;
       }
     } finally {
@@ -1410,8 +1421,8 @@ export function createGlobalModelSettingsController({
 
     const primaryTitle = el(doc, 'div', 'ms-subhead');
     primaryTitle.append(
-      el(doc, 'strong', null, '此站專屬主力設定'),
-      el(doc, 'span', 'ms-muted', '留空即沿用全域保底預設'),
+      el(doc, 'strong', null, tr('ms.global.stage_primary_title')),
+      el(doc, 'span', 'ms-muted', tr('ms.global.stage_primary_sub')),
     );
 
     const grid = el(doc, 'div', 'ms-field-grid');
@@ -1433,7 +1444,7 @@ export function createGlobalModelSettingsController({
       const curEff = draftConfig.stages[key]?.effort || '';
       const modelEffs = catalogHelper.effortsFor(runnerVal, modelVal, curEff, { includeCurrent });
       const opts = [
-        { value: '', label: `沿用保底（${draftConfig.default.effort}）` },
+        { value: '', label: tr('ms.global.inherit_eff', { val: draftConfig.default.effort }) },
         ...modelEffs,
       ];
       let nextEff = curEff;
@@ -1445,12 +1456,12 @@ export function createGlobalModelSettingsController({
     };
 
     const rField = el(doc, 'div', 'ms-field');
-    rField.append(el(doc, 'span', 'ms-field-lbl', '主力執行器 (Runner)'));
+    rField.append(el(doc, 'span', 'ms-field-lbl', tr('ms.global.runner_lbl')));
     const rPicker = createComboPicker({
       doc,
       manager,
-      ariaLabel: `${stage.label || key} 主力執行器`,
-      placeholder: `沿用保底：${draftConfig.default.runner}`,
+      ariaLabel: tr('ms.global.stage_runner_aria', { stage: stage.label || key }),
+      placeholder: tr('ms.global.inherit_ph', { val: draftConfig.default.runner }),
       suggestions: catalogHelper.runners,
       value: rule.runner || '',
       disabled: readOnly,
@@ -1472,12 +1483,12 @@ export function createGlobalModelSettingsController({
     rField.append(rPicker.el);
 
     const mField = el(doc, 'div', 'ms-field');
-    mField.append(el(doc, 'span', 'ms-field-lbl', '主力模型 (Model)'));
+    mField.append(el(doc, 'span', 'ms-field-lbl', tr('ms.global.model_lbl')));
     modelPicker = createComboPicker({
       doc,
       manager,
-      ariaLabel: `${stage.label || key} 主力模型`,
-      placeholder: `沿用保底：${draftConfig.default.model}`,
+      ariaLabel: tr('ms.global.stage_model_aria', { stage: stage.label || key }),
+      placeholder: tr('ms.global.inherit_ph', { val: draftConfig.default.model }),
       suggestions: catalogHelper.modelsFor(rule.runner || draftConfig.default.runner),
       value: rule.model || '',
       disabled: readOnly,
@@ -1504,13 +1515,13 @@ export function createGlobalModelSettingsController({
     mField.append(modelPicker.el);
 
     const eField = el(doc, 'div', 'ms-field');
-    eField.append(el(doc, 'span', 'ms-field-lbl', '推理強度 (Effort)'));
+    eField.append(el(doc, 'span', 'ms-field-lbl', tr('ms.global.effort_lbl')));
     eSelect = createCustomSelect({
       doc,
       manager,
-      ariaLabel: `${stage.label || key} 推理強度`,
+      ariaLabel: tr('ms.global.stage_effort_aria', { stage: stage.label || key }),
       options: [
-        { value: '', label: `沿用保底（${draftConfig.default.effort}）` },
+        { value: '', label: tr('ms.global.inherit_eff', { val: draftConfig.default.effort }) },
         ...catalogHelper.effortsFor(rule.runner || draftConfig.default.runner, rule.model || draftConfig.default.model, rule.effort || ''),
       ],
       value: rule.effort || '',
@@ -1531,15 +1542,15 @@ export function createGlobalModelSettingsController({
 
     // Fallback 3-mode toggle: inherit | custom | disabled (fallback: [])
     const fbHead = el(doc, 'div', 'ms-subhead');
-    fbHead.append(el(doc, 'strong', null, '此站備援降級策略'));
+    fbHead.append(el(doc, 'strong', null, tr('ms.global.stage_fb_title')));
 
     const fbSeg = el(doc, 'div', 'ms-seg');
     fbSeg.setAttribute('role', 'group');
-    fbSeg.setAttribute('aria-label', `${stage.label || key} 備援策略`);
+    fbSeg.setAttribute('aria-label', tr('ms.global.stage_fb_aria', { stage: stage.label || key }));
     const modes = [
-      ['inherit', '沿用保底備援'],
-      ['custom', '此站自訂備援'],
-      ['disabled', '停用備援'],
+      ['inherit', tr('ms.global.stage_fb_inherit')],
+      ['custom', tr('ms.global.stage_fb_custom')],
+      ['disabled', tr('ms.global.stage_fb_disabled')],
     ];
     for (const [mKey, mLabel] of modes) {
       const btn = el(doc, 'button', 'ms-seg-btn' + (preview.fallbackMode === mKey ? ' is-active' : ''), mLabel);
@@ -1578,11 +1589,11 @@ export function createGlobalModelSettingsController({
         'p',
         'ms-muted',
         defFb.length
-          ? `目前沿用全域保底備援（共 ${defFb.length} 層：${defFb.map(formatSpecShort).join(' → ')}）`
-          : '目前沿用全域保底設定（未設定備援）',
+          ? tr('ms.global.stage_fb_inherit_list', { n: defFb.length, list: defFb.map(formatSpecShort).join(' → ') })
+          : tr('ms.global.stage_fb_inherit_empty'),
       ));
     } else if (preview.fallbackMode === 'disabled') {
-      panel.append(el(doc, 'p', 'ms-muted', '此站明確停用備援（fallback: []）：主力不可用時不會自動降級，即使全域保底有設定備援。'));
+      panel.append(el(doc, 'p', 'ms-muted', tr('ms.global.stage_fb_disabled_note')));
     } else {
       panel.append(buildFallbackChainEditor({
         doc,
@@ -1591,7 +1602,7 @@ export function createGlobalModelSettingsController({
         chain: draftConfig.stages[key]?.fallback || [],
         primarySpec: preview.primary,
         disabled: readOnly,
-        scopeLabel: `${stage.label || key}站`,
+        scopeLabel: tr('ms.global.stage_scope', { stage: stage.label || key }),
         draftState: getStageAddDraft(key),
         onChange(nextChain) {
           ensureRule().fallback = nextChain;
@@ -1615,7 +1626,7 @@ export function createGlobalModelSettingsController({
     if (!refs) return;
     const preview = resolveStagePreview(draftConfig, stageKey, getStageFallbackMode(stageKey));
     refs.primEl.textContent = formatSpecShort(preview.primary);
-    refs.srcEl.textContent = preview.isCustom ? '此站專屬' : '沿用保底';
+    refs.srcEl.textContent = tr(preview.isCustom ? 'ms.global.badge_custom' : 'ms.global.badge_inherit');
     refs.srcEl.className = 'ms-badge ' + (preview.isCustom ? 'is-accent' : 'is-neutral');
     refs.resetBtn.disabled = isCorruptedReadOnly() || !preview.isCustom;
     refs.fbEl.replaceChildren();
@@ -1624,19 +1635,21 @@ export function createGlobalModelSettingsController({
 
   function appendFallbackSummaryNodes(d, container, preview) {
     if (preview.fallbackMode === 'disabled') {
-      container.append(el(d, 'span', 'ms-chip is-disabled', '停用備援'));
+      container.append(el(d, 'span', 'ms-chip is-disabled', tr('ms.global.fb_disabled')));
       return;
     }
     if (preview.fallback.length === 0) {
       const emptyLbl = preview.fallbackMode === 'inherit'
-        ? '沿用保底（無）'
+        ? tr('ms.global.fb_inherit_none')
         : preview.fallbackMode === 'custom'
-          ? '自訂備援（尚未加入）'
-          : '無備援';
+          ? tr('ms.global.fb_custom_empty')
+          : tr('ms.global.fb_none');
       container.append(el(d, 'span', 'ms-muted', emptyLbl));
       return;
     }
-    const prefix = preview.fallbackMode === 'inherit' ? `沿用 · ${preview.fallback.length} 層` : `${preview.fallback.length} 層備援`;
+    const prefix = preview.fallbackMode === 'inherit'
+      ? tr('ms.global.fb_inherit_count', { n: preview.fallback.length })
+      : tr('ms.global.fb_custom_count', { n: preview.fallback.length });
     container.append(el(d, 'span', 'ms-chip is-count mono', prefix));
     for (const item of preview.fallback.slice(0, 2)) {
       container.append(el(d, 'span', 'ms-chip mono', `${item.runner}:${item.model}`));
@@ -1657,23 +1670,24 @@ export function createGlobalModelSettingsController({
 
     const readOnly = isCorruptedReadOnly() || loading || saving;
     const catalogHelper = extractCatalogSuggestions(loadedSnapshot?.catalog || []);
-    const pipes = Array.isArray(loadedSnapshot?.pipelines) ? loadedSnapshot.pipelines : [];
-    const activePipe = currentPipeline();
+    const pipes = (Array.isArray(loadedSnapshot?.pipelines) ? loadedSnapshot.pipelines : []).map(localizeBuiltinPipeline);
+    const rawActivePipe = currentPipeline();
+    const activePipe = rawActivePipe ? localizeBuiltinPipeline(rawActivePipe) : null;
     const stages = nonTerminalStages(activePipe);
     const diags = Array.isArray(loadedSnapshot?.diagnostics) ? loadedSnapshot.diagnostics : [];
 
     // Header
     const head = el(doc, 'header', 'ms-head');
     const titleWrap = el(doc, 'div', 'ms-title-wrap');
-    const h2 = el(doc, 'h2', 'ms-title', '全域流水線模型與備援設定');
+    const h2 = el(doc, 'h2', 'ms-title', tr('ms.global.title'));
     h2.id = 'msDialogTitle';
     const metaRow = el(doc, 'div', 'ms-meta-row');
     const revText = loadedSnapshot
-      ? (loadedSnapshot.persisted ? `版本 r${loadedConfig.revision}` : `預設未寫入 · r${loadedConfig.revision}`)
-      : '讀取中…';
+      ? tr(loadedSnapshot.persisted ? 'ms.global.rev_persisted' : 'ms.global.rev_unpersisted', { rev: loadedConfig.revision })
+      : tr('ms.global.loading');
     const revBadge = el(doc, 'span', 'ms-badge is-neutral mono', revText);
     revBadge.dataset.role = 'ms-revision';
-    const dirtyTag = el(doc, 'span', 'ms-badge is-warn', '有未儲存變更');
+    const dirtyTag = el(doc, 'span', 'ms-badge is-warn', tr('ms.global.dirty'));
     dirtyTag.dataset.role = 'ms-dirty-tag';
     dirtyTag.hidden = !dirty;
     dirtyTagEl = dirtyTag;
@@ -1683,17 +1697,17 @@ export function createGlobalModelSettingsController({
     const headActs = el(doc, 'div', 'ms-head-acts');
     if (pipes.length > 0) {
       const pipeWrap = el(doc, 'div', 'ms-pipe-picker');
-      pipeWrap.append(el(doc, 'span', 'ms-pipe-lbl', '流水線'));
+      pipeWrap.append(el(doc, 'span', 'ms-pipe-lbl', tr('ms.global.pipeline_lbl')));
       const pipeSelect = createCustomSelect({
         doc,
         manager,
-        ariaLabel: '切換檢視的流水線',
+        ariaLabel: tr('ms.global.pipeline_aria'),
         options: pipes.map((p) => {
           const cnt = nonTerminalStages(p).length;
           const isDef = p.id === loadedSnapshot?.default_pipeline;
           return {
             value: p.id,
-            label: `${p.name || p.label || p.id}（${cnt} 站${isDef ? ' · 預設' : ''}）`,
+            label: tr('ms.global.pipeline_opt', { name: p.name || p.label || p.id, count: cnt, def: isDef ? tr('ms.global.pipeline_def_tag') : '' }),
           };
         }),
         value: activePipe?.id || '',
@@ -1714,7 +1728,7 @@ export function createGlobalModelSettingsController({
     reloadBtn.type = 'button';
     reloadBtn.dataset.action = 'ms-reload';
     reloadBtn.disabled = loading || saving;
-    reloadBtn.append(makeModelIcon(doc, 'refresh', 13), el(doc, 'span', null, '重新載入'));
+    reloadBtn.append(makeModelIcon(doc, 'refresh', 13), el(doc, 'span', null, tr('ms.global.reload')));
     reloadBtn.addEventListener('click', () => {
       if (dirty) {
         reloadConfirmOpen = true;
@@ -1725,7 +1739,7 @@ export function createGlobalModelSettingsController({
       load({ preferredPipelineId: selectedPipelineId });
     });
 
-    const saveBtn = el(doc, 'button', 'ms-btn is-primary', saving ? '儲存中…' : '儲存全域設定');
+    const saveBtn = el(doc, 'button', 'ms-btn is-primary', tr(saving ? 'ms.global.saving' : 'ms.global.save_btn'));
     saveBtn.type = 'button';
     saveBtn.dataset.action = 'ms-save';
     saveBtn.disabled = saving || loading || !dirty || isCorruptedReadOnly();
@@ -1735,7 +1749,7 @@ export function createGlobalModelSettingsController({
     const closeBtn = el(doc, 'button', 'ms-btn ms-icon-btn');
     closeBtn.type = 'button';
     closeBtn.dataset.action = 'ms-close';
-    closeBtn.setAttribute('aria-label', '關閉全域模型設定');
+    closeBtn.setAttribute('aria-label', tr('ms.global.close_aria'));
     closeBtn.append(makeModelIcon(doc, 'close', 14));
     closeBtn.addEventListener('click', () => requestClose({ force: false }));
 
@@ -1749,12 +1763,12 @@ export function createGlobalModelSettingsController({
       const bar = el(doc, 'div', 'ms-banner is-warn');
       bar.dataset.role = 'ms-unsaved-confirm';
       bar.setAttribute('role', 'alert');
-      bar.append(el(doc, 'span', null, '尚有未儲存的模型設定變更，確定要放棄並關閉嗎？'));
-      const stayBtn = el(doc, 'button', 'ms-btn ms-btn-xs', '繼續編輯');
+      bar.append(el(doc, 'span', null, tr('ms.global.confirm_close')));
+      const stayBtn = el(doc, 'button', 'ms-btn ms-btn-xs', tr('ms.global.confirm_stay'));
       stayBtn.type = 'button';
       stayBtn.dataset.action = 'ms-confirm-stay';
       stayBtn.addEventListener('click', () => { closeConfirmOpen = false; render(); });
-      const dropBtn = el(doc, 'button', 'ms-btn ms-btn-xs is-danger', '放棄變更並關閉');
+      const dropBtn = el(doc, 'button', 'ms-btn ms-btn-xs is-danger', tr('ms.global.confirm_drop_close'));
       dropBtn.type = 'button';
       dropBtn.dataset.action = 'ms-confirm-discard-close';
       dropBtn.addEventListener('click', () => requestClose({ force: true }));
@@ -1768,11 +1782,11 @@ export function createGlobalModelSettingsController({
       const bar = el(doc, 'div', 'ms-banner is-warn');
       bar.dataset.role = 'ms-reload-confirm';
       bar.setAttribute('role', 'alert');
-      bar.append(el(doc, 'span', null, '重新載入將覆蓋目前尚未儲存的修改，確定繼續嗎？'));
-      const stayBtn = el(doc, 'button', 'ms-btn ms-btn-xs', '取消');
+      bar.append(el(doc, 'span', null, tr('ms.global.confirm_reload')));
+      const stayBtn = el(doc, 'button', 'ms-btn ms-btn-xs', tr('ms.fb.cancel'));
       stayBtn.type = 'button';
       stayBtn.addEventListener('click', () => { reloadConfirmOpen = false; render(); });
-      const goBtn = el(doc, 'button', 'ms-btn ms-btn-xs is-danger', '放棄修改並重載');
+      const goBtn = el(doc, 'button', 'ms-btn ms-btn-xs is-danger', tr('ms.global.confirm_drop_reload'));
       goBtn.type = 'button';
       goBtn.dataset.action = 'ms-confirm-reload';
       goBtn.addEventListener('click', () => load({ preferredPipelineId: selectedPipelineId }));
@@ -1787,7 +1801,7 @@ export function createGlobalModelSettingsController({
       bar.dataset.role = 'ms-conflict-banner';
       bar.setAttribute('role', 'alert');
       bar.append(makeModelIcon(doc, 'alert', 14), el(doc, 'span', null, conflictMessage));
-      const refreshLatest = el(doc, 'button', 'ms-btn ms-btn-xs is-primary', '重新載入最新設定');
+      const refreshLatest = el(doc, 'button', 'ms-btn ms-btn-xs is-primary', tr('ms.global.reload_latest'));
       refreshLatest.type = 'button';
       refreshLatest.dataset.action = 'ms-reload-latest';
       refreshLatest.addEventListener('click', () => load({ preferredPipelineId: selectedPipelineId }));
@@ -1819,15 +1833,15 @@ export function createGlobalModelSettingsController({
     // Scrollable Body
     const body = el(doc, 'div', 'ms-body');
     if (loading && !loadedSnapshot) {
-      body.append(el(doc, 'p', 'ms-muted ms-loading', '正在讀取全域模型設定…'));
+      body.append(el(doc, 'p', 'ms-muted ms-loading', tr('ms.global.loading_body')));
     } else {
       // Section 1: Global Default
       const defSec = el(doc, 'section', 'ms-section');
       defSec.dataset.section = 'global-default';
       const defHead = el(doc, 'div', 'ms-sec-head');
       defHead.append(
-        el(doc, 'h3', 'ms-sec-title', '全域保底預設（Global Default）'),
-        el(doc, 'span', 'ms-muted', '未單獨指定站點規則與任務覆蓋時一律套用'),
+        el(doc, 'h3', 'ms-sec-title', tr('ms.global.def_title')),
+        el(doc, 'span', 'ms-muted', tr('ms.global.def_sub')),
       );
 
       const defGrid = el(doc, 'div', 'ms-field-grid');
@@ -1851,12 +1865,12 @@ export function createGlobalModelSettingsController({
       };
 
       const rField = el(doc, 'div', 'ms-field');
-      rField.append(el(doc, 'span', 'ms-field-lbl', '預設主力執行器 (Runner)'));
+      rField.append(el(doc, 'span', 'ms-field-lbl', tr('ms.global.def_runner_lbl')));
       const defRunnerPicker = createComboPicker({
         doc,
         manager,
-        ariaLabel: '全域保底主力執行器',
-        placeholder: 'auto 或執行器 ID',
+        ariaLabel: tr('ms.global.def_runner_aria'),
+        placeholder: tr('ms.global.def_runner_ph'),
         suggestions: catalogHelper.runners,
         value: draftConfig.default.runner,
         disabled: readOnly,
@@ -1874,12 +1888,12 @@ export function createGlobalModelSettingsController({
       rField.append(defRunnerPicker.el);
 
       const mField = el(doc, 'div', 'ms-field');
-      mField.append(el(doc, 'span', 'ms-field-lbl', '預設主力模型 (Model)'));
+      mField.append(el(doc, 'span', 'ms-field-lbl', tr('ms.global.def_model_lbl')));
       defModelPicker = createComboPicker({
         doc,
         manager,
-        ariaLabel: '全域保底主力模型',
-        placeholder: 'default 或模型 ID',
+        ariaLabel: tr('ms.global.def_model_aria'),
+        placeholder: tr('ms.global.def_model_ph'),
         suggestions: catalogHelper.modelsFor(draftConfig.default.runner),
         value: draftConfig.default.model,
         disabled: readOnly,
@@ -1902,11 +1916,11 @@ export function createGlobalModelSettingsController({
       mField.append(defModelPicker.el);
 
       const eField = el(doc, 'div', 'ms-field');
-      eField.append(el(doc, 'span', 'ms-field-lbl', '預設推理強度 (Effort)'));
+      eField.append(el(doc, 'span', 'ms-field-lbl', tr('ms.global.def_effort_lbl')));
       defEffortSel = createCustomSelect({
         doc,
         manager,
-        ariaLabel: '全域保底推理強度',
+        ariaLabel: tr('ms.global.def_effort_aria'),
         options: catalogHelper.effortsFor(draftConfig.default.runner, draftConfig.default.model, draftConfig.default.effort),
         value: draftConfig.default.effort,
         disabled: readOnly,
@@ -1924,8 +1938,8 @@ export function createGlobalModelSettingsController({
 
       const fbTitle = el(doc, 'div', 'ms-subhead');
       fbTitle.append(
-        el(doc, 'strong', null, '全域保底備援降級鏈'),
-        el(doc, 'span', 'ms-muted', '主力額度不足或不可用時，依序由上而下嘗試（最多 8 層）'),
+        el(doc, 'strong', null, tr('ms.global.def_fb_title')),
+        el(doc, 'span', 'ms-muted', tr('ms.global.def_fb_sub')),
       );
       const defChain = buildFallbackChainEditor({
         doc,
@@ -1934,7 +1948,7 @@ export function createGlobalModelSettingsController({
         chain: draftConfig.default.fallback || [],
         primarySpec: draftConfig.default,
         disabled: readOnly,
-        scopeLabel: '全域保底',
+        scopeLabel: tr('ms.global.def_scope'),
         draftState: globalAddDraft,
         onChange(nextChain) {
           draftConfig.default.fallback = nextChain;
@@ -1950,10 +1964,12 @@ export function createGlobalModelSettingsController({
       const stSec = el(doc, 'section', 'ms-section');
       stSec.dataset.section = 'pipeline-stages';
       const stHead = el(doc, 'div', 'ms-sec-head');
-      const pipeTitle = activePipe ? `${activePipe.name || activePipe.label || activePipe.id} · 各站設定` : '流水線各站設定';
+      const pipeTitle = activePipe
+        ? tr('ms.global.stages_title', { name: activePipe.name || activePipe.label || activePipe.id })
+        : tr('ms.global.stages_title_fallback');
       stHead.append(
         el(doc, 'h3', 'ms-sec-title', pipeTitle),
-        el(doc, 'span', 'ms-badge is-neutral mono', `${stages.length} 個派工站`),
+        el(doc, 'span', 'ms-badge is-neutral mono', tr('ms.global.stages_count', { n: stages.length })),
       );
 
       const table = el(doc, 'div', 'ms-stage-table');
@@ -1983,12 +1999,12 @@ export function createGlobalModelSettingsController({
         appendFallbackSummaryNodes(doc, colFb, preview);
 
         const colSrc = el(doc, 'div', 'ms-stage-col is-source');
-        const srcBadge = el(doc, 'span', 'ms-badge ' + (preview.isCustom ? 'is-accent' : 'is-neutral'), preview.isCustom ? '此站專屬' : '沿用保底');
+        const srcBadge = el(doc, 'span', 'ms-badge ' + (preview.isCustom ? 'is-accent' : 'is-neutral'), tr(preview.isCustom ? 'ms.global.badge_custom' : 'ms.global.badge_inherit'));
         srcBadge.dataset.role = 'stage-source';
         colSrc.append(srcBadge);
 
         const colActs = el(doc, 'div', 'ms-stage-col is-acts');
-        const editBtn = el(doc, 'button', 'ms-btn ms-btn-xs', isExpanded ? '收合' : '編輯');
+        const editBtn = el(doc, 'button', 'ms-btn ms-btn-xs', tr(isExpanded ? 'ms.global.stage_collapse' : 'ms.global.stage_edit'));
         editBtn.type = 'button';
         editBtn.dataset.action = 'stage-edit';
         editBtn.dataset.stageKey = st.key;
@@ -1998,7 +2014,7 @@ export function createGlobalModelSettingsController({
           render();
         });
 
-        const resetBtn = el(doc, 'button', 'ms-btn ms-btn-xs', '還原保底');
+        const resetBtn = el(doc, 'button', 'ms-btn ms-btn-xs', tr('ms.global.stage_reset'));
         resetBtn.type = 'button';
         resetBtn.dataset.action = 'stage-reset';
         resetBtn.dataset.stageKey = st.key;
@@ -2027,7 +2043,7 @@ export function createGlobalModelSettingsController({
       const currentKeys = new Set(stages.map((s) => s.key));
       const extraKeys = Object.keys(draftConfig.stages || {}).filter((k) => !currentKeys.has(k)).sort();
       if (extraKeys.length > 0) {
-        const extraNote = el(doc, 'p', 'ms-muted ms-extra-stages', `另有 ${extraKeys.length} 個其他流水線站點規則保留中：${extraKeys.join('、')}`);
+        const extraNote = el(doc, 'p', 'ms-muted ms-extra-stages', tr('ms.global.extra_stages', { n: extraKeys.length, keys: extraKeys.join(getLang() === 'en' ? ', ' : '、') }));
         stSec.append(extraNote);
       }
 
@@ -2036,7 +2052,7 @@ export function createGlobalModelSettingsController({
 
     // Footer status strip
     const foot = el(doc, 'footer', 'ms-foot');
-    const stText = el(doc, 'span', 'ms-status', backgroundUpdateNotice || statusMessage || (dirty ? '變更尚未儲存；套用後所有沿用全域的任務將立即同步。' : '修改全域設定後，所有沿用全域的任務與派工將立即生效。'));
+    const stText = el(doc, 'span', 'ms-status', backgroundUpdateNotice || statusMessage || tr(dirty ? 'ms.global.foot_dirty' : 'ms.global.foot_clean'));
     stText.setAttribute('aria-live', 'polite');
     foot.append(stText);
 
@@ -2065,6 +2081,7 @@ export function createGlobalModelSettingsController({
     },
     close: (opts) => requestClose(opts),
     reload: (opts = {}) => load({ preferredPipelineId: selectedPipelineId, ...opts }),
+    rerender: () => { if (dialogEl.open) render(); },
     isOpen: () => Boolean(dialogEl.open),
     isDirty: () => dirty,
     getState: () => ({
@@ -2197,15 +2214,15 @@ export function createTaskModelTabController({
       if (list.length === 0) {
         return {
           rule: null,
-          error: `${scopeLabel}選擇了「自訂備援鏈」但尚未加入任何備援候選；請加入候選或改選「沿用／停用備援」`,
+          error: tr('ms.task.val_fb_empty', { scope: scopeLabel }),
         };
       }
       if (list.length > MAX_FALLBACK_ITEMS) {
-        return { rule: null, error: `${scopeLabel}備援鏈超過 8 層上限` };
+        return { rule: null, error: tr('ms.task.val_fb_limit', { scope: scopeLabel }) };
       }
       for (const fb of list) {
         const fbErr = validateModelSpec(fb, { allowPartial: false });
-        if (fbErr) return { rule: null, error: `${scopeLabel}備援項目：${fbErr}` };
+        if (fbErr) return { rule: null, error: tr('ms.task.val_fb_item', { scope: scopeLabel, err: fbErr }) };
       }
       out.fallback = list.map((x) => ({ runner: x.runner.trim(), model: x.model.trim(), effort: x.effort }));
     }
@@ -2286,15 +2303,15 @@ export function createTaskModelTabController({
   function taskPipeline() {
     const pid = taskData?.effective_model_config?.pipeline_id;
     const pipes = Array.isArray(pipelinesState?.pipelines) ? pipelinesState.pipelines : [];
-    return pipes.find((p) => p.id === pid) || pipes.find((p) => p.id === pipelinesState?.default_pipeline) || pipes[0] || null;
+    const found = pipes.find((p) => p.id === pid) || pipes.find((p) => p.id === pipelinesState?.default_pipeline) || pipes[0] || null;
+    return found ? localizeBuiltinPipeline(found) : null;
   }
 
   function stageLabel(stageKey) {
     const pipe = taskPipeline();
     const found = (pipe?.stages || []).find((s) => s.key === stageKey);
     if (found) return found.label || found.name || found.key;
-    const map = { dispatch: '派工', spec: '規劃', dev: '開發', test: '測試', review: '審查', deploy: '部署', done: '交付' };
-    return map[stageKey] || stageKey || '預設';
+    return i18nStageLabel(stageKey) || stageKey || (getLang() === 'en' ? 'Default' : '預設');
   }
 
   function ensureStageDraft(sk) {
@@ -2313,7 +2330,7 @@ export function createTaskModelTabController({
     errorMsg = '';
     conflictMsg = '';
 
-    const defBuilt = draftToRule(draftDefault, '任務通用預設');
+    const defBuilt = draftToRule(draftDefault, tr('ms.task.default_scope_lbl'));
     if (defBuilt.error) {
       errorMsg = defBuilt.error;
       render();
@@ -2324,7 +2341,7 @@ export function createTaskModelTabController({
       if (!STAGE_KEY_RE.test(sk)) continue;
       const sd = draftStages[sk];
       if (!hasAnyDraftValue(sd)) continue;
-      const built = draftToRule(sd, `站點 ${sk}`);
+      const built = draftToRule(sd, tr('ms.task.stage_scope_lbl', { key: sk }));
       if (built.error) {
         errorMsg = built.error;
         render();
@@ -2336,14 +2353,14 @@ export function createTaskModelTabController({
     }
 
     if (Object.keys(defBuilt.rule).length === 0 && Object.keys(stagesPayload).length === 0) {
-      errorMsg = '請至少設定一項模型、強度或備援覆蓋，或點選「還原為全域預設」。';
+      errorMsg = tr('ms.task.val_need_one');
       render();
       return;
     }
 
     const myWriteSeq = ++activeWriteSeq;
     saving = true;
-    statusMsg = '儲存覆蓋設定中…';
+    statusMsg = tr('ms.task.saving');
     render();
     const writeTaskId = taskData.id;
     const expectedRev = draftBaseRevision !== null ? draftBaseRevision : Number(taskData.task_model_config?.revision ?? 0);
@@ -2372,24 +2389,24 @@ export function createTaskModelTabController({
       taskAddDrafts.clear();
       deferredTaskUpdate = null;
       hydrateDraftFromTask(taskData);
-      statusMsg = '已儲存此任務的自訂覆蓋設定';
+      statusMsg = tr('ms.task.saved');
       render();
-      onNotice(`已更新任務 ${writeTaskId} 模型覆蓋`);
+      onNotice(tr('ms.task.saved_notice', { id: writeTaskId }));
       await Promise.resolve(onTaskUpdated(taskData, res));
       if (myWriteSeq !== activeWriteSeq || taskData?.id !== writeTaskId) return;
-      statusMsg = '已儲存此任務的自訂覆蓋設定';
+      statusMsg = tr('ms.task.saved');
     } catch (err) {
       if (myWriteSeq !== activeWriteSeq || taskData?.id !== writeTaskId) return;
       statusMsg = '';
       if (err?.code === 'revision_conflict' || err?.status === 409) {
         if (err?.code === 'invalid_model_config') {
-          errorMsg = DIAGNOSTIC_LABELS.invalid_task_model_config;
+          errorMsg = tr('ms.diag.invalid_task_model_config');
         } else {
-          conflictMsg = '任務設定版本衝突：其他分頁或終端已更新此任務的模型設定，本次尚未寫入。';
+          conflictMsg = tr('ms.task.conflict');
           pendingReqId = null;
         }
       } else {
-        errorMsg = err?.message || '儲存任務模型設定失敗';
+        errorMsg = err?.message || tr('ms.task.save_err');
         if (err?.code !== 'busy') pendingReqId = null;
       }
     } finally {
@@ -2410,7 +2427,7 @@ export function createTaskModelTabController({
       taskAddDrafts.clear();
       deferredTaskUpdate = null;
       hydrateDraftFromTask(taskData);
-      statusMsg = '已切回沿用全域預設';
+      statusMsg = tr('ms.task.switched_inherit');
       render();
       return;
     }
@@ -2418,7 +2435,7 @@ export function createTaskModelTabController({
     saving = true;
     errorMsg = '';
     conflictMsg = '';
-    statusMsg = '正在還原為全域預設…';
+    statusMsg = tr('ms.task.restoring');
     render();
     const writeTaskId = taskData.id;
     const expectedRev = draftBaseRevision !== null ? draftBaseRevision : Number(taskData.task_model_config?.revision ?? 0);
@@ -2442,19 +2459,19 @@ export function createTaskModelTabController({
       taskAddDrafts.clear();
       deferredTaskUpdate = null;
       hydrateDraftFromTask(taskData);
-      statusMsg = '已還原為沿用全域預設，後續將自動同步全域變更';
+      statusMsg = tr('ms.task.restored');
       render();
-      onNotice(`任務 ${writeTaskId} 已還原為全域模型預設`);
+      onNotice(tr('ms.task.restored_notice', { id: writeTaskId }));
       await Promise.resolve(onTaskUpdated(taskData, res));
       if (myWriteSeq !== activeWriteSeq || taskData?.id !== writeTaskId) return;
-      statusMsg = '已還原為沿用全域預設，後續將自動同步全域變更';
+      statusMsg = tr('ms.task.restored');
     } catch (err) {
       if (myWriteSeq !== activeWriteSeq || taskData?.id !== writeTaskId) return;
       statusMsg = '';
       if (err?.code === 'revision_conflict' || err?.status === 409) {
-        conflictMsg = '任務設定版本衝突：請先重新載入最新任務資料後再還原。';
+        conflictMsg = tr('ms.task.restore_conflict');
       } else {
-        errorMsg = err?.message || '還原全域預設失敗';
+        errorMsg = err?.message || tr('ms.task.restore_err');
       }
     } finally {
       if (myWriteSeq === activeWriteSeq && taskData?.id === writeTaskId) {
@@ -2473,13 +2490,13 @@ export function createTaskModelTabController({
     });
 
     const summary = el(doc, 'summary', 'ms-advanced-summary');
-    summary.append(el(doc, 'span', null, '進階與歷史紀錄'));
+    summary.append(el(doc, 'span', null, tr('ms.task.adv_summary')));
     const lockedCount = LEGACY_SEGS.filter((s) => t.routes?.[s]?.locked && t.routes?.[s]?.snapshot).length;
     const curStage = currentStageKey(t);
     const otherStageCount = Object.keys(draftStages).filter((k) => k !== curStage && hasAnyDraftValue(draftStages[k])).length;
     const hintParts = [];
-    if (lockedCount > 0) hintParts.push(`${lockedCount} 筆已鎖定快照`);
-    if (otherStageCount > 0) hintParts.push(`${otherStageCount} 站額外覆蓋`);
+    if (lockedCount > 0) hintParts.push(tr('ms.task.adv_locked_cnt', { n: lockedCount }));
+    if (otherStageCount > 0) hintParts.push(tr('ms.task.adv_other_cnt', { n: otherStageCount }));
     if (hintParts.length) summary.append(el(doc, 'span', 'ms-muted ms-adv-hint', hintParts.join(' · ')));
     details.append(summary);
 
@@ -2493,10 +2510,8 @@ export function createTaskModelTabController({
     if (otherStages.length > 0) {
       const sec = el(doc, 'section', 'ms-adv-block');
       sec.append(
-        el(doc, 'h4', 'ms-adv-title', '其他站點單獨覆蓋（選用）'),
-        el(doc, 'p', 'ms-muted', uiMode === 'override'
-          ? '僅寫入對應站點的 stages[key]，不會影響任務通用預設或其他站點。'
-          : '切換至「針對此任務自訂覆蓋」後，可針對不同站點單獨指定模型。'),
+        el(doc, 'h4', 'ms-adv-title', tr('ms.task.adv_other_title')),
+        el(doc, 'p', 'ms-muted', tr(uiMode === 'override' ? 'ms.task.adv_other_on' : 'ms.task.adv_other_off')),
       );
       if (uiMode === 'override') {
         const list = el(doc, 'div', 'ms-adv-stage-list');
@@ -2518,13 +2533,13 @@ export function createTaskModelTabController({
               nextEff = pickEffortForModel(modelEffs, curEff);
               if (draftStages[st.key]) draftStages[st.key].effort = nextEff;
             }
-            es.setOptions([{ value: '', label: '沿用' }, ...modelEffs], nextEff);
+            es.setOptions([{ value: '', label: tr('ms.task.adv_inherit_opt') }, ...modelEffs], nextEff);
           };
           const rp = createComboPicker({
             doc,
             manager,
-            ariaLabel: `${st.label || st.key} 覆蓋執行器`,
-            placeholder: '留空沿用',
+            ariaLabel: tr('ms.task.adv_stage_runner_aria', { stage: st.label || st.key }),
+            placeholder: tr('ms.task.adv_inherit_ph'),
             suggestions: catalogHelper.runners,
             value: sr.runner || '',
             disabled: readOnly,
@@ -2541,8 +2556,8 @@ export function createTaskModelTabController({
           mp = createComboPicker({
             doc,
             manager,
-            ariaLabel: `${st.label || st.key} 覆蓋模型`,
-            placeholder: '留空沿用',
+            ariaLabel: tr('ms.task.adv_stage_model_aria', { stage: st.label || st.key }),
+            placeholder: tr('ms.task.adv_inherit_ph'),
             suggestions: catalogHelper.modelsFor(sr.runner || ''),
             value: sr.model || '',
             disabled: readOnly,
@@ -2565,8 +2580,8 @@ export function createTaskModelTabController({
           es = createCustomSelect({
             doc,
             manager,
-            ariaLabel: `${st.label || st.key} 覆蓋強度`,
-            options: [{ value: '', label: '沿用' }, ...catalogHelper.effortsFor(sr.runner || '', sr.model || '', sr.effort || '')],
+            ariaLabel: tr('ms.task.adv_stage_effort_aria', { stage: st.label || st.key }),
+            options: [{ value: '', label: tr('ms.task.adv_inherit_opt') }, ...catalogHelper.effortsFor(sr.runner || '', sr.model || '', sr.effort || '')],
             value: sr.effort || '',
             disabled: readOnly,
             dataset: { field: `tm-stage-${st.key}-effort` },
@@ -2588,28 +2603,28 @@ export function createTaskModelTabController({
 
     // 2. Launch hints & revision metadata
     const metaSec = el(doc, 'section', 'ms-adv-block');
-    metaSec.append(el(doc, 'h4', 'ms-adv-title', '派工參數與版本資訊'));
+    metaSec.append(el(doc, 'h4', 'ms-adv-title', tr('ms.task.adv_meta_title')));
     const dl = el(doc, 'dl', 'ms-adv-dl');
     const appendDl = (k, v) => {
       dl.append(el(doc, 'dt', null, k), el(doc, 'dd', 'mono', v || '—'));
     };
-    appendDl('流水線 / 站點', `${eff.pipeline_id || '—'} / ${eff.stage_key || '—'}`);
-    appendDl('有效指紋', eff.config_revision || '—');
-    appendDl('任務設定版本', `r${t.task_model_config?.revision ?? 0}`);
-    appendDl('全域設定版本', `r${t.global_model_config?.revision ?? 0}`);
-    appendDl('主力啟動參數', hints.argv?.length ? hints.argv.join(' ') : (eff.dispatchable ? '（由執行器自動解析）' : '（非派工狀態）'));
+    appendDl(tr('ms.task.adv_dt_pipe'), `${eff.pipeline_id || '—'} / ${eff.stage_key || '—'}`);
+    appendDl(tr('ms.task.adv_dt_fp'), eff.config_revision || '—');
+    appendDl(tr('ms.task.adv_dt_trev'), `r${t.task_model_config?.revision ?? 0}`);
+    appendDl(tr('ms.task.adv_dt_grev'), `r${t.global_model_config?.revision ?? 0}`);
+    appendDl(tr('ms.task.adv_dt_argv'), hints.argv?.length ? hints.argv.join(' ') : tr(eff.dispatchable ? 'ms.task.adv_argv_auto' : 'ms.task.adv_argv_nondisp'));
     const orcaLaunch = eff.orca_launch || t.orca_launch || null;
     if (orcaLaunch) {
       const argsStr = Array.isArray(orcaLaunch.cli_args) && orcaLaunch.cli_args.length
         ? orcaLaunch.cli_args.join(' ')
-        : '（auto / 不附加旗標）';
-      appendDl('Orca 派工參數', argsStr);
+        : tr('ms.task.adv_orca_auto');
+      appendDl(tr('ms.task.adv_dt_orca'), argsStr);
     }
     if (eff.execution_receipt) {
       const r = eff.execution_receipt;
       const matchesCurrent = r.config_revision === eff.config_revision && r.stage_key === eff.stage_key;
       const core = `${describeExecutionStatus(r.status).label}${r.runner && r.model ? ` · ${formatSpecShort(r)}` : ''}${r.reason ? ` (${r.reason})` : ''}`;
-      appendDl('最近執行回執', matchesCurrent ? core : `歷史回執（不符目前設定版本）：${core}`);
+      appendDl(tr('ms.task.adv_dt_receipt'), matchesCurrent ? core : tr('ms.task.adv_receipt_hist', { core }));
     }
     metaSec.append(dl);
     content.append(metaSec);
@@ -2617,7 +2632,7 @@ export function createTaskModelTabController({
     // 3. Locked model_claim snapshots & legacy 3-segment routing / quota diagnostics
     // Honest wording: a model_claim lock is NOT a verified execution receipt; needs_manual is NOT fallback adoption.
     const legacySec = el(doc, 'section', 'ms-adv-block');
-    legacySec.append(el(doc, 'h4', 'ms-adv-title', '已鎖定快照與舊版三段路由紀錄'));
+    legacySec.append(el(doc, 'h4', 'ms-adv-title', tr('ms.task.adv_legacy_title')));
     const ul = el(doc, 'ul', 'ms-adv-list');
     for (const seg of LEGACY_SEGS) {
       const r = t.routes?.[seg];
@@ -2628,45 +2643,55 @@ export function createTaskModelTabController({
       li.dataset.legacySeg = seg;
 
       const top = el(doc, 'div', 'ms-adv-item-top');
-      top.append(el(doc, 'strong', null, `${LEGACY_SEG_ZH[seg]}（${seg}）`));
+      const segTitle = getLang() === 'en' ? `${tr(`ms.task.adv_seg_${seg}`)} (${seg})` : `${LEGACY_SEG_ZH[seg]}（${seg}）`;
+      top.append(el(doc, 'strong', null, segTitle));
       if (r?.locked && r?.snapshot) {
-        top.append(el(doc, 'span', 'ms-badge is-neutral', fb?.needs_manual ? '需人工處理' : '已鎖定快照'));
+        top.append(el(doc, 'span', 'ms-badge is-neutral', tr(fb?.needs_manual ? 'ms.task.adv_needs_manual' : 'ms.task.adv_locked')));
       }
       if (par) {
-        top.append(el(doc, 'span', 'ms-chip', `平行：${PAR_ZH[par.value] || par.value}（${PAR_SRC_ZH[par.source] || par.source}）`));
+        const pVal = Object.prototype.hasOwnProperty.call(PAR_ZH, par.value) ? tr(`ms.task.par.${par.value}`) : par.value;
+        const pSrc = Object.prototype.hasOwnProperty.call(PAR_SRC_ZH, par.source) ? tr(`ms.task.parsrc.${par.source}`) : par.source;
+        top.append(el(doc, 'span', 'ms-chip', tr('ms.task.adv_par', { val: pVal, src: pSrc })));
       }
       li.append(top);
 
       if (r?.locked && r?.snapshot) {
         let snapText = '';
         if (fb && fb.needs_manual) {
-          snapText = `已鎖定領取（需人工處理）：${fb.effective_label || r.snapshot.label}${fb.requested_label ? `（原：${fb.requested_label}）` : ''}；待確認額度與執行回執`;
+          snapText = tr('ms.task.adv_snap_manual', {
+            eff: fb.effective_label || r.snapshot.label,
+            req: fb.requested_label ? tr('ms.task.adv_snap_req', { req: fb.requested_label }) : '',
+          });
         } else if (fb && fb.used) {
-          snapText = `已鎖定領取備援候選（待執行回執確認）：${fb.effective_label}（原：${fb.requested_label}）`;
+          snapText = tr('ms.task.adv_snap_fb', { eff: fb.effective_label, req: fb.requested_label });
         } else {
-          snapText = `已鎖定領取（待執行回執確認）：${r.snapshot.label}${r.snapshot.locked_at ? `（${formatTime(r.snapshot.locked_at)}）` : ''}`;
+          const atTxt = r.snapshot.locked_at
+            ? (getLang() === 'en' ? ` (${formatTime(r.snapshot.locked_at)})` : `（${formatTime(r.snapshot.locked_at)}）`)
+            : '';
+          snapText = tr('ms.task.adv_snap_plain', { label: r.snapshot.label, at: atTxt });
         }
         const snapEl = el(doc, 'p', 'ms-adv-line', snapText);
         snapEl.dataset.role = `legacy-snap-${seg}`;
         li.append(snapEl);
       } else if (r?.harness) {
-        li.append(el(doc, 'p', 'ms-adv-line mono', `舊表紀錄：${r.harness} / ${r.model || '—'} / ${r.effort || '—'}（${r.origin || 'default'}）`));
+        li.append(el(doc, 'p', 'ms-adv-line mono', tr('ms.task.adv_legacy_row', { h: r.harness, m: r.model || '—', e: r.effort || '—', origin: r.origin || 'default' })));
       } else {
-        li.append(el(doc, 'p', 'ms-muted', '無舊版三段覆寫紀錄'));
+        li.append(el(doc, 'p', 'ms-muted', tr('ms.task.adv_legacy_none')));
       }
 
       if (r?.claim_error) {
-        li.append(el(doc, 'p', 'ms-inline-error', `領取受阻：${r.claim_error}`));
+        li.append(el(doc, 'p', 'ms-inline-error', tr('ms.task.adv_claim_err', { err: r.claim_error })));
       }
       if (r?.selectable === false && r?.blocked_code) {
-        li.append(el(doc, 'p', 'ms-inline-error', `目錄狀態：${r.blocked_code}`));
+        li.append(el(doc, 'p', 'ms-inline-error', tr('ms.task.adv_cat_err', { err: r.blocked_code })));
       }
       if (evalInfo && Array.isArray(evalInfo.candidates) && evalInfo.candidates.length > 0) {
         const evalLine = evalInfo.candidates.map((c) => {
-          const q = c.quota ? ` · 額度 ${QUOTA_ZH[c.quota.state] || c.quota.state}` : '';
+          const qState = c.quota ? (Object.prototype.hasOwnProperty.call(QUOTA_ZH, c.quota.state) ? tr(`quota.state.${c.quota.state}`) : c.quota.state) : '';
+          const q = c.quota ? tr('ms.task.adv_eval_q', { state: qState }) : '';
           return `#${c.index} ${c.label}${q}`;
-        }).join('；');
-        li.append(el(doc, 'p', 'ms-muted ms-adv-eval', `最近額度判讀：${evalLine}`));
+        }).join(getLang() === 'en' ? '; ' : '；');
+        li.append(el(doc, 'p', 'ms-muted ms-adv-eval', tr('ms.task.adv_eval', { list: evalLine })));
       }
       ul.append(li);
     }
@@ -2716,16 +2741,16 @@ export function createTaskModelTabController({
       const bar = el(doc, 'div', 'ms-banner is-warn');
       bar.dataset.role = 'tm-unsaved-confirm';
       bar.setAttribute('role', 'alert');
-      bar.append(el(doc, 'span', null, '此任務的模型設定尚有未儲存變更，確定要放棄並離開嗎？'));
+      bar.append(el(doc, 'span', null, tr('ms.task.unsaved_confirm')));
       const acts = el(doc, 'div', 'ms-banner-acts');
-      const stayBtn = el(doc, 'button', 'ms-btn ms-btn-xs', '繼續編輯');
+      const stayBtn = el(doc, 'button', 'ms-btn ms-btn-xs', tr('ms.global.confirm_stay'));
       stayBtn.type = 'button';
       stayBtn.dataset.action = 'tm-confirm-stay';
       stayBtn.addEventListener('click', () => {
         pendingLeaveAction = null;
         render();
       });
-      const leaveBtn = el(doc, 'button', 'ms-btn ms-btn-xs is-danger', '放棄變更並離開');
+      const leaveBtn = el(doc, 'button', 'ms-btn ms-btn-xs is-danger', tr('ms.task.discard_leave'));
       leaveBtn.type = 'button';
       leaveBtn.dataset.action = 'tm-confirm-discard-leave';
       leaveBtn.addEventListener('click', () => {
@@ -2746,7 +2771,7 @@ export function createTaskModelTabController({
       bar.dataset.role = 'tm-stale-banner';
       bar.setAttribute('role', 'alert');
       bar.append(makeModelIcon(doc, 'alert', 14), el(doc, 'span', null, staleRevNotice));
-      const relBtn = el(doc, 'button', 'ms-btn ms-btn-xs', '放棄草稿並重載');
+      const relBtn = el(doc, 'button', 'ms-btn ms-btn-xs', tr('ms.task.discard_reload'));
       relBtn.type = 'button';
       relBtn.dataset.action = 'tm-reload-latest';
       relBtn.addEventListener('click', () => onTaskUpdated(null, { forceReload: true }));
@@ -2775,7 +2800,7 @@ export function createTaskModelTabController({
       bar.dataset.role = 'tm-conflict-banner';
       bar.setAttribute('role', 'alert');
       bar.append(makeModelIcon(doc, 'alert', 14), el(doc, 'span', null, conflictMsg));
-      const relBtn = el(doc, 'button', 'ms-btn ms-btn-xs is-primary', '重新載入任務設定');
+      const relBtn = el(doc, 'button', 'ms-btn ms-btn-xs is-primary', tr('ms.task.reload_task'));
       relBtn.type = 'button';
       relBtn.dataset.action = 'tm-reload-latest';
       relBtn.addEventListener('click', () => onTaskUpdated(null, { forceReload: true }));
@@ -2797,7 +2822,7 @@ export function createTaskModelTabController({
 
     const heroTop = el(doc, 'div', 'ms-eff-top');
     const heroBadges = el(doc, 'div', 'ms-eff-badges');
-    const stagePill = el(doc, 'span', 'ms-badge is-neutral', `站點：${stageLabel(eff.stage_key)}（${eff.stage_key || '—'}）`);
+    const stagePill = el(doc, 'span', 'ms-badge is-neutral', tr('ms.task.stage_pill', { label: stageLabel(eff.stage_key), key: eff.stage_key || '—' }));
     stagePill.dataset.role = 'eff-stage';
     const srcBadge = el(doc, 'span', `ms-badge is-${srcMeta.tone}`, srcMeta.label);
     srcBadge.dataset.role = 'eff-source';
@@ -2809,7 +2834,7 @@ export function createTaskModelTabController({
     const openGlobalBtn = el(doc, 'button', 'ms-btn ms-btn-xs');
     openGlobalBtn.type = 'button';
     openGlobalBtn.dataset.action = 'open-global-settings';
-    openGlobalBtn.append(makeModelIcon(doc, 'sliders', 12), el(doc, 'span', null, '開啟全域設定'));
+    openGlobalBtn.append(makeModelIcon(doc, 'sliders', 12), el(doc, 'span', null, tr('ms.task.open_global')));
     openGlobalBtn.addEventListener('click', () => onOpenGlobal({ pipelineId: eff.pipeline_id, trigger: openGlobalBtn }));
 
     heroTop.append(heroBadges, openGlobalBtn);
@@ -2817,15 +2842,15 @@ export function createTaskModelTabController({
     const heroGrid = el(doc, 'div', 'ms-eff-grid');
     const primBox = el(doc, 'div', 'ms-eff-cell');
     primBox.append(
-      el(doc, 'span', 'ms-eff-lbl', '目前生效主力模型'),
+      el(doc, 'span', 'ms-eff-lbl', tr('ms.task.eff_primary_lbl')),
       el(doc, 'strong', 'ms-eff-val mono', formatSpecShort(eff.effective_model)),
     );
     const fbBox = el(doc, 'div', 'ms-eff-cell');
-    fbBox.append(el(doc, 'span', 'ms-eff-lbl', '備援降級鏈'));
+    fbBox.append(el(doc, 'span', 'ms-eff-lbl', tr('ms.task.eff_fb_lbl')));
     const fbRow = el(doc, 'div', 'ms-eff-fb-chips');
     const effFb = Array.isArray(eff.effective_fallback) ? eff.effective_fallback : [];
     if (effFb.length === 0) {
-      fbRow.append(el(doc, 'span', 'ms-muted', '未啟用備援（主力不可用時不降級）'));
+      fbRow.append(el(doc, 'span', 'ms-muted', tr('ms.task.eff_fb_none')));
     } else {
       effFb.forEach((item, idx) => {
         fbRow.append(el(doc, 'span', 'ms-chip mono', `#${idx + 1} ${formatSpecShort(item)}`));
@@ -2841,11 +2866,11 @@ export function createTaskModelTabController({
       && eff.execution_receipt.stage_key === eff.stage_key,
     );
     if (!eff.dispatchable) {
-      hero.append(el(doc, 'p', 'ms-muted ms-eff-note', '此任務目前非派工狀態（已結案或位於終點站），以下為預覽設定。'));
+      hero.append(el(doc, 'p', 'ms-muted ms-eff-note', tr('ms.task.eff_nondisp')));
     } else if (receiptMatches && (eff.execution_status === 'adopted' || eff.execution_status === 'fallback_used')) {
-      hero.append(el(doc, 'p', 'ms-eff-note', `執行器回報：${execMeta.label}（${formatSpecShort(eff.execution_receipt)}）`));
+      hero.append(el(doc, 'p', 'ms-eff-note', tr('ms.task.eff_receipt_ok', { label: execMeta.label, spec: formatSpecShort(eff.execution_receipt) })));
     } else {
-      hero.append(el(doc, 'p', 'ms-muted ms-eff-note', '設定已生效，尚未收到匹配此版本的執行器採用回執。'));
+      hero.append(el(doc, 'p', 'ms-muted ms-eff-note', tr('ms.task.eff_receipt_none')));
     }
     root.append(hero);
 
@@ -2853,9 +2878,9 @@ export function createTaskModelTabController({
     const modeWrap = el(doc, 'section', 'ms-mode-section');
     const seg = el(doc, 'div', 'ms-mode-seg');
     seg.setAttribute('role', 'group');
-    seg.setAttribute('aria-label', '任務模型設定模式');
+    seg.setAttribute('aria-label', tr('ms.task.mode_aria'));
 
-    const inheritBtn = el(doc, 'button', 'ms-mode-btn' + (uiMode === 'inherit' ? ' is-active' : ''), '沿用全域預設（預設）');
+    const inheritBtn = el(doc, 'button', 'ms-mode-btn' + (uiMode === 'inherit' ? ' is-active' : ''), tr('ms.task.mode_inherit'));
     inheritBtn.type = 'button';
     inheritBtn.dataset.mode = 'inherit';
     inheritBtn.disabled = saving;
@@ -2874,7 +2899,7 @@ export function createTaskModelTabController({
       render();
     });
 
-    const overrideBtn = el(doc, 'button', 'ms-mode-btn' + (uiMode === 'override' ? ' is-active' : ''), '針對此任務自訂覆蓋');
+    const overrideBtn = el(doc, 'button', 'ms-mode-btn' + (uiMode === 'override' ? ' is-active' : ''), tr('ms.task.mode_override'));
     overrideBtn.type = 'button';
     overrideBtn.dataset.mode = 'override';
     overrideBtn.disabled = saving || isCorruptedReadOnly();
@@ -2895,21 +2920,21 @@ export function createTaskModelTabController({
       const box = el(doc, 'div', 'ms-inherit-box');
       box.dataset.role = 'tm-inherit-panel';
       const gp = resolveGlobalPreviewForTask(t);
-      const srcWord = gp.isCustom ? '全域站點設定' : '全域保底預設';
+      const srcWord = tr(gp.isCustom ? 'ms.task.inherit_src_stage' : 'ms.task.inherit_src_default');
       box.append(
-        el(doc, 'p', 'ms-inherit-lead', `目前將由「${srcWord}」決定本任務的執行模型。修改全域設定時，此任務將自動同步生效。`),
+        el(doc, 'p', 'ms-inherit-lead', tr('ms.task.inherit_lead', { src: srcWord })),
       );
       const summary = el(doc, 'div', 'ms-inherit-summary');
       summary.append(
-        el(doc, 'span', 'ms-chip mono', `全域主力：${formatSpecShort(gp.primary)}`),
-        el(doc, 'span', 'ms-chip mono', gp.fallback.length ? `全域備援：${gp.fallback.map(formatSpecShort).join(' → ')}` : '全域備援：無'),
+        el(doc, 'span', 'ms-chip mono', tr('ms.task.inherit_primary', { spec: formatSpecShort(gp.primary) })),
+        el(doc, 'span', 'ms-chip mono', gp.fallback.length ? tr('ms.task.inherit_fb', { list: gp.fallback.map(formatSpecShort).join(' → ') }) : tr('ms.task.inherit_fb_none')),
       );
       box.append(summary);
 
       if (isServerOverride) {
         const legacyNotice = el(doc, 'div', 'ms-legacy-restore');
-        legacyNotice.append(el(doc, 'span', null, '此任務目前受舊版或自訂覆蓋影響，尚未自動同步全域設定。'));
-        const restoreBtn = el(doc, 'button', 'ms-btn is-primary', '還原為全域預設');
+        legacyNotice.append(el(doc, 'span', null, tr('ms.task.legacy_restore_note')));
+        const restoreBtn = el(doc, 'button', 'ms-btn is-primary', tr('ms.task.restore_btn'));
         restoreBtn.type = 'button';
         restoreBtn.dataset.action = 'tm-restore-inherit';
         restoreBtn.disabled = readOnly;
@@ -2935,13 +2960,13 @@ export function createTaskModelTabController({
       // Scope selector: isolate single-stage edits from task-wide default (H1)
       if (curStage) {
         const scopeRow = el(doc, 'div', 'ms-scope-row');
-        scopeRow.append(el(doc, 'span', 'ms-field-lbl', '覆蓋作用範圍'));
+        scopeRow.append(el(doc, 'span', 'ms-field-lbl', tr('ms.task.scope_lbl')));
         const scopeSeg = el(doc, 'div', 'ms-seg');
         scopeSeg.setAttribute('role', 'group');
-        scopeSeg.setAttribute('aria-label', '任務覆蓋作用範圍');
+        scopeSeg.setAttribute('aria-label', tr('ms.task.scope_aria'));
         for (const [sKey, sLabel] of [
-          ['stage', `僅此站（${stageLabel(curStage)} · ${curStage}）`],
-          ['default', '此任務通用預設（default）'],
+          ['stage', tr('ms.task.scope_stage', { label: stageLabel(curStage), key: curStage })],
+          ['default', tr('ms.task.scope_default')],
         ]) {
           const sb = el(doc, 'button', 'ms-seg-btn' + (activeScope === sKey ? ' is-active' : ''), sLabel);
           sb.type = 'button';
@@ -2979,7 +3004,7 @@ export function createTaskModelTabController({
         const curDraft = activeScope === 'stage' ? (draftStages[curStage] || emptyRuleDraft()) : draftDefault;
         const modelEffs = catalogHelper.effortsFor(runnerVal, modelVal, curDraft.effort, { includeCurrent });
         const opts = [
-          { value: '', label: `沿用（${inherited.primary.effort}）` },
+          { value: '', label: tr('ms.task.eff_inherit', { val: inherited.primary.effort }) },
           ...modelEffs,
         ];
         let nextEff = curDraft.effort;
@@ -2991,12 +3016,12 @@ export function createTaskModelTabController({
       };
 
       const rField = el(doc, 'div', 'ms-field');
-      rField.append(el(doc, 'span', 'ms-field-lbl', '主力執行器 (Runner)'));
+      rField.append(el(doc, 'span', 'ms-field-lbl', tr('ms.global.runner_lbl')));
       const rPicker = createComboPicker({
         doc,
         manager,
-        ariaLabel: '任務覆蓋主力執行器',
-        placeholder: `留空沿用：${inherited.primary.runner}`,
+        ariaLabel: tr('ms.task.ov_runner_aria'),
+        placeholder: tr('ms.task.ov_inherit_ph', { val: inherited.primary.runner }),
         suggestions: catalogHelper.runners,
         value: activeDraft.runner,
         disabled: readOnly,
@@ -3013,12 +3038,12 @@ export function createTaskModelTabController({
       rField.append(rPicker.el);
 
       const mField = el(doc, 'div', 'ms-field');
-      mField.append(el(doc, 'span', 'ms-field-lbl', '主力模型 (Model)'));
+      mField.append(el(doc, 'span', 'ms-field-lbl', tr('ms.global.model_lbl')));
       modelPicker = createComboPicker({
         doc,
         manager,
-        ariaLabel: '任務覆蓋主力模型',
-        placeholder: `留空沿用：${inherited.primary.model}`,
+        ariaLabel: tr('ms.task.ov_model_aria'),
+        placeholder: tr('ms.task.ov_inherit_ph', { val: inherited.primary.model }),
         suggestions: catalogHelper.modelsFor(activeDraft.runner || inherited.primary.runner),
         value: activeDraft.model,
         disabled: readOnly,
@@ -3044,13 +3069,13 @@ export function createTaskModelTabController({
       mField.append(modelPicker.el);
 
       const eField = el(doc, 'div', 'ms-field');
-      eField.append(el(doc, 'span', 'ms-field-lbl', '推理強度 (Effort)'));
+      eField.append(el(doc, 'span', 'ms-field-lbl', tr('ms.global.effort_lbl')));
       eSelect = createCustomSelect({
         doc,
         manager,
-        ariaLabel: '任務覆蓋推理強度',
+        ariaLabel: tr('ms.task.ov_effort_aria'),
         options: [
-          { value: '', label: `沿用（${inherited.primary.effort}）` },
+          { value: '', label: tr('ms.task.eff_inherit', { val: inherited.primary.effort }) },
           ...catalogHelper.effortsFor(activeDraft.runner || inherited.primary.runner, activeDraft.model || inherited.primary.model, activeDraft.effort),
         ],
         value: activeDraft.effort,
@@ -3065,11 +3090,11 @@ export function createTaskModelTabController({
       syncTmAutoHint();
 
       const fbHead = el(doc, 'div', 'ms-subhead');
-      fbHead.append(el(doc, 'strong', null, activeScope === 'stage' ? `此站（${stageLabel(curStage)}）備援降級策略` : '任務通用備援降級策略'));
+      fbHead.append(el(doc, 'strong', null, activeScope === 'stage' ? tr('ms.task.ov_fb_stage', { label: stageLabel(curStage) }) : tr('ms.task.ov_fb_default')));
       const fbSeg = el(doc, 'div', 'ms-seg');
       fbSeg.setAttribute('role', 'group');
-      fbSeg.setAttribute('aria-label', '任務備援策略');
-      for (const [mKey, mLabel] of [['inherit', '沿用上層備援'], ['custom', '自訂備援鏈'], ['disabled', '停用備援']]) {
+      fbSeg.setAttribute('aria-label', tr('ms.task.ov_fb_aria'));
+      for (const [mKey, mLabel] of [['inherit', tr('ms.task.ov_fb_inherit')], ['custom', tr('ms.task.ov_fb_custom')], ['disabled', tr('ms.task.ov_fb_disabled')]]) {
         const b = el(doc, 'button', 'ms-seg-btn' + (activeDraft.fallbackMode === mKey ? ' is-active' : ''), mLabel);
         b.type = 'button';
         b.disabled = readOnly;
@@ -3092,10 +3117,10 @@ export function createTaskModelTabController({
       form.append(grid, tmHintEl, fbHead, fbSeg);
       if (activeDraft.fallbackMode === 'inherit') {
         form.append(el(doc, 'p', 'ms-muted', inherited.fallback.length
-          ? `沿用上層備援（${inherited.fallback.map(formatSpecShort).join(' → ')}）`
-          : '沿用上層備援（目前未設定備援）'));
+          ? tr('ms.task.ov_fb_inherit_list', { list: inherited.fallback.map(formatSpecShort).join(' → ') })
+          : tr('ms.task.ov_fb_inherit_none')));
       } else if (activeDraft.fallbackMode === 'disabled') {
-        form.append(el(doc, 'p', 'ms-muted', '明確停用此範圍的自動備援降級（fallback: []）。'));
+        form.append(el(doc, 'p', 'ms-muted', tr('ms.task.ov_fb_disabled_note')));
       } else {
         const effectivePrimaryForChain = {
           runner: activeDraft.runner || inherited.primary.runner,
@@ -3109,7 +3134,7 @@ export function createTaskModelTabController({
           chain: activeDraft.fallback,
           primarySpec: effectivePrimaryForChain,
           disabled: readOnly,
-          scopeLabel: activeScope === 'stage' ? `${stageLabel(curStage)}站` : '此任務',
+          scopeLabel: activeScope === 'stage' ? tr('ms.global.stage_scope', { stage: stageLabel(curStage) }) : tr('ms.task.ov_scope_this'),
           draftState: getTaskAddDraft(activeScope === 'stage' ? `stage:${curStage}` : 'default'),
           onEditEnd: () => flushDeferredTaskUpdate(),
           onChange(nextChain) {
@@ -3122,7 +3147,7 @@ export function createTaskModelTabController({
       }
 
       const actions = el(doc, 'div', 'ms-override-actions');
-      const saveBtn = el(doc, 'button', 'ms-btn is-primary', saving ? '儲存中…' : '儲存此任務覆蓋');
+      const saveBtn = el(doc, 'button', 'ms-btn is-primary', tr(saving ? 'ms.global.saving' : 'ms.task.save_override'));
       saveBtn.type = 'button';
       saveBtn.dataset.action = 'tm-save-override';
       saveBtn.disabled = readOnly;
@@ -3132,7 +3157,7 @@ export function createTaskModelTabController({
       restoreBtn.type = 'button';
       restoreBtn.dataset.action = 'tm-restore-inherit';
       restoreBtn.disabled = readOnly;
-      restoreBtn.append(makeModelIcon(doc, 'undo', 12), el(doc, 'span', null, '還原為全域預設'));
+      restoreBtn.append(makeModelIcon(doc, 'undo', 12), el(doc, 'span', null, tr('ms.task.restore_btn')));
       restoreBtn.addEventListener('click', () => resetToInherit());
 
       actions.append(saveBtn, restoreBtn);
@@ -3191,7 +3216,7 @@ export function createTaskModelTabController({
       // H2: NEVER overwrite draftBaseRevision, wipe active form focus, or poison lastRenderedSig before rendering
       const incomingRev = Number(nextTask?.task_model_config?.revision ?? 0);
       if (draftBaseRevision !== null && incomingRev !== draftBaseRevision) {
-        staleRevNotice = `偵測到其他分頁或終端已更新此任務設定（版本 r${incomingRev}，目前草稿基準 r${draftBaseRevision}），儲存將進行版本衝突檢查。`;
+        staleRevNotice = tr('ms.task.stale_notice', { incoming: incomingRev, base: draftBaseRevision });
       }
       if (userEditing) {
         deferredTaskUpdate = {
@@ -3258,6 +3283,7 @@ export function createTaskModelTabController({
     },
     getGeneration: () => readGen,
     setData: applyTaskData,
+    rerender: () => { if (taskData) render(); },
     requestLeave(onConfirmed) {
       if (!dirty) {
         if (typeof onConfirmed === 'function') onConfirmed();

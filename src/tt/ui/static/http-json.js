@@ -2,6 +2,8 @@
 // Always reads text before JSON.parse so non-JSON proxy errors (HTML 501/502/504, plain text,
 // empty bodies, or 200 HTML login pages) never throw raw "Unexpected token '<'".
 
+import { localizeApiError } from './i18n.js';
+
 export async function readJsonResponse(resp) {
   const status = Number.isInteger(resp?.status) ? resp.status : 0;
   const ok = Boolean(resp?.ok);
@@ -35,16 +37,13 @@ export async function tryReadJsonResponse(resp) {
 }
 
 export function formatHttpError(data, status = 0, fallback = '請求失敗') {
+  const code = data && typeof data === 'object' && typeof data.code === 'string'
+    ? data.code.trim()
+    : '';
   const msg = data && typeof data === 'object' && typeof data.message === 'string'
     ? data.message.trim()
     : '';
-  if (msg) return msg;
-  const base = typeof fallback === 'string' && fallback.trim() ? fallback.trim() : '請求失敗';
-  if (Number.isInteger(status) && status > 0) {
-    const tag = `HTTP ${status}`;
-    return base.includes(tag) ? base : `${base}（${tag}）`;
-  }
-  return base;
+  return localizeApiError(code, msg, fallback, status);
 }
 
 export function buildHttpError(data, status = 0, fallback = '請求失敗') {
@@ -54,16 +53,20 @@ export function buildHttpError(data, status = 0, fallback = '請求失敗') {
     Object.assign(err, data);
   }
   err.message = message;
+  err.serverMessage = data && typeof data === 'object' && typeof data.message === 'string'
+    ? data.message.trim()
+    : '';
+  err.fallbackKey = fallback;
   if (Number.isInteger(status) && status > 0) err.status = status;
   return err;
 }
 
 export function buildInvalidJsonError(status = 0) {
-  const message = Number.isInteger(status) && status > 0
-    ? `伺服器回傳格式異常（HTTP ${status}）`
-    : '伺服器回傳格式異常';
+  const message = localizeApiError('', '', 'err.invalid_json', status);
   const err = new Error(message);
   err.code = 'invalid_json';
+  err.serverMessage = '';
+  err.fallbackKey = 'err.invalid_json';
   if (Number.isInteger(status) && status > 0) err.status = status;
   return err;
 }

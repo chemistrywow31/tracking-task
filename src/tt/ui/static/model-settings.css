@@ -1014,7 +1014,7 @@ dialog.ms-dialog[open] {
 
 .ms-adv-dl {
   display: grid;
-  grid-template-columns: 112px minmax(0, 1fr);
+  grid-template-columns: minmax(112px, 136px) minmax(0, 1fr);
   gap: 6px 10px;
   margin: 0;
   font-size: 12.5px;

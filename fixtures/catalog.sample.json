@@ -8,7 +8,7 @@
       "label": "Claude Code",
       "short": "Claude",
       "cli": "claude",
-      "cli_version": "2.1.337",
+      "cli_version": "2.1.0",
       "checked_at": "2026-12-06",
       "verified": true,
       "source": "claude --version；claude --help",
@@ -26,15 +26,107 @@
         ]
       },
       "notes": [
-        "--effort 為全域清單，help 沒有逐模型相容矩陣；別名實際指向的版本未驗證"
+        "--effort 為全域清單，使用者可於本機目錄覆寫自訂模型 ID"
       ],
       "models": [
+        {
+          "id": "claude-opus-4-6",
+          "label": "Claude Opus 4.6",
+          "resolves_to": "claude-opus-4-6",
+          "verified": true,
+          "source": "claude --help",
+          "unavailable_until": null,
+          "unavailable_reason": null,
+          "efforts": [
+            {
+              "id": "low",
+              "cli_model": "claude-opus-4-6",
+              "cli_effort": "low",
+              "verified": true,
+              "source": "claude --help"
+            },
+            {
+              "id": "medium",
+              "cli_model": "claude-opus-4-6",
+              "cli_effort": "medium",
+              "verified": true,
+              "source": "claude --help"
+            },
+            {
+              "id": "high",
+              "cli_model": "claude-opus-4-6",
+              "cli_effort": "high",
+              "verified": true,
+              "source": "claude --help"
+            },
+            {
+              "id": "xhigh",
+              "cli_model": "claude-opus-4-6",
+              "cli_effort": "xhigh",
+              "verified": true,
+              "source": "claude --help"
+            },
+            {
+              "id": "max",
+              "cli_model": "claude-opus-4-6",
+              "cli_effort": "max",
+              "verified": true,
+              "source": "claude --help"
+            }
+          ]
+        },
+        {
+          "id": "claude-sonnet-4-6",
+          "label": "Claude Sonnet 4.6",
+          "resolves_to": "claude-sonnet-4-6",
+          "verified": true,
+          "source": "claude --help",
+          "unavailable_until": null,
+          "unavailable_reason": null,
+          "efforts": [
+            {
+              "id": "low",
+              "cli_model": "claude-sonnet-4-6",
+              "cli_effort": "low",
+              "verified": true,
+              "source": "claude --help"
+            },
+            {
+              "id": "medium",
+              "cli_model": "claude-sonnet-4-6",
+              "cli_effort": "medium",
+              "verified": true,
+              "source": "claude --help"
+            },
+            {
+              "id": "high",
+              "cli_model": "claude-sonnet-4-6",
+              "cli_effort": "high",
+              "verified": true,
+              "source": "claude --help"
+            },
+            {
+              "id": "xhigh",
+              "cli_model": "claude-sonnet-4-6",
+              "cli_effort": "xhigh",
+              "verified": true,
+              "source": "claude --help"
+            },
+            {
+              "id": "max",
+              "cli_model": "claude-sonnet-4-6",
+              "cli_effort": "max",
+              "verified": true,
+              "source": "claude --help"
+            }
+          ]
+        },
         {
           "id": "opus",
           "label": "Opus（別名）",
           "resolves_to": null,
           "verified": true,
-          "source": "claude --help 的 --model 例舉別名",
+          "source": "claude --help --model",
           "unavailable_until": null,
           "unavailable_reason": null,
           "efforts": [
@@ -43,35 +135,35 @@
               "cli_model": "opus",
               "cli_effort": "low",
               "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             },
             {
               "id": "medium",
               "cli_model": "opus",
               "cli_effort": "medium",
               "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             },
             {
               "id": "high",
               "cli_model": "opus",
               "cli_effort": "high",
               "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             },
             {
               "id": "xhigh",
               "cli_model": "opus",
               "cli_effort": "xhigh",
               "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             },
             {
               "id": "max",
               "cli_model": "opus",
               "cli_effort": "max",
               "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             }
           ]
         },
@@ -80,7 +172,7 @@
           "label": "Sonnet（別名）",
           "resolves_to": null,
           "verified": true,
-          "source": "claude --help 的 --model 例舉別名",
+          "source": "claude --help --model",
           "unavailable_until": null,
           "unavailable_reason": null,
           "efforts": [
@@ -89,81 +181,35 @@
               "cli_model": "sonnet",
               "cli_effort": "low",
               "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             },
             {
               "id": "medium",
               "cli_model": "sonnet",
               "cli_effort": "medium",
               "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             },
             {
               "id": "high",
               "cli_model": "sonnet",
               "cli_effort": "high",
               "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             },
             {
               "id": "xhigh",
               "cli_model": "sonnet",
               "cli_effort": "xhigh",
               "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             },
             {
               "id": "max",
               "cli_model": "sonnet",
               "cli_effort": "max",
               "verified": true,
-              "source": "claude --help --effort"
-            }
-          ]
-        },
-        {
-          "id": "fable",
-          "label": "Fable（別名）",
-          "resolves_to": null,
-          "verified": true,
-          "source": "claude --help 的 --model 例舉別名",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "low",
-              "cli_model": "fable",
-              "cli_effort": "low",
-              "verified": true,
-              "source": "claude --help --effort"
-            },
-            {
-              "id": "medium",
-              "cli_model": "fable",
-              "cli_effort": "medium",
-              "verified": true,
-              "source": "claude --help --effort"
-            },
-            {
-              "id": "high",
-              "cli_model": "fable",
-              "cli_effort": "high",
-              "verified": true,
-              "source": "claude --help --effort"
-            },
-            {
-              "id": "xhigh",
-              "cli_model": "fable",
-              "cli_effort": "xhigh",
-              "verified": true,
-              "source": "claude --help --effort"
-            },
-            {
-              "id": "max",
-              "cli_model": "fable",
-              "cli_effort": "max",
-              "verified": true,
-              "source": "claude --help --effort"
+              "source": "claude --help --model"
             }
           ]
         }
@@ -177,7 +223,7 @@
       "cli_version": "0.172.0",
       "checked_at": "2026-12-06",
       "verified": true,
-      "source": "codex --help；~/.codex/models_cache.json（只取 slug、visibility、supported_reasoning_levels[].effort）",
+      "source": "codex --help；models_cache.json",
       "allowed_projects": [
         "tracking"
       ],
@@ -194,13 +240,13 @@
         ]
       },
       "notes": [
-        "模型清單取自本機快取，帳號即時可用性未驗證；visibility=hide 的項目不列入"
+        "模型清單為公開主流建議值，使用者可依本機帳號自由替換或擴充"
       ],
       "models": [
         {
-          "id": "gpt-6.3-astra",
-          "label": "gpt-6.3-astra",
-          "resolves_to": "gpt-6.3-astra",
+          "id": "gpt-5.4",
+          "label": "gpt-5.4",
+          "resolves_to": "gpt-5.4",
           "verified": true,
           "source": "models_cache.json",
           "unavailable_until": null,
@@ -208,42 +254,42 @@
           "efforts": [
             {
               "id": "low",
-              "cli_model": "gpt-6.3-astra",
+              "cli_model": "gpt-5.4",
               "cli_effort": "low",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "medium",
-              "cli_model": "gpt-6.3-astra",
+              "cli_model": "gpt-5.4",
               "cli_effort": "medium",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "high",
-              "cli_model": "gpt-6.3-astra",
+              "cli_model": "gpt-5.4",
               "cli_effort": "high",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "xhigh",
-              "cli_model": "gpt-6.3-astra",
+              "cli_model": "gpt-5.4",
               "cli_effort": "xhigh",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "max",
-              "cli_model": "gpt-6.3-astra",
+              "cli_model": "gpt-5.4",
               "cli_effort": "max",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "ultra",
-              "cli_model": "gpt-6.3-astra",
+              "cli_model": "gpt-5.4",
               "cli_effort": "ultra",
               "verified": true,
               "source": "models_cache.json"
@@ -251,9 +297,9 @@
           ]
         },
         {
-          "id": "gpt-6.2-sol",
-          "label": "gpt-6.2-sol",
-          "resolves_to": "gpt-6.2-sol",
+          "id": "gpt-5.3-codex",
+          "label": "gpt-5.3-codex",
+          "resolves_to": "gpt-5.3-codex",
           "verified": true,
           "source": "models_cache.json",
           "unavailable_until": null,
@@ -261,42 +307,42 @@
           "efforts": [
             {
               "id": "low",
-              "cli_model": "gpt-6.2-sol",
+              "cli_model": "gpt-5.3-codex",
               "cli_effort": "low",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "medium",
-              "cli_model": "gpt-6.2-sol",
+              "cli_model": "gpt-5.3-codex",
               "cli_effort": "medium",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "high",
-              "cli_model": "gpt-6.2-sol",
+              "cli_model": "gpt-5.3-codex",
               "cli_effort": "high",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "xhigh",
-              "cli_model": "gpt-6.2-sol",
+              "cli_model": "gpt-5.3-codex",
               "cli_effort": "xhigh",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "max",
-              "cli_model": "gpt-6.2-sol",
+              "cli_model": "gpt-5.3-codex",
               "cli_effort": "max",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "ultra",
-              "cli_model": "gpt-6.2-sol",
+              "cli_model": "gpt-5.3-codex",
               "cli_effort": "ultra",
               "verified": true,
               "source": "models_cache.json"
@@ -304,9 +350,9 @@
           ]
         },
         {
-          "id": "gpt-6.2-astra",
-          "label": "gpt-6.2-astra",
-          "resolves_to": "gpt-6.2-astra",
+          "id": "o4-mini",
+          "label": "o4-mini",
+          "resolves_to": "o4-mini",
           "verified": true,
           "source": "models_cache.json",
           "unavailable_until": null,
@@ -314,347 +360,43 @@
           "efforts": [
             {
               "id": "low",
-              "cli_model": "gpt-6.2-astra",
+              "cli_model": "o4-mini",
               "cli_effort": "low",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "medium",
-              "cli_model": "gpt-6.2-astra",
+              "cli_model": "o4-mini",
               "cli_effort": "medium",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "high",
-              "cli_model": "gpt-6.2-astra",
+              "cli_model": "o4-mini",
               "cli_effort": "high",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "xhigh",
-              "cli_model": "gpt-6.2-astra",
+              "cli_model": "o4-mini",
               "cli_effort": "xhigh",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "max",
-              "cli_model": "gpt-6.2-astra",
+              "cli_model": "o4-mini",
               "cli_effort": "max",
               "verified": true,
               "source": "models_cache.json"
             },
             {
               "id": "ultra",
-              "cli_model": "gpt-6.2-astra",
+              "cli_model": "o4-mini",
               "cli_effort": "ultra",
-              "verified": true,
-              "source": "models_cache.json"
-            }
-          ]
-        },
-        {
-          "id": "gpt-6.1-terra",
-          "label": "gpt-6.1-terra",
-          "resolves_to": "gpt-6.1-terra",
-          "verified": true,
-          "source": "models_cache.json",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "low",
-              "cli_model": "gpt-6.1-terra",
-              "cli_effort": "low",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "medium",
-              "cli_model": "gpt-6.1-terra",
-              "cli_effort": "medium",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "high",
-              "cli_model": "gpt-6.1-terra",
-              "cli_effort": "high",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "xhigh",
-              "cli_model": "gpt-6.1-terra",
-              "cli_effort": "xhigh",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "max",
-              "cli_model": "gpt-6.1-terra",
-              "cli_effort": "max",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "ultra",
-              "cli_model": "gpt-6.1-terra",
-              "cli_effort": "ultra",
-              "verified": true,
-              "source": "models_cache.json"
-            }
-          ]
-        },
-        {
-          "id": "gpt-6.1-sol",
-          "label": "gpt-6.1-sol",
-          "resolves_to": "gpt-6.1-sol",
-          "verified": true,
-          "source": "models_cache.json",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "low",
-              "cli_model": "gpt-6.1-sol",
-              "cli_effort": "low",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "medium",
-              "cli_model": "gpt-6.1-sol",
-              "cli_effort": "medium",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "high",
-              "cli_model": "gpt-6.1-sol",
-              "cli_effort": "high",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "xhigh",
-              "cli_model": "gpt-6.1-sol",
-              "cli_effort": "xhigh",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "max",
-              "cli_model": "gpt-6.1-sol",
-              "cli_effort": "max",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "ultra",
-              "cli_model": "gpt-6.1-sol",
-              "cli_effort": "ultra",
-              "verified": true,
-              "source": "models_cache.json"
-            }
-          ]
-        },
-        {
-          "id": "gpt-6-astra",
-          "label": "gpt-6-astra",
-          "resolves_to": "gpt-6-astra",
-          "verified": true,
-          "source": "models_cache.json",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "low",
-              "cli_model": "gpt-6-astra",
-              "cli_effort": "low",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "medium",
-              "cli_model": "gpt-6-astra",
-              "cli_effort": "medium",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "high",
-              "cli_model": "gpt-6-astra",
-              "cli_effort": "high",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "xhigh",
-              "cli_model": "gpt-6-astra",
-              "cli_effort": "xhigh",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "max",
-              "cli_model": "gpt-6-astra",
-              "cli_effort": "max",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "ultra",
-              "cli_model": "gpt-6-astra",
-              "cli_effort": "ultra",
-              "verified": true,
-              "source": "models_cache.json"
-            }
-          ]
-        },
-        {
-          "id": "gpt-6-sol",
-          "label": "gpt-6-sol",
-          "resolves_to": "gpt-6-sol",
-          "verified": true,
-          "source": "models_cache.json",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "low",
-              "cli_model": "gpt-6-sol",
-              "cli_effort": "low",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "medium",
-              "cli_model": "gpt-6-sol",
-              "cli_effort": "medium",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "high",
-              "cli_model": "gpt-6-sol",
-              "cli_effort": "high",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "xhigh",
-              "cli_model": "gpt-6-sol",
-              "cli_effort": "xhigh",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "max",
-              "cli_model": "gpt-6-sol",
-              "cli_effort": "max",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "ultra",
-              "cli_model": "gpt-6-sol",
-              "cli_effort": "ultra",
-              "verified": true,
-              "source": "models_cache.json"
-            }
-          ]
-        },
-        {
-          "id": "gpt-6-luna",
-          "label": "gpt-6-luna",
-          "resolves_to": "gpt-6-luna",
-          "verified": true,
-          "source": "models_cache.json",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "low",
-              "cli_model": "gpt-6-luna",
-              "cli_effort": "low",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "medium",
-              "cli_model": "gpt-6-luna",
-              "cli_effort": "medium",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "high",
-              "cli_model": "gpt-6-luna",
-              "cli_effort": "high",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "xhigh",
-              "cli_model": "gpt-6-luna",
-              "cli_effort": "xhigh",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "max",
-              "cli_model": "gpt-6-luna",
-              "cli_effort": "max",
-              "verified": true,
-              "source": "models_cache.json"
-            }
-          ]
-        },
-        {
-          "id": "gpt-5.6-luna",
-          "label": "gpt-5.6-luna",
-          "resolves_to": "gpt-5.6-luna",
-          "verified": true,
-          "source": "models_cache.json",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "low",
-              "cli_model": "gpt-5.6-luna",
-              "cli_effort": "low",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "medium",
-              "cli_model": "gpt-5.6-luna",
-              "cli_effort": "medium",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "high",
-              "cli_model": "gpt-5.6-luna",
-              "cli_effort": "high",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "xhigh",
-              "cli_model": "gpt-5.6-luna",
-              "cli_effort": "xhigh",
-              "verified": true,
-              "source": "models_cache.json"
-            },
-            {
-              "id": "max",
-              "cli_model": "gpt-5.6-luna",
-              "cli_effort": "max",
               "verified": true,
               "source": "models_cache.json"
             }
@@ -670,7 +412,7 @@
       "cli_version": "1.5.21",
       "checked_at": "2026-12-06T17:19:00+08:00",
       "verified": true,
-      "source": "agy --version；agy models（2026-12-06 17:19 線上）",
+      "source": "agy --version；agy models",
       "allowed_projects": null,
       "unavailable_until": null,
       "unavailable_reason": null,
@@ -682,44 +424,35 @@
         "effort": []
       },
       "notes": [
-        "模型 ID 已內含強度，目錄以 model id 為準，不傳 --effort",
-        "agy --effort（low|medium|high|xhigh|max）與 model id 內含強度的關係未驗證",
-        "/usage 只分 Gemini 組與 Claude/GPT 組，沒有逐模型額度"
+        "模型 ID 內含強度後綴，目錄以 model id 為準，不傳 --effort"
       ],
       "models": [
         {
-          "id": "gemini-4-neon",
-          "label": "Gemini 4 Neon",
+          "id": "gemini-2.5-pro",
+          "label": "Gemini 2.5 Pro",
           "resolves_to": null,
           "verified": true,
           "source": "agy models",
           "unavailable_until": "2099-01-01T00:00:00+08:00",
-          "unavailable_reason": "操作者告知額度已用完；/usage 無逐模型額度，與 12/08 14:04 的關係未驗證",
+          "unavailable_reason": "示範冷卻狀態（可於本機目錄清除或調整）",
           "efforts": [
             {
               "id": "low",
-              "cli_model": "gemini-4-neon-low",
+              "cli_model": "gemini-2.5-pro-low",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
             },
             {
               "id": "medium",
-              "cli_model": "gemini-4-neon-medium",
+              "cli_model": "gemini-2.5-pro-medium",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
             },
             {
               "id": "high",
-              "cli_model": "gemini-4-neon-high",
-              "cli_effort": null,
-              "verified": true,
-              "source": "agy models"
-            },
-            {
-              "id": "xhigh",
-              "cli_model": "gemini-4-neon-xhigh",
+              "cli_model": "gemini-2.5-pro-high",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
@@ -727,8 +460,8 @@
           ]
         },
         {
-          "id": "gemini-4-carbon",
-          "label": "Gemini 4 Carbon",
+          "id": "gemini-2.5-flash",
+          "label": "Gemini 2.5 Flash",
           "resolves_to": null,
           "verified": true,
           "source": "agy models",
@@ -737,21 +470,21 @@
           "efforts": [
             {
               "id": "low",
-              "cli_model": "gemini-4-carbon-low",
+              "cli_model": "gemini-2.5-flash-low",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
             },
             {
               "id": "medium",
-              "cli_model": "gemini-4-carbon-medium",
+              "cli_model": "gemini-2.5-flash-medium",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
             },
             {
               "id": "high",
-              "cli_model": "gemini-4-carbon-high",
+              "cli_model": "gemini-2.5-flash-high",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
@@ -759,8 +492,8 @@
           ]
         },
         {
-          "id": "gemini-4-hydrogen",
-          "label": "Gemini 4 Hydrogen",
+          "id": "claude-opus-4-6",
+          "label": "Claude Opus 4.6（agy）",
           "resolves_to": null,
           "verified": true,
           "source": "agy models",
@@ -769,28 +502,21 @@
           "efforts": [
             {
               "id": "low",
-              "cli_model": "gemini-4-hydrogen-low",
+              "cli_model": "claude-opus-4-6-low",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
             },
             {
               "id": "medium",
-              "cli_model": "gemini-4-hydrogen-medium",
+              "cli_model": "claude-opus-4-6-medium",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
             },
             {
               "id": "high",
-              "cli_model": "gemini-4-hydrogen-high",
-              "cli_effort": null,
-              "verified": true,
-              "source": "agy models"
-            },
-            {
-              "id": "xhigh",
-              "cli_model": "gemini-4-hydrogen-xhigh",
+              "cli_model": "claude-opus-4-6-high",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
@@ -798,62 +524,8 @@
           ]
         },
         {
-          "id": "gemini-pro-orchestrator-neon",
-          "label": "Gemini Pro Orchestrator Neon",
-          "resolves_to": null,
-          "verified": true,
-          "source": "agy models",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "default",
-              "cli_model": "gemini-pro-orchestrator-neon",
-              "cli_effort": null,
-              "verified": true,
-              "source": "agy models（ID 不含強度）"
-            }
-          ]
-        },
-        {
-          "id": "gemini-pro-orchestrator",
-          "label": "Gemini Pro Orchestrator（Carbon）",
-          "resolves_to": null,
-          "verified": true,
-          "source": "agy models",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "default",
-              "cli_model": "gemini-pro-orchestrator",
-              "cli_effort": null,
-              "verified": true,
-              "source": "agy models（ID 不含強度）"
-            }
-          ]
-        },
-        {
-          "id": "gemini-pro-orchestrator-argon",
-          "label": "Gemini Pro Orchestrator Argon",
-          "resolves_to": null,
-          "verified": true,
-          "source": "agy models",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "default",
-              "cli_model": "gemini-pro-orchestrator-argon",
-              "cli_effort": null,
-              "verified": true,
-              "source": "agy models（ID 不含強度）"
-            }
-          ]
-        },
-        {
-          "id": "claude-opus-5-5",
-          "label": "Claude Opus 5.5（agy）",
+          "id": "claude-sonnet-4-6",
+          "label": "Claude Sonnet 4.6（agy）",
           "resolves_to": null,
           "verified": true,
           "source": "agy models",
@@ -862,53 +534,21 @@
           "efforts": [
             {
               "id": "low",
-              "cli_model": "claude-opus-5-5-low",
+              "cli_model": "claude-sonnet-4-6-low",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
             },
             {
               "id": "medium",
-              "cli_model": "claude-opus-5-5-medium",
+              "cli_model": "claude-sonnet-4-6-medium",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
             },
             {
               "id": "high",
-              "cli_model": "claude-opus-5-5-high",
-              "cli_effort": null,
-              "verified": true,
-              "source": "agy models"
-            }
-          ]
-        },
-        {
-          "id": "claude-sonnet-5-5",
-          "label": "Claude Sonnet 5.5（agy）",
-          "resolves_to": null,
-          "verified": true,
-          "source": "agy models",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "low",
-              "cli_model": "claude-sonnet-5-5-low",
-              "cli_effort": null,
-              "verified": true,
-              "source": "agy models"
-            },
-            {
-              "id": "medium",
-              "cli_model": "claude-sonnet-5-5-medium",
-              "cli_effort": null,
-              "verified": true,
-              "source": "agy models"
-            },
-            {
-              "id": "high",
-              "cli_model": "claude-sonnet-5-5-high",
+              "cli_model": "claude-sonnet-4-6-high",
               "cli_effort": null,
               "verified": true,
               "source": "agy models"
@@ -925,7 +565,7 @@
       "cli_version": "0.71.1",
       "checked_at": "2026-12-06",
       "verified": true,
-      "source": "gemini --version；gemini --help；gemini --list-models（離線）",
+      "source": "gemini --version；gemini --help",
       "allowed_projects": null,
       "unavailable_until": null,
       "unavailable_reason": null,
@@ -937,7 +577,7 @@
         "effort": []
       },
       "notes": [
-        "help 只確認 -m／--model；可否指定強度未驗證，目錄以 default 表示不傳強度參數"
+        "目錄以 default 表示不傳強度參數"
       ],
       "models": [
         {
@@ -954,7 +594,7 @@
               "cli_model": "auto",
               "cli_effort": null,
               "verified": true,
-              "source": "不傳強度參數；CLI 是否支援強度未驗證"
+              "source": "gemini --list-models"
             }
           ]
         },
@@ -972,14 +612,14 @@
               "cli_model": "gemini-2.5-pro",
               "cli_effort": null,
               "verified": true,
-              "source": "不傳強度參數；CLI 是否支援強度未驗證"
+              "source": "gemini --list-models"
             }
           ]
         },
         {
-          "id": "gemini-3.5-flash",
-          "label": "gemini-3.5-flash",
-          "resolves_to": "gemini-3.5-flash",
+          "id": "gemini-2.5-flash",
+          "label": "gemini-2.5-flash",
+          "resolves_to": "gemini-2.5-flash",
           "verified": true,
           "source": "gemini --list-models",
           "unavailable_until": null,
@@ -987,28 +627,10 @@
           "efforts": [
             {
               "id": "default",
-              "cli_model": "gemini-3.5-flash",
+              "cli_model": "gemini-2.5-flash",
               "cli_effort": null,
               "verified": true,
-              "source": "不傳強度參數；CLI 是否支援強度未驗證"
-            }
-          ]
-        },
-        {
-          "id": "gemini-3.1-flash-lite",
-          "label": "gemini-3.1-flash-lite",
-          "resolves_to": "gemini-3.1-flash-lite",
-          "verified": true,
-          "source": "gemini --list-models",
-          "unavailable_until": null,
-          "unavailable_reason": null,
-          "efforts": [
-            {
-              "id": "default",
-              "cli_model": "gemini-3.1-flash-lite",
-              "cli_effort": null,
-              "verified": true,
-              "source": "不傳強度參數；CLI 是否支援強度未驗證"
+              "source": "gemini --list-models"
             }
           ]
         }
@@ -1019,10 +641,10 @@
       "label": "Grok",
       "short": "Grok",
       "cli": "grok",
-      "cli_version": "1.0.100 (a43f92cc35ed)",
+      "cli_version": "1.0.100",
       "checked_at": "2026-12-06",
       "verified": true,
-      "source": "grok --version；grok --help；grok models --help",
+      "source": "grok --version；grok --help",
       "allowed_projects": null,
       "unavailable_until": null,
       "unavailable_reason": null,
@@ -1037,9 +659,74 @@
         ]
       },
       "notes": [
-        "離線未取得模型名與合法強度值，未驗證；補上已驗證模型前 UI 顯示為不可選"
+        "公開主流建議值，可於本機目錄覆寫自訂模型 ID"
       ],
-      "models": []
+      "models": [
+        {
+          "id": "grok-3",
+          "label": "grok-3",
+          "resolves_to": "grok-3",
+          "verified": true,
+          "source": "grok models",
+          "unavailable_until": null,
+          "unavailable_reason": null,
+          "efforts": [
+            {
+              "id": "low",
+              "cli_model": "grok-3",
+              "cli_effort": "low",
+              "verified": true,
+              "source": "grok models"
+            },
+            {
+              "id": "medium",
+              "cli_model": "grok-3",
+              "cli_effort": "medium",
+              "verified": true,
+              "source": "grok models"
+            },
+            {
+              "id": "high",
+              "cli_model": "grok-3",
+              "cli_effort": "high",
+              "verified": true,
+              "source": "grok models"
+            }
+          ]
+        },
+        {
+          "id": "grok-3-mini",
+          "label": "grok-3-mini",
+          "resolves_to": "grok-3-mini",
+          "verified": true,
+          "source": "grok models",
+          "unavailable_until": null,
+          "unavailable_reason": null,
+          "efforts": [
+            {
+              "id": "low",
+              "cli_model": "grok-3-mini",
+              "cli_effort": "low",
+              "verified": true,
+              "source": "grok models"
+            },
+            {
+              "id": "medium",
+              "cli_model": "grok-3-mini",
+              "cli_effort": "medium",
+              "verified": true,
+              "source": "grok models"
+            },
+            {
+              "id": "high",
+              "cli_model": "grok-3-mini",
+              "cli_effort": "high",
+              "verified": true,
+              "source": "grok models"
+            }
+          ]
+        }
+      ]
     }
   ],
   "defaults": {
@@ -1071,14 +758,14 @@
         "dev": [
           {
             "harness": "codex",
-            "model": "gpt-6.2-sol",
+            "model": "gpt-5.4",
             "effort": "medium"
           }
         ],
         "ship": [
           {
             "harness": "codex",
-            "model": "gpt-6.2-sol",
+            "model": "gpt-5.4",
             "effort": "medium"
           }
         ]

@@ -31,6 +31,8 @@ DEFAULT_HUB_CLIENT_ENV = Path("~/.config/tt-hub/client.env")
 _BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _FLOAT_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+[eE][+-]?\d+|\d+\.\d*[eE][+-]?\d+)$")
+_STAGE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,24}$")
+_STAGE_PLACEHOLDERS = frozenset({"none", "null"})
 
 
 def _strip_toml_comment(line: str) -> str:
@@ -249,6 +251,13 @@ def parse_toml(text: str) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class CollabBotConfig:
+    bot: str
+    stage: str = ""
+    label: str = ""
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     slug: str
     repo: str = ""
@@ -257,6 +266,7 @@ class ProjectConfig:
     aliases: tuple[str, ...] = ()
     confidential: bool = False
     redline_note: str = ""
+    collab_bots: tuple[CollabBotConfig, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -409,6 +419,18 @@ class FactoryConfig:
         if pc and pc.owner_bot:
             return pc.owner_bot
         return self.default_owner_bot
+
+    def collab_entries_for_bot(self, bot_name: str) -> tuple[tuple[str, CollabBotConfig], ...]:
+        """Return ``((project_slug, CollabBotConfig), ...)`` for every project declaring ``bot_name`` as a collab bot."""
+        target = _normalize_bot_key(bot_name)
+        if not target:
+            return ()
+        matches: list[tuple[str, CollabBotConfig]] = []
+        for slug, pc in self.projects.items():
+            for cb in pc.collab_bots:
+                if _normalize_bot_key(cb.bot) == target:
+                    matches.append((slug, cb))
+        return tuple(matches)
 
     def gh_repo_for(self, project: str | None) -> str | None:
         pc = self.project_config(project)
@@ -632,6 +654,57 @@ def _as_bool(val: Any, default: bool) -> bool:
     return default
 
 
+def _normalize_bot_key(raw: str | None) -> str:
+    norm = str(raw or "").strip().lower()
+    return norm.removeprefix("bot:").strip()
+
+
+def _normalize_collab_stage(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    st = raw.strip().lower()
+    if not st or st in _STAGE_PLACEHOLDERS or not _STAGE_SLUG_RE.fullmatch(st):
+        return ""
+    return st
+
+
+def _parse_collab_bots(raw: Any) -> tuple[CollabBotConfig, ...]:
+    """Parse ``[projects.<slug>.collab_bots]`` (dict of string / inline table) or list of dicts."""
+    if not raw:
+        return ()
+    out: list[CollabBotConfig] = []
+    seen: set[str] = set()
+    if isinstance(raw, dict):
+        for raw_bot, spec in raw.items():
+            bot_str = str(raw_bot or "").strip()
+            bot_key = _normalize_bot_key(bot_str)
+            if not bot_key or bot_key in seen:
+                continue
+            if isinstance(spec, str):
+                stage = _normalize_collab_stage(spec)
+                label = ""
+            elif isinstance(spec, dict):
+                stage = _normalize_collab_stage(spec.get("stage"))
+                label = " ".join(str(spec.get("label") or "").splitlines()).strip()
+            else:
+                continue
+            seen.add(bot_key)
+            out.append(CollabBotConfig(bot=bot_str, stage=stage, label=label))
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            bot_str = str(item.get("bot") or item.get("name") or "").strip()
+            bot_key = _normalize_bot_key(bot_str)
+            if not bot_key or bot_key in seen:
+                continue
+            stage = _normalize_collab_stage(item.get("stage"))
+            label = " ".join(str(item.get("label") or "").splitlines()).strip()
+            seen.add(bot_key)
+            out.append(CollabBotConfig(bot=bot_str, stage=stage, label=label))
+    return tuple(out)
+
+
 def resolve_config_path(config_path: Path | str | None = None) -> Path:
     if config_path is not None and str(config_path).strip():
         return Path(str(config_path)).expanduser()
@@ -709,6 +782,7 @@ def load_config(config_path: Path | str | None = None, *, strict: bool = False) 
             aliases=_as_str_tuple(entry.get("aliases")),
             confidential=bool(entry.get("confidential", False)),
             redline_note=str(entry.get("redline_note") or "").strip(),
+            collab_bots=_parse_collab_bots(entry.get("collab_bots")),
         )
 
     scopes = _as_str_tuple(conf_sec.get("scopes")) or ("confidential",)

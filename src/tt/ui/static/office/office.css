@@ -1191,6 +1191,7 @@ body.is-office-view:has(.of-stage-wrap.has-boss-hud) #toast:not(:empty) {
 
 .of-drawer-quick {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 7px 12px;

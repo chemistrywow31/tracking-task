@@ -4,7 +4,8 @@
 //
 // Views: 總覽 (/), 列表 (?view=list, groups and flat), 看板 (?view=board), 實況 / factory line (?view=studio, also
 // reached as ?view=pipeline), 辦公室 (?view=office, with the Boss Command Deck decision panel and the avatar
-// picker), 魔導公會 (?view=rpg), then every tab again inside one page (mount / unmount / remount).
+// picker), 趨勢報表 (?view=trends), plus disabled ?view=rpg / #rpg fallback verification, then all 6 active tabs
+// again inside one page (mount / unmount / remount).
 //
 // For each view it records, and fails on, every browser console error, uncaught page error, HTTP response >= 400
 // and failed request. A request the browser itself cancels because the page navigated away (net::ERR_ABORTED with
@@ -194,8 +195,7 @@ const EXPECT = Object.freeze({
   afterBlocked: ['delta-after'],
   sense: { active: 4, stuck: 1, mail: 3, decisions: 4 },
   decisions: { active: 4, all: 5, hits: { D01: 12, D02: 9, D03: 7, D04: 0 } },
-  avatarCards: 18,
-  castIds: ['gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji'],
+  avatarCards: 1,
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -413,6 +413,7 @@ async function main() {
     if (msg.method === 'Network.requestWillBeSent') {
       requests.set(p.requestId, { url: p.request.url, method: p.request.method });
       bucket.requests += 1;
+      bucket.requestUrls.push(p.request.url);
     } else if (msg.method === 'Network.responseReceived') {
       const status = p.response.status;
       bucket.statuses[status] = (bucket.statuses[status] || 0) + 1;
@@ -431,7 +432,7 @@ async function main() {
     }
   });
   const begin = (view, label) => {
-    bucket = { view, label, requests: 0, statuses: {}, httpErrors: [], failedRequests: [], aborted: [], pageErrors: [], consoleErrors: [] };
+    bucket = { view, label, requests: 0, requestUrls: [], statuses: {}, httpErrors: [], failedRequests: [], aborted: [], pageErrors: [], consoleErrors: [] };
     buckets.push(bucket);
     return bucket;
   };
@@ -1123,24 +1124,22 @@ async function main() {
       });
       return { cards, scrolls: pop.scrollHeight > pop.clientHeight + 1 };
     })()`);
-    check('office', `avatar picker shows ${EXPECT.avatarCards} cards, every portrait loaded (0 broken sprite URLs)`,
-      pickerOpen && picker.cards.length === EXPECT.avatarCards && picker.cards.every((c) => c.loaded),
-      { cards: picker.cards.length, broken: picker.cards.filter((c) => !c.loaded).map((c) => c.id) });
-    check('office', 'avatar picker holds the nine Hunter x Hunter / Attack on Titan / Jujutsu Kaisen characters',
-      EXPECT.castIds.every((id) => picker.cards.some((c) => c.id === id && c.src.endsWith(`/sprites/special/${id}_down_idle.png`))),
-      picker.cards.map((c) => c.id));
-    check('office', 'avatar picker layout: equal cards, all inside the popover, no scrolling',
-      picker.cards.every((c) => c.inside && c.w === picker.cards[0].w && c.h === picker.cards[0].h) && !picker.scrolls,
+    check('office', `avatar picker shows ${EXPECT.avatarCards} original custom card (0 bundled IP skins, 0 broken URLs)`,
+      pickerOpen && picker.cards.length === EXPECT.avatarCards && picker.cards.every((c) => c.loaded) && picker.cards[0]?.id === '',
+      { cards: picker.cards.length, ids: picker.cards.map((c) => c.id), broken: picker.cards.filter((c) => !c.loaded).map((c) => c.id) });
+    check('office', 'avatar picker layout: original card fits inside the popover with no scrolling',
+      picker.cards.every((c) => c.inside) && !picker.scrolls,
       { sizes: [...new Set(picker.cards.map((c) => `${c.w}x${c.h}`))], scrolls: picker.scrolls, outside: picker.cards.filter((c) => !c.inside).map((c) => c.id) });
     await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }))");
 
-    // Every sprite sheet of every special character is served (13 standing / walking + 11 chair actions each)
+    // Clean sandbox returns empty optional local-skins list and serves all 35 original chair-action sheets
+    const localSkinsPayload = await evaluate("fetch('/api/office/local-skins', { cache: 'no-store' }).then((r) => r.json())");
+    check('office', '/api/office/local-skins returns empty skins list in clean sandbox',
+      Array.isArray(localSkinsPayload?.skins) && localSkinsPayload.skins.length === 0, localSkinsPayload);
+
     const spriteDir = join(REPO, 'src', 'tt', 'ui', 'static', 'assets', 'office', 'sprites');
-    const sheets = [
-      ...readdirSync(join(spriteDir, 'special')).filter((f) => f.endsWith('.png')).map((f) => `/assets/office/sprites/special/${f}`),
-      ...readdirSync(join(spriteDir, 'chair_actions')).filter((f) => f.endsWith('.png')).map((f) => `/assets/office/sprites/chair_actions/${f}`),
-    ];
-    const castSheets = sheets.filter((p) => EXPECT.castIds.some((id) => p.split('/').pop().startsWith(`${id}_`)));
+    const specialExists = existsSync(join(spriteDir, 'special'));
+    const sheets = readdirSync(join(spriteDir, 'chair_actions')).filter((f) => f.endsWith('.png')).map((f) => `/assets/office/sprites/chair_actions/${f}`);
     const sheetResults = await evaluate(`(async () => {
       const paths = ${JSON.stringify(sheets)};
       const bad = [];
@@ -1154,57 +1153,68 @@ async function main() {
       }
       return bad;
     })()`);
-    check('office', `all ${sheets.length} special / chair-action sprite sheets are served as PNG (${castSheets.length} for the nine new characters, 24 each)`,
-      sheetResults.length === 0 && castSheets.length === EXPECT.castIds.length * 24, { bad: sheetResults.slice(0, 5), cast: castSheets.length });
+    check('office', `all ${sheets.length} original chair-action sprite sheets are served as PNG and sprites/special is absent`,
+      !specialExists && sheets.length === 35 && sheetResults.length === 0, { specialExists, sheets: sheets.length, bad: sheetResults.slice(0, 5) });
 
     // -----------------------------------------------------------------------------------------------------------
-    // 5. 魔導公會 (RPG guild)
+    // 5. Disabled RPG view fallback (?view=rpg and #rpg normalize cleanly back to default overview '/')
     // -----------------------------------------------------------------------------------------------------------
-    begin('rpg', '?view=rpg');
+    const rpgBucket = begin('rpg', '?view=rpg fallback');
     await navigate('?view=rpg');
-    const rpgUp = await waitFor("!!document.querySelector('#rpgView .rpg-root')?.getRpgViewSnapshot && document.querySelector('#rpgView .rpg-root').getRpgViewSnapshot().mounted === true", 20000);
-    check('rpg', 'guild mounts', rpgUp);
-    await waitFor("document.querySelector('#rpgView .rpg-root')._rpgDebug.sim.getSnapshot().lod.realTasks > 0 || true", 1000);
-    await sleep(5000);
-    api = await fetchApi();
-    const rpg = await evaluate(`(() => {
-      const root = document.querySelector('#rpgView .rpg-root');
-      const dbg = root.getRpgViewSnapshot();
-      const snap = root._rpgDebug.sim.getSnapshot();
-      const field = snap.monsters.filter((m) => m.taskId).map((m) => ({ id: String(m.taskId), tier: m.tier, stage: m.stage, project: m.projectId, alive: m.alive, x: m.x, y: m.y }));
-      const banner = snap.banners.flatMap((b) => b.tasks.map((t) => ({ id: String(t.taskId), tier: t.tier, stage: t.stage, project: b.projectId })));
+    const rpgFallbackReady = await waitFor(
+      "location.search === '' && location.hash === '' && !document.getElementById('dashboardView')?.hidden && document.querySelectorAll('.tt-kpis .tt-kpi-value').length >= 5",
+      10000,
+    );
+    await sleep(600);
+    const rpgFallbackDom = await evaluate(`(() => {
+      const nav = document.querySelector('header nav');
+      const navShape = nav ? [...nav.children].map((n) => (n.tagName === 'BUTTON' ? n.textContent : n.className === 'nav-sep' ? '|' : '?')).join(',') : '';
       return {
-        field, banner, heroes: snap.heroes.map((h) => ({ id: h.id, project: h.projectId, isPlayer: Boolean(h.isPlayer), x: h.x, y: h.y })),
-        lod: dbg.lod, world: dbg.worldSize, assets: dbg.assets, monstersCount: dbg.monstersCount, bannersCount: dbg.bannersCount,
-        player: dbg.player, frame: dbg.frame, drawer: dbg.activeDrawer,
+        search: location.search,
+        hash: location.hash,
+        dashVisible: !document.getElementById('dashboardView')?.hidden,
+        rpgHidden: Boolean(document.getElementById('rpgView')?.hidden),
+        hasRpgBodyClass: document.body.classList.contains('is-rpg-view'),
+        hasNavRpg: Boolean(document.getElementById('navRpg')),
+        hasRpgCssLink: Boolean(document.getElementById('rpgCssLink')),
+        hasGuildText: document.documentElement.outerHTML.includes('魔導公會'),
+        navShape,
       };
     })()`);
-    const serverMonsters = new Map((api.rpg.world_summary.active_monsters || []).map((m) => [String(m.task_id ?? m.taskId ?? m.id), m]));
-    const shownIds = [...rpg.field, ...rpg.banner].map((m) => m.id);
-    check('rpg', 'every monster the server lists is on the field or on a project banner, once (no ghost, none missing)',
-      same([...shownIds].sort(), [...serverMonsters.keys()].sort()), { shown: shownIds.length, server: serverMonsters.size, dup: shownIds.length - new Set(shownIds).size });
-    const tierMismatch = [...rpg.field, ...rpg.banner].filter((m) => {
-      const s = serverMonsters.get(m.id);
-      return !s || String(s.tier ?? '') !== String(m.tier ?? '');
+    const rpgAssetReqs = rpgBucket.requestUrls.filter((u) => {
+      try {
+        const p = new URL(u).pathname;
+        return p.startsWith('/static/rpg/') || p.startsWith('/api/rpg/') || p.startsWith('/rpg/');
+      } catch {
+        return false;
+      }
     });
-    check('rpg', 'each monster wears the tier the server classified (from the task\'s C0-C3 complexity)', tierMismatch.length === 0,
-      SNAPSHOT ? tierMismatch.length : tierMismatch.map((m) => [m.id, m.tier, serverMonsters.get(m.id)?.tier]));
-    check('rpg', 'the guild counts the same real tasks as the server', rpg.lod.realTasks === serverMonsters.size, { lod: rpg.lod.realTasks, server: serverMonsters.size });
-    const offWorld = [...rpg.field, ...rpg.heroes].filter((e) => !(e.x >= 0 && e.x <= rpg.world.width && e.y >= 0 && e.y <= rpg.world.height));
-    check('rpg', 'every hero and monster stands inside the world', offWorld.length === 0, offWorld.length);
-    const art = rpg.assets || {};
-    check('rpg', 'world art loaded: the manifest and every asset it lists (no failed asset)',
-      art.manifestLoaded === true && art.ready === true && art.totalCount > 0 && art.loadedCount === art.totalCount,
-      { manifestLoaded: art.manifestLoaded, ready: art.ready, loaded: art.loadedCount, total: art.totalCount });
-    if (!SNAPSHOT) {
-      check('rpg', 'seed: fourteen task monsters, exactly the fourteen open tasks, each shown once',
-        same([...shownIds].sort(), Object.keys(EXPECT.complexity).sort()) && serverMonsters.size === EXPECT.open, { shown: shownIds.length });
-    }
-    // Leaderboard / skill book / bestiary drawers open without an error
-    for (const key of ['l', 'k', 'Escape']) {
-      await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: '${key}', code: '${key === 'Escape' ? 'Escape' : 'Key' + key.toUpperCase()}', bubbles: true }))`);
-      await sleep(700);
-    }
+    check('rpg', '?view=rpg normalizes cleanly to "/" with Overview visible and zero navRpg / 魔導公會 / eager rpg.css in DOM',
+      rpgFallbackReady && rpgFallbackDom.search === '' && rpgFallbackDom.hash === '' && rpgFallbackDom.dashVisible
+        && rpgFallbackDom.rpgHidden && !rpgFallbackDom.hasRpgBodyClass && !rpgFallbackDom.hasNavRpg
+        && !rpgFallbackDom.hasRpgCssLink && !rpgFallbackDom.hasGuildText
+        && rpgFallbackDom.navShape === '總覽,趨勢報表,|,實況,辦公室,|,列表,看板',
+      rpgFallbackDom);
+    check('rpg', '?view=rpg fallback triggers zero /static/rpg/* or /api/rpg/* network requests',
+      rpgAssetReqs.length === 0, rpgAssetReqs);
+
+    // Hash bookmark /#rpg also normalizes cleanly back to '/' with zero RPG requests
+    await navigate('#rpg');
+    const rpgHashFallback = await waitFor(
+      "location.search === '' && location.hash === '' && !document.getElementById('dashboardView')?.hidden",
+      8000,
+    );
+    await sleep(300);
+    const rpgHashAssetReqs = rpgBucket.requestUrls.filter((u) => {
+      try {
+        const p = new URL(u).pathname;
+        return p.startsWith('/static/rpg/') || p.startsWith('/api/rpg/') || p.startsWith('/rpg/');
+      } catch {
+        return false;
+      }
+    });
+    check('rpg', '/#rpg normalizes cleanly to "/" with zero RPG asset or API requests',
+      rpgHashFallback && rpgHashAssetReqs.length === 0, { hash: await evaluate('location.hash'), reqs: rpgHashAssetReqs });
 
     // -----------------------------------------------------------------------------------------------------------
     // 5b. 趨勢報表 (?view=trends): KPI cards, SVG stacked chart, project expand, window switching
@@ -1300,7 +1310,7 @@ async function main() {
     begin('spa', 'tab switching');
     await navigate('');
     await waitFor("!!document.querySelector('.tt-kpis .tt-kpi-value')");
-    const tabs = [['navTrends', 'trends', '#trendsView .tr-kpis'], ['navStudio', 'studio', '[data-bay-key]'], ['navOffice', 'office', '#officeView .of-root'], ['navRpg', 'rpg', '#rpgView .rpg-root'],
+    const tabs = [['navTrends', 'trends', '#trendsView .tr-kpis'], ['navStudio', 'studio', '[data-bay-key]'], ['navOffice', 'office', '#officeView .of-root'],
       ['list', 'list', '#work'], ['board', 'board', '#work.board'], ['navDashboard', null, '.tt-kpis']];
     let spaOk = true;
     for (let round = 0; round < 2; round += 1) {
@@ -1308,10 +1318,10 @@ async function main() {
         await evaluate(`document.getElementById('${btn}').click()`);
         const ok = await waitFor(`new URLSearchParams(location.search).get('view') === ${JSON.stringify(view)} && !!document.querySelector(${JSON.stringify(sel)})`, 20000);
         if (!ok) spaOk = false;
-        await sleep(view === 'office' || view === 'rpg' ? 2500 : 900);
+        await sleep(view === 'office' ? 2500 : 900);
       }
     }
-    check('spa', 'all seven tabs mount twice in one page session', spaOk);
+    check('spa', 'all six active tabs mount twice in one page session', spaOk);
     await evaluate("history.back()");
     await sleep(800);
     await evaluate("history.forward()");

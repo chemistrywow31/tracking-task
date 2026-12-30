@@ -3,6 +3,8 @@
 // Supports 3..8 dynamic pipeline stages via blueprint geometry, parameterized room renderers,
 // multi-bay per-project staffing, dynamic staging shelves, and real event-driven conveyor physics.
 
+import { getLang, localizeBuiltinPipeline, stageLabel, t } from './i18n.js';
+
 export const STAGE_W = 480;
 export const STAGE_H = 176;
 export const BAY_COUNT = 6;
@@ -300,6 +302,7 @@ const WORKER_REVIEW_RE = /(?:^|[-_/])(?:rev|review|verifier)(?:$|[-_/])|reviewer
 const WORKER_TEST_RE = /(?:^|[-_/])(?:test|qa|e2e|smoke|verify)(?:$|[-_/])/i;
 const WORKER_SPEC_RE = /(?:^|[-_/])(?:spec|plan|grill|design)(?:$|[-_/])/i;
 const WORKER_DEPLOY_RE = /(?:^|[-_/])(?:sre|deploy|deployer|rollout)(?:$|[-_/])/i;
+const WORKER_DEV_RE = /(?:^|[-_/])(?:dev|develop)(?:$|[-_/])/i;
 
 export const CATCHUP_STORAGE_KEY = 'tt.studio.catchup_seen.v1';
 const CATCHUP_WINDOW_SEC = 20;
@@ -308,19 +311,23 @@ const CATCHUP_SEEN_CAP = 50;
 const COMMANDER_STAGGER_FRAMES = 10;
 const MAX_DISPATCH_BATCH = 4;
 
-export function inferWorkerStage(worktreeName) {
+export function inferWorkerStage(worktreeName, options = {}) {
+  const fallback = (options && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'fallback'))
+    ? options.fallback
+    : 'dev';
   const raw = String(worktreeName || '').trim();
-  if (!raw) return 'dev';
+  if (!raw) return fallback;
   const explicit = WORKER_EXPLICIT_ROLE_RE.exec(raw);
   if (explicit) {
-    return WORKER_EXPLICIT_ROLE_STAGE[explicit[1].toLowerCase()] || 'dev';
+    return WORKER_EXPLICIT_ROLE_STAGE[explicit[1].toLowerCase()] || fallback;
   }
   if (WORKER_REVIEW_RE.test(raw)) return 'review';
   if (WORKER_TEST_RE.test(raw)) return 'test';
   if (WORKER_DISPATCH_RE.test(raw)) return 'dispatch';
   if (WORKER_SPEC_RE.test(raw)) return 'spec';
   if (WORKER_DEPLOY_RE.test(raw)) return 'deploy';
-  return 'dev';
+  if (WORKER_DEV_RE.test(raw)) return 'dev';
+  return fallback;
 }
 
 const STAGE_SHORT_ZH = Object.freeze({
@@ -920,7 +927,7 @@ function normalizeBlueprintForScene(blueprint) {
 }
 
 export function computePipelineGeometry(blueprint = null) {
-  const bp = normalizeBlueprintForScene(blueprint);
+  const bp = localizeBuiltinPipeline(normalizeBlueprintForScene(blueprint));
   const golden6 = isGoldenSoftwareBlueprint(bp);
   const golden7 = isGoldenSoftware7Blueprint(bp);
   const golden = golden6 || golden7;
@@ -1555,9 +1562,10 @@ export function groupActiveWorkersByProject(activeWorkers = [], allTasks = []) {
     if (seenKeys.has(dedupeKey)) continue;
     seenKeys.add(dedupeKey);
     const rawStage = isObj && typeof raw.stage === 'string' ? normalizeStageAlias(raw.stage) : '';
-    const stage = (rawStage && rawStage !== 'none' && rawStage !== 'null' && WORKER_STAGE_SLUG_RE.test(rawStage))
+    const explicitStage = (rawStage && rawStage !== 'none' && rawStage !== 'null' && WORKER_STAGE_SLUG_RE.test(rawStage))
       ? rawStage
-      : inferWorkerStage(label);
+      : inferWorkerStage(label, { fallback: '' });
+    const stage = explicitStage || (taskId ? 'dev' : '');
     const rec = {
       project: proj,
       label: label || proj,
@@ -1567,7 +1575,9 @@ export function groupActiveWorkersByProject(activeWorkers = [], allTasks = []) {
       host: isObj && raw.host ? String(raw.host).trim() : null,
       agent: isObj && raw.agent ? String(raw.agent).trim() : null,
       task_id: taskId,
+      session_key: isObj && raw.session_key ? String(raw.session_key).trim() : '',
       stage,
+      hasExplicitStage: Boolean(explicitStage),
       pr_num: isObj && raw.pr_num != null ? raw.pr_num : null,
       raw,
     };
@@ -1673,7 +1683,12 @@ export function computeStageLayout(activeItems = [], options = {}) {
   const devBayIdx = geom.stageIndexByKey.has('dev') ? geom.stageIndexByKey.get('dev') : firstPerProjBay;
   const testBayIdx = geom.isGoldenSoftware && geom.stageIndexByKey.has('test') ? geom.stageIndexByKey.get('test') : -1;
   const deployBayIdx = geom.stageIndexByKey.has('deploy') ? geom.stageIndexByKey.get('deploy') : -1;
-  const dispatcherLabel = String(options.dispatcherLabel || options.senseData?.dispatcher_label || '總指揮').trim() || '總指揮';
+  const rawDispOpt = options.dispatcherLabel || options.senseData?.dispatcher_label || '';
+  const dispatcherLabel = (
+    rawDispOpt && !(getLang() === 'en' && rawDispOpt === '總指揮')
+      ? String(rawDispOpt).trim()
+      : ''
+  ) || t('studio.dispatcher_default');
   const dispatcherStatus = options.dispatcherStatus || options.senseData?.dispatcher_status || null;
   const dispatcherSignalActive = Boolean(options.dispatcherActive) || isDispatcherSignalActive(options.senseData);
 
@@ -2231,14 +2246,22 @@ function stageShortLabel(stageKey, geometry) {
     const st = geometry.stages[idx];
     if (st?.short_label) return st.short_label;
   }
-  return STAGE_SHORT_ZH[key] || key || '產線';
+  if (getLang() === 'en') {
+    if (key === 'queue') return t('studio.stage_meta.queue.short');
+    if (key === 'alert') return t('studio.stage_meta.alert.short');
+    if (key === 'decision') return t('studio.stage_meta.decision.short');
+    if (key === 'blocked') return t('studio.stage_meta.blocked.short');
+    const loc = stageLabel(key);
+    return loc || key || t('studio.scene.line_fallback');
+  }
+  return STAGE_SHORT_ZH[key] || key || t('studio.scene.line_fallback');
 }
 
 function buildTransitLabel(project, fromStage, toStage, rework, geometry = null) {
   const proj = String(project || 'tt');
   const toLbl = stageShortLabel(toStage, geometry);
-  if (rework) return `${proj} 退回${toLbl}`;
-  if (fromStage === 'queue') return `${proj} 派工→${toLbl}`;
+  if (rework) return t('studio.scene.parcel_rework', { proj, to: toLbl });
+  if (fromStage === 'queue') return t('studio.scene.parcel_dispatch', { proj, to: toLbl });
   const fromLbl = stageShortLabel(fromStage, geometry);
   return `${proj} ${fromLbl}→${toLbl}`;
 }
@@ -2301,6 +2324,7 @@ export function diffTaskTransitions(prevMap, nextActiveItems = [], nextAllTasks 
       project: String(entry.task.project || 'tt'),
       title: String(entry.task.title || ''),
       stage: closed ? terminalKey : entry.stage,
+      isRegisterTrack: Boolean(entry.task.last_action && String(entry.task.last_action).includes('補建追蹤單')),
       bayIndex,
       onShelf,
       shelfIndex: shelfPos ? shelfPos.shelfIndex : null,
@@ -2391,7 +2415,7 @@ export function diffTaskTransitions(prevMap, nextActiveItems = [], nextAllTasks 
           x: startX,
           y: startY,
           receiverAgentId: null,
-          label: `${next.project} 指揮發包→貨架`,
+          label: t('studio.scene.parcel_to_shelf', { proj: next.project }),
         });
       }
       continue;
@@ -2432,7 +2456,9 @@ export function diffTaskTransitions(prevMap, nextActiveItems = [], nextAllTasks 
         x: startX,
         y: startY,
         receiverAgentId: next.agentId,
-        label: buildTransitLabel(next.project, 'queue', next.stage, false, geom),
+        label: (!prev && next.isRegisterTrack)
+          ? t('studio.scene.parcel_track', { proj: next.project, to: stageShortLabel(next.stage, geom) })
+          : buildTransitLabel(next.project, 'queue', next.stage, false, geom),
       });
       continue;
     }
@@ -2475,7 +2501,7 @@ export function diffTaskTransitions(prevMap, nextActiveItems = [], nextAllTasks 
           x: prev.cx,
           y: startY,
           receiverAgentId: null,
-          label: `${prev.project || next.project} 退回貨架`,
+          label: t('studio.scene.parcel_return_shelf', { proj: prev.project || next.project }),
         });
         finisherGhosts.push({
           x: prev.cx,
@@ -2523,7 +2549,9 @@ export function diffTaskTransitions(prevMap, nextActiveItems = [], nextAllTasks 
         x: startX,
         y: startY,
         receiverAgentId: next.agentId,
-        label: buildTransitLabel(next.project, 'queue', next.stage, false, geom),
+        label: (!prev && next.isRegisterTrack)
+          ? t('studio.scene.parcel_track', { proj: next.project, to: stageShortLabel(next.stage, geom) })
+          : buildTransitLabel(next.project, 'queue', next.stage, false, geom),
       });
       continue;
     }
@@ -2822,7 +2850,7 @@ export function computeRecentCatchupTransitions(events = [], tasks = [], layout 
           x: commanderCx,
           y: CRATE_DESK_Y,
           receiverAgentId: null,
-          label: `${project} 指揮發包→貨架`,
+          label: t('studio.scene.parcel_to_shelf', { proj: project }),
           catchup: true,
         };
       }
@@ -5690,7 +5718,7 @@ export function createFactoryStage(canvas, options = {}) {
     shippedCount: 0,
     blueprint: activeBlueprint,
     dispatcherActive: false,
-    dispatcherLabel: '總指揮',
+    dispatcherLabel: t('studio.dispatcher_default'),
     dispatcherStatus: null,
     senseData: null,
   };
@@ -5925,7 +5953,9 @@ export function createFactoryStage(canvas, options = {}) {
       blueprint: activeBlueprint,
       splitEpicMap: nextData.splitEpicMap || null,
       dispatcherActive: Boolean(nextData.dispatcherActive),
-      dispatcherLabel: nextData.dispatcherLabel || '總指揮',
+      dispatcherLabel: (nextData.dispatcherLabel && !(getLang() === 'en' && nextData.dispatcherLabel === '總指揮'))
+        ? nextData.dispatcherLabel
+        : t('studio.dispatcher_default'),
       dispatcherStatus: nextData.dispatcherStatus || null,
       senseData: nextData.senseData || null,
     };

@@ -1003,24 +1003,25 @@ class RpgServerHttpTests(unittest.TestCase):
             conn.close()
 
     def test_shell_and_all_75_rpg_static_assets_and_security(self):
-        # 1. Shell index.html includes navRpg, rpgView, and versioned rpg.css link.
+        # 1. Shell index.html hides navRpg and eager rpg.css by default while keeping the inert #rpgView container.
         st_idx, _, raw_idx = self._request('GET', '/?view=rpg')
         self.assertEqual(st_idx, 200)
         html = raw_idx.decode('utf-8')
-        self.assertIn('id="navRpg"', html)
-        self.assertIn('魔導公會', html)
+        self.assertNotIn('id="navRpg"', html)
+        self.assertNotIn('魔導公會', html)
+        self.assertNotIn('id="rpgCssLink"', html)
+        self.assertNotIn('/static/rpg/rpg.css', html)
         self.assertIn('id="rpgView"', html)
         asset_ver = self.srv.asset_ver
-        self.assertIn(f'/static/rpg/rpg.css?v={asset_ver}', html)
 
-        # 2. Core JS, CSS (with ?v=<asset_ver>), manifest.json, walkmask.json, and world_map_night.png.
+        # 2. Core JS (incl. /rpg/shared-command-defs.js used by Office), CSS (with ?v=<asset_ver>), manifest.json, and walkmask.json.
         core_urls = [
             (f'/static/rpg/rpg.css?v={asset_ver}', 'text/css; charset=utf-8'),
             ('/static/rpg/rpg-view.js', 'text/javascript; charset=utf-8'),
             ('/static/rpg/rpg-render.js', 'text/javascript; charset=utf-8'),
+            ('/rpg/shared-command-defs.js', 'text/javascript; charset=utf-8'),
             ('/static/assets/rpg/manifest.json', 'application/json; charset=utf-8'),
             ('/static/assets/rpg/walkmask.json', 'application/json; charset=utf-8'),
-            ('/static/assets/rpg/world_map_night.png', 'image/png'),
         ]
         for url, expected_ct in core_urls:
             st, hdrs, body = self._request('GET', url)
@@ -1037,22 +1038,11 @@ class RpgServerHttpTests(unittest.TestCase):
             self.assertEqual(body_h, b'')
             self.assertEqual(hdrs_h.get('x-asset-version'), asset_ver)
 
-        # 3. Verify EVERY mask (9), paper-doll (47), and monster (18) PNG on disk returns 200 OK.
+        # 3. Disabled RPG PNGs (5.8 MB) are pruned cleanly from the repo and return 404 (not 500).
         rpg_assets_root = server_mod.STATIC / 'assets' / 'rpg'
-        mask_pngs = sorted((rpg_assets_root / 'masks').glob('*.png'))
-        doll_pngs = sorted((rpg_assets_root / 'paperdoll').glob('*.png'))
-        mon_pngs = sorted((rpg_assets_root / 'monsters').glob('*.png'))
-        self.assertEqual(len(mask_pngs), 9)
-        self.assertEqual(len(doll_pngs), 47)
-        self.assertEqual(len(mon_pngs), 18)
-
-        for png in (*mask_pngs, *doll_pngs, *mon_pngs):
-            rel = png.relative_to(rpg_assets_root).as_posix()
-            url = f'/static/assets/rpg/{rel}'
-            st, hdrs, body = self._request('GET', url)
-            self.assertEqual(st, 200, url)
-            self.assertEqual(hdrs.get('content-type'), 'image/png', url)
-            self.assertTrue(body.startswith(b'\x89PNG\r\n\x1a\n'), url)
+        self.assertEqual(list(rpg_assets_root.rglob('*.png')), [])
+        st_pruned, _, _ = self._request('GET', '/static/assets/rpg/world_map_night.png')
+        self.assertEqual(st_pruned, 404)
 
         # 4. Path traversal, unknown query params, fragments, and bad extensions are rejected.
         for bad in (

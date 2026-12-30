@@ -965,6 +965,386 @@ print(json.dumps({{'ok': True}}))
         self.assertEqual(by_wt['remote-ship-beta']['runner'], 'remote-sre')
         self.assertEqual(by_wt['remote-ship-beta']['host'], 'ops-node-2')
 
+    def test_issue11_register_track_zero_wake_atomic_binding_and_edge_cases(self):
+        from tt.ops import hook_ping
+        MIGRATE['ensure_ai_native'](self.db_path)
+        _seed_hub_db(self.hub_path, self.now)
+
+        # Stub cw-mail to prove register-track NEVER triggers wake/dispatch mail
+        mail_log = Path(self.folder.name) / 'mail_calls.log'
+        mail_stub = _make_stub_script(
+            self.folder.name,
+            'cw-mail',
+            f'import sys\nopen({str(mail_log)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\nprint("{{\\"ok\\": true}}")\n',
+        )
+
+        # Create an active unlinked direct-hook session for project 'gamma' (no open task in gamma)
+        wt_gamma = Path(self.folder.name) / 'workspaces' / 'gamma' / 'gamma-scratch'
+        wt_gamma.mkdir(parents=True)
+        hb = hook_ping.record_heartbeat(
+            runtime='claude',
+            event='session_start',
+            cwd=str(wt_gamma),
+            session_id='sess-gamma-unlinked',
+            db_path=str(self.db_path),
+            now=self.now,
+        )
+        self.assertEqual(hb['scenario'], 'B')
+        self.assertEqual(hb['stage'], '')
+        skey = hb['session_key']
+
+        srv = self._start_server()
+        req_id = str(uuid.uuid4())
+        payload = {
+            'request_id': req_id,
+            'project': 'gamma',
+            'title': '調查快取過期問題',
+            'priority': 2,
+            'stage': '',
+            'session_key': skey,
+            'worktree': 'gamma-scratch',
+            'agent': 'claude',
+        }
+
+        with patch.dict(os.environ, {'CW_MAIL_BIN': str(mail_stub)}):
+            # 1) Security gates: CSRF / Host / Origin / query string
+            self.assertEqual(self._call(srv, 'POST', '/api/studio/register-track', payload, csrf=False)[0], 403)
+            self.assertEqual(self._call(srv, 'POST', '/api/studio/register-track', payload, csrf=True, host_override='evil.test')[0], 403)
+            self.assertEqual(self._call(srv, 'POST', '/api/studio/register-track', payload, csrf=True, origin_override='http://evil.test')[0], 403)
+            self.assertEqual(self._call(srv, 'POST', '/api/studio/register-track?x=1', payload, csrf=True)[0], 404)
+
+            # 2) Project mismatch fails cleanly with 422 without creating any task or harness_session
+            bad_proj = dict(payload, request_id=str(uuid.uuid4()), project='beta')
+            st_mm, _, err_mm = self._call(srv, 'POST', '/api/studio/register-track', bad_proj, csrf=True)
+            self.assertEqual(st_mm, 422)
+            self.assertEqual(err_mm['code'], 'session_project_mismatch')
+
+            # 3) Missing session fails cleanly with 404 without creating any task
+            missing_req = dict(payload, request_id=str(uuid.uuid4()), session_key='claude:nonexistent-sess')
+            st_nf, _, err_nf = self._call(srv, 'POST', '/api/studio/register-track', missing_req, csrf=True)
+            self.assertEqual(st_nf, 404)
+            self.assertEqual(err_nf['code'], 'session_not_found')
+
+            # 4) Ended session fails cleanly with 409 without creating any task
+            wt_ended = Path(self.folder.name) / 'workspaces' / 'gamma' / 'gamma-ended'
+            wt_ended.mkdir(parents=True)
+            hook_ping.record_heartbeat(
+                runtime='claude', event='session_start', cwd=str(wt_ended),
+                session_id='sess-gamma-ended', db_path=str(self.db_path), now=self.now - 20,
+            )
+            hb_end = hook_ping.record_heartbeat(
+                runtime='claude', event='stop', cwd=str(wt_ended),
+                session_id='sess-gamma-ended', db_path=str(self.db_path), now=self.now - 5,
+            )
+            ended_req = dict(payload, request_id=str(uuid.uuid4()), session_key=hb_end['session_key'])
+            st_end, _, err_end = self._call(srv, 'POST', '/api/studio/register-track', ended_req, csrf=True)
+            self.assertEqual(st_end, 409)
+            self.assertEqual(err_end['code'], 'session_not_active')
+
+            # Verify zero tasks were created in gamma by any failed validation above
+            db = sqlite3.connect(self.db_path)
+            self.assertEqual(db.execute("SELECT count(*) FROM task WHERE project='gamma'").fetchone()[0], 0)
+            db.close()
+
+            # 5) Valid register-track creates running task + binds harness_session atomically with ZERO wake/mail!
+            st_ok, _, created = self._call(srv, 'POST', '/api/studio/register-track', payload, csrf=True)
+            self.assertEqual(st_ok, 201)
+            self.assertTrue(created['ok'])
+            self.assertEqual(created['state'], 'running')
+            self.assertTrue(created['bound'])
+            self.assertEqual(created['session_key'], skey)
+            self.assertEqual(created['relay'], {'relay_status': 'skipped', 'reason': 'register_only'})
+            self.assertFalse(mail_log.exists(), 'register-track MUST NEVER call cw-mail / wake!')
+
+            # Verify DB state: task is running + harness_session bound to created['id']
+            db = sqlite3.connect(self.db_path)
+            db.row_factory = sqlite3.Row
+            t_row = db.execute('SELECT * FROM task WHERE id=?', (created['id'],)).fetchone()
+            hs_row = db.execute('SELECT * FROM harness_session WHERE session_key=?', (skey,)).fetchone()
+            db.close()
+            self.assertIsNotNone(t_row)
+            self.assertEqual(t_row['state'], 'running')
+            self.assertIsNotNone(hs_row)
+            self.assertEqual(hs_row['task_id'], created['id'])
+            self.assertEqual(hs_row['state'], 'active')
+            self.assertEqual(hs_row['substrate'], 'hook')
+
+            # Verify /api/sense immediately reflects bound task_id (no longer unlinked!)
+            st_s, _, snap = self._call(srv, 'GET', '/api/sense')
+            self.assertEqual(st_s, 200)
+            matched_workers = [w for w in snap['active_workers'] if w.get('session_key') == skey]
+            self.assertEqual(len(matched_workers), 1)
+            self.assertEqual(matched_workers[0]['task_id'], created['id'])
+
+            # 6) Idempotent replay with same request_id returns 200 replayed=True; modified payload returns 409
+            st_rep, _, replayed = self._call(srv, 'POST', '/api/studio/register-track', payload, csrf=True)
+            self.assertEqual(st_rep, 200)
+            self.assertTrue(replayed['replayed'])
+            self.assertEqual(replayed['id'], created['id'])
+            self.assertTrue(replayed['bound'])
+            st_conf, _, err_conf = self._call(
+                srv, 'POST', '/api/studio/register-track', dict(payload, title='不同標題'), csrf=True
+            )
+            self.assertEqual(st_conf, 409)
+            self.assertEqual(err_conf['code'], 'request_reused')
+
+            # 7) Attempting to bind the SAME already-linked session to another task returns 409 without overwriting!
+            dup_req = dict(payload, request_id=str(uuid.uuid4()), title='嘗試覆蓋既有綁定')
+            st_dup, _, err_dup = self._call(srv, 'POST', '/api/studio/register-track', dup_req, csrf=True)
+            self.assertEqual(st_dup, 409)
+            self.assertEqual(err_dup['code'], 'session_already_linked')
+            db = sqlite3.connect(self.db_path)
+            self.assertEqual(
+                db.execute('SELECT task_id FROM harness_session WHERE session_key=?', (skey,)).fetchone()[0],
+                created['id'],
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM task WHERE project='gamma'").fetchone()[0], 1)
+            db.close()
+
+            # 8) Subsequent tt-hook-ping heartbeat on same session stays bound to created['id']
+            #    even after a newer standalone task is registered in the same project!
+            standalone_req = {
+                'request_id': str(uuid.uuid4()),
+                'project': 'gamma',
+                'title': '獨立補登無工作階段任務',
+                'priority': 2,
+            }
+            st_st, _, standalone = self._call(srv, 'POST', '/api/studio/register-track', standalone_req, csrf=True)
+            self.assertEqual(st_st, 201)
+            self.assertFalse(standalone['bound'])
+            self.assertEqual(standalone['state'], 'running')
+
+            hb_next = hook_ping.record_heartbeat(
+                runtime='claude',
+                event='tool_use',
+                cwd=str(wt_gamma),
+                session_id='sess-gamma-unlinked',
+                db_path=str(self.db_path),
+                now=self.now + 30,
+            )
+            self.assertEqual(hb_next['action'], 'written')
+            self.assertEqual(hb_next['task_id'], created['id'])
+            self.assertFalse(mail_log.exists(), 'register-track flow MUST NEVER trigger cw-mail')
+
+    def test_issue11_h2_h3_h4_close_rebind_ttl_blank_key_and_default_project(self):
+        from tt.ops import hook_ping
+        MIGRATE['ensure_ai_native'](self.db_path)
+        _seed_hub_db(self.hub_path, self.now)
+        srv = self._start_server()
+
+        # H2: Sole bound task closed -> +30s and +200s heartbeats release closed binding and allow re-binding
+        wt_solo = Path(self.folder.name) / 'workspaces' / 'notes' / 'notes-solo'
+        wt_solo.mkdir(parents=True)
+        t0 = self.now
+        hb0 = hook_ping.record_heartbeat(
+            runtime='codex', event='session_start', cwd=str(wt_solo),
+            session_id='s-cycle', db_path=str(self.db_path), now=t0,
+        )
+        skey = hb0['session_key']
+
+        st1, t1 = sense_mod.register_studio_track(
+            self.db_path,
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'notes',
+                'title': '第一輪調查',
+                'priority': 2,
+                'stage': '',
+                'session_key': skey,
+                'worktree': 'notes-solo',
+                'agent': 'codex',
+            },
+            now=t0 + 2,
+        )
+        self.assertEqual(st1, 201)
+        self.assertTrue(t1['bound'])
+
+        # Close sole task via Studio task-state
+        st_cls, _ = sense_mod.update_studio_task_state(
+            self.db_path,
+            {'task_id': t1['id'], 'state': 'closed', 'request_id': str(uuid.uuid4())},
+            now=t0 + 10,
+        )
+        self.assertEqual(st_cls, 200)
+
+        # +30s heartbeat: releases closed binding, reports unlinked in direct sessions, allows new register-track
+        hb30 = hook_ping.record_heartbeat(
+            runtime='codex', event='tool_use', cwd=str(wt_solo),
+            session_id='s-cycle', db_path=str(self.db_path), now=t0 + 30,
+        )
+        self.assertEqual(hb30['action'], 'written')
+        self.assertIsNone(hb30['task_id'])
+        direct30 = {w['session_key']: w for w in sense_mod.read_direct_sessions(self.db_path, now=t0 + 35)}
+        self.assertIn(skey, direct30)
+        self.assertIsNone(direct30[skey]['task_id'])
+
+        st2, t2 = sense_mod.register_studio_track(
+            self.db_path,
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'notes',
+                'title': '第二輪調查（+30s 結案後再補建）',
+                'priority': 2,
+                'stage': '',
+                'session_key': skey,
+                'worktree': 'notes-solo',
+                'agent': 'codex',
+            },
+            now=t0 + 35,
+        )
+        self.assertEqual(st2, 201)
+        self.assertTrue(t2['bound'])
+        self.assertNotEqual(t2['id'], t1['id'])
+
+        # Open task binding protection still rejects with 409 session_already_linked
+        with self.assertRaises(store_mod.Error) as ctx_open:
+            sense_mod.register_studio_track(
+                self.db_path,
+                {
+                    'request_id': str(uuid.uuid4()),
+                    'project': 'notes',
+                    'title': '不可覆蓋未結案綁定',
+                    'priority': 2,
+                    'session_key': skey,
+                },
+                now=t0 + 40,
+            )
+        self.assertEqual(ctx_open.exception.status, 409)
+        self.assertEqual(ctx_open.exception.payload['code'], 'session_already_linked')
+
+        # +200s scenario: close t2, heartbeat at +200s -> re-register succeeds cleanly
+        sense_mod.update_studio_task_state(
+            self.db_path,
+            {'task_id': t2['id'], 'state': 'closed', 'request_id': str(uuid.uuid4())},
+            now=t0 + 50,
+        )
+        hb200 = hook_ping.record_heartbeat(
+            runtime='codex', event='tool_use', cwd=str(wt_solo),
+            session_id='s-cycle', db_path=str(self.db_path), now=t0 + 200,
+        )
+        self.assertIsNone(hb200['task_id'])
+        st3, t3 = sense_mod.register_studio_track(
+            self.db_path,
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'notes',
+                'title': '第三輪調查（+200s 結案後再補建）',
+                'priority': 2,
+                'session_key': skey,
+            },
+            now=t0 + 205,
+        )
+        self.assertEqual(st3, 201)
+        self.assertTrue(t3['bound'])
+
+        # H3: Unified 120s TTL (+121s rejected with 409, zero task written) + preserves real last_seen_at
+        wt_ttl = Path(self.folder.name) / 'workspaces' / 'ttlproj' / 'ttl-wt'
+        wt_ttl.mkdir(parents=True)
+        hb_ttl = hook_ping.record_heartbeat(
+            runtime='claude', event='session_start', cwd=str(wt_ttl),
+            session_id='s-ttl', db_path=str(self.db_path), now=t0,
+        )
+        self.assertNotIn(
+            hb_ttl['session_key'],
+            {w['session_key'] for w in sense_mod.read_direct_sessions(self.db_path, now=t0 + 121)},
+        )
+        with self.assertRaises(store_mod.Error) as ctx_exp:
+            sense_mod.register_studio_track(
+                self.db_path,
+                {
+                    'request_id': str(uuid.uuid4()),
+                    'project': 'ttlproj',
+                    'title': '已過期工位不可補建綁定',
+                    'priority': 2,
+                    'session_key': hb_ttl['session_key'],
+                },
+                now=t0 + 121,
+            )
+        self.assertEqual(ctx_exp.exception.status, 409)
+        self.assertEqual(ctx_exp.exception.payload['code'], 'session_not_active')
+        db = sqlite3.connect(self.db_path)
+        self.assertEqual(db.execute("SELECT count(*) FROM task WHERE project='ttlproj'").fetchone()[0], 0)
+        db.close()
+
+        # Within 120s (+50s): succeeds and preserves actual heartbeat last_seen_at=t0 (does not inflate to t0+50)
+        st_in, _ = sense_mod.register_studio_track(
+            self.db_path,
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'ttlproj',
+                'title': '有效時窗內補建',
+                'priority': 2,
+                'session_key': hb_ttl['session_key'],
+            },
+            now=t0 + 50,
+        )
+        self.assertEqual(st_in, 201)
+        db = sqlite3.connect(self.db_path)
+        hs_seen = db.execute(
+            'SELECT last_seen_at FROM harness_session WHERE session_key=?',
+            (hb_ttl['session_key'],),
+        ).fetchone()[0]
+        db.close()
+        self.assertEqual(hs_seen, t0)
+
+        # H3: Explicit null / blank / whitespace / non-string session_key rejected with 400 and zero writes across all 4 tables
+        db = sqlite3.connect(self.db_path)
+        counts_before = tuple(
+            db.execute(f'SELECT count(*) FROM {tbl}').fetchone()[0]
+            for tbl in ('task', 'event', 'harness_session', 'hook_delivery')
+        )
+        db.close()
+        for bad_sk in (None, '   ', '', 12345):
+            st_bad, _, err_bad = self._call(
+                srv,
+                'POST',
+                '/api/studio/register-track',
+                {
+                    'request_id': str(uuid.uuid4()),
+                    'project': 'blankproj',
+                    'title': '無效 key 應被拒',
+                    'priority': 2,
+                    'session_key': bad_sk,
+                },
+                csrf=True,
+            )
+            self.assertEqual(st_bad, 400, f'expected 400 for session_key={bad_sk!r}')
+            self.assertEqual(err_bad['code'], 'invalid_session_key')
+        db = sqlite3.connect(self.db_path)
+        counts_after = tuple(
+            db.execute(f'SELECT count(*) FROM {tbl}').fetchone()[0]
+            for tbl in ('task', 'event', 'harness_session', 'hook_delivery')
+        )
+        self.assertEqual(counts_after, counts_before)
+        self.assertEqual(db.execute("SELECT count(*) FROM task WHERE project='blankproj'").fetchone()[0], 0)
+        db.close()
+
+        # H4: Explicit project='default' heartbeat cannot cross-bind to 'unrelated' project (422)
+        wt_def = Path(self.folder.name) / 'workspaces' / 'default' / 'def-wt'
+        wt_def.mkdir(parents=True)
+        hb_def = hook_ping.record_heartbeat(
+            runtime='claude', event='session_start', cwd=str(wt_def),
+            project='default', session_id='s-default', db_path=str(self.db_path), now=t0,
+        )
+        st_def, _, err_def = self._call(
+            srv,
+            'POST',
+            '/api/studio/register-track',
+            {
+                'request_id': str(uuid.uuid4()),
+                'project': 'unrelated',
+                'title': '不應跨專案綁定 default',
+                'priority': 2,
+                'session_key': hb_def['session_key'],
+            },
+            csrf=True,
+        )
+        self.assertEqual(st_def, 422)
+        self.assertEqual(err_def['code'], 'session_project_mismatch')
+        db = sqlite3.connect(self.db_path)
+        self.assertEqual(db.execute("SELECT count(*) FROM task WHERE project='unrelated'").fetchone()[0], 0)
+        db.close()
+
 
 if __name__ == '__main__':
     unittest.main()

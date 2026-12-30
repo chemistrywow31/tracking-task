@@ -89,10 +89,10 @@ cd "$HOME/workspaces/tracking-task"
 ./scripts/install-cli --init-config --with-skills
 ```
 
+- Preview first with `--dry-run` (Rule 2): it prints every planned symlink, config copy, and skill upgrade without writing any files.
 - Links `tt` and every hyphenated `tt-*` command into `~/.local/bin` (`--prefix DIR` installs into `DIR/bin` instead).
-- `--init-config` copies `factory.toml`, `local.json` and `pipelines.json` into `~/.config/tt/` with mode `0600`, **only where none exists**.
-- `--with-skills` links `skills/pipeline-builder` into `~/.agents/skills/`; add `--with-claude`, `--with-codex` or `--with-grok` to link it into that harness's own skill directory too.
-- A pre-existing link that points somewhere else is skipped with a warning. `--force` replaces it; pass `--force` only after the human agrees.
+- `--init-config` copies four templates into `~/.config/tt/` with mode `0600`, **only where none exists** (never overwriting existing configs): `factory.toml`, `local.json`, `pipelines.json`, and `model-catalog.json` (editable model suggestion catalog; custom per-stage defaults and overrides live in `~/.config/tt/models.json`).
+- `--with-skills` links `skills/pipeline-builder` into `~/.agents/skills/`; add `--with-claude`, `--with-codex` or `--with-grok` to link it into that harness's own skill directory too. If an existing `pipeline-builder` symlink points into an `F-Team` checkout (`*/F-Team/skills/pipeline-builder`), it is upgraded in place (`[upgrade]`); any other pre-existing link pointing elsewhere is skipped with a warning (`--force` replaces it only after the human agrees).
 
 ### Step A4 — Create and Migrate the Databases
 
@@ -132,18 +132,18 @@ This one command merges the heartbeat hooks (`SessionStart` / `PostToolUse` / `S
 - A file that is not valid JSON/TOML is reported, left byte-identical, and the command exits `1` (§3).
 - Which file each harness uses, and the manual templates: [`docs/LLM-TT-OPERATIONS.md`](docs/LLM-TT-OPERATIONS.md) §0 and [`hooks/README.md`](hooks/README.md).
 
-Steps A3 + A5 + the first check of A6 as one line, once you know what each part does: `./scripts/install-cli --init-config --with-skills --with-hooks --doctor` (`--harness LIST` and `--rules-file F` are passed through).
+Steps A3 + A5 + a quick non-strict doctor check in the current directory as one line, once you know what each part does: `./scripts/install-cli --init-config --with-skills --with-hooks --doctor` (`--harness LIST` and `--rules-file F` are passed through); finish with Step A6 (`cd "$HOME" && tt doctor --strict`) for final standalone verification.
 
 ### Step A6 — Verify (`tt doctor`) and Start the Board
 
 ```bash
-tt doctor --strict        # default: the harnesses that are installed; exits 0 only with no WARN and no FAIL
-tt doctor --harness all   # optional full matrix: only when every supported harness is installed
+cd "$HOME" && tt doctor --strict        # standalone check from a non-project directory; exits 0 only with no WARN and no FAIL
+cd "$HOME" && tt doctor --harness all   # optional full matrix: only when every supported harness is installed
 ```
 
-`tt doctor` is read-only: it checks the CLI links, `PATH`, configs, both databases and each harness's hooks and MCP entry, then runs heartbeat / MCP / `tt sync` self-tests in a temp database. It prints one line per check (`PASS`, `WARN`, `FAIL`, `SKIP`), a `fix:` line under every `WARN` / `FAIL`, and ends with `result: <PASS|WARN|FAIL> (...)`. Without `--strict` the exit status is `1` only on `FAIL`; with `--strict` a `WARN` fails too (`--json` for machine output; `--rules-file <file>` checks a rules block; `--no-selftest` skips the self-tests). If Step A3 used `--prefix DIR`, pass the same `--prefix DIR` to `tt doctor`, or it looks for the links in `~/.local/bin` and reports them missing.
+`tt doctor` is read-only: it checks the CLI links, `PATH`, configs, both databases and each harness's hooks and MCP entry, checks a project repository's Code Map when run inside one, and runs heartbeat / MCP / `tt sync` self-tests in a temp database. In standalone Scenario A (without a paired Code Map tool on `PATH`), run `tt doctor --strict` from a non-project directory such as `$HOME` so the workspace `codemap` check reports `SKIP` instead of `WARN`. It prints one line per check (`PASS`, `WARN`, `FAIL`, `SKIP`), a `fix:` line under every `WARN` / `FAIL`, and ends with `result: <PASS|WARN|FAIL> (...)`. Without `--strict` the exit status is `1` only on `FAIL`; with `--strict` a `WARN` fails too (`--json` for machine output; `--rules-file <file>` checks a rules block; `--no-selftest` skips the self-tests). If Step A3 used `--prefix DIR`, pass the same `--prefix DIR` to `tt doctor`, or it looks for the links in `~/.local/bin` and reports them missing.
 
-**Green means `tt doctor --strict` exits `0`** (last line `result: PASS`). It checks the harnesses whose config directory exists and reports the others as `SKIP`, which is never a problem.
+**Green means `tt doctor --strict` exits `0`** (last line `result: PASS`; from a non-project directory such as `$HOME` in standalone Scenario A). It checks the harnesses whose config directory exists and reports the others as `SKIP`, which is never a problem.
 
 `tt doctor --harness all` is the optional full-matrix variant. It names all five harnesses, so one that is not installed is reported as `WARN` (`hooks:<harness>`, `mcp:<harness>`) instead of `SKIP`, and `tt doctor --harness all --strict` then exits `1`. Use it only when every supported harness is installed; **never wire a harness the human does not have just to clear it.** To check a chosen set strictly, name it: `tt doctor --harness claude,codex --strict`.
 
@@ -236,13 +236,15 @@ f-verify --strict         # F-Team read-only workstation check
 
 All three must exit `0`. Full-matrix variants, only when every runner is installed (an absent one is a `WARN`, so they exit `1` otherwise): `tt doctor --harness all --strict` and `f-hooks verify --runners all --strict`.
 
+When run inside a project repository, `tt doctor` also runs a lightweight read-only `codemap` check via `f-codemap <repo> --doctor --json` against the unified `docs/CODEMAP.md` (`<=160` lines) contract (`v2-fresh` / `v2-sidecar-fresh`, or non-destructive remediation with `f-codemap . --check`, `f-codemap . --write`, `f-codemap . --upgrade --dry-run`, `f-codemap . --upgrade --adopt-manual --dry-run`, and `.codemap.json` `"include"` / `"mode": "sidecar"` coexistence). Outside a project repository, `codemap` reports `SKIP`.
+
 Then start the board exactly as in §1 Step A6. The acceptance smoke test for the pair is owned by `factory-setup-doctor`; the `tt` commands in §4 below are the same ones it runs. Layout, command ownership map and full hook snippets for the pair: [`docs/PAIRING-WITH-F-TEAM.md`](docs/PAIRING-WITH-F-TEAM.md).
 
 ---
 
 ## 3. `WARN` / `FAIL` Triage
 
-**Procedure for every finding:** read the `fix:` line -> apply the row below -> re-run `tt doctor --strict` -> repeat until it exits `0` (§1 Step A6; when every harness is installed, finish with `tt doctor --harness all --strict`). Before changing any file the human owns, **back it up** (`cp -p <file> <file>.bak-<date>`); when the repair is not mechanical, or the file is a shell profile, a harness config or a rules file, **output the smallest possible diff and ask the human to confirm** instead of rewriting it.
+**Procedure for every finding:** read the `fix:` line -> apply the row below -> re-run `tt doctor --strict` (in standalone Scenario A, run `cd "$HOME" && tt doctor --strict` from a non-project directory) -> repeat until it exits `0` (§1 Step A6; when every harness is installed, finish with `tt doctor --harness all --strict`). Before changing any file the human owns, **back it up** (`cp -p <file> <file>.bak-<date>`); when the repair is not mechanical, or the file is a shell profile, a harness config or a rules file, **output the smallest possible diff and ask the human to confirm** instead of rewriting it.
 
 ### Reported by `tt doctor`
 
@@ -263,6 +265,8 @@ Then start the board exactly as in §1 Step A6. The acceptance smoke test for th
 | `mcp:<harness>` | `WARN` | `tt-hub` MCP entry not registered (optional: the CLIs cover everything) | `tt onboard install --harness <harness>` when the human wants MCP |
 | `mcp:<harness>` | `FAIL` | The MCP config file does not parse | Back up, repair minimally (or diff + ask), then `tt onboard install --harness <harness>`. On Python older than 3.11 only a subset of TOML can be read; a file outside it is reported, never guessed at ([`hooks/README.md`](hooks/README.md)) |
 | `rules:<file>` | `WARN` / `FAIL` | Managed rules block missing, out of date, or its markers are damaged | `tt onboard install --harness none --rules-file <file>`; damaged markers: show the diff and ask |
+| `codemap` | `WARN` | Inside a project repo (non-Git repos must be checked at the project root), `f-codemap` is absent from `PATH`, `f-codemap --doctor` timed out or returned invalid JSON, or `docs/CODEMAP.md` (`<=160` lines) is missing, empty, stale, `legacy-v1`, `project-managed`, or has an untracked/unstaged sidecar (outside a project repo this check is `SKIP`) | In standalone Scenario A, re-run from a non-project directory (`cd "$HOME" && tt doctor --strict`); in paired setups install `F-Team` if `f-codemap` is absent; for timeouts, invalid JSON, or full wiring checks run `f-codemap . --doctor`; for `empty-codemap` or missing main map in sidecar mode create/populate `docs/CODEMAP.md` first; refresh drift with `f-codemap . --write`; for `legacy-v1` preview `f-codemap . --upgrade --dry-run` then `f-codemap . --upgrade`; for `project-managed` either set `"mode": "sidecar"` in `.codemap.json` + `f-codemap . --write` or preview `f-codemap . --upgrade --adopt-manual --dry-run` |
+| `codemap` | `FAIL` | Structural or safety Code Map error (`uncovered`, `broken-markers`, `empty-head-root`, `symlink-target`, `invalid-sidecar` / `unreadable-sidecar` / `non-sidecar-target`, invalid `.codemap.json` exit 2, or `git-error`) | Run `f-codemap . --doctor` to inspect the cause; repair `MANUAL_NOTES` markers, replace symlinks with regular files, inspect `.codemap.json` (`"include"` / `"sidecar_path"`, pointing to a dedicated state JSON file instead of blindly overwriting), or run inside an active worktree, then verify with `f-codemap . --check` |
 | `harness:<key>` | `FAIL` | Unknown harness name in `--harness` | Use `claude`, `codex`, `gemini`, `antigravity`, `grok`, `all`, `auto` or `none` |
 | `selftest:heartbeat`, `selftest:mcp`, `selftest:sync` | `FAIL` | A sandboxed self-test did not round-trip | `./scripts/install-cli`, then re-run; if it still fails, report the exact line — do not work around it |
 
@@ -276,7 +280,7 @@ Then start the board exactly as in §1 Step A6. The acceptance smoke test for th
 | **`tt: command not found` in a new shell** | Shell profile | The `path` row above |
 | **Hooks look wired but the Live Studio stays still** | Missing heartbeat tables | The `db:heartbeat` row above |
 
-Every repair ends the same way: `tt doctor --strict` again, until it exits `0`.
+Every repair ends the same way: `tt doctor --strict` again, until it exits `0` (in standalone Scenario A, run `cd "$HOME" && tt doctor --strict` from a non-project directory).
 
 ---
 
@@ -329,8 +333,13 @@ Once `tt doctor --strict` exits `0` and the §4 smoke test passes, onboard the f
    tt-sync split <parent_id> "PR-1: <slice>" "PR-2: <slice>" --chain                # serial vertical slices (--after auto-relay; --parallel only for disjoint modules)
    tt-track add --task <id> --project <slug> --title "<slice>" --state ready --next-action "<step>" --parent <root_id> --segment <spec|dev|ship>
    ```
-3. **Optional custom 3–8 stage pipeline**: trigger [`skills/pipeline-builder/SKILL.md`](skills/pipeline-builder/SKILL.md) to author `~/.config/tt/pipelines.json`, then inspect/validate/apply via `tt-sync pipelines list`, `tt-sync pipelines validate <file>`, and `tt-sync pipelines apply <file>` (or `python3 -m tt.ui.pipelines apply <file> --bind <slug>` to bind projects from the CLI).
+3. **Optional custom 3–8 stage pipeline**: trigger [`skills/pipeline-builder/SKILL.md`](skills/pipeline-builder/SKILL.md) to author `~/.config/tt/pipelines.json`, then inspect/validate/apply via `tt sync pipelines list`, `tt sync pipelines validate <file>`, and `tt sync pipelines apply <file> [--bind <slug>]` (alias `tt-sync pipelines ...`).
 4. **Scenario B handoff (`F-Team` + `tt`)**: follow [`F-Team`'s `docs/GETTING-STARTED.md`](https://github.com/chemistrywow31/F-Team/blob/main/docs/GETTING-STARTED.md) for Pattern B `AGENTS.md` / `CLAUDE.md`, `f-hooks install --repo <repo>`, the 7-stage model-tier matrix, and 4-runner `ship-review` / `grill-me` launch commands.
+
+### Optional Local Office Character Skins
+
+`tt` ships 100% original recolorable Office characters by default. Users who want a personalized office can ask their AI agent to draw or export original or custom character `.png` sprites into `~/.local/share/tt/office-skins/custom/` (override the root via `TT_OFFICE_SKINS_DIR`, strictly outside Git) alongside a `skins.json` manifest (`{"version": 1, "skins": [{"id": "studio_mascot", "label": "Studio Mascot", "preview": "custom/special/studio_mascot_down_idle.png", "sprites_dir": "custom/special", "chair_actions_dir": "custom/chair_actions"}]}`).
+At runtime `GET /api/office/local-skins` auto-discovers up to 64 entries from regular files and serves allowlisted `.png` sprites under `/assets/local-skins/` (default relative paths `custom/special/<id>_<pose>.png` such as `<id>_down_idle.png` and optional `custom/chair_actions/`; symlinks, path traversal, and non-PNG files are blocked).
 
 ---
 

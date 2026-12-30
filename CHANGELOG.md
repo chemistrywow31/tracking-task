@@ -2,6 +2,35 @@
 
 [Upgrade instructions](UPGRADE.md) give the command that applies the automatic column. Check [VERSION](VERSION) for the current release.
 
+## [0.4.2] — v0.4.1 → v0.4.2
+
+This patch release adds the MIT [LICENSE](LICENSE), transitions Office World to 100% original recolorable characters with an optional local custom-skin plugin (`/api/office/local-skins`), ships full Traditional Chinese / English (`zh-TW` / `en`) frontend i18n, hides the RPG guild entry by default behind `ENABLE_RPG_VIEW = false`, addresses community issues #11 and #13 (active display and one-click `register-track` binding for unlinked sessions, honest quick-dispatch delivery status, and placeholder `owner_bot` doctor checks), adds passive multi-bot collaborative sensing (`[projects.<slug>.collab_bots]`), delegates Code Map v2 checks in `tt doctor`, and embeds four real sandbox screenshots in [README.md](README.md).
+
+### Highlights
+- **MIT license & public hygiene**:
+  - Added repository-level MIT [LICENSE](LICENSE) and `license = {text = "MIT"}` in [pyproject.toml](pyproject.toml), localized default UI/model catalog samples, and updated [README.md](README.md) with four real sandbox screenshots ([01-office-live.png](docs/images/01-office-live.png), [02-studio-live.png](docs/images/02-studio-live.png), [03-boss-decision-card.png](docs/images/03-boss-decision-card.png), [04-models-and-i18n.png](docs/images/04-models-and-i18n.png)).
+- **Original Office cast & local custom character skins plugin (`/api/office/local-skins`)**:
+  - Clean public installs ship 100% original recolorable staff and Boss sprites (`base_*` / `boss_*`) with zero third-party IP assets.
+  - Added optional local skin loading from `~/.local/share/tt/office-skins/custom/skins.json` (overridable via `TT_OFFICE_SKINS_DIR`), discovered at runtime by `GET /api/office/local-skins` and served under `/assets/local-skins/` with strict regular-file, anti-traversal, anti-symlink, and `.png` allowlist guards so users can have their own AI draw/export custom character sprites outside Git.
+- **Traditional Chinese / English bilingual UI (`i18n`) & hidden RPG guild mode**:
+  - Added pure-frontend `zh-TW` / `en` localization (`i18n.js`) with an instant language switch covering Dashboard, Kanban, List, Trends, 8-bit Live Studio, Office World, and Model Settings.
+  - Disabled the RPG guild frontend entry by default (`ENABLE_RPG_VIEW = false` in [router.js](src/tt/ui/static/router.js)) with a clean fallback redirect to the Dashboard for `?view=rpg`.
+- **Unlinked session tracking & honest quick-dispatch status (addresses #11 and #13)**:
+  - Unlinked active coding sessions now display as active (rather than misclassified as `dev`) with optional one-click `POST /api/studio/register-track` zero-wake binding and reconciled `harness_session` lifecycle handling (for #11).
+  - Quick dispatch now reports honest unnotified delivery status when no live wake target is notified, and `tt doctor` flags placeholder `owner_bot` entries in `factory.toml` (for #13).
+- **Multi-bot collaborative sensing (`[projects.<slug>.collab_bots]`) & operations docs**:
+  - Added passive multi-seat collaborative bot sensing via `[projects.<slug>.collab_bots]` in `factory.toml`, surfaced in `tt sense`, `/api/sense`, 8-bit Live Studio, and Office World.
+  - Added read-only Code Map v2 delegation (`f-codemap --doctor`) in `tt doctor` and documented short-pointer mailbox workflow, local custom skins, and operational boundaries in [README.md](README.md), [AGENT-README.md](AGENT-README.md), and [LLM-TT-OPERATIONS.md](docs/LLM-TT-OPERATIONS.md).
+
+| Upgrade checklist | Auto-applied idempotently | Manual / opt-in |
+|---|---|---|
+| New CLIs | None (existing `tt` / `tt-*` launchers and `tt doctor` gain Code Map v2 delegation and placeholder `owner_bot` checks). | None |
+| New Skills | None (existing `pipeline-builder` skill unchanged). | Paired users can run F-Team’s `factory-setup-doctor` in Upgrade Mode. |
+| New Hooks | None (`tt onboard install` remains idempotent and preserves custom hooks). | None |
+| New Rules | Updated operational guidance for local custom skins, short-pointer mailbox workflow, and `collab_bots` in [README.md](README.md), [AGENT-README.md](AGENT-README.md), and [LLM-TT-OPERATIONS.md](docs/LLM-TT-OPERATIONS.md). | None |
+| New DB Migrations | None (zero schema changes; `v0.4.1` task ledger and Hub DB work directly). | None |
+| New Config Keys | Optional `[projects.<slug>.collab_bots]` in `~/.config/tt/factory.toml` (defaults to empty when omitted). | **Required if Web UI is running**: restart the running UI process after updating to `v0.4.2` so new static assets (`i18n.js`, updated Office/Studio views) and `/api/office/local-skins` are served cleanly. Optional: add custom character `.png` sprites and `skins.json` under `~/.local/share/tt/office-skins/custom/` (or `TT_OFFICE_SKINS_DIR`) and configure `[projects.<slug>.collab_bots]` for multi-bot sensing. |
+
 ## [0.4.1] — v0.4.0 → v0.4.1
 
 This patch release hardens Web UI error handling and reverse-proxy origin support, converges decision-card lifecycle retirement, ensures `tt-sense` resolves cleanly under minimal `launchd` environments once the UI process is restarted on `v0.4.1` (without reinstalling plists), adds task-level optimistic-concurrency updates and event replay (`007_task_event_cursor.sql`), adds stepped stall-nudge backoff (with automatic `0600` pre-upgrade Hub backup before adding `nudge_cooldown` columns) and unified mailbox recipient validation, and improves Office World NPC diagonal routing.

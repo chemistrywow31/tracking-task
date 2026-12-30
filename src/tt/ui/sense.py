@@ -73,6 +73,7 @@ _USER_PATH_RE = re.compile(
 _PROJECT_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
 _STUDIO_SLUG_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,39}')
 _STUDIO_DISPATCH_KEYS = frozenset({'request_id', 'project', 'title', 'priority', 'stage', 'next_action', 'wake'})
+_STUDIO_REGISTER_TRACK_KEYS = frozenset({'request_id', 'project', 'title', 'priority', 'stage', 'session_key', 'worktree', 'agent'})
 _STUDIO_TASK_STATE_KEYS = frozenset({'task_id', 'state', 'request_id', 'note', 'wait_for', 'stage'})
 _STUDIO_TASK_STATES = frozenset({'ready', 'waiting', 'running', 'review', 'closed'})
 _STUDIO_PROJECT_UPDATE_KEYS = frozenset({'id', 'create', 'label', 'description', 'archived', 'request_id'})
@@ -303,6 +304,8 @@ STALL_REASON_ZH = {
 PROJECT_OWNER_BOTS = {}
 DEFAULT_OWNER_BOT = ''
 STALE_SENSOR_SEC = 180
+# A direct hook session stays visible in the live worker list and eligible for register-track binding for 120s.
+DIRECT_SESSION_TTL_SEC = 120
 # A task's live claim (live_state=live in handoff_ref, or an agent session left 'active') is trusted for as long
 # as a sensor counts as fresh. Past that, whoever made the claim has stopped reporting and nothing takes it back.
 LIVE_CLAIM_TTL_SEC = STALE_SENSOR_SEC
@@ -656,7 +659,7 @@ def _format_age_text(age_s):
     return f'{age // 3600}h'
 
 
-def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
+def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=DIRECT_SESSION_TTL_SEC):
     """Read live direct-hook sessions from tasks.sqlite3 (read-only).
 
     Returns ``(workers, latest_seen_at, worker_paths, last_heartbeat_at)`` where ``workers`` are
@@ -712,8 +715,26 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                 last_heartbeat = seen
 
         if 'harness_session' in tables:
+            hs_cols = {r[1] for r in db.execute('PRAGMA table_info(harness_session)')}
             join_task = 'LEFT JOIN task t ON t.id = hs.task_id' if has_task else ''
             proj_col = "coalesce(t.project, '') AS project" if has_task else "'' AS project"
+            open_task_clause = "AND (t.id IS NULL OR t.state != 'closed')" if has_task else ''
+            sensor_prefixes = {'orca', 'runner'}
+            cfg_loaded = _load_factory_config()
+            if cfg_loaded is not None and cfg_loaded.runner_name.strip():
+                rn_low = cfg_loaded.runner_name.strip().lower()
+                sensor_prefixes.add(rn_low)
+                sensor_prefixes.add(rn_low[:16])
+            prefix_conds = ' AND '.join("lower(hs.session_key) NOT LIKE ?" for _ in sensor_prefixes)
+            prefix_params = tuple(f'{p}:%' for p in sorted(sensor_prefixes))
+            if 'substrate' in hs_cols:
+                # Explicit non-'sense' substrate (e.g. 'hook') is always kept; prefix inference applies only to legacy NULL/empty substrate.
+                sensor_filter = (
+                    f"((coalesce(hs.substrate, '') != '' AND lower(coalesce(hs.substrate, '')) != 'sense') "
+                    f"OR (coalesce(hs.substrate, '') = '' AND {prefix_conds}))"
+                )
+            else:
+                sensor_filter = prefix_conds
             for row in db.execute(
                 f"""SELECT hs.session_key, hs.task_id, hs.harness, hs.role, hs.handle,
                            hs.worktree_path, hs.last_seen_at, {proj_col}
@@ -721,9 +742,10 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                     {join_task}
                     WHERE hs.state = 'active'
                       AND hs.last_seen_at >= ?
-                      AND hs.session_key NOT LIKE 'orca:%'
+                      AND {sensor_filter}
+                      {open_task_clause}
                     ORDER BY hs.last_seen_at DESC, hs.rowid DESC""",
-                (cutoff,),
+                (cutoff, *prefix_params),
             ):
                 skey = str(row['session_key'] or '').strip()
                 if not skey:
@@ -747,6 +769,7 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                     agent=_scrub(row['harness'] or '', limit=64),
                     stage=stage,
                     task_id=task_id,
+                    session_key=_scrub(skey, limit=128),
                     source='hook',
                     age_text=_format_age_text(now - last_seen),
                     seen_at=last_seen,  # the page keeps a task's "last sensed" time current from this
@@ -754,7 +777,7 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                 worker_paths.append(wt_path)
 
         if 'hook_delivery' in tables:
-            proj_col = "coalesce(t.project, '') AS task_project" if has_task else "'' AS task_project"
+            proj_col = "coalesce(t.project, '') AS task_project, coalesce(t.state, '') AS task_state" if has_task else "'' AS task_project, '' AS task_state"
             for row in db.execute(
                 f"""SELECT latest.harness, latest.raw_event, latest.canonical_event,
                            latest.task_id, latest.external_session_id,
@@ -773,11 +796,11 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                         AND external_session_id != ''
                         AND seen_at >= ?
                     ) latest
-                    LEFT JOIN (SELECT id, project FROM task) t ON t.id = latest.task_id
+                    LEFT JOIN (SELECT id, project, state FROM task) t ON t.id = latest.task_id
                     WHERE latest._rn = 1
                     ORDER BY latest.seen_at DESC""" if has_task else
                 """SELECT harness, raw_event, canonical_event, task_id,
-                          external_session_id, detail_code, seen_at, '' AS task_project
+                          external_session_id, detail_code, seen_at, '' AS task_project, '' AS task_state
                    FROM (
                      SELECT harness, raw_event, canonical_event, task_id,
                             external_session_id, detail_code, seen_at,
@@ -814,13 +837,16 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
                 project = (d_proj or str(row['task_project'] or '')).strip()
                 stage = normalize_stage_slug(d_stage)
                 worktree = str(row['raw_event'] or '').strip() or ext_sid
-                task_id = str(row['task_id'] or '').strip() or None
+                task_id = None if str(row['task_state'] or '') == 'closed' else (str(row['task_id'] or '').strip() or None)
+                if task_id is None and str(row['task_state'] or '') == 'closed' and stage == 'dev':
+                    stage = ''
                 workers.append(dict(
                     worktree=_scrub(worktree, limit=128),
                     project=_scrub(project, limit=64),
                     agent=_scrub(row['harness'] or '', limit=64),
                     stage=stage,
                     task_id=task_id,
+                    session_key=_scrub(ext_sid, limit=128),
                     source='hook',
                     age_text=_format_age_text(now - seen_at),
                     seen_at=seen_at,
@@ -834,7 +860,7 @@ def _read_direct_sessions_meta(tt_db_path, now=None, ttl_sec=120):
     return workers, latest_seen, worker_paths, last_heartbeat
 
 
-def read_direct_sessions(tt_db_path, now=None, ttl_sec=120):
+def read_direct_sessions(tt_db_path, now=None, ttl_sec=DIRECT_SESSION_TTL_SEC):
     """Read active direct-hook sessions from tasks.sqlite3 as standard active_workers entries."""
     workers = _read_direct_sessions_meta(tt_db_path, now=now, ttl_sec=ttl_sec)[0]
     return workers
@@ -845,6 +871,168 @@ def _norm_worker_path(raw_path):
     if not text:
         return ''
     return os.path.normpath(text)
+
+
+def _worker_identity(item, raw_path=''):
+    if isinstance(item, dict):
+        w_wt = str(
+            item.get('worktree') or item.get('worker') or item.get('name') or item.get('handle') or ''
+        ).strip().lower()
+        w_path = _norm_worker_path(raw_path or item.get('worktree_path'))
+        if not w_wt and w_path:
+            w_wt = Path(w_path).name.strip().lower()
+        w_proj = str(item.get('project') or '').strip().lower()
+        w_agent = str(item.get('agent') or item.get('harness') or '').strip().lower()
+        return w_proj, w_wt, w_path, w_agent
+    if isinstance(item, str) and item.strip():
+        return '', item.strip().lower(), '', ''
+    return '', '', '', ''
+
+
+def _merge_direct_workers(hub_workers, direct_workers, direct_paths):
+    """Merge direct hook workers into Hub summary workers without dropping unique session_key / task_id bindings.
+
+    Preserves Hub metadata and existing worktree/path deduplication, while enriching a matching Hub dict
+    entry ONLY when there is a unique same-project (never cross-project), same-worktree, compatible-agent
+    (or exact worktree_path) match.
+    """
+    hub_meta = []
+    seen_wts = set()
+    seen_paths = set()
+    for item in hub_workers:
+        proj, wt, path, agent = _worker_identity(item)
+        if wt:
+            seen_wts.add(wt)
+        if path:
+            seen_paths.add(path)
+        if isinstance(item, dict):
+            hub_meta.append((item, proj, wt, path, agent))
+
+    direct_entries = []
+    direct_key_counts = {}
+    for dw, d_raw_path in zip(direct_workers, direct_paths):
+        d_proj, d_wt, d_path, d_agent = _worker_identity(dw, d_raw_path)
+        key = (d_proj, d_wt, d_agent)
+        direct_key_counts[key] = direct_key_counts.get(key, 0) + 1
+        direct_entries.append((dw, d_proj, d_wt, d_path, d_agent, key))
+
+    for dw, d_proj, d_wt, d_path, d_agent, d_key in direct_entries:
+        # 1) Try unique safe enrichment against Hub dict entries (never cross-project by bare name).
+        target = None
+        if d_path:
+            path_hits = [
+                item for item, w_proj, _w_wt, w_path, w_agent in hub_meta
+                if w_path == d_path
+                and (not w_proj or not d_proj or w_proj == d_proj)
+                and (not w_agent or not d_agent or w_agent == d_agent)
+            ]
+            if len(path_hits) == 1:
+                target = path_hits[0]
+        if target is None and d_wt and direct_key_counts.get(d_key, 0) == 1:
+            wt_hits = [
+                item for item, w_proj, w_wt, _w_path, w_agent in hub_meta
+                if w_wt == d_wt
+                and (not w_proj or not d_proj or w_proj == d_proj)
+                and (not w_agent or not d_agent or w_agent == d_agent)
+            ]
+            if len(wt_hits) == 1:
+                target = wt_hits[0]
+
+        if target is not None:
+            # Reconcile live identity and binding directly from the active direct hook entry
+            # so stale Hub snapshot values (stopped session_key, closed task_id, old stage) never linger,
+            # while keeping Hub metadata such as host, runner, owner_bot, and pr_num.
+            if dw.get('session_key'):
+                target['session_key'] = dw['session_key']
+            target['task_id'] = dw.get('task_id') or ''
+            target['stage'] = dw.get('stage') or ''
+            if dw.get('source'):
+                target['source'] = dw['source']
+            if dw.get('seen_at') is not None:
+                target['seen_at'] = dw['seen_at']
+            continue
+
+        # 2) Preserve existing worktree/path deduplication (including project-alias dedup).
+        if (d_path and d_path in seen_paths) or (d_wt and d_wt in seen_wts):
+            continue
+        hub_workers.append(dw)
+        if d_wt:
+            seen_wts.add(d_wt)
+        if d_path:
+            seen_paths.add(d_path)
+
+
+def _reconcile_hub_workers_with_db(hub_workers, tt_db_path, active_direct_skeys):
+    """Clear closed task_id or locally stopped/expired session_key on standalone Hub workers."""
+    if not hub_workers or not tt_db_path:
+        return
+    tids = {
+        str(w.get('task_id') or '').strip()
+        for w in hub_workers
+        if isinstance(w, dict) and str(w.get('task_id') or '').strip()
+    }
+    skeys = {
+        str(w.get('session_key') or '').strip()
+        for w in hub_workers
+        if isinstance(w, dict)
+        and str(w.get('session_key') or '').strip()
+        and str(w.get('session_key') or '').strip() not in active_direct_skeys
+    }
+    if not tids and not skeys:
+        return
+    try:
+        db = _open_hub_ro(tt_db_path)
+    except (OSError, sqlite3.Error):
+        return
+    if db is None:
+        return
+    try:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        closed_tids = set()
+        if tids and 'task' in tables:
+            ph = ','.join('?' * len(tids))
+            closed_tids = {
+                str(r[0])
+                for r in db.execute(
+                    f"SELECT id FROM task WHERE state = 'closed' AND id IN ({ph})",
+                    tuple(tids),
+                )
+            }
+        known_inactive_skeys = set()
+        if skeys:
+            ph = ','.join('?' * len(skeys))
+            if 'harness_session' in tables:
+                known_inactive_skeys.update(
+                    str(r[0])
+                    for r in db.execute(
+                        f"SELECT session_key FROM harness_session WHERE session_key IN ({ph})",
+                        tuple(skeys),
+                    )
+                )
+            if 'hook_delivery' in tables:
+                known_inactive_skeys.update(
+                    str(r[0])
+                    for r in db.execute(
+                        f"SELECT DISTINCT external_session_id FROM hook_delivery WHERE external_session_id IN ({ph})",
+                        tuple(skeys),
+                    )
+                )
+    except sqlite3.Error:
+        return
+    finally:
+        db.close()
+
+    for w in hub_workers:
+        if not isinstance(w, dict):
+            continue
+        tid = str(w.get('task_id') or '').strip()
+        if tid and tid in closed_tids:
+            w['task_id'] = ''
+            if w.get('stage') == 'dev':
+                w['stage'] = ''
+        sk = str(w.get('session_key') or '').strip()
+        if sk and sk in known_inactive_skeys:
+            w.pop('session_key', None)
 
 
 def _empty_dispatcher_status():
@@ -1036,9 +1224,13 @@ def read_hub_sense(hub_path=None, now=None, tt_db_path=None, *, model_options=No
                 for item in workers:
                     if isinstance(item, dict):
                         w = dict(item)
+                        w.pop('last_asked', None)
+                        w.pop('terminal_id', None)
                         if 'stage' in w:
                             w['stage'] = normalize_stage_slug(str(w.get('stage') or ''))
-                        for meta_key in ('runner', 'host'):
+                        if 'worktree' in w and w['worktree'] is not None:
+                            w['worktree'] = _scrub(w['worktree'], limit=128)
+                        for meta_key in ('runner', 'host', 'role', 'label'):
                             if meta_key in w and w[meta_key] is not None:
                                 w[meta_key] = _scrub(w[meta_key], limit=64)
                         normalized_workers.append(w)
@@ -1067,13 +1259,20 @@ def read_hub_sense(hub_path=None, now=None, tt_db_path=None, *, model_options=No
                         )
                         if not b_name:
                             continue
-                        normalized_bots.append(dict(
-                            name=b_name,
-                            project=_scrub(item.get('project') or '', limit=64),
-                            agent=_scrub(item.get('agent') or item.get('harness') or item.get('runner') or '', limit=64),
-                            role=_scrub(item.get('role') or '', limit=64),
-                            age_text=_scrub(item.get('age_text') or item.get('age') or '', limit=40),
-                        ))
+                        bot_out = {
+                            'name': b_name,
+                            'project': _scrub(item.get('project') or '', limit=64),
+                            'agent': _scrub(item.get('agent') or item.get('harness') or item.get('runner') or '', limit=64),
+                            'role': _scrub(item.get('role') or '', limit=64),
+                            'age_text': _scrub(item.get('age_text') or item.get('age') or '', limit=40),
+                        }
+                        b_stage = normalize_stage_slug(str(item.get('stage') or ''))
+                        if b_stage:
+                            bot_out['stage'] = b_stage
+                        b_label = _scrub(item.get('label') or '', limit=64)
+                        if b_label:
+                            bot_out['label'] = b_label
+                        normalized_bots.append(bot_out)
                     elif isinstance(item, str):
                         b_name = _scrub(item, limit=80)
                         if b_name:
@@ -1147,35 +1346,14 @@ def read_hub_sense(hub_path=None, now=None, tt_db_path=None, *, model_options=No
             out['mac_mini_online'] = False
             out['mac_mini_reported'] = False
         if direct_workers:
-            seen_wts = set()
-            seen_paths = set()
-            for item in out['active_workers']:
-                if isinstance(item, dict):
-                    w_wt = str(
-                        item.get('worktree') or item.get('worker') or item.get('name') or item.get('handle') or ''
-                    ).strip().lower()
-                    w_path = _norm_worker_path(item.get('worktree_path'))
-                    if not w_wt and w_path:
-                        w_wt = Path(w_path).name.strip().lower()
-                    if w_wt:
-                        seen_wts.add(w_wt)
-                    if w_path:
-                        seen_paths.add(w_path)
-                elif isinstance(item, str) and item.strip():
-                    seen_wts.add(item.strip().lower())
-
-            for dw, d_raw_path in zip(direct_workers, direct_paths):
-                d_wt = str(dw.get('worktree') or '').strip().lower()
-                d_path = _norm_worker_path(d_raw_path)
-                if (d_path and d_path in seen_paths) or (d_wt and d_wt in seen_wts):
-                    continue
-                out['active_workers'].append(dw)
-                if d_wt:
-                    seen_wts.add(d_wt)
-                if d_path:
-                    seen_paths.add(d_path)
-
+            _merge_direct_workers(out['active_workers'], direct_workers, direct_paths)
             out['active_workers_count'] = len(out['active_workers'])
+        active_direct_skeys = {
+            str(w.get('session_key') or '').strip()
+            for w in direct_workers
+            if isinstance(w, dict) and str(w.get('session_key') or '').strip()
+        }
+        _reconcile_hub_workers_with_db(out['active_workers'], tt_db_path, active_direct_skeys)
         if heartbeat_at is not None and (out['last_sense_at'] is None or heartbeat_at > out['last_sense_at']):
             age = max(0, int(now - heartbeat_at))
             out['last_sense_at'] = heartbeat_at
@@ -1461,10 +1639,9 @@ def nudge_task(db_path, task_id, data=None, hub_path=None, timeout=SUBPROCESS_TI
     return 200, dict(ok=True, task_id=task_id, target_bot=target_bot, mail=mail_parsed)
 
 
-def _validate_dispatch_payload(data):
-    from . import store
+def _validate_common_studio_task_fields(data, allowed_keys, store):
     store.require(isinstance(data, dict), 400, 'invalid', '請求格式錯誤')
-    store.require(set(data) <= _STUDIO_DISPATCH_KEYS, 400, 'invalid', '包含不支援的欄位')
+    store.require(set(data) <= allowed_keys, 400, 'invalid', '包含不支援的欄位')
 
     req_id = data.get('request_id')
     try:
@@ -1490,6 +1667,13 @@ def _validate_dispatch_payload(data):
 
     priority = data.get('priority', 2)
     store.require(type(priority) is int and 0 <= priority <= 3, 422, 'invalid_priority', '優先度須為 P0–P3')
+
+    return req_id, project, title, priority
+
+
+def _validate_dispatch_payload(data):
+    from . import store
+    req_id, project, title, priority = _validate_common_studio_task_fields(data, _STUDIO_DISPATCH_KEYS, store)
 
     raw_stage = data.get('stage', 'dev')
     stage = normalize_stage_slug(raw_stage) if isinstance(raw_stage, str) else ''
@@ -1630,6 +1814,323 @@ def dispatch_studio_task(db_path, data, source='ui', now=None):
                     next_action=next_action,
                     _wake=fields['wake'],
                 )
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+        except sqlite3.OperationalError as exc:
+            if not dbconn.busy(exc):
+                raise
+        finally:
+            db.close()
+    raise store.Error(503, 'busy', '資料庫忙碌，請重試')
+
+
+def _validate_register_track_payload(data):
+    from . import store
+    req_id, project, title, priority = _validate_common_studio_task_fields(data, _STUDIO_REGISTER_TRACK_KEYS, store)
+
+    raw_stage = data.get('stage', '')
+    if raw_stage is None:
+        stage = ''
+    else:
+        store.require(isinstance(raw_stage, str), 422, 'invalid_stage', '階段代號格式錯誤')
+        norm_raw = raw_stage.strip().lower()
+        if norm_raw == '':
+            stage = ''
+        else:
+            store.require(
+                is_valid_stage_slug(norm_raw),
+                422, 'invalid_stage', '階段代號須以小寫英數字開頭，僅限小寫英文、數字、底線與連字號（最多 25 字）',
+            )
+            store.require(not store.scan(norm_raw), 422, 'sensitive', '階段代號含敏感資料')
+            stage = normalize_stage_slug(norm_raw)
+
+    if 'session_key' not in data:
+        session_key = ''
+    else:
+        raw_session_key = data['session_key']
+        store.require(isinstance(raw_session_key, str), 400, 'invalid_session_key', '工作階段識別碼格式錯誤')
+        session_key = raw_session_key.strip()
+        store.require(
+            1 <= len(session_key) <= 128 and not any(unicodedata.category(c) == 'Cc' for c in session_key),
+            400, 'invalid_session_key', '工作階段識別碼不可為空白，且須為 1–128 字不含控制字元',
+        )
+        store.require(not store.scan(session_key), 422, 'sensitive', '工作階段識別碼含敏感資料')
+
+    raw_worktree = data.get('worktree')
+    if raw_worktree is None:
+        worktree = ''
+    else:
+        store.require(isinstance(raw_worktree, str), 422, 'invalid_worktree', '執行器名稱格式錯誤')
+        worktree = raw_worktree.strip()
+        store.require(
+            len(worktree) <= 128 and not any(unicodedata.category(c) == 'Cc' for c in worktree),
+            422, 'invalid_worktree', '執行器名稱過長或含控制字元',
+        )
+        store.require(not store.scan(worktree), 422, 'sensitive', '執行器名稱含敏感資料')
+
+    raw_agent = data.get('agent')
+    if raw_agent is None:
+        agent = ''
+    else:
+        store.require(isinstance(raw_agent, str), 422, 'invalid_agent', '執行環境名稱格式錯誤')
+        agent = raw_agent.strip()
+        store.require(
+            len(agent) <= 64 and not any(unicodedata.category(c) == 'Cc' for c in agent),
+            422, 'invalid_agent', '執行環境名稱過長或含控制字元',
+        )
+        store.require(not store.scan(agent), 422, 'sensitive', '執行環境名稱含敏感資料')
+
+    return {
+        'request_id': req_id,
+        'project': project,
+        'title': title,
+        'priority': priority,
+        'stage': stage,
+        'session_key': session_key,
+        'worktree': worktree,
+        'agent': agent,
+    }
+
+
+def register_studio_track(db_path, data, source='ui', now=None):
+    """Atomically register an in-progress tracking task without waking/dispatching any worker.
+
+    When ``session_key`` is supplied, validates that the session is currently active, unlinked,
+    and matches ``project``, then binds it in ``harness_session`` inside the same transaction
+    (zero schema migration). Never wakes bots or queues a ``ready`` dispatch.
+    """
+    from .. import metrics, paths
+    from . import store
+
+    fields = _validate_register_track_payload(data)
+    fingerprint = {
+        k: fields[k]
+        for k in ('project', 'title', 'priority', 'stage', 'session_key', 'worktree', 'agent')
+    }
+    signature = store.digest(json.dumps(['studio/register-track', fingerprint], sort_keys=True, ensure_ascii=False))
+    req_id = fields['request_id']
+    project = fields['project']
+    title = fields['title']
+    priority = fields['priority']
+    req_stage = fields['stage']
+    session_key = fields['session_key']
+    worktree = fields['worktree']
+    agent = fields['agent']
+
+    for delay in (0, 0.05, 0.1, 0.2, 0.4):
+        time.sleep(delay)
+        db = store.connection(db_path)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                ts = int(time.time()) if now is None else int(now)
+                previous = db.execute(
+                    'SELECT task_id, run_id FROM event WHERE source=? AND event_key=?',
+                    (source, req_id),
+                ).fetchone()
+                if previous:
+                    store.require(previous['run_id'] == signature, 409, 'request_reused', '操作識別碼已使用')
+                    row = db.execute(
+                        'SELECT id, project, title, state, priority, segment, handoff_ref, next_action FROM task WHERE id=?',
+                        (previous['task_id'],),
+                    ).fetchone()
+                    store.require(row is not None, 409, 'request_reused', '操作識別碼已使用')
+                    bound = False
+                    if session_key:
+                        has_hs = db.execute(
+                            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='harness_session'"
+                        ).fetchone() is not None
+                        if has_hs:
+                            hs_row = db.execute(
+                                'SELECT task_id FROM harness_session WHERE session_key=?',
+                                (session_key,),
+                            ).fetchone()
+                            bound = hs_row is not None and hs_row['task_id'] == row['id']
+                    db.rollback()
+                    replayed_stage = normalize_stage_slug(parse_handoff_ref(row['handoff_ref']).get('stage') or '')
+                    return 200, {
+                        'ok': True,
+                        'id': row['id'],
+                        'project': row['project'],
+                        'title': row['title'],
+                        'priority': row['priority'],
+                        'state': row['state'],
+                        'stage': replayed_stage,
+                        'next_action': row['next_action'],
+                        'bound': bound,
+                        'session_key': session_key or None,
+                        'replayed': True,
+                        'relay': {'relay_status': 'skipped', 'reason': 'register_only'},
+                    }
+
+                hd_stage = ''
+                bound_harness = ''
+                bound_handle = ''
+                bound_started_at = ts
+                bound_seen_at = ts
+
+                if session_key:
+                    tables = {
+                        r[0] for r in db.execute(
+                            "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('harness_session', 'hook_delivery')"
+                        )
+                    }
+                    store.require('harness_session' in tables, 409, 'needs_migration', '資料庫尚未升級至工作階段綁定格式')
+                    existing_hs = db.execute(
+                        """SELECT hs.task_id, hs.state, t.state AS task_state
+                           FROM harness_session hs
+                           LEFT JOIN task t ON t.id = hs.task_id
+                           WHERE hs.session_key = ?""",
+                        (session_key,),
+                    ).fetchone()
+                    if existing_hs is not None and existing_hs['task_state'] != 'closed':
+                        if existing_hs['state'] == 'active':
+                            raise store.Error(
+                                409, 'session_already_linked',
+                                f"此工作階段已綁定至追蹤單 {existing_hs['task_id']}，不覆蓋既有綁定",
+                            )
+                        raise store.Error(409, 'session_not_active', '此工作階段已結束，無法綁定')
+
+                    store.require('hook_delivery' in tables, 404, 'session_not_found', '找不到對應的活躍工作階段，可能已過期或不存在')
+                    hd = db.execute(
+                        """SELECT hd.harness, hd.raw_event, hd.canonical_event, hd.task_id,
+                                  hd.detail_code, hd.seen_at, coalesce(t.state, '') AS task_state
+                           FROM hook_delivery hd
+                           LEFT JOIN task t ON t.id = hd.task_id
+                           WHERE hd.external_session_id = ?
+                             AND (hd.canonical_event IN ('heartbeat_active', 'heartbeat_idle')
+                                  OR hd.canonical_event LIKE 'owner_wait.%')
+                           ORDER BY hd.seen_at DESC, hd.rowid DESC
+                           LIMIT 1""",
+                        (session_key,),
+                    ).fetchone()
+                    store.require(hd is not None, 404, 'session_not_found', '找不到對應的活躍工作階段，可能已過期或不存在')
+                    if hd['task_id'] is not None and str(hd['task_id']).strip() and hd['task_state'] != 'closed':
+                        raise store.Error(
+                            409, 'session_already_linked',
+                            f"此工作階段已綁定至追蹤單 {hd['task_id']}，不覆蓋既有綁定",
+                        )
+                    if hd['canonical_event'] != 'heartbeat_active':
+                        raise store.Error(409, 'session_not_active', '此工作階段已結束或暫停，無法綁定')
+                    hd_seen_at = _int_default(hd['seen_at'], 0)
+                    if ts - hd_seen_at > DIRECT_SESSION_TTL_SEC:
+                        raise store.Error(409, 'session_not_active', '此工作階段已逾時離線，無法綁定')
+
+                    detail = str(hd['detail_code'] or '').strip()
+                    if ':' in detail:
+                        d_proj, _, d_stage = detail.rpartition(':')
+                    else:
+                        d_proj, d_stage = detail, ''
+                    d_proj = d_proj.strip()
+                    if d_proj and d_proj.lower() != project.lower():
+                        raise store.Error(
+                            422, 'session_project_mismatch',
+                            f'工作階段所屬專案（{d_proj}）與補建追蹤單專案（{project}）不符',
+                        )
+                    hd_stage = normalize_stage_slug(d_stage)
+                    bound_harness = _scrub(hd['harness'] or agent or 'custom', limit=64) or 'custom'
+                    bound_handle = _scrub(hd['raw_event'] or worktree or session_key, limit=128)
+                    bound_seen_at = hd_seen_at if hd_seen_at > 0 else ts
+                    bound_started_at = min(ts, bound_seen_at)
+
+                eff_stage = req_stage or hd_stage
+                target_state = 'review' if eff_stage == 'review' else 'running'
+                segment = stage_to_segment(eff_stage or 'dev', target_state)
+
+                suffix = req_id.replace('-', '')
+                task_id = f'{project}-{suffix[:8]}'
+                if db.execute('SELECT 1 FROM task WHERE id=?', (task_id,)).fetchone():
+                    task_id = f'{project}-{suffix[:12]}'
+                if db.execute('SELECT 1 FROM task WHERE id=?', (task_id,)).fetchone():
+                    task_id = f'{project}-{suffix}'
+
+                max_row = db.execute('SELECT max(sort_key) FROM task WHERE priority=?', (priority,)).fetchone()
+                sort_key = 0.0 if (max_row is None or max_row[0] is None) else float(max_row[0]) + 1024.0
+
+                eff_worker = bound_handle if session_key else _scrub(worktree, limit=128)
+                safe_live_worker = eff_worker.replace('|', '-').replace('=', '-').strip() if eff_worker else ''
+                runner = 'active' if (session_key or eff_worker) else 'unknown'
+                term = eff_worker or None
+                handoff_ref = 'complexity=C1'
+                if eff_stage:
+                    handoff_ref = _upsert_handoff_key(handoff_ref, 'stage', eff_stage)
+                if safe_live_worker:
+                    handoff_ref = _upsert_handoff_key(handoff_ref, 'live_state', 'live')
+                    handoff_ref = _upsert_handoff_key(handoff_ref, 'live_worker', safe_live_worker)
+                    handoff_ref = _upsert_handoff_key(handoff_ref, 'live_seen', str(bound_seen_at if session_key else ts))
+                    if eff_stage:
+                        handoff_ref = _upsert_handoff_key(handoff_ref, 'live_stage', eff_stage)
+
+                next_action = '已登記並綁定執行中工作階段' if session_key else '已登記追蹤（純補建，未派工）'
+                db.execute(
+                    """INSERT INTO task(
+                         id, project, title, state, priority, sort_key, driver,
+                         runner, term, next_action, last_action, last_at, check_at,
+                         handoff_ref, segment, ui_rev
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '補建追蹤單（純登記）', ?, ?, ?, ?, 1)""",
+                    (
+                        task_id, project, title, target_state, priority, sort_key, paths.driver,
+                        runner, term, next_action, ts, ts, handoff_ref, segment,
+                    ),
+                )
+
+                if session_key:
+                    db.execute(
+                        """INSERT INTO harness_session (
+                             session_key, task_id, harness, role, substrate,
+                             external_session_id, handle, worktree_path,
+                             state, started_at, last_seen_at, ended_at
+                           ) VALUES (?, ?, ?, ?, 'hook', ?, ?, NULL, 'active', ?, ?, NULL)
+                           ON CONFLICT(session_key) DO UPDATE SET
+                             task_id = excluded.task_id,
+                             harness = excluded.harness,
+                             role = excluded.role,
+                             substrate = 'hook',
+                             external_session_id = excluded.external_session_id,
+                             handle = excluded.handle,
+                             worktree_path = COALESCE(excluded.worktree_path, harness_session.worktree_path),
+                             state = 'active',
+                             started_at = excluded.started_at,
+                             last_seen_at = excluded.last_seen_at,
+                             ended_at = NULL""",
+                        (
+                            session_key,
+                            task_id,
+                            bound_harness,
+                            (eff_stage or 'dev')[:64],
+                            session_key,
+                            bound_handle or None,
+                            bound_started_at,
+                            bound_seen_at,
+                        ),
+                    )
+
+                db.execute(
+                    """INSERT INTO event(source, event_key, task_id, run_id, kind, happened_at, seen_at, evidence_ref)
+                       VALUES (?, ?, ?, ?, 'register_track', ?, ?, ?)""",
+                    (source, req_id, task_id, signature, ts, ts, f'P{priority} {eff_stage or "active"} 補建追蹤單（純登記）'),
+                )
+                metrics.on_transition(
+                    db, task_id,
+                    event_kind='add', prev_state=None, new_state=target_state,
+                    prev_paused=0, new_paused=0, now=ts,
+                )
+                db.commit()
+                return 201, {
+                    'ok': True,
+                    'id': task_id,
+                    'project': project,
+                    'title': title,
+                    'priority': priority,
+                    'state': target_state,
+                    'stage': eff_stage,
+                    'next_action': next_action,
+                    'bound': bool(session_key),
+                    'session_key': session_key or None,
+                    'relay': {'relay_status': 'skipped', 'reason': 'register_only'},
+                }
             except BaseException:
                 if db.in_transaction:
                     db.rollback()

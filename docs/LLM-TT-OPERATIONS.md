@@ -105,10 +105,12 @@ Success exits 0. Machine-readable refusals carry `error.code` on stdout. Exit 5 
 
 | Operation | Command | Notes |
 |---|---|---|
-| **Read-only live pulse** | `tt sense --dry-run --no-nudge --json` (or MCP `sense_status`) | Snapshot of `live`, `queued`, `waiting`, `stalled`, `starved`, and `pr_ci`. |
+| **Read-only live pulse** | `tt sense --dry-run --no-nudge --no-gh --no-sync [--json]` (or MCP `sense_status`) | Preview `live`, `queued`, `waiting`, `stalled`, `starved`, and `pr_ci`; `--no-nudge` alone still syncs/writes state, and `--dry-run` may still probe runner activity (not an OS offline sandbox). |
 | **Reconcile merged PRs** | `tt sync reconcile [--dry-run]` | Auto-closes open tasks whose configured GitHub PR is already `MERGED`. |
-| **Archive stale tasks** | `tt sync archive-stale --older-than-hours 24 [--dry-run]` | Closes abandoned tasks untouched past threshold. |
+| **Archive stale tasks** | `tt sync archive-stale --older-than-hours 24 [--dry-run]` | Selects solely by open status and idle age — does **not** verify delivery or exclude all waiting/decision tasks; **never** use as a 30-day verified-artifact auto-archive. |
 | **Batch repo GC** | `tt gc <repo_path> --all-merged --clean-orphan-refs --dry-run` | Preview first, then run without `--dry-run`. |
+
+**Single-call `--no-wake`**: Applies only to that command (suited for batch seeding; stateless in-place edits never wake anyway). On `done` or C3 `review`, it skips immediate unlock relays or review notifications — **not** a global cost-saving switch.
 
 ---
 
@@ -159,6 +161,15 @@ Success exits 0. Machine-readable refusals carry `error.code` on stdout. Exit 5 
 
 - **Send handoff**: `tt mail send --from <me> --to <bot:Coordinator|remote:host:OpsLead|cli:agent> --subject "..." --body "..." [--task-id <id>] [--thread-ref <ref>] [--wake]`
 - **Receive & receipt**: `tt mail inbox --to <me>` -> `tt mail claim <mail_id> --by <me>` -> `tt mail ack <mail_id> --by <me> --note "<summary>"`
+- **Short-pointer workflow** (assumes `T1` exists, both sides share a workspace root with resolvable paths, and `<mail_id>` is replaced with the actual mail ID):
+  ```sh
+  tt mail send --from cli:lead --to cli:worker --subject "Check export" --task-id T1 --contract "active/demo/export.md" --body "Check date column only and report diffs."
+  tt mail inbox --to cli:worker --status pending --limit 5              # headers only for picking; a small limit does not mean remaining mail is handled
+  tt mail status "<mail_id>" --json                                     # read one message's full pointers without claiming (skip straight to claim --json if already taking it)
+  tt mail claim "<mail_id>" --by cli:worker --json                      # claim to work; never treat claimed as done
+  tt mail ack "<mail_id>" --by cli:worker --note "Diffs logged in contract"  # ack only after scoped work and results are recorded
+  ```
+- **Body & boundary rules**: `--body-file` stores the full UTF-8 file in the message body and returns it in CLI `--json` and MCP `mail_inbox` lists (convenient input, does not save body size) — put long specs in `--contract` and keep `--body` to a one-line scoped action. Report back if a contract file is unreadable, continue follow-ups on the same thread, and omit `--wake` unless needed. Human decision cards (§3) still carry full plain-language background, tradeoffs, and options — never replace them with bare paths.
 - **Reply / Offline recovery**: `tt mail reply <mail_id> --from <me> --body "..."` | `tt mail flush-offline`
 - **MCP (`tt mcp`) 9 tools**: `mem_match`, `mem_search`, `mem_put`, `mem_list`, `mail_send`, `mail_inbox`, `mail_claim`, `mail_ack`, `sense_status`.
 - **Self-hosted Hub sync**: `tt hub-sync status|push|pull|sync` (confidential scopes configured in `~/.config/tt/factory.toml` are strictly local-only and blocked with HTTP 403).

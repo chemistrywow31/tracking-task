@@ -119,9 +119,9 @@ Three open-source presets ship out of the box:
 ### 5-Question Customizer Skill (`skills/pipeline-builder/SKILL.md`)
 - [`skills/pipeline-builder/SKILL.md`](../skills/pipeline-builder/SKILL.md) guides an AI agent through a 5-question interview (domain, 3–8 stages, staffing & room blocks, fast-tracks & sensing toggles, preview & project binding) to generate Schema v1 JSON, validate it, and apply it directly to `~/.config/tt/pipelines.json` with immediate SSE hot-reload:
   ```sh
-  # Validate Schema v1 JSON and apply to ~/.config/tt/pipelines.json (prefix PYTHONPATH=src when running from checkout)
-  python3 -m tt.ui.pipelines validate <blueprint.json>
-  python3 -m tt.ui.pipelines apply <blueprint.json> --bind proj-a,proj-b
+  # Validate Schema v1 JSON and apply to ~/.config/tt/pipelines.json
+  tt sync pipelines validate <blueprint.json>
+  tt sync pipelines apply <blueprint.json> --bind proj-a,proj-b
   ```
 - **Mount into your agent runtime(s)** via symlink (replace `<path-to-tt>` with your local checkout path):
   ```sh
@@ -134,7 +134,7 @@ Three open-source presets ship out of the box:
 ### Standalone 0-Token Heartbeat Hooks (`tt hook-ping`)
 - Run live worker sensing **without an external orchestrator or Hub DB** via the `tt hook-ping` entrypoint.
 - [`hooks/`](../hooks/README.md) provides depersonalized templates for **Claude Code**, **Gemini / Antigravity**, **Codex**, **Grok**, and **Git `post-commit`**, wired through `hooks/tt-hook-ping.sh`.
-- Pure Python stdlib (`<30ms`, 0 LLM tokens, always exits `0` so host tools never block): writes heartbeats straight to `tasks.sqlite3` and triggers `0.25s` Live Studio SSE updates.
+- Pure Python stdlib (`<30ms`, 0 LLM tokens, always exits `0` so host tools never block): writes heartbeats straight to `tasks.sqlite3` and triggers Live Studio SSE auto-updates (typically without restart).
 - **Install them with one command**: `tt onboard install` (or `./scripts/install-cli --with-hooks`) merges the heartbeat hooks and the `tt-hub` MCP entry into the configs of the harnesses it finds (`--harness claude,codex,gemini,antigravity,grok`, `all`, or `auto`). It adds only what is missing, keeps every existing entry, backs each file up before changing it (`<file>.bak-tt-onboard-<timestamp>`), and leaves a file it cannot parse untouched. Running it again changes nothing. `--dry-run` previews.
 - **It also creates what the hooks write to**: heartbeats need the `harness_session` / `hook_delivery` tables (additive migration `005_ai_native_harness`). Without them a hook exits `0` and records nothing. `tt onboard install` applies that migration (the ledger is backed up first); by hand it is `tt-track migrate --ai-native`.
 - **No hooks in your harness?** `tt onboard install --rules-file <AGENTS.md|CLAUDE.md|...>` maintains a marker-delimited rules block with the same operating rules (`tt onboard rules` prints it).
@@ -181,8 +181,10 @@ Three open-source presets ship out of the box:
 | **`tt mcp`** (`tt-mcp`) | Stdio JSON-RPC 2.0 MCP server | 9 tools: `mem_match`, `mem_search`, `mem_put`, `mem_list`, `mail_send`, `mail_inbox`, `mail_claim`, `mail_ack`, `sense_status` |
 | **`tt hubd` / `tt hub-sync`** | Self-hosted LAN/Tailscale hub | `hubd --host <tailscale-ip> --token-file ...`; `hub-sync status\|push\|pull\|sync` |
 | **`tt onboard`** / **`tt doctor`** (`tt-onboard`, `tt-doctor`) | Harness wiring & self-check | `onboard install [--harness ...] [--rules-file <file>] [--dry-run]` (merge, never overwrite), `onboard rules`, `doctor [--strict] [--json]` (exit `1` on `FAIL`) |
-| **`bin/serve`** (`tt-serve`) | Loopback Web UI & Live Studio | `bin/serve --fixtures` (demo) or `bin/serve` (local DB on `127.0.0.1:8764`) |
-| **`python3 -m tt.ui.pipelines`** | Dynamic pipeline blueprints | `list`, `validate <file>`, `apply <file> [--bind proj-a,proj-b]` (writes `~/.config/tt/pipelines.json`) |
+| **`bin/serve`** (`tt-serve`) | Loopback Web UI & Live Studio | `bin/serve --fixtures` (demo, random port) or `bin/serve` (defaults to `--port 0` random port on `127.0.0.1`; pass `--port 8764` for a fixed port; SSE auto-updates) |
+| **`tt sync pipelines`** (`tt-sync pipelines`) | Dynamic pipeline blueprints | `list`, `validate <file>`, `apply <file> [--bind proj-a,proj-b]`, `show` (writes `~/.config/tt/pipelines.json`) |
+
+> **Product version check**: use `tt --version` to verify the installed product version (internal `tt mcp` / `tt hubd` service handshake numbers are protocol versions and may differ from the product version).
 
 ---
 

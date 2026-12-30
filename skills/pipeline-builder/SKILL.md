@@ -11,7 +11,7 @@ description: 透過 5 題結構化訪談為 tracking-task (tt) 設計自訂動�
 
 ## 執行模式與基本紀律
 
-1. **互動模式（使用者在場）**：**一次只問一題**，每題附清楚的編號選項與「建議預設」；不跳題、不一口氣丟出 5 題清單。先用 `python3 -m tt.ui.pipelines list` 查閱目前既有藍圖與專案綁定，能由現況判斷的資訊不要重複詢問。
+1. **互動模式（使用者在場）**：**一次只問一題**，每題附清楚的編號選項與「建議預設」；不跳題、不一口氣丟出 5 題清單。先用 `tt sync pipelines list` 查閱目前既有藍圖與專案綁定，能由現況判斷的資訊不要重複詢問。
 2. **無人／批次模式（例如簡報腳本或單次需求描述）**：依需求描述自動推導 Q1 至 Q5 決策，在總結中逐項標明「推導假設」，依然完整執行驗證、寫入與預覽輸出。
 3. **安全與可攜紅線**：
    - 藍圖設定檔一律存於本機外部路徑 `~/.config/tt/pipelines.json`（或環境變數 `TT_PIPELINES_PATH` 指定路徑），**嚴禁將個人設定檔提交進專案 Git 版本庫**。
@@ -116,18 +116,18 @@ cat <<'EOF' > "$TMP_BP"
 EOF
 
 # 1. 嚴格 Schema v1 驗證（回傳 ok: true 才可繼續）
-python3 -m tt.ui.pipelines validate "$TMP_BP"
+tt sync pipelines validate "$TMP_BP"
 
 # 2. 寫入 ~/.config/tt/pipelines.json 並選擇性綁定專案（不進 Git）
-python3 -m tt.ui.pipelines apply "$TMP_BP" --bind proj-a,proj-b
+tt sync pipelines apply "$TMP_BP" --bind proj-a,proj-b
 ```
 
 > 若使用者不綁定專案，省略 `--bind ...` 即可。亦可在瀏覽器打開本機 `tt` 實況頁，點選右上角「**流水線設定**」->「**JSON 匯入／匯出**」分頁直接貼上 JSON 驗證套用。
 
 4. **生效確認與日常操作提示**：
-   - 寫入完成後，提示使用者打開本機 `tt` 實況看板（無須重整頁面，SSE 會在 `<250ms` 內自動於頂部工作坊切換列顯示新藍圖）。
+   - 寫入完成後，提示使用者打開本機 `tt` 實況看板（SSE 自動更新（通常無需重啟），頂部工作坊切換列會自動顯示新藍圖）。
    - 提醒使用者後續日常操作指令：
-     - 查詢所有可用藍圖與站點代號：`tt-sync pipelines list`（或 `python3 -m tt.ui.pipelines list`）；驗證與套用亦可用 `tt-sync pipelines validate <file>` 與 `tt-sync pipelines apply <file>`（需一次綁定專案時請用 `python3 -m tt.ui.pipelines apply <file> --bind proj-a,proj-b`）
+     - 查詢、驗證與套用藍圖：`tt sync pipelines list`、`tt sync pipelines validate <file>`、`tt sync pipelines apply <file> --bind proj-a,proj-b`（亦可使用別名 `tt-sync pipelines ...`）
      - 將任務推進至自訂站點：`tt-sync update <task_id> running --stage <stage_key>`（審核站改用 `review`，完成交付改用 `done`）
      - 或直接在實況頁工位卡、員工檔案卡點選藍圖自動生成的「**送往下一站**」一鍵按鈕。
 

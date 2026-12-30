@@ -43,6 +43,7 @@ import {
   SHOE_STYLES,
   SHOE_COLORS,
   ACCESSORIES,
+  setLocalSkins,
   BOSS_AVATAR_OPTIONS,
   OFFICE_SPRITE_MANIFEST,
   SPRITE_POSE_NAMES,
@@ -874,27 +875,10 @@ test('office-core v2 Wave A: frameless glass behind-walk, exact 4px walkmask, 15
       assert.equal(readFileSync(fpath).subarray(0, 8).equals(PNG_SIG), true, `invalid PNG header ${fpath}`);
     }
   }
-  assert.deepEqual([...VALID_CHARACTER_IDS], [
-    'cloud', 'tifa', 'mj', 'heisenberg', 'saul', 'kurisu', 'kyouma',
-    'gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji',
-    'bikini_fish',
-  ]);
-  assert.equal(SPECIAL_CHARACTERS.length, 17);
+  assert.deepEqual([...VALID_CHARACTER_IDS], []);
+  assert.equal(SPECIAL_CHARACTERS.length, 0);
   assert.equal(SPECIAL_SPRITE_POSES.length, 13);
-  const unifiedWalkPoses = ['down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b', 'right_idle', 'right_walk_a', 'right_walk_b'];
-  for (const sp of SPECIAL_CHARACTERS) {
-    assert.equal(getSpecialCharacter(sp.id)?.id, sp.id);
-    for (const pose of SPECIAL_SPRITE_POSES) {
-      const fpath = resolve(spritesDir, 'special', `${sp.id}_${pose}.png`);
-      assert.equal(existsSync(fpath), true, `missing special character sprite ${fpath}`);
-      const buf = readFileSync(fpath);
-      assert.equal(buf.subarray(0, 8).equals(PNG_SIG), true, `invalid PNG header ${fpath}`);
-      if (unifiedWalkPoses.includes(pose)) {
-        assert.equal(buf.readUInt32BE(16), 128, `${sp.id}_${pose} must be unified 128px wide`);
-        assert.equal(buf.readUInt32BE(20), 136, `${sp.id}_${pose} must be unified 136px tall`);
-      }
-    }
-  }
+  assert.equal(existsSync(resolve(spritesDir, 'special')), false, 'bundled special IP sprites dir must not ship in public repo');
   assert.equal(preloadAvatarSprites().supported, false, 'preloadAvatarSprites is a safe no-op in headless Node');
 
   // Distance-driven 4-phase stride formula (STRIDE_STEP_PX = 10.5): walk_a -> idle -> walk_b -> idle!
@@ -905,26 +889,38 @@ test('office-core v2 Wave A: frameless glass behind-walk, exact 4px walkmask, 15
     ['walk_a', 'idle', 'walk_b', 'idle'],
   );
   const baseWalkAv = composeAvatar('stride:test');
-  for (const dir of ['down', 'up', 'right', 'left']) {
-    const prefix = dir === 'left' ? 'right' : dir;
-    assert.deepEqual(
-      [2, 12, 23, 33].map((d) => selectSpritePose(baseWalkAv, { facing: dir, pose: 'walk', walkDistPx: d }).poseName),
-      [`${prefix}_walk_a`, `${prefix}_idle`, `${prefix}_walk_b`, `${prefix}_idle`],
-    );
-    assert.deepEqual(
-      [2, 12, 23, 33].map((d) => selectSpecialSpritePose('cloud', { facing: dir, pose: 'walk', walkDistPx: d }).poseKey),
-      [`${prefix}_walk_a`, `${prefix}_idle`, `${prefix}_walk_b`, `${prefix}_idle`],
-    );
-  }
+  try {
+    setLocalSkins([{
+      id: 'sample_guest',
+      label: '原創客座',
+      series: 'Custom',
+      preview: '/assets/local-skins/custom/special/sample_guest_down_idle.png',
+      sprites_base: '/assets/local-skins/custom/special',
+      chair_actions_base: '/assets/local-skins/custom/chair_actions',
+    }]);
+    for (const dir of ['down', 'up', 'right', 'left']) {
+      const prefix = dir === 'left' ? 'right' : dir;
+      assert.deepEqual(
+        [2, 12, 23, 33].map((d) => selectSpritePose(baseWalkAv, { facing: dir, pose: 'walk', walkDistPx: d }).poseName),
+        [`${prefix}_walk_a`, `${prefix}_idle`, `${prefix}_walk_b`, `${prefix}_idle`],
+      );
+      assert.deepEqual(
+        [2, 12, 23, 33].map((d) => selectSpecialSpritePose('sample_guest', { facing: dir, pose: 'walk', walkDistPx: d }).poseKey),
+        [`${prefix}_walk_a`, `${prefix}_idle`, `${prefix}_walk_b`, `${prefix}_idle`],
+      );
+    }
 
-  // Verify pose selection & ~100px world scaling (136 * 0.735 = 99.96px — 1.35x furniture-matched calibration!)
-  assert.equal(selectSpritePose(composeAvatar('b', { role: 'boss' }), { facing: 'down', pose: 'boss_desk', isBoss: true }).poseName, 'work_down');
-  assert.deepEqual(selectSpritePose(composeAvatar('c', { role: 'courier' }), { facing: 'left', pose: 'carry', carrying: true }), { poseName: 'courier_right', flipX: true, spriteScale: 0.735 });
-  assert.deepEqual(selectSpritePose(composeAvatar('c', { role: 'courier' }), { facing: 'left', pose: 'idle', carrying: false }), { poseName: 'right_idle', flipX: true, spriteScale: 0.735 });
-  assert.deepEqual(selectSpritePose(composeAvatar('a'), { facing: 'left', pose: 'work' }), { poseName: 'work_right', flipX: true, spriteScale: 0.825 });
-  assert.equal(selectSpecialSpritePose('cloud', { facing: 'up', pose: 'smoke' }).poseKey, 'up_idle');
-  assert.equal(selectSpecialSpritePose('cloud', { facing: 'down', pose: 'boss_desk' }).poseKey, 'work_down');
-  assert.equal(selectSpecialSpritePose('cloud', { facing: 'left', pose: 'nap' }).rotateNap, false);
+    // Verify pose selection & ~100px world scaling (136 * 0.735 = 99.96px — 1.35x furniture-matched calibration!)
+    assert.equal(selectSpritePose(composeAvatar('b', { role: 'boss' }), { facing: 'down', pose: 'boss_desk', isBoss: true }).poseName, 'work_down');
+    assert.deepEqual(selectSpritePose(composeAvatar('c', { role: 'courier' }), { facing: 'left', pose: 'carry', carrying: true }), { poseName: 'courier_right', flipX: true, spriteScale: 0.735 });
+    assert.deepEqual(selectSpritePose(composeAvatar('c', { role: 'courier' }), { facing: 'left', pose: 'idle', carrying: false }), { poseName: 'right_idle', flipX: true, spriteScale: 0.735 });
+    assert.deepEqual(selectSpritePose(composeAvatar('a'), { facing: 'left', pose: 'work' }), { poseName: 'work_right', flipX: true, spriteScale: 0.825 });
+    assert.equal(selectSpecialSpritePose('sample_guest', { facing: 'up', pose: 'smoke' }).poseKey, 'up_idle');
+    assert.equal(selectSpecialSpritePose('sample_guest', { facing: 'down', pose: 'boss_desk' }).poseKey, 'work_down');
+    assert.equal(selectSpecialSpritePose('sample_guest', { facing: 'left', pose: 'nap' }).rotateNap, false);
+  } finally {
+    setLocalSkins([]);
+  }
 
   // Verify 5-zone luminance-preserving recoloring
   const basePx = new Uint8ClampedArray([

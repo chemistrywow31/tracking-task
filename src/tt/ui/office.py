@@ -109,12 +109,11 @@ ACCESSORIES = frozenset({
 PANTS_STYLES = frozenset({'slacks', 'jeans', 'chinos', 'shorts'})
 SHOE_STYLES = frozenset({'sneakers', 'dress', 'canvas', 'slippers'})
 SIGN_STYLES = frozenset({'neon', 'metallic', 'holo'})
-VALID_CHARACTER_IDS = (
-    'cloud', 'tifa', 'mj', 'heisenberg', 'saul', 'kurisu', 'kyouma',
-    'gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji',
-    'bikini_fish',
-)
+VALID_CHARACTER_IDS = ()
 _VALID_CHARACTER_ID_SET = frozenset(VALID_CHARACTER_IDS)
+LOCAL_SKIN_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,39}$')
+MAX_LOCAL_SKINS = 64
+MAX_LOCAL_SKINS_JSON_BYTES = 256 * 1024
 _AGENT_ID_RE = re.compile(r'^[A-Za-z0-9:._#/-]{1,80}$')
 MAX_AGENT_CHARACTERS = 64
 MAX_HIDDEN_EMPTY_PROJECTS = 200
@@ -552,10 +551,11 @@ def _val_enum(allowed):
     return _check
 
 
-def _val_character_id(v):
+def _val_character_id(v, known_skin_ids=None):
     if v is None or v == '':
         return True, ''
-    if isinstance(v, str) and v in _VALID_CHARACTER_ID_SET:
+    allowed = _VALID_CHARACTER_ID_SET if known_skin_ids is None else (_VALID_CHARACTER_ID_SET | known_skin_ids)
+    if isinstance(v, str) and v in allowed:
         return True, v
     return False, None
 
@@ -568,7 +568,7 @@ def _is_valid_agent_id(key):
     return True
 
 
-def _normalize_loaded_agent_characters(raw_section):
+def _normalize_loaded_agent_characters(raw_section, known_skin_ids=None):
     if not isinstance(raw_section, dict):
         return {}
     out = {}
@@ -577,13 +577,13 @@ def _normalize_loaded_agent_characters(raw_section):
             break
         if not _is_valid_agent_id(key):
             continue
-        ok, norm = _val_character_id(val)
+        ok, norm = _val_character_id(val, known_skin_ids=known_skin_ids)
         if ok and norm:
             out[key] = norm
     return out
 
 
-def _validate_agent_characters_patch(raw_section):
+def _validate_agent_characters_patch(raw_section, known_skin_ids=None):
     store_module.require(
         isinstance(raw_section, dict),
         400, 'invalid', 'agent_characters 須為 JSON 物件',
@@ -598,7 +598,7 @@ def _validate_agent_characters_patch(raw_section):
             _is_valid_agent_id(key),
             400, 'invalid', 'agent_characters 包含不合法的員工識別碼',
         )
-        ok, norm = _val_character_id(val)
+        ok, norm = _val_character_id(val, known_skin_ids=known_skin_ids)
         store_module.require(
             ok,
             400, 'invalid', f'agent_characters.{key} 角色代碼不正確',
@@ -773,7 +773,7 @@ def _validate_floor_packs_patch(raw_section, known_ids):
     return cleaned
 
 
-def _read_prefs_file(target, packs_dir=None):
+def _read_prefs_file(target, packs_dir=None, skins_dir=None, known_skins=None):
     """Read and normalize office.json safely (missing or corrupt file falls back to defaults)."""
     base = default_prefs()
     if not target.is_file():
@@ -785,6 +785,12 @@ def _read_prefs_file(target, packs_dir=None):
     if not isinstance(raw, dict):
         return base
     known_ids = _known_pack_ids(packs_dir)
+    if known_skins is None:
+        known_skins = _known_skin_ids(skins_dir)
+    avatar_validators = {
+        **_AVATAR_VALIDATORS,
+        'character_id': lambda v: _val_character_id(v, known_skin_ids=known_skins),
+    }
     raw_display = raw.get('display')
     display_norm = _normalize_loaded_section(raw_display, DEFAULT_DISPLAY, _DISPLAY_VALIDATORS)
     if isinstance(raw_display, dict) and 'hidden_empty_projects' in raw_display:
@@ -797,8 +803,8 @@ def _read_prefs_file(target, packs_dir=None):
         'camera': _normalize_loaded_section(raw.get('camera'), DEFAULT_CAMERA, _CAMERA_VALIDATORS),
         'display': display_norm,
         'audio': _normalize_loaded_section(raw.get('audio'), DEFAULT_AUDIO, _AUDIO_VALIDATORS),
-        'boss_avatar': _normalize_loaded_section(raw.get('boss_avatar'), DEFAULT_BOSS_AVATAR, _AVATAR_VALIDATORS),
-        'agent_characters': _normalize_loaded_agent_characters(raw.get('agent_characters')),
+        'boss_avatar': _normalize_loaded_section(raw.get('boss_avatar'), DEFAULT_BOSS_AVATAR, avatar_validators),
+        'agent_characters': _normalize_loaded_agent_characters(raw.get('agent_characters'), known_skin_ids=known_skins),
         'company_sign': _normalize_loaded_section(raw.get('company_sign'), DEFAULT_COMPANY_SIGN, _COMPANY_SIGN_VALIDATORS),
         'lounge_tv': _normalize_loaded_lounge_tv(raw.get('lounge_tv')),
         'office_type': _normalize_loaded_office_type(raw.get('office_type'), known_ids),
@@ -806,9 +812,9 @@ def _read_prefs_file(target, packs_dir=None):
     }
 
 
-def load_prefs(path=None, packs_dir=None):
+def load_prefs(path=None, packs_dir=None, skins_dir=None):
     """Load normalized Office preferences from disk (missing/corrupt falls back to defaults)."""
-    return _read_prefs_file(default_prefs_path(path), packs_dir=packs_dir)
+    return _read_prefs_file(default_prefs_path(path), packs_dir=packs_dir, skins_dir=skins_dir)
 
 
 def _validate_request_id(data):
@@ -886,7 +892,7 @@ def _write_atomic(target, payload_obj):
                 pass
 
 
-def update_prefs(path, payload, packs_dir=None):
+def update_prefs(path, payload, packs_dir=None, skins_dir=None):
     """Merge partial Office preferences onto current config, validate strictly, and persist atomically."""
     store_module.require(isinstance(payload, dict), 400, 'invalid', '請求格式錯誤')
 
@@ -902,12 +908,24 @@ def update_prefs(path, payload, packs_dir=None):
     )
     req_id = _validate_request_id(payload)
 
+    target = default_prefs_path(path)
+    known_skins = (
+        _known_skin_ids(skins_dir)
+        if ('boss_avatar' in payload or 'agent_characters' in payload or target.is_file())
+        else None
+    )
+    avatar_validators = (
+        {**_AVATAR_VALIDATORS, 'character_id': lambda v: _val_character_id(v, known_skin_ids=known_skins)}
+        if known_skins is not None
+        else _AVATAR_VALIDATORS
+    )
+
     patch = {}
     section_specs = (
         ('camera', _CAMERA_KEYS, _CAMERA_VALIDATORS),
         ('display', _DISPLAY_KEYS, _DISPLAY_VALIDATORS),
         ('audio', _AUDIO_KEYS, _AUDIO_VALIDATORS),
-        ('boss_avatar', _AVATAR_KEYS, _AVATAR_VALIDATORS),
+        ('boss_avatar', _AVATAR_KEYS, avatar_validators),
         ('company_sign', _COMPANY_SIGN_KEYS, _COMPANY_SIGN_VALIDATORS),
     )
     for sec_name, allowed_keys, validators in section_specs:
@@ -917,7 +935,7 @@ def update_prefs(path, payload, packs_dir=None):
         patch['lounge_tv'] = _validate_lounge_tv_patch(payload['lounge_tv'])
     agent_char_patch = None
     if 'agent_characters' in payload:
-        agent_char_patch = _validate_agent_characters_patch(payload['agent_characters'])
+        agent_char_patch = _validate_agent_characters_patch(payload['agent_characters'], known_skin_ids=known_skins)
 
     office_type_patch = None
     floor_packs_patch = None
@@ -928,7 +946,6 @@ def update_prefs(path, payload, packs_dir=None):
         if 'floor_packs' in payload:
             floor_packs_patch = _validate_floor_packs_patch(payload['floor_packs'], known_ids)
 
-    target = default_prefs_path(path)
     resolved_key = str(target.resolve())
     fingerprint = {k: v for k, v in payload.items() if k != 'request_id'}
     signature = store_module.digest(json.dumps(['office/prefs', fingerprint], sort_keys=True, ensure_ascii=False))
@@ -939,11 +956,11 @@ def update_prefs(path, payload, packs_dir=None):
             prev_sig = _REQUEST_CACHE.get(cache_key)
             if prev_sig is not None:
                 store_module.require(prev_sig == signature, 409, 'request_reused', '操作識別碼已使用')
-                snap = _read_prefs_file(target, packs_dir=packs_dir)
+                snap = _read_prefs_file(target, packs_dir=packs_dir, skins_dir=skins_dir, known_skins=known_skins)
                 snap['replayed'] = True
                 return snap
 
-        current = _read_prefs_file(target, packs_dir=packs_dir)
+        current = _read_prefs_file(target, packs_dir=packs_dir, skins_dir=skins_dir, known_skins=known_skins)
         for sec_name, changes in patch.items():
             current[sec_name].update(changes)
         if agent_char_patch is not None:
@@ -998,7 +1015,7 @@ def update_prefs(path, payload, packs_dir=None):
         if req_id is not None:
             _record_request((resolved_key, req_id), signature)
 
-        return _read_prefs_file(target, packs_dir=packs_dir)
+        return _read_prefs_file(target, packs_dir=packs_dir, skins_dir=skins_dir, known_skins=known_skins)
 
 
 def _clean_stage(value):
@@ -2748,3 +2765,230 @@ def dispatch_bot_talk(db_path, data, hub_path=None, relay_config_path=None, *, m
         'bot_reply': BOT_TALK_REPLY,
         'relay': relay_info,
     }
+
+
+def default_skins_dir(explicit=None):
+    """Resolve optional local Office skins root outside Git (~/.local/share/tt/office-skins)."""
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    env = os.environ.get('TT_OFFICE_SKINS_DIR', '').strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / '.local' / 'share' / 'tt' / 'office-skins'
+
+
+def _clean_skin_text(raw, max_len=64):
+    if not isinstance(raw, str):
+        return ''
+    if any(unicodedata.category(ch) in _FORBIDDEN_TEXT_CATS for ch in raw):
+        return ''
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > max_len:
+        return ''
+    return cleaned
+
+
+def _clean_skin_relpath(raw, *, require_png=False):
+    if not isinstance(raw, str):
+        return None
+    rel = raw.strip()
+    if (
+        not rel or '\\' in rel or '\x00' in rel or '..' in rel
+        or rel.startswith('/') or rel.endswith('/') or '//' in rel
+    ):
+        return None
+    segments = rel.split('/')
+    for seg in segments:
+        if (
+            not seg or seg in ('.', '..') or seg.startswith('.')
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in seg)
+        ):
+            return None
+    if require_png and Path(segments[-1]).suffix.lower() != '.png':
+        return None
+    return '/'.join(segments)
+
+
+def _verify_safe_local_subpath(root, base_resolved, rel_path, *, expect_dir=False):
+    cur = root
+    for seg in rel_path.split('/'):
+        cur = cur / seg
+        if cur.is_symlink():
+            return False
+    try:
+        st = os.lstat(cur)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    if expect_dir:
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_PACK_ASSET_BYTES:
+            return False
+    try:
+        resolved = cur.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved.is_relative_to(base_resolved)
+
+
+def list_local_skins(skins_dir=None):
+    """Read optional local custom skins from <skins_dir>/custom/skins.json (returns {'skins': []} when absent)."""
+    root = default_skins_dir(skins_dir)
+    if not root.exists() or root.is_symlink() or not root.is_dir():
+        return {'skins': []}
+    try:
+        base_resolved = root.resolve(strict=True)
+    except OSError:
+        return {'skins': []}
+
+    custom_dir = root / 'custom'
+    manifest_path = custom_dir / 'skins.json'
+    if custom_dir.is_symlink() or manifest_path.is_symlink():
+        return {'skins': []}
+    try:
+        st = os.lstat(manifest_path)
+    except OSError:
+        return {'skins': []}
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_LOCAL_SKINS_JSON_BYTES:
+        return {'skins': []}
+    try:
+        if not manifest_path.resolve(strict=True).is_relative_to(base_resolved):
+            return {'skins': []}
+        raw = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {'skins': []}
+
+    raw_list = raw.get('skins') if isinstance(raw, dict) else (raw if isinstance(raw, list) else None)
+    if not isinstance(raw_list, list):
+        return {'skins': []}
+
+    skins = []
+    seen = set()
+    for item in raw_list:
+        if len(skins) >= MAX_LOCAL_SKINS:
+            break
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get('id')
+        if not isinstance(raw_id, str):
+            continue
+        cid = raw_id.strip()
+        if not LOCAL_SKIN_ID_RE.fullmatch(cid) or cid in seen:
+            continue
+        label = _clean_skin_text(item.get('label'), max_len=64)
+        if not label:
+            continue
+        preview_rel = _clean_skin_relpath(item.get('preview'), require_png=True)
+        if not preview_rel or not _verify_safe_local_subpath(root, base_resolved, preview_rel, expect_dir=False):
+            continue
+        sprites_rel = _clean_skin_relpath(item.get('sprites_dir') or 'custom/special', require_png=False)
+        chair_rel = _clean_skin_relpath(item.get('chair_actions_dir') or 'custom/chair_actions', require_png=False)
+        if not sprites_rel or not chair_rel:
+            continue
+
+        entry = {
+            'id': cid,
+            'label': label,
+            'series': _clean_skin_text(item.get('series'), max_len=48) or 'Custom',
+            'subtitle': _clean_skin_text(item.get('subtitle'), max_len=64),
+            'preview': f'/assets/local-skins/{preview_rel}',
+            'sprites_base': f'/assets/local-skins/{sprites_rel}',
+            'chair_actions_base': f'/assets/local-skins/{chair_rel}',
+        }
+        label_en = _clean_skin_text(item.get('label_en'), max_len=64)
+        if label_en:
+            entry['label_en'] = label_en
+        subtitle_en = _clean_skin_text(item.get('subtitle_en'), max_len=64)
+        if subtitle_en:
+            entry['subtitle_en'] = subtitle_en
+        raw_pal = item.get('palette')
+        if isinstance(raw_pal, dict):
+            pal = {}
+            for pk in ('hair', 'top', 'accent', 'bottom'):
+                pv = raw_pal.get(pk)
+                if isinstance(pv, str) and HEX_COLOR_RE.fullmatch(pv.strip()):
+                    pal[pk] = pv.strip().lower()
+            if pal:
+                entry['palette'] = pal
+        seen.add(cid)
+        skins.append(entry)
+
+    return {'skins': skins}
+
+
+def _known_skin_ids(skins_dir=None):
+    return frozenset(s['id'] for s in list_local_skins(skins_dir=skins_dir).get('skins', ()))
+
+
+def resolve_local_skin_asset(rel_path, skins_dir=None):
+    """Read a whitelisted .png file from <skins_dir> with strict realpath/symlink/traversal guards."""
+    store_module.require(
+        isinstance(rel_path, str) and bool(rel_path)
+        and '\\' not in rel_path and '\x00' not in rel_path and '..' not in rel_path
+        and not rel_path.startswith('/') and not rel_path.endswith('/') and '//' not in rel_path,
+        400, 'invalid', '不合法的皮膚資源路徑',
+    )
+    segments = rel_path.split('/')
+    for seg in segments:
+        store_module.require(
+            bool(seg) and seg not in ('.', '..')
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in seg),
+            400, 'invalid', '不合法的皮膚資源路徑',
+        )
+        store_module.require(not seg.startswith('.'), 403, 'forbidden', '禁止存取隱藏檔案')
+
+    suffix = Path(segments[-1]).suffix.lower()
+    store_module.require(suffix == '.png', 403, 'forbidden', '僅允許載入 PNG 圖檔')
+
+    root = default_skins_dir(skins_dir)
+    if root.is_symlink():
+        raise store_module.Error(403, 'forbidden', '禁止存取連結路徑')
+    if not root.exists() or not root.is_dir():
+        raise store_module.Error(404, 'missing', '找不到皮膚資源')
+    try:
+        base_resolved = root.resolve(strict=True)
+    except OSError:
+        raise store_module.Error(404, 'missing', '找不到皮膚資源')
+
+    cur = root
+    for seg in segments:
+        cur = cur / seg
+        store_module.require(not cur.is_symlink(), 403, 'forbidden', '禁止存取連結路徑')
+
+    try:
+        st = os.lstat(cur)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+            raise store_module.Error(404, 'missing', '找不到皮膚資源')
+        raise
+    store_module.require(not stat.S_ISLNK(st.st_mode), 403, 'forbidden', '禁止存取連結路徑')
+    if not stat.S_ISREG(st.st_mode):
+        raise store_module.Error(404, 'missing', '找不到皮膚資源')
+
+    resolved = cur.resolve(strict=True)
+    store_module.require(resolved.is_relative_to(base_resolved), 403, 'forbidden', '禁止存取路徑')
+
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(str(cur), flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EACCES, errno.EPERM):
+            raise store_module.Error(403, 'forbidden', '禁止存取連結路徑')
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            raise store_module.Error(404, 'missing', '找不到皮膚資源')
+        raise
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise store_module.Error(404, 'missing', '找不到皮膚資源')
+        store_module.require(fst.st_size <= MAX_PACK_ASSET_BYTES, 413, 'too_large', '皮膚資源過大')
+        with os.fdopen(fd, 'rb') as fh:
+            fd = -1
+            data = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return data, 'image/png'

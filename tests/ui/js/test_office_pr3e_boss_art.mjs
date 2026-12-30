@@ -20,6 +20,7 @@ import {
   recolorPosePixels,
   selectSpecialSpritePose,
   selectSpritePose,
+  setLocalSkins,
 } from '../../../src/tt/ui/static/office/office-avatar.js';
 import {
   BOSS_CHAIR_ACTIONS,
@@ -468,15 +469,34 @@ test('PR-3E seated: review, stamp and coffee have their own whole-unit motion, a
   // Unknown input still lands on rush
   assert.equal(at('nope', 0).emotion, 'rush');
 
-  // A character showing the think sheet for review gets the think motion and its thought dots, not the review breath
-  const special = composeAvatar('boss:primary', { role: 'boss', characterId: 'tifa' });
-  const record = [];
-  const ctx = { ...createTrackingCtx(), arc() { record.push('arc'); } };
-  drawRigCharacter(ctx, 902, 356, special, { pose: 'boss_desk', inChair: true, isBoss: true, emotion: 'review', rigAssets: makeMockRigBank(), timeSec: 1 });
-  assert.equal(record.length, 3, 'the three think dots are drawn for the fallback sheet');
-  const bossCtx = { ...createTrackingCtx(), arc() { record.push('boss-arc'); } };
-  drawRigCharacter(bossCtx, 902, 356, defaultBoss(), { pose: 'boss_desk', inChair: true, isBoss: true, emotion: 'review', rigAssets: makeMockRigBank(), timeSec: 1 });
-  assert.equal(record.includes('boss-arc'), false, 'the Boss review sheet has no overhead dots');
+  // A local custom skin showing the think sheet for review gets the think motion and its thought dots, not the review breath
+  try {
+    setLocalSkins([{
+      id: 'sample_guest',
+      label: '測試角色',
+      series: 'Custom',
+      preview: '/assets/local-skins/custom/special/sample_guest_down_idle.png',
+      sprites_base: '/assets/local-skins/custom/special',
+      chair_actions_base: '/assets/local-skins/custom/chair_actions',
+    }]);
+    const special = composeAvatar('boss:primary', { role: 'boss', characterId: 'sample_guest' });
+    const record = [];
+    const ctx = { ...createTrackingCtx(), arc() { record.push('arc'); } };
+    const bank = {
+      ...makeMockRigBank(),
+      'chair_actions/sample_guest_think_down': {
+        key: 'chair_actions/sample_guest_think_down', name: 'rig:chair_actions/sample_guest_think_down',
+        complete: true, naturalWidth: 66, naturalHeight: 126, width: 66, height: 126,
+      },
+    };
+    drawRigCharacter(ctx, 902, 356, special, { pose: 'boss_desk', inChair: true, isBoss: true, emotion: 'review', rigAssets: bank, timeSec: 1 });
+    assert.equal(record.length, 3, 'the three think dots are drawn for the fallback sheet');
+    const bossCtx = { ...createTrackingCtx(), arc() { record.push('boss-arc'); } };
+    drawRigCharacter(bossCtx, 902, 356, defaultBoss(), { pose: 'boss_desk', inChair: true, isBoss: true, emotion: 'review', rigAssets: bank, timeSec: 1 });
+    assert.equal(record.includes('boss-arc'), false, 'the Boss review sheet has no overhead dots');
+  } finally {
+    setLocalSkins([]);
+  }
 });
 
 test('PR-3E inbox: alert while a decision waits, documents while any work is open, otherwise empty', () => {
@@ -616,10 +636,41 @@ test('PR-3E frame telemetry: reports the chair-actor sheet the seated Boss reall
   for (let i = 0; i < 40; i += 1) sim.step(25);
   assert.equal(frameStem().stem, 'boss_think_down');
 
-  // A special character in the same seat and state shows their own sheet
-  sim.setBossAvatar({ characterId: 'saul' });
-  sim.setBossDeskState({ hudOpen: true, pendingDecisions: 0 });
-  assert.equal(frameStem().stem, 'saul_think_down');
-  sim.celebrateBossSuccess();
-  assert.equal(frameStem().stem, 'saul_happy_down');
+  // A local custom skin in the same seat and state shows its own sheet, and gracefully falls back when uninstalled
+  try {
+    setLocalSkins([{
+      id: 'sample_guest',
+      label: '測試角色',
+      series: 'Custom',
+      preview: '/assets/local-skins/custom/special/sample_guest_down_idle.png',
+      sprites_base: '/assets/local-skins/custom/special',
+      chair_actions_base: '/assets/local-skins/custom/chair_actions',
+    }]);
+    const localBank = {
+      ...makeMockRigBank(),
+      'chair_actions/sample_guest_think_down': {
+        key: 'chair_actions/sample_guest_think_down', name: 'rig:chair_actions/sample_guest_think_down',
+        complete: true, naturalWidth: 66, naturalHeight: 126, width: 66, height: 126,
+      },
+      'chair_actions/sample_guest_happy_down': {
+        key: 'chair_actions/sample_guest_happy_down', name: 'rig:chair_actions/sample_guest_happy_down',
+        complete: true, naturalWidth: 66, naturalHeight: 126, width: 66, height: 126,
+      },
+    };
+    const localRenderer = createOfficeRenderer({ assets: makeMockAssets(), rigAssets: localBank });
+    const localFrameStem = () => {
+      const ctx = createTrackingCtx();
+      localRenderer.renderWorld(ctx, 2240, 1472, sim.state, identityCam(), { theme: 'dark' });
+      const sprite = localRenderer.getFrameTelemetry().bossSprite;
+      assert.ok(ctx.calls.drawImage.some((d) => d.name === `rig:chair_actions/${sprite.stem}`));
+      return sprite;
+    };
+    sim.setBossAvatar({ characterId: 'sample_guest' });
+    sim.setBossDeskState({ hudOpen: true, pendingDecisions: 0 });
+    assert.equal(localFrameStem().stem, 'sample_guest_think_down');
+    sim.celebrateBossSuccess();
+    assert.equal(localFrameStem().stem, 'sample_guest_happy_down');
+  } finally {
+    setLocalSkins([]);
+  }
 });

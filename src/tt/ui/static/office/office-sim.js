@@ -3,6 +3,7 @@
 // Drives Boss WASD/click controls, real-data room aggregation, Mailroom A* Couriers,
 // Central Atrium Lounge autonomous FSM, and repeatable 8-step Demo Choreography.
 
+import { getLang, localizeBuiltinPipeline, t as tr } from '../i18n.js';
 import {
   TILE_SIZE,
   MAX_SEATS_PER_FLOOR,
@@ -27,10 +28,8 @@ import {
 import {
   composeAvatar,
   validateAvatarPatch,
-  VALID_CHARACTER_IDS,
+  isValidCharacterId,
 } from './office-avatar.js';
-
-const VALID_CHARACTER_ID_SET = new Set(VALID_CHARACTER_IDS);
 
 export const DEMO_STEP_COUNT = 8;
 export const DEMO_STEP_DURATION_MS = 4500;
@@ -407,18 +406,19 @@ function extractCurrentStep(text) {
   return head.trim();
 }
 
-function inferWorkerStageFromName(worktreeName) {
+function inferWorkerStageFromName(worktreeName, fallback = 'dev') {
   const raw = String(worktreeName || '').trim();
-  if (!raw) return 'dev';
+  if (!raw) return fallback;
   const explicit = WORKER_EXPLICIT_ROLE_RE.exec(raw);
   if (explicit) {
-    return WORKER_EXPLICIT_ROLE_STAGE[explicit[1].toLowerCase()] || 'dev';
+    return WORKER_EXPLICIT_ROLE_STAGE[explicit[1].toLowerCase()] || fallback;
   }
   if (WORKER_REVIEW_RE.test(raw)) return 'review';
   if (WORKER_TEST_RE.test(raw)) return 'test';
   if (WORKER_SPEC_RE.test(raw)) return 'spec';
   if (WORKER_DEPLOY_RE.test(raw)) return 'deploy';
-  return 'dev';
+  if (/(?:^|[-_/])(?:dev|develop)(?:$|[-_/])/i.test(raw)) return 'dev';
+  return fallback;
 }
 
 function workerNameOf(w) {
@@ -608,7 +608,7 @@ function splitWorkingBots(senseData, senseFresh) {
     if (!raw || typeof raw !== 'object') continue;
     const name = String(raw.name || '').trim();
     const role = String(raw.role || '').trim().toLowerCase();
-    if (!name || role === 'dispatcher') continue;
+    if (!name || role === 'dispatcher' || role === 'collab_bot') continue;
     const project = String(raw.project || '').trim();
     const key = `${name.toLowerCase()}|${project.toLowerCase()}`;
     if (seen.has(key)) continue;
@@ -618,15 +618,37 @@ function splitWorkingBots(senseData, senseFresh) {
   return out;
 }
 
+function getCourierIdleBubbles() {
+  return [tr('office.sim.idle.0'), tr('office.sim.idle.1'), tr('office.sim.idle.2')];
+}
+
+function getLoungeActivityMeta(activity) {
+  const key = activity === 'tv' ? 'sofa' : activity === 'smoke' ? 'balcony' : activity === 'watercooler' ? 'bar' : (activity || 'coffee');
+  const base = LOUNGE_ACTIVITY_META[activity] || LOUNGE_ACTIVITY_META.coffee;
+  const bubbles = base.bubbles.length > 0
+    ? [tr(`office.sim.spot.${key}.b0`), tr(`office.sim.spot.${key}.b1`)]
+    : [];
+  return {
+    pose: base.pose,
+    label: tr(`office.sim.spot.${key}.label`, null, base.label),
+    bubbles,
+  };
+}
+
+function getDemoCaption(step) {
+  return tr(`office.sim.demo.${step}`, null, DEMO_CAPTIONS[step] || DEMO_CAPTIONS[0]);
+}
+
 function describeWorkingBots(bots, verb) {
   const list = Array.isArray(bots) ? bots : [];
   if (list.length === 0) return null;
   if (list.length === 1) {
     return { activityLabel: truncateText(`${list[0].name} ${verb}`, 24), speechBubble: verb };
   }
+  const sep = getLang() === 'en' ? ', ' : '、';
   return {
-    activityLabel: truncateText(`${list.length} 位${verb}：${list.map((b) => b.name).join('、')}`, 28),
-    speechBubble: `${list.length} 位${verb}`,
+    activityLabel: truncateText(tr('office.sim.bots_act', { count: list.length, verb, names: list.map((b) => b.name).join(sep) }), 28),
+    speechBubble: tr('office.sim.bots_bub', { count: list.length, verb }),
   };
 }
 
@@ -829,35 +851,35 @@ function resolveTaskStageKey(task, bpInfo, isSoftware, activeWorkers = []) {
 
 function buildAuthenticTaskStatus(task) {
   if (!task || typeof task !== 'object') {
-    return { activityLabel: '待命中', speechBubble: null };
+    return { activityLabel: tr('office.sim.standby'), speechBubble: null };
   }
   const st = String(task.state || '').trim().toLowerCase();
   const prCi = String(task.pr_ci || '').trim().toLowerCase();
   const stall = String(task.stall_reason || '').trim().toLowerCase();
 
   if (prCi === 'fail') {
-    return { activityLabel: 'CI 失敗待修復', speechBubble: 'CI 失敗' };
+    return { activityLabel: tr('office.sim.ci_fail_act'), speechBubble: tr('office.sim.ci_fail_bub') };
   }
   if (prCi === 'conflict') {
-    return { activityLabel: 'PR 合併衝突', speechBubble: '合併衝突' };
+    return { activityLabel: tr('office.sim.conflict_act'), speechBubble: tr('office.sim.conflict_bub') };
   }
   if (prCi === 'pending') {
-    return { activityLabel: '等待 CI 檢核', speechBubble: 'CI 驗證中' };
+    return { activityLabel: tr('office.sim.ci_wait_act'), speechBubble: tr('office.sim.ci_wait_bub') };
   }
   if (stall === 'no_active_worker' && !task._workerLive) {
-    return { activityLabel: '無活躍 Worker', speechBubble: '待接手' };
+    return { activityLabel: tr('office.sim.no_worker_act'), speechBubble: tr('office.sim.no_worker_bub') };
   }
   if (task._untrackedLive) {
     const wLabel = truncateText(task.live_worker || task.title || 'Worker', 16);
-    const bubble = task.agent ? truncateText(`${task.agent} 執行中`, 14) : '執行中';
-    return { activityLabel: `即時執行: ${wLabel}`, speechBubble: bubble };
+    const bubble = task.agent ? truncateText(tr('office.sim.live_run_bub', { agent: task.agent }), 14) : tr('office.sim.running_bub');
+    return { activityLabel: tr('office.sim.live_run_act', { worker: wLabel }), speechBubble: bubble };
   }
   const nextStep = extractCurrentStep(task.next_action);
   const title = truncateText(task.title || task.id || '', 18);
   if (st === 'review') {
     return {
-      activityLabel: nextStep && !GENERIC_NEXT_RE.test(nextStep) ? truncateText(nextStep, 22) : `審查中: ${title}`,
-      speechBubble: '審查中',
+      activityLabel: nextStep && !GENERIC_NEXT_RE.test(nextStep) ? truncateText(nextStep, 22) : tr('office.sim.review_act', { title }),
+      speechBubble: tr('office.sim.review_bub'),
     };
   }
   if (nextStep && !GENERIC_NEXT_RE.test(nextStep)) {
@@ -867,8 +889,8 @@ function buildAuthenticTaskStatus(task) {
     };
   }
   return {
-    activityLabel: title ? `執行中: ${title}` : '任務執行中',
-    speechBubble: truncateText(title || '執行中', 12),
+    activityLabel: title ? tr('office.sim.started_act', { title }) : tr('office.sim.running_act'),
+    speechBubble: truncateText(title || tr('office.sim.running_bub'), 12),
   };
 }
 
@@ -878,18 +900,18 @@ function resolveDeptAgentSpec(room, isSoftware) {
       return {
         role: 'sre',
         avatarRole: 'shipper',
-        label: 'SRE 維運官',
+        label: tr('office.sim.role.sre'),
         seedKey: `dept:sre:${room.stageKey || room.id}`,
-        idleLabel: '監控正式機健康度',
+        idleLabel: tr('office.sim.remote_monitor'),
         terminalOnDuty: true,
       };
     }
     return {
       role: 'shipper',
       avatarRole: 'shipper',
-      label: room.shortLabel || '發布員',
+      label: room.shortLabel || tr('office.sim.role.shipper'),
       seedKey: `dept:shipper:${room.stageKey || room.id}`,
-      idleLabel: '待命上架發布',
+      idleLabel: tr('office.sim.pub_standby'),
       terminalOnDuty: true,
     };
   }
@@ -897,10 +919,10 @@ function resolveDeptAgentSpec(room, isSoftware) {
     return {
       role: 'commander',
       avatarRole: 'commander',
-      label: isSoftware ? (room.hasDualSeats ? '指揮官' : '總指揮') : (room.shortLabel || '指揮官'),
-      roleSubtitle: isSoftware ? '規劃・切 PR' : (room.shortLabel || '規劃'),
+      label: isSoftware ? (room.hasDualSeats ? tr('office.commander_default') : tr('office.dispatcher_default')) : (room.shortLabel || tr('office.commander_default')),
+      roleSubtitle: isSoftware ? tr('office.commander_sub') : (room.shortLabel || tr('office.sim.role.plan_short')),
       seedKey: `dept:commander:${room.stageKey || room.id}`,
-      idleLabel: '待命規劃',
+      idleLabel: tr('office.sim.idle.plan'),
       terminalOnDuty: false,
     };
   }
@@ -908,9 +930,9 @@ function resolveDeptAgentSpec(room, isSoftware) {
     return {
       role: 'qa',
       avatarRole: 'qa',
-      label: isSoftware ? 'QA 測試員' : (room.shortLabel || '實驗員'),
+      label: isSoftware ? tr('office.sim.role.qa') : (room.shortLabel || tr('office.sim.role.lab')),
       seedKey: `dept:qa:${room.stageKey || room.id}`,
-      idleLabel: '待命測試',
+      idleLabel: tr('office.sim.idle.test'),
       terminalOnDuty: false,
     };
   }
@@ -918,28 +940,29 @@ function resolveDeptAgentSpec(room, isSoftware) {
     return {
       role: 'architect',
       avatarRole: 'architect',
-      label: isSoftware ? '總架構師' : (room.shortLabel || '審查官'),
+      label: isSoftware ? tr('office.sim.role.architect') : (room.shortLabel || tr('office.sim.role.reviewer')),
       seedKey: `dept:architect:${room.stageKey || room.id}`,
-      idleLabel: '待命審查',
+      idleLabel: tr('office.sim.idle.review'),
       terminalOnDuty: false,
     };
   }
   return {
     role: 'qa',
     avatarRole: 'qa',
-    label: room.shortLabel || room.label || '專員',
+    label: room.shortLabel || room.label || tr('office.sim.role.specialist'),
     seedKey: `dept:${room.stageKey || room.id}`,
-    idleLabel: '待命中',
+    idleLabel: tr('office.sim.standby'),
     terminalOnDuty: false,
   };
 }
 
 function resolveDispatcherLabel(senseData = null, explicitLabel = '', explicitName = '') {
+  const def = tr('office.dispatcher_default');
   const lbl = String(explicitLabel || senseData?.dispatcher_label || '').trim();
-  if (lbl) return lbl;
+  if (lbl && lbl !== '總指揮' && lbl !== 'Chief Dispatcher') return lbl;
   const name = String(explicitName || senseData?.dispatcher_name || '').trim();
-  if (name) return name.endsWith('總指揮') ? name : `${name} 總指揮`;
-  return '總指揮';
+  if (name) return (name.endsWith('總指揮') || name.endsWith('Dispatcher')) ? name : `${name} ${def}`;
+  return def;
 }
 
 function isDispatchStageKey(stageKey) {
@@ -991,7 +1014,7 @@ function normalizeAgentCharactersMap(raw) {
   for (let i = 0; i < keys.length; i += 1) {
     const id = String(keys[i] || '').trim();
     const val = typeof raw[keys[i]] === 'string' ? raw[keys[i]].trim() : '';
-    if (id && val && VALID_CHARACTER_ID_SET.has(val)) {
+    if (id && val && isValidCharacterId(val)) {
       clean[id] = val;
     }
   }
@@ -1809,7 +1832,7 @@ export function createOfficeSim(options = {}) {
       agent.mode = 'to_desk';
       agent.pose = 'walk';
       agent.activity = 'return';
-      agent.activityLabel = '返回座位';
+      agent.activityLabel = tr('office.sim.return_seat');
       agent.speechBubble = null;
       agent.taskId = null;
       agent.taskTitle = '';
@@ -1848,7 +1871,7 @@ export function createOfficeSim(options = {}) {
     agent.mode = 'to_tray';
     agent.pose = 'alert';
     agent.activity = 'pickup';
-    agent.activityLabel = optsWake.rework ? '收到退件，準備修正' : '收到新件，返回領取';
+    agent.activityLabel = optsWake.rework ? tr('office.sim.wake_rework') : tr('office.sim.wake_new');
     agent.speechBubble = '!';
     agent.docColor = meta.pendingDocColor;
     if (optsWake.taskId) agent.taskId = optsWake.taskId;
@@ -1887,7 +1910,7 @@ export function createOfficeSim(options = {}) {
     const entry = getStationEntry(spot);
     agent.mode = 'to_lounge';
     agent.activity = spot.activity;
-    agent.activityLabel = `前往${spot.label}`;
+    agent.activityLabel = tr('office.sim.go_spot', { spot: spot.label });
     agent.speechBubble = null;
     agent.taskId = null;
     agent.taskTitle = '';
@@ -1945,7 +1968,7 @@ export function createOfficeSim(options = {}) {
   function getBotWorkForAgent(agent, room) {
     if (!agent || !room) return null;
     if (room.wing === 'top_left' && agent.role === 'commander') {
-      return describeWorkingBots(state.commanderBots, '協調中');
+      return describeWorkingBots(state.commanderBots, tr('office.sim.bots_coordinating'));
     }
     return null;
   }
@@ -1990,8 +2013,8 @@ export function createOfficeSim(options = {}) {
   // In-progress work nobody is seen on. With a quiet sensor "no worker" is not known either, so it says that.
   function parkedLabel(count) {
     return state.senseQuiet
-      ? `感測待更新（${count} 筆進行中）`
-      : `待接手（${count} 筆進行中，無活躍 Worker）`;
+      ? tr('office.sim.sense_stale_cnt', { count })
+      : tr('office.sim.parked_cnt', { count });
   }
 
   // The seat has nothing real to work on: drop the old task, bubble and delivery memory so nothing lingers.
@@ -2010,7 +2033,7 @@ export function createOfficeSim(options = {}) {
     if (parked > 0) {
       agent.activityLabel = parkedLabel(parked);
     } else {
-      agent.activityLabel = (metrics?.queuedCount || 0) > 0 ? '待領取排隊任務' : '待命中';
+      agent.activityLabel = (metrics?.queuedCount || 0) > 0 ? tr('office.sim.wait_claim') : tr('office.sim.standby');
     }
     if (!meta || (meta.replyBubbleTimer || 0) <= 0) {
       agent.speechBubble = null;
@@ -2062,7 +2085,7 @@ export function createOfficeSim(options = {}) {
 
   function settleAgentAtLoungeSpot(agent, spot) {
     const meta = agentMeta.get(agent.id);
-    const info = LOUNGE_ACTIVITY_META[spot.activity] || LOUNGE_ACTIVITY_META.coffee;
+    const info = getLoungeActivityMeta(spot.activity);
     const seat = getStationSeat(spot);
     agent.x = seat.wx;
     agent.y = seat.wy;
@@ -2132,7 +2155,7 @@ export function createOfficeSim(options = {}) {
               pose: 'idle',
               mode: 'work',
               activity: 'work',
-              activityLabel: '待命中',
+              activityLabel: tr('office.sim.standby'),
               seatEmotion: 'rock',
               chairStyle: seat.chairStyle || 'swivel',
               seatKey: seat.seatKey || null,
@@ -2185,7 +2208,7 @@ export function createOfficeSim(options = {}) {
             id: dispId,
             label: currentDispatcherLabel,
             role: 'dispatcher',
-            roleSubtitle: '受理・分流・派工',
+            roleSubtitle: tr('office.dispatcher_sub'),
             stageKey: dispStageKey,
             seatIndex: 0,
             seat: dispSeat,
@@ -2195,7 +2218,7 @@ export function createOfficeSim(options = {}) {
               accentColor: '#f59e0b',
               characterId: resolveAgentCharacterId(dispId, 'dispatcher', dispStageKey),
             }),
-            idleLabel: '待命受理',
+            idleLabel: tr('office.sim.disp_idle'),
             terminalOnDuty: false,
             dispatcherOnDuty: true,
           },
@@ -2203,7 +2226,7 @@ export function createOfficeSim(options = {}) {
             id: cmdId,
             label: cmdSpec.label,
             role: cmdSpec.role,
-            roleSubtitle: cmdSpec.roleSubtitle || '規劃・切 PR',
+            roleSubtitle: cmdSpec.roleSubtitle || tr('office.commander_sub'),
             stageKey: cmdSeat.stageKey || room.stageKey || 'spec',
             seatIndex: 1,
             seat: cmdSeat,
@@ -2647,22 +2670,22 @@ export function createOfficeSim(options = {}) {
         idleCourier.phase = 'deliver';
         idleCourier.carrying = true;
         idleCourier.pose = 'carry_doc';
-        idleCourier.speechBubble = '收件出發！';
+        idleCourier.speechBubble = tr('office.sim.courier_depart');
         if (meta) meta.bubbleTimer = 90;
         idleCourier.path = buildStrictWorldPath(fplan, idleCourier.x, idleCourier.y, dstPt.wx, dstPt.wy);
       }
 
       const dirLabel = job.direction === 'dispatch'
-        ? '派發'
+        ? tr('office.sim.courier.dispatch')
         : job.direction === 'split'
-          ? '拆派'
+          ? tr('office.sim.courier.split')
           : job.direction === 'rework'
-            ? '退件'
+            ? tr('office.sim.courier.rework')
             : job.direction === 'ship'
-              ? (state.isSoftwareFactory ? '部署' : '發布')
-              : '送件';
+              ? (state.isSoftwareFactory ? tr('office.sim.courier.deploy') : tr('office.sim.courier.publish'))
+              : tr('office.sim.courier.deliver');
       const itemTag = job.project ? `${job.project} ` : '';
-      const dstLabel = dstRoom.kind === 'terminal' && state.isSoftwareFactory ? 'SRE 上線部署室' : dstRoom.shortLabel;
+      const dstLabel = dstRoom.kind === 'terminal' && state.isSoftwareFactory ? tr('office.room.sre_deploy') : dstRoom.shortLabel;
       pushLog(`[${dirLabel}] ${itemTag}${srcRoom.shortLabel} -> ${dstLabel}`, job.direction, dstRoom.id);
     }
   }
@@ -2698,8 +2721,8 @@ export function createOfficeSim(options = {}) {
       const aMeta = agentMeta.get(op.id);
       op.pose = 'celebrate';
       op.activity = 'celebrate';
-      op.activityLabel = state.isSoftwareFactory ? '正式機部署完成' : '完成發布歸檔';
-      op.speechBubble = state.isSoftwareFactory ? '上線完成!' : '已發布!';
+      op.activityLabel = state.isSoftwareFactory ? tr('office.sim.sre_done_act') : tr('office.sim.pub_done_act');
+      op.speechBubble = state.isSoftwareFactory ? tr('office.sim.sre_done_bub') : tr('office.sim.pub_done_bub');
       if (aMeta) {
         aMeta.celebrateTimer = CELEBRATE_TICKS;
         aMeta.celebrateUntil = Math.max(aMeta.celebrateUntil || 0, state.nowMs + 6000);
@@ -2707,8 +2730,8 @@ export function createOfficeSim(options = {}) {
     }
 
     const shipMsg = state.isSoftwareFactory
-      ? `[上線] ${project || 'release'} 已部署至 SRE 上線部署室`
-      : `[發布] ${project || 'item'} 已完成上架歸檔`;
+      ? tr('office.sim.sre_done_log', { proj: project || 'release' })
+      : tr('office.sim.pub_done_log', { proj: project || 'item' });
     pushLog(shipMsg, 'ship', dstRoom.id);
   }
 
@@ -2723,20 +2746,20 @@ export function createOfficeSim(options = {}) {
     const hasReplyBubble = (meta.replyBubbleTimer || 0) > 0;
     const workingTask = metrics.liveTasks[0] || null;
     const blockedTask = metrics.blockedTasks[0] || null;
-    const botStatus = state.isSoftwareFactory ? describeWorkingBots(state.sreBots, '維運作業中') : null;
+    const botStatus = state.isSoftwareFactory ? describeWorkingBots(state.sreBots, tr('office.sim.bots_sre')) : null;
 
     agent.mode = 'work';
     agent.facing = seat?.facing || 'down';
 
     if (workingTask) {
       const status = buildAuthenticTaskStatus(workingTask);
-      const fallbackLabel = state.isSoftwareFactory ? 'SRE 部署' : '上架發布';
+      const fallbackLabel = state.isSoftwareFactory ? tr('office.sim.sre_fallback') : tr('office.sim.pub_fallback');
       agent.taskId = workingTask.id || null;
       agent.taskTitle = String(workingTask.title || '');
       agent.docColor = workingTask.project ? projectAccentColor(workingTask.project) : roomAccentColor(room);
       agent.pose = 'sit_type';
       agent.activity = 'work';
-      agent.activityLabel = (status.activityLabel && status.activityLabel !== '任務執行中' && status.activityLabel !== '待命中')
+      agent.activityLabel = (status.activityLabel && status.activityLabel !== tr('office.sim.running_act') && status.activityLabel !== tr('office.sim.standby'))
         ? status.activityLabel
         : fallbackLabel;
       if (!hasReplyBubble) {
@@ -2762,15 +2785,15 @@ export function createOfficeSim(options = {}) {
       const nextStep = extractCurrentStep(blockedTask.next_action);
       const rawHint = (nextStep && !GENERIC_NEXT_RE.test(nextStep))
         ? nextStep
-        : (blockedTask.title || blockedTask.id || '維運受阻');
+        : (blockedTask.title || blockedTask.id || tr('office.sim.sre_blocked_short'));
       agent.taskId = blockedTask.id || null;
       agent.taskTitle = String(blockedTask.title || '');
       agent.docColor = blockedTask.project ? projectAccentColor(blockedTask.project) : roomAccentColor(room);
       agent.pose = 'idle';
       agent.activity = 'alert';
-      agent.activityLabel = 'SRE 維運受阻';
+      agent.activityLabel = tr('office.sim.sre_blocked');
       if (!hasReplyBubble) {
-        agent.speechBubble = truncateText(rawHint, 12) || '維運受阻';
+        agent.speechBubble = truncateText(rawHint, 12) || tr('office.sim.sre_blocked_short');
       }
       return;
     }
@@ -2791,13 +2814,13 @@ export function createOfficeSim(options = {}) {
 
     agent.activity = 'work';
     if (metrics.queuedTasks.length > 0) {
-      agent.activityLabel = `待部署佇列（${metrics.queuedTasks.length} 筆）`;
+      agent.activityLabel = tr('office.sim.sre_queue', { count: metrics.queuedTasks.length });
       return;
     }
     if (!state.isSoftwareFactory) {
-      agent.activityLabel = '待命上架發布';
+      agent.activityLabel = tr('office.sim.pub_standby');
     } else {
-      agent.activityLabel = state.remoteOnline === false ? '正式機離線，值班待命' : '監控正式機健康度';
+      agent.activityLabel = state.remoteOnline === false ? tr('office.sim.remote_offline') : tr('office.sim.remote_monitor');
     }
   }
 
@@ -2842,8 +2865,8 @@ export function createOfficeSim(options = {}) {
         ? { wx: dstRoom.counterRect.x + dstRoom.counterRect.w * 0.5, wy: dstRoom.counterRect.y }
         : (dstRoom.docStacks?.queued || dstRoom.trayTile || { wx: dstRoom.cx, wy: dstRoom.cy });
       const toastText = courier.rework
-        ? '返工退件'
-        : (courier.direction === 'ship' ? '上線交付' : '送達 +1');
+        ? tr('office.sim.badge_rework')
+        : (courier.direction === 'ship' ? tr('office.sim.badge_ship') : tr('office.sim.badge_delivered'));
       const toastColor = courier.rework
         ? '#f87171'
         : (courier.direction === 'ship' ? '#34d399' : '#38bdf8');
@@ -2890,7 +2913,7 @@ export function createOfficeSim(options = {}) {
             if (jobTitle) targetAgent.taskTitle = jobTitle;
             targetAgent.pose = 'sit_type';
             if ((aMeta.replyBubbleTimer || 0) <= 0) {
-              targetAgent.speechBubble = courier.rework ? '收到退件!' : '收到新件';
+              targetAgent.speechBubble = courier.rework ? tr('office.sim.recv_rework') : tr('office.sim.recv_new');
               aMeta.bubbleTimer = 50;
             }
           }
@@ -2904,7 +2927,7 @@ export function createOfficeSim(options = {}) {
           if (targetAgent.mode === 'work') {
             targetAgent.pose = 'sit_type';
             if (!aMeta || (aMeta.replyBubbleTimer || 0) <= 0) {
-              targetAgent.speechBubble = courier.rework ? '收到退件!' : '收到新件';
+              targetAgent.speechBubble = courier.rework ? tr('office.sim.recv_rework') : tr('office.sim.recv_new');
               if (aMeta) aMeta.bubbleTimer = 50;
             }
             if (aMeta) {
@@ -3092,6 +3115,7 @@ export function createOfficeSim(options = {}) {
       }
       for (const w of activeWorkers) {
         if (!w) continue;
+        if (typeof w === 'object' && String(w.role || '').trim().toLowerCase() === 'collab_bot') continue;
         const wt = workerNameOf(w);
         const rawWProj = typeof w === 'object' && w.project ? String(w.project).trim() : '';
         const wKey = workerKeyOf(rawWProj, wt);
@@ -3103,9 +3127,10 @@ export function createOfficeSim(options = {}) {
         const liveId = projectsByName.get(wt).size > 1 ? `__live__:${wKey}` : `__live__:${wt}`;
 
         const rawStage = typeof w === 'object' && typeof w.stage === 'string' ? w.stage.trim().toLowerCase() : '';
-        const candidate = rawStage && rawStage !== 'none' && rawStage !== 'null'
+        const explicitCandidate = rawStage && rawStage !== 'none' && rawStage !== 'null'
           ? rawStage
-          : inferWorkerStageFromName(wt);
+          : inferWorkerStageFromName(wt, '');
+        const candidate = explicitCandidate || 'dev';
         const aliasedCandidate = resolveWorkStageAlias(candidate, bpInfo);
         const stageKey = aliasedCandidate
           || (candidate === 'review' && bpInfo.reviewStage
@@ -3131,7 +3156,10 @@ export function createOfficeSim(options = {}) {
           live_state: 'live',
           live_worker: wt,
           agent: typeof w === 'object' && w.agent ? String(w.agent).trim() : '',
+          session_key: typeof w === 'object' && w.session_key ? String(w.session_key).trim() : '',
           _untrackedLive: true,
+          _hasExplicitStage: Boolean(explicitCandidate),
+          _explicitStage: explicitCandidate || '',
         };
         untrackedLiveTasks.push({ task: synthTask, bucket: 'working', stageKey, project: wProj, live: true });
       }
@@ -3580,7 +3608,7 @@ export function createOfficeSim(options = {}) {
             deliverPoint,
             taskId: mailTaskId || String(ev.id || k),
             project: proj || (targetRoom.kind === 'project' ? targetRoom.projectId : ''),
-            taskTitle: toAgent ? `派工 → ${toAgent}` : '總指揮派工',
+            taskTitle: toAgent ? tr('office.sim.disp_route_to', { to: toAgent }) : tr('office.room.dispatch'),
             docColor: '#f59e0b',
             urgent: false,
             rework: false,
@@ -3617,18 +3645,18 @@ export function createOfficeSim(options = {}) {
             const status = buildAuthenticTaskStatus(dTask);
             agent.taskId = dTask.id || null;
             agent.taskTitle = String(dTask.title || '');
-            agent.activityLabel = status.activityLabel && status.activityLabel !== '待命中'
+            agent.activityLabel = status.activityLabel && status.activityLabel !== tr('office.sim.standby')
               ? status.activityLabel
-              : '受理分流派工中';
+              : tr('office.sim.disp_working');
             if ((meta.replyBubbleTimer || 0) <= 0) {
-              agent.speechBubble = status.speechBubble || '受理派工';
+              agent.speechBubble = status.speechBubble || tr('office.sim.disp_bub');
             }
           } else {
             agent.taskId = null;
             agent.taskTitle = '';
-            agent.activityLabel = '即時分流派工中';
+            agent.activityLabel = tr('office.sim.disp_live_act');
             if ((meta.replyBubbleTimer || 0) <= 0) {
-              agent.speechBubble = '分流派工中';
+              agent.speechBubble = tr('office.sim.disp_live_bub');
             }
           }
         } else {
@@ -3638,10 +3666,10 @@ export function createOfficeSim(options = {}) {
           agent.activity = 'idle';
           const parkedDispatch = countParkedForAgent(agent, room, metrics);
           agent.activityLabel = state.dispatcherStale
-            ? '感測待更新'
+            ? tr('office.sim.disp_stale')
             : parkedDispatch > 0
-              ? `待接手（${parkedDispatch} 筆派工進行中，無活躍 Worker）`
-              : (metrics.dispatchQueuedTasks?.length > 0 ? '待受理派工' : '待命受理');
+              ? tr('office.sim.disp_parked', { count: parkedDispatch })
+              : (metrics.dispatchQueuedTasks?.length > 0 ? tr('office.sim.disp_queued') : tr('office.sim.disp_idle'));
           if ((meta.replyBubbleTimer || 0) <= 0) {
             agent.speechBubble = null;
           }
@@ -3919,7 +3947,7 @@ export function createOfficeSim(options = {}) {
   function applyDemoStep(stepIdx) {
     const step = ((Math.floor(stepIdx) % DEMO_STEP_COUNT) + DEMO_STEP_COUNT) % DEMO_STEP_COUNT;
     state.demoStep = step;
-    state.demoCaption = DEMO_CAPTIONS[step] || DEMO_CAPTIONS[0];
+    state.demoCaption = getDemoCaption(step);
     demoStepElapsedMs = 0;
 
     const payload = buildDemoStepPayload(step);
@@ -3931,7 +3959,7 @@ export function createOfficeSim(options = {}) {
       courierQueue.length = 0;
       initCouriers(state.floorplan, false);
       seatIdleAgentsDirectlyInLounge();
-      pushLog('展示模式啟動：全公司與中庭休息區就位', 'info', 'lounge');
+      pushLog(tr('office.sim.demo_log_start'), 'info', 'lounge');
     } else if (step === 1) {
       ingestHandoffsInternal([
         {
@@ -4034,7 +4062,7 @@ export function createOfficeSim(options = {}) {
           sendAgentToLounge(deltaAgent);
         }
       }
-      pushLog('Delta 專案完工，工程師散步前往中庭休息區', 'info', 'lounge');
+      pushLog(tr('office.sim.demo_log_end'), 'info', 'lounge');
     }
     updateSeatEmotionsAndOccupancy();
   }
@@ -4404,7 +4432,8 @@ export function createOfficeSim(options = {}) {
           if (arrived && meta) {
             meta.roamPauseSec = 3.0 + rng() * 3.0;
             if (rng() < 0.55) {
-              c.speechBubble = COURIER_IDLE_BUBBLES[Math.floor(rng() * COURIER_IDLE_BUBBLES.length) % COURIER_IDLE_BUBBLES.length];
+              const idleBubs = getCourierIdleBubbles();
+              c.speechBubble = idleBubs[Math.floor(rng() * idleBubs.length) % idleBubs.length];
               meta.bubbleTimer = 150;
             }
           }
@@ -4474,7 +4503,7 @@ export function createOfficeSim(options = {}) {
           c.phase = 'deliver';
           c.carrying = true;
           c.pose = 'carry_doc';
-          c.speechBubble = '收件出發！';
+          c.speechBubble = tr('office.sim.courier_depart');
           if (meta) meta.bubbleTimer = 90;
           c.path = buildStrictWorldPath(fplan, c.x, c.y, dstPt.wx, dstPt.wy);
           if (c.path.length === 0) {
@@ -4552,7 +4581,7 @@ export function createOfficeSim(options = {}) {
           if (meta.replyBubbleTimer === 0) {
             const dTask = metrics.dispatchLiveTasks?.[0] || null;
             agent.speechBubble = state.dispatcherActive
-              ? (dTask ? (buildAuthenticTaskStatus(dTask).speechBubble || '受理派工') : '分流派工中')
+              ? (dTask ? (buildAuthenticTaskStatus(dTask).speechBubble || tr('office.sim.disp_bub')) : tr('office.sim.disp_live_bub'))
               : null;
           }
         }
@@ -4635,8 +4664,8 @@ export function createOfficeSim(options = {}) {
           agent.mode = 'to_desk';
           agent.pose = 'carry_doc';
           agent.activity = 'pickup';
-          agent.activityLabel = '領取文件回座';
-          agent.speechBubble = '領取中';
+          agent.activityLabel = tr('office.sim.pickup_act');
+          agent.speechBubble = tr('office.sim.pickup_bub');
           agent.docColor = meta.pendingDocColor || agent.docColor || roomAccentColor(room);
           if (seat) {
             const ep = getStationEntry(seat);
@@ -4747,7 +4776,7 @@ export function createOfficeSim(options = {}) {
           }
         }
 
-        const actInfo = LOUNGE_ACTIVITY_META[agent.activity];
+        const actInfo = getLoungeActivityMeta(agent.activity);
         if (meta.replyBubbleTimer > 0) {
           meta.replyBubbleTimer -= 1;
           if (meta.replyBubbleTimer === 0) {
@@ -4847,8 +4876,8 @@ export function createOfficeSim(options = {}) {
       // used once; the stepper releases the desk when that period ends without a real task.
       agent.taskId = meta.pendingTaskId || null;
       agent.taskTitle = meta.pendingTaskTitle || '';
-      agent.activityLabel = agent.taskTitle ? `執行中: ${truncateText(agent.taskTitle, 18)}` : '已領件開工';
-      agent.speechBubble = '開工中';
+      agent.activityLabel = agent.taskTitle ? tr('office.sim.started_act', { title: truncateText(agent.taskTitle, 18) }) : tr('office.sim.started_plain');
+      agent.speechBubble = tr('office.sim.started_bub');
       meta.bubbleTimer = 45;
     } else {
       releaseAgentWork(agent, meta, room, metrics);
@@ -5104,7 +5133,7 @@ export function createOfficeSim(options = {}) {
     const val = typeof charId === 'string' ? charId.trim() : '';
     if (!val) {
       delete agentCharacters[id];
-    } else if (VALID_CHARACTER_ID_SET.has(val)) {
+    } else if (isValidCharacterId(val)) {
       agentCharacters[id] = val;
     } else {
       return agentCharacters[id] || '';
@@ -5418,7 +5447,7 @@ export function createOfficeSim(options = {}) {
     return state.nearbyBot;
   }
 
-  function triggerBotReply(agentId, replyText = '收到，馬上處理！', opts = {}) {
+  function triggerBotReply(agentId, replyText = '', opts = {}) {
     const fplan = state.floorplan;
     const agent = state.agents.find((a) => a.id === agentId)
       || (opts.project
@@ -5431,7 +5460,8 @@ export function createOfficeSim(options = {}) {
       || null;
     if (!agent) return false;
 
-    const text = String(replyText || '收到，馬上處理！').trim().slice(0, 48) || '收到，馬上處理！';
+    const fallbackReply = tr('office.sim.bot_reply_default');
+    const text = String(replyText || fallbackReply).trim().slice(0, 48) || fallbackReply;
     agent.speechBubble = { text, tone: 'success' };
     agent.seatEmotion = 'happy';
 
@@ -5573,15 +5603,15 @@ export function createOfficeSim(options = {}) {
       roomId: room.id,
       kind: room.kind,
       roomType: room.roomType,
-      label: room.kind === 'terminal' && state.isSoftwareFactory ? 'SRE 上線部署室' : room.label,
-      shortLabel: room.kind === 'terminal' && state.isSoftwareFactory ? 'SRE 部署' : room.shortLabel,
+      label: room.kind === 'terminal' && state.isSoftwareFactory ? tr('office.room.sre_deploy') : room.label,
+      shortLabel: room.kind === 'terminal' && state.isSoftwareFactory ? tr('office.room.sre_deploy_short') : room.shortLabel,
       stageKey: room.stageKey,
       projectId: room.projectId,
       floor: room.floor,
       wing: room.wing,
       isSoftwareFactory: state.isSoftwareFactory,
       hasDualSeats: Boolean(room.hasDualSeats),
-      dispatcherLabel: state.dispatcherLabel || '總指揮',
+      dispatcherLabel: state.dispatcherLabel || tr('office.dispatcher_default'),
       dispatcherActive: Boolean(state.dispatcherActive),
       dispatchTaskCount: Array.isArray(m.dispatchWorkingTasks) ? m.dispatchWorkingTasks.length : 0,
       specTaskCount: Array.isArray(m.specWorkingTasks) ? m.specWorkingTasks.length : 0,
@@ -5706,11 +5736,103 @@ export function createOfficeSim(options = {}) {
     return state.floorIndex;
   }
 
+  function refreshLocale() {
+    const fplan = state.floorplan;
+    const localizedBp = localizeBuiltinPipeline(currentBlueprint);
+    const stageByKey = new Map((localizedBp?.stages || []).map((s) => [s.key, s]));
+    currentDispatcherLabel = resolveDispatcherLabel(realWorldSnapshot?.sense || null);
+    state.dispatcherLabel = currentDispatcherLabel;
+    if (state.demoMode) {
+      state.demoCaption = getDemoCaption(state.demoStep);
+    }
+    if (fplan && Array.isArray(fplan.rooms)) {
+      for (const r of fplan.rooms) {
+        if (r.kind === 'boss') {
+          r.label = tr('office.room.boss');
+          r.shortLabel = tr('office.room.boss');
+          for (const st of (r.seats || [])) {
+            if (st.id === 'boss_desk') st.label = tr('office.room.boss_desk');
+          }
+        } else if (r.kind === 'lounge') {
+          r.label = tr('office.room.lounge');
+          r.shortLabel = tr('office.room.lounge');
+        } else if (r.kind !== 'project') {
+          const stDef = stageByKey.get(r.stageKey);
+          if (stDef) {
+            r.label = stDef.label || r.label;
+            r.shortLabel = stDef.short_label || stDef.label || r.shortLabel;
+          }
+        }
+      }
+      for (const sp of (fplan.loungeSpots || [])) {
+        if (sp.activity === 'coffee') sp.label = tr('office.room.coffee');
+        else if (sp.activity === 'tv') sp.label = tr('office.room.sofa');
+        else if (sp.activity === 'nap') sp.label = tr('office.room.nap');
+        else if (sp.activity === 'smoke') sp.label = tr('office.room.balcony_night');
+        else if (sp.activity === 'watercooler') sp.label = tr('office.room.balcony_bar');
+      }
+      if (fplan.elevatorStation) {
+        const tf = Number(fplan.totalFloors) || 1;
+        fplan.elevatorStation.label = tf > 1 ? tr('office.room.elevator_multi', { total: tf }) : tr('office.room.elevator');
+      }
+    }
+    for (const agent of state.agents) {
+      const meta = agentMeta.get(agent.id);
+      const room = fplan?.roomsById?.[agent.homeRoomId];
+      const metrics = state.roomMetrics[agent.homeRoomId];
+      if (!room) continue;
+      if (meta?.dispatcherOnDuty) {
+        agent.label = currentDispatcherLabel;
+        agent.roleSubtitle = tr('office.dispatcher_sub');
+      } else if (room.kind !== 'project') {
+        const spec = resolveDeptAgentSpec(room, state.isSoftwareFactory);
+        agent.label = spec.label;
+        if (spec.roleSubtitle) agent.roleSubtitle = spec.roleSubtitle;
+      }
+      if (agent.mode === 'lounge') {
+        const info = getLoungeActivityMeta(agent.activity);
+        agent.activityLabel = info.label;
+        if ((meta?.replyBubbleTimer || 0) <= 0) agent.speechBubble = null;
+      } else if (meta?.terminalOnDuty && metrics) {
+        reconcileTerminalOnDutyAgent(agent, meta, room, metrics);
+      } else if (meta?.dispatcherOnDuty && metrics) {
+        const dTask = metrics.dispatchLiveTasks?.[0] || null;
+        if (state.dispatcherActive) {
+          if (dTask) {
+            const st = buildAuthenticTaskStatus(dTask);
+            agent.activityLabel = st.activityLabel && st.activityLabel !== tr('office.sim.standby') ? st.activityLabel : tr('office.sim.disp_working');
+            if ((meta.replyBubbleTimer || 0) <= 0) agent.speechBubble = st.speechBubble || tr('office.sim.disp_bub');
+          } else {
+            agent.activityLabel = tr('office.sim.disp_live_act');
+            if ((meta.replyBubbleTimer || 0) <= 0) agent.speechBubble = tr('office.sim.disp_live_bub');
+          }
+        } else {
+          const parkedDispatch = countParkedForAgent(agent, room, metrics);
+          agent.activityLabel = state.dispatcherStale
+            ? tr('office.sim.disp_stale')
+            : parkedDispatch > 0
+              ? tr('office.sim.disp_parked', { count: parkedDispatch })
+              : (metrics.dispatchQueuedTasks?.length > 0 ? tr('office.sim.disp_queued') : tr('office.sim.disp_idle'));
+        }
+      } else if (metrics) {
+        const work = resolveSeatWork(agent, room, metrics);
+        if (work) {
+          agent.activityLabel = work.status.activityLabel;
+          if ((meta?.replyBubbleTimer || 0) <= 0) agent.speechBubble = work.status.speechBubble;
+        } else if (agent.mode === 'work') {
+          releaseAgentWork(agent, meta, room, metrics);
+        }
+      }
+    }
+    return state;
+  }
+
   return {
     state,
     syncWorldData,
     ingestHandoffs,
     setFloor,
+    refreshLocale,
     placeBossStanding,
     setBossKeys,
     setBossDeskState,

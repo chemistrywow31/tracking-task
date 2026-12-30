@@ -233,15 +233,16 @@ async function main() {
     await cdp.send('Page.navigate', { url });
     check('overview: renders active groups preview and PR-1B metrics', await waitFor(
       "!!document.querySelector('.tt-groups-preview .tt-grp-prev-item[data-group-id=\"grp-alpha\"]') && document.querySelector('.tt-throughput').innerText.includes('平均')"));
-    // PR-5a (U5-7): six tabs in three groups, 總覽 | 實況・辦公室・魔導公會 | 列表・看板. 草稿 is no longer a tab.
+    // PR-5a (U5-7) + Slice 1: six active tabs in three groups, 總覽・趨勢報表 | 實況・辦公室 | 列表・看板.
     const navShape = await evaluate(`[...document.querySelector('header nav').children].map(n => n.tagName === 'BUTTON' ? n.textContent : n.className === 'nav-sep' && n.getAttribute('aria-hidden') === 'true' ? '|' : '?').join(',')`);
-    check('nav: top bar renders 6 tabs in three groups split by two separators, without parallel or drafts button',
-      navShape === '總覽,|,實況,辦公室,魔導公會,|,列表,看板' && await evaluate("!document.getElementById('navParallel') && !document.getElementById('navDrafts')"), navShape);
+    check('nav: top bar renders 6 active tabs in three groups split by two separators, without parallel, drafts, or rpg button',
+      navShape === '總覽,趨勢報表,|,實況,辦公室,|,列表,看板'
+        && await evaluate("!document.getElementById('navParallel') && !document.getElementById('navDrafts') && !document.getElementById('navRpg')"), navShape);
     check('nav: both separators are visible hairlines between the groups', await evaluate(`(() => {
       const seps = [...document.querySelectorAll('header nav .nav-sep')].map(n => n.getBoundingClientRect());
       const mid = [...document.querySelectorAll('header nav button')].map(b => b.getBoundingClientRect());
       return seps.length === 2 && seps.every(r => r.width >= 1 && r.width <= 2 && r.height >= 12)
-        && mid[0].right <= seps[0].left && seps[0].right <= mid[1].left && mid[3].right <= seps[1].left && seps[1].right <= mid[4].left;
+        && mid[1].right <= seps[0].left && seps[0].right <= mid[2].left && mid[3].right <= seps[1].left && seps[1].right <= mid[4].left;
     })()`));
     check('overview: no horizontal scroll at 1440', await noScroll());
     await click('.tt-groups-preview .tt-grp-prev-item[data-group-id="grp-alpha"]');

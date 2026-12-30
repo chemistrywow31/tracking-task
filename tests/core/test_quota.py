@@ -10,7 +10,6 @@ import io
 import json
 import os
 from pathlib import Path
-import runpy
 import shutil
 import socket
 import sqlite3
@@ -40,10 +39,10 @@ SAFE_ROUTING = {
     "link_defaults": {
         "claude-code": {"spec": {"model": "opus", "effort": "high"}, "dev": {"model": "opus", "effort": "medium"},
                         "ship": {"model": "opus", "effort": "medium"}},
-        "codex": {"spec": {"model": "gpt-6.2-sol", "effort": "high"}, "dev": {"model": "gpt-6.2-sol", "effort": "medium"},
-                  "ship": {"model": "gpt-6.2-sol", "effort": "medium"}},
-        "agy": {"spec": {"model": "claude-opus-5-5", "effort": "high"}, "dev": {"model": "claude-opus-5-5", "effort": "medium"},
-                "ship": {"model": "claude-opus-5-5", "effort": "medium"}},
+        "codex": {"spec": {"model": "gpt-5.4", "effort": "high"}, "dev": {"model": "gpt-5.4", "effort": "medium"},
+                  "ship": {"model": "gpt-5.4", "effort": "medium"}},
+        "agy": {"spec": {"model": "claude-opus-4-6", "effort": "high"}, "dev": {"model": "claude-opus-4-6", "effort": "medium"},
+                "ship": {"model": "claude-opus-4-6", "effort": "medium"}},
     },
     "quota": {
         "ttl_seconds": 900, "timeout_seconds": 20, "low_below": 0.25, "exhausted_below": 0.10,
@@ -51,9 +50,8 @@ SAFE_ROUTING = {
         "adapters": {"claude-code": "claude", "codex": "codex", "agy": "agy", "grok": None, "gemini-cli": None},
         "cli_paths": {},
         "pools": {"agy": {
-            "gemini-4-neon": "gemini", "gemini-4-carbon": "gemini", "gemini-4-hydrogen": "gemini",
-            "gemini-pro-orchestrator-neon": "gemini", "gemini-pro-orchestrator": "gemini",
-            "gemini-pro-orchestrator-argon": "gemini", "claude-opus-5-5": "claude-gpt", "claude-sonnet-5-5": "claude-gpt"}},
+            "gemini-2.5-pro": "gemini", "gemini-2.5-flash": "gemini",
+            "claude-opus-4-6": "claude-gpt", "claude-sonnet-4-6": "claude-gpt"}},
     },
 }
 
@@ -450,7 +448,8 @@ class QuotaTests(unittest.TestCase):
                     origin='manual', expires_at=T0+3600)
         db = self.connect()
         try:
-            look = lambda now, h='codex': cat_mod['quota_lookup'](db, h, 'default', now, cfg)
+            def look(now, h='codex'):
+                return cat_mod['quota_lookup'](db, h, 'default', now, cfg)
             self.assertEqual((look(T0)['origin'], look(T0)['effective_state']), ('manual', 'exhausted'))
             self.assertEqual((look(T0+1000)['origin'], look(T0+1000)['effective_state']), ('manual', 'exhausted'))
             stale = look(T0+4000)
@@ -485,7 +484,8 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.ok('quota', 'clear', 'claude-code'), dict(harness='claude-code', pool='default', deleted=False))
         self.assertEqual(self.rows(), [])
 
-        count = lambda: len(self.rows("SELECT * FROM event WHERE source='tt-quota' AND kind='quota_state'"))
+        def count():
+            return len(self.rows("SELECT * FROM event WHERE source='tt-quota' AND kind='quota_state'"))
         self.fake_agy()
         first = self.ok('quota', 'check', '--harness', 'agy')
         after_first = count()

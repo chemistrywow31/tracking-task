@@ -2,6 +2,7 @@
 // drawer context/metrics cards, and create/promote group dialog.
 // Pure DOM rendering via createElement/textContent and md.js only.
 import { formatDurationZh } from './dashboard.js';
+import { getLang, localizeBottleneckReason, prCiLabel, priorityLabel, stallReasonLabel, stateLabel, t as tr } from './i18n.js';
 import { render as markdown } from './md.js';
 import {
   formatCompletionLabel,
@@ -67,20 +68,25 @@ function chevronSvg(doc) {
   return svg;
 }
 
+const groupStatusLabel = s => tr(`group.status.${GROUP_STATUS_ZH[s] ? s : 'active'}`);
+const roleLabel = r => (ROLE_ZH[r] ? tr(`group.role.${r}`) : '');
+const qualityLabel = q => tr(`group.quality.${QUALITY_ZH[q] ? q : 'unknown'}`);
+const needsLabel = n => (NEEDS_ZH[n] ? tr(`group.needs.${n}`) : n);
+
 // Layer 1: single most relevant duration for one PR row (omits missing data, never fabricates).
 export function formatTaskMetricChip(task) {
   const m = task && task.metrics;
   if (!m) return null;
   const st = task.state;
   if (st === 'running' || st === 'claiming') {
-    if (m.stale_sec != null && m.stale_sec >= STALE_WARN_SEC) return { text: `已靜默 ${formatDurationZh(m.stale_sec)}`, warn: true };
-    return m.active_run_sec != null ? { text: `執行 ${formatDurationZh(m.active_run_sec)}`, warn: false } : null;
+    if (m.stale_sec != null && m.stale_sec >= STALE_WARN_SEC) return { text: tr('group.chip.stale', { dur: formatDurationZh(m.stale_sec) }), warn: true };
+    return m.active_run_sec != null ? { text: tr('group.chip.run', { dur: formatDurationZh(m.active_run_sec) }), warn: false } : null;
   }
   if (st === 'blocked' || st === 'waiting' || st === 'review' || st === 'decision' || st === 'saved') {
-    return m.stage_dwell_sec != null ? { text: `停留 ${formatDurationZh(m.stage_dwell_sec)}`, warn: st === 'blocked' || st === 'decision' } : null;
+    return m.stage_dwell_sec != null ? { text: tr('group.chip.dwell', { dur: formatDurationZh(m.stage_dwell_sec) }), warn: st === 'blocked' || st === 'decision' } : null;
   }
-  if (st === 'ready' || st === 'draft') return m.queue_sec != null ? { text: `排隊 ${formatDurationZh(m.queue_sec)}`, warn: false } : null;
-  if (st === 'closed' && m.active_run_sec != null) return { text: `執行 ${formatDurationZh(m.active_run_sec)}`, warn: false };
+  if (st === 'ready' || st === 'draft') return m.queue_sec != null ? { text: tr('group.chip.queue', { dur: formatDurationZh(m.queue_sec) }), warn: false } : null;
+  if (st === 'closed' && m.active_run_sec != null) return { text: tr('group.chip.run', { dur: formatDurationZh(m.active_run_sec) }), warn: false };
   return null;
 }
 
@@ -100,7 +106,7 @@ function renderTaskRow(doc, t, { orderNum, orderTotal, groupProject, isBottlenec
     : (orderNum != null ? (orderTotal ? formatPrOrderLabel(orderNum, orderTotal) : `#${orderNum}`) : '');
   if (prOrdText) left.append(el(doc, 'span', 'grp-pr-num mono', prOrdText));
   if (t.pr) left.append(el(doc, 'span', 'req-pr-pill mono', `#${t.pr}`));
-  if (t.role && ROLE_ZH[t.role]) left.append(el(doc, 'span', 'grp-role', ROLE_ZH[t.role]));
+  if (t.role && ROLE_ZH[t.role]) left.append(el(doc, 'span', 'grp-role', roleLabel(t.role)));
   left.append(el(doc, 'strong', 'grp-pr-title', t.title || t.id), el(doc, 'span', 'grp-pr-id mono', t.id));
   // Complexity tier (C0-C3), the same badge the flat list and the board carry; a task without one shows none
   const tier = String(t.complexity || '').trim().toUpperCase();
@@ -113,28 +119,33 @@ function renderTaskRow(doc, t, { orderNum, orderTotal, groupProject, isBottlenec
   else if (!groupProject) left.append(el(doc, 'span', 'grp-proj-inline', t.project));
 
   const right = el(doc, 'div', 'grp-pr-right');
+  const sep = getLang() === 'en' ? ', ' : '、';
   if (t.state !== 'closed' && t.live_state === 'live') {
     const liveBadge = el(doc, 'span', 'grp-sense-live');
     const dot = el(doc, 'span', 'grp-sense-dot');
     dot.setAttribute('aria-hidden', 'true');
     liveBadge.append(dot, doc.createTextNode(t.live_worker ? `LIVE · ${t.live_worker}` : 'LIVE'));
-    if (t.live_seen_at) liveBadge.title = `最後感測：${formatDateTime(t.live_seen_at)}`;
+    if (t.live_seen_at) liveBadge.title = tr('sense.last_seen', { time: formatDateTime(t.live_seen_at) });
     right.append(liveBadge);
   } else if (!t.paused && (t.state === 'running' || t.state === 'claiming' || t.state === 'saved')) {
     const dot = el(doc, 'span', 'grp-live-dot');
     dot.setAttribute('aria-hidden', 'true');
     right.append(dot);
   }
-  right.append(el(doc, 'span', `grp-state st-${t.state}`, STATE_ZH[t.state] || t.state));
-  if (t.paused && t.state !== 'closed') right.append(el(doc, 'span', 'grp-paused', '已暫停'));
+  right.append(el(doc, 'span', `grp-state st-${t.state}`, stateLabel(t.state)));
+  if (t.paused && t.state !== 'closed') right.append(el(doc, 'span', 'grp-paused', tr('status.paused')));
   if (t.state !== 'closed' && (t.live_state === 'stalled' || t.live_state === 'starved')) {
-    const reason = STALL_REASON_ZH[t.stall_reason] || (t.live_state === 'starved' ? '專案閒置待開工' : '需確認');
+    const reason = STALL_REASON_ZH[t.stall_reason]
+      ? stallReasonLabel(t.stall_reason)
+      : (t.live_state === 'starved' ? stallReasonLabel('starved_project_idle') : tr('stall.fallback_short'));
     const idleSec = Number.isFinite(Number(t.idle_mins)) && Number(t.idle_mins) > 0 ? Number(t.idle_mins) * 60 : 0;
-    const stallText = idleSec > 0 ? `卡住 ${formatDurationZh(idleSec)} · ${reason}` : `卡住 · ${reason}`;
+    const stallText = idleSec > 0
+      ? tr('sense.badge_stuck_dur', { dur: formatDurationZh(idleSec), reason })
+      : tr('sense.badge_stuck_nodur', { reason });
     right.append(el(doc, 'span', 'grp-sense-stall' + (t.live_state === 'starved' ? ' is-starved' : ''), stallText));
     if (handlers.onNudgeTask) {
       const nudged = Boolean(nudgedIds && nudgedIds.has(t.id));
-      const nBtn = btn(doc, 'grp-nudge-btn' + (nudged ? ' is-nudged' : ''), nudged ? '已催辦' : '催辦', e => {
+      const nBtn = btn(doc, 'grp-nudge-btn' + (nudged ? ' is-nudged' : ''), tr(nudged ? 'nudge.done' : 'nudge.btn'), e => {
         e.stopPropagation();
         handlers.onNudgeTask(t, nBtn);
       });
@@ -145,25 +156,30 @@ function renderTaskRow(doc, t, { orderNum, orderTotal, groupProject, isBottlenec
   } else if (t.state !== 'closed' && t.live_state === 'queued' && Array.isArray(t.unmet_deps) && t.unmet_deps.length > 0) {
     const first = t.unmet_deps[0];
     const more = t.unmet_deps.length > 1 ? ` +${t.unmet_deps.length - 1}` : '';
-    const qChip = el(doc, 'span', 'grp-sense-queued', `等前置 ${first}${more}`);
-    qChip.title = '等待前置任務：' + t.unmet_deps.join('、');
+    const qChip = el(doc, 'span', 'grp-sense-queued', tr('sense.badge_queued', { dep: `${first}${more}` }));
+    qChip.title = tr('sense.badge_queued_title', { list: t.unmet_deps.join(sep) });
     right.append(qChip);
   } else if (t.state !== 'closed' && t.stall_reason === 'backlog_aging') {
     const ageSec = Math.max(3600, (Number(t.idle_mins) || 60) * 60);
-    right.append(el(doc, 'span', 'grp-sense-aging', `待排 ${formatDurationZh(ageSec)}`));
+    right.append(el(doc, 'span', 'grp-sense-aging', tr('sense.badge_aging_dur', { dur: formatDurationZh(ageSec) })));
   }
   const dupCi = (t.live_state === 'stalled' || t.live_state === 'starved')
     && ((t.pr_ci === 'fail' && t.stall_reason === 'ci_failed') || (t.pr_ci === 'conflict' && t.stall_reason === 'merge_conflict'));
   if (t.state !== 'closed' && (t.pr_ci === 'fail' || t.pr_ci === 'conflict') && !dupCi) {
-    right.append(el(doc, 'span', 'grp-sense-ci-bad', t.pr_ci === 'fail' ? 'CI 失敗' : '合併衝突'));
+    right.append(el(doc, 'span', 'grp-sense-ci-bad', prCiLabel(t.pr_ci)));
   }
   if (t.merged_sha) right.append(el(doc, 'span', 'grp-sha mono', `SHA ${String(t.merged_sha).slice(0, 7)}`));
   const dur = formatTaskMetricChip(t);
   if (dur) right.append(el(doc, 'span', 'grp-dur' + (dur.warn ? ' is-warn' : ''), dur.text));
   const m = t.metrics || {};
-  if (m.dispatch_count >= 2) right.append(el(doc, 'span', 'grp-rework', `重派 ${m.dispatch_count} 次`));
-  else if (m.review_rounds >= 2) right.append(el(doc, 'span', 'grp-rework', `審查 ${m.review_rounds} 輪`));
-  if (t.route_alert && t.route_alert.reason_zh) right.append(el(doc, 'span', 'grp-alert-chip', t.route_alert.reason_zh));
+  if (m.dispatch_count >= 2) right.append(el(doc, 'span', 'grp-rework', tr('group.rework.dispatch', { n: m.dispatch_count })));
+  else if (m.review_rounds >= 2) right.append(el(doc, 'span', 'grp-rework', tr('group.rework.review', { n: m.review_rounds })));
+  if (t.route_alert && t.route_alert.reason_zh) {
+    const alertText = getLang() === 'en' && t.route_alert.kind
+      ? tr(`group.route_alert.${t.route_alert.kind}`)
+      : t.route_alert.reason_zh;
+    right.append(el(doc, 'span', 'grp-alert-chip', alertText));
+  }
 
   const head = el(doc, 'div', 'grp-pr-head');
   head.append(left, right);
@@ -174,12 +190,14 @@ function renderTaskRow(doc, t, { orderNum, orderTotal, groupProject, isBottlenec
   }
   if (t.split_rationale) {
     const rat = el(doc, 'p', 'grp-rationale');
-    rat.append(el(doc, 'span', 'grp-label', '拆單理由：'), el(doc, 'span', null, t.split_rationale));
+    rat.append(el(doc, 'span', 'grp-label', tr('board.split_rationale_prefix')), el(doc, 'span', null, t.split_rationale));
     row.append(rat);
   }
   const hasUnmet = Array.isArray(t.unmet) && t.unmet.length > 0;
   if (hasUnmet || (t.state !== 'closed' && t.wait_for)) {
-    const depText = hasUnmet ? '前置：等 ' + t.unmet.map(u => `${u.parent} ${NEEDS_ZH[u.needs] || u.needs}`).join('、') : `等待：${t.wait_for}`;
+    const depText = hasUnmet
+      ? tr('group.dep_unmet', { list: t.unmet.map(u => `${u.parent} ${needsLabel(u.needs)}`).join(sep) })
+      : tr('group.dep_wait', { wait: t.wait_for });
     row.append(el(doc, 'p', 'grp-dep', depText));
   }
   return row;
@@ -189,16 +207,17 @@ function buildGroupMetricsLine(doc, m) {
   if (!m) return null;
   const parts = [];
   const created = formatMonthDay(m.earliest_created_at), started = formatMonthDay(m.first_started_at);
-  if (created) parts.push(`開立 ${created}`);
-  if (started) parts.push(`首開工 ${started}`);
+  if (created) parts.push(tr('group.metrics.created', { date: created }));
+  if (started) parts.push(tr('group.metrics.started', { date: started }));
   if (m.total_active_run_sec != null) {
-    const cov = m.active_run_known_count != null && m.total && m.active_run_known_count < m.total ? `（含 ${m.active_run_known_count}/${m.total} 項）` : '';
-    parts.push(`累計執行 ${formatDurationZh(m.total_active_run_sec)}${cov}`);
+    const cov = m.active_run_known_count != null && m.total && m.active_run_known_count < m.total
+      ? tr('group.metrics.run_cov', { known: m.active_run_known_count, total: m.total }) : '';
+    parts.push(tr('group.metrics.run', { dur: formatDurationZh(m.total_active_run_sec), cov }));
   }
-  if (m.avg_blocked_ratio != null) parts.push(`受阻佔比 ${Math.round(m.avg_blocked_ratio * 100)}%`);
-  if (m.total_elapsed_sec != null) parts.push(`總耗時 ${formatDurationZh(m.total_elapsed_sec)}`);
-  if (m.total_dispatches > 0) parts.push(`派工 ${m.total_dispatches} 次`);
-  if (m.total_review_rounds > 0) parts.push(`審查 ${m.total_review_rounds} 輪`);
+  if (m.avg_blocked_ratio != null) parts.push(tr('group.metrics.blocked', { pct: Math.round(m.avg_blocked_ratio * 100) }));
+  if (m.total_elapsed_sec != null) parts.push(tr('group.metrics.elapsed', { dur: formatDurationZh(m.total_elapsed_sec) }));
+  if (m.total_dispatches > 0) parts.push(tr('group.metrics.dispatches', { n: m.total_dispatches }));
+  if (m.total_review_rounds > 0) parts.push(tr('group.metrics.reviews', { n: m.total_review_rounds }));
   return parts.length ? el(doc, 'p', 'grp-metrics-strip', parts.join(' · ')) : null;
 }
 
@@ -213,10 +232,10 @@ function renderGroupCard(doc, g, tasksToShow, uiState, handlers, forceExpanded) 
   toggle.setAttribute('aria-expanded', String(expanded));
   toggle.append(chevronSvg(doc), el(doc, 'span', `grp-prio p${g.priority}`, `P${g.priority}`),
     el(doc, 'span', 'grp-title', g.title), el(doc, 'span', 'grp-proj', g.project),
-    el(doc, 'span', `grp-status st-${g.status}`, GROUP_STATUS_ZH[g.status] || '推進中'));
+    el(doc, 'span', `grp-status st-${g.status}`, groupStatusLabel(g.status)));
   head.append(toggle);
   if (g.original_quote) {
-    const qBtn = btn(doc, 'grp-quote-btn', quoteOpen ? '收合原話' : '查看原話', e => {
+    const qBtn = btn(doc, 'grp-quote-btn', tr(quoteOpen ? 'group.quote.hide' : 'group.quote.show'), e => {
       e.stopPropagation();
       handlers.onToggleQuote && handlers.onToggleQuote(g.id);
     });
@@ -236,19 +255,19 @@ function renderGroupCard(doc, g, tasksToShow, uiState, handlers, forceExpanded) 
   const fill = el(doc, 'span', 'grp-bar-fill');
   fill.style.width = `${totalCnt ? Math.round((closedCnt / totalCnt) * 100) : 0}%`;
   bar.append(fill);
-  const progDone = formatCompletionLabel(closedCnt, totalCnt) || `已完成 ${closedCnt}/${totalCnt}`;
+  const progDone = formatCompletionLabel(closedCnt, totalCnt) || tr('req.completed', { done: closedCnt, total: totalCnt });
   const progText = mergedCnt > 0
-    ? `${progDone} · 已合併 ${mergedCnt}/${totalCnt}`
+    ? `${progDone}${tr('group.prog.merged', { merged: mergedCnt, total: totalCnt })}`
     : progDone;
   const metaRow = el(doc, 'div', 'grp-meta-row');
   metaRow.append(bar, el(doc, 'span', 'grp-prog-text', progText));
   const m = g.metrics || {};
-  if (m.total_active_run_sec != null) metaRow.append(el(doc, 'span', 'grp-scan-metric', `累計執行 ${formatDurationZh(m.total_active_run_sec)}`));
-  else if (m.first_started_at == null && m.avg_queue_sec != null) metaRow.append(el(doc, 'span', 'grp-scan-metric', `排隊 ${formatDurationZh(m.avg_queue_sec)}`));
+  if (m.total_active_run_sec != null) metaRow.append(el(doc, 'span', 'grp-scan-metric', tr('group.scan.run', { dur: formatDurationZh(m.total_active_run_sec) })));
+  else if (m.first_started_at == null && m.avg_queue_sec != null) metaRow.append(el(doc, 'span', 'grp-scan-metric', tr('group.scan.queue', { dur: formatDurationZh(m.avg_queue_sec) })));
   if (g.bottleneck) {
     const pos = (g.tasks || []).findIndex(t => t.id === g.bottleneck.task_id);
     const bn = btn(doc, `grp-bottleneck grp-bn-${g.bottleneck.category}`,
-      `瓶頸：${pos >= 0 ? `#${pos + 1} ` : ''}${g.bottleneck.reason_zh}`, e => {
+      tr('group.bottleneck', { pos: pos >= 0 ? `#${pos + 1} ` : '', reason: localizeBottleneckReason(g.bottleneck) }), e => {
         e.stopPropagation();
         handlers.onBottleneckClick && handlers.onBottleneckClick(g.id, g.bottleneck.task_id);
       });
@@ -260,13 +279,13 @@ function renderGroupCard(doc, g, tasksToShow, uiState, handlers, forceExpanded) 
 
   if (!expanded) {
     const summary = g.refined_summary || firstLine(g.refined_spec);
-    if (summary) { const p = el(doc, 'p', 'grp-summary'); p.append(el(doc, 'span', 'grp-label', '摘要：'), doc.createTextNode(summary)); card.append(p); }
-    if (g.split_criteria) { const p = el(doc, 'p', 'grp-criteria'); p.append(el(doc, 'span', 'grp-label', '拆刀基準：'), doc.createTextNode(g.split_criteria)); card.append(p); }
+    if (summary) { const p = el(doc, 'p', 'grp-summary'); p.append(el(doc, 'span', 'grp-label', tr('group.summary_label')), doc.createTextNode(summary)); card.append(p); }
+    if (g.split_criteria) { const p = el(doc, 'p', 'grp-criteria'); p.append(el(doc, 'span', 'grp-label', tr('group.criteria_label')), doc.createTextNode(g.split_criteria)); card.append(p); }
   }
   if (quoteOpen && g.original_quote) {
     const bq = el(doc, 'blockquote', 'grp-quote');
     bq.dataset.quoteBody = g.id;
-    bq.append(el(doc, 'div', 'grp-quote-head', '原始需求原話'), el(doc, 'p', 'grp-quote-text', g.original_quote));
+    bq.append(el(doc, 'div', 'grp-quote-head', tr('group.quote.head')), el(doc, 'p', 'grp-quote-text', g.original_quote));
     card.append(bq);
   }
 
@@ -279,20 +298,22 @@ function renderGroupCard(doc, g, tasksToShow, uiState, handlers, forceExpanded) 
       if (g.refined_spec) {
         const block = el(doc, 'div', 'grp-spec-block'), mdBox = el(doc, 'div', 'grp-md');
         markdown(mdBox, g.refined_spec);
-        block.append(el(doc, 'h4', null, '精煉後需求'), mdBox);
+        block.append(el(doc, 'h4', null, tr('group.spec_heading')), mdBox);
         ctx.append(block);
       }
       if (g.split_criteria) {
         const block = el(doc, 'div', 'grp-crit-block');
-        block.append(el(doc, 'h4', null, '整體拆刀基準'), el(doc, 'p', 'grp-crit-text', g.split_criteria));
+        block.append(el(doc, 'h4', null, tr('group.criteria_heading')), el(doc, 'p', 'grp-crit-text', g.split_criteria));
         ctx.append(block);
       }
       card.append(ctx);
     }
     const listWrap = el(doc, 'div', 'grp-tasks'), allCount = (g.tasks || []).length;
-    const countNote = tasksToShow.length === allCount ? `${allCount} 顆` : `${tasksToShow.length} / 共 ${allCount} 顆`;
-    listWrap.append(el(doc, 'h4', 'grp-tasks-head', `拆出的 PR（${countNote}，依序排列）`));
-    if (!tasksToShow.length) listWrap.append(el(doc, 'p', 'grp-empty-note', '此群組目前尚無符合條件的任務。'));
+    const countNote = tasksToShow.length === allCount
+      ? tr('group.tasks_count_all', { n: allCount })
+      : tr('group.tasks_count_filtered', { shown: tasksToShow.length, all: allCount });
+    listWrap.append(el(doc, 'h4', 'grp-tasks-head', tr('group.tasks_head', { note: countNote })));
+    if (!tasksToShow.length) listWrap.append(el(doc, 'p', 'grp-empty-note', tr('group.tasks_empty')));
     else {
       const orderById = new Map((g.tasks || []).map((t, i) => [t.id, i + 1]));
       for (const t of tasksToShow) {
@@ -316,10 +337,11 @@ function renderInferredCard(doc, sg, tasksToShow, uiState, handlers, forceExpand
   const head = el(doc, 'div', 'grp-head');
   const toggle = btn(doc, 'grp-toggle', null, () => handlers.onToggleInferred && handlers.onToggleInferred(sg.id));
   toggle.setAttribute('aria-expanded', String(expanded));
+  const confLabel = tr(sg.confidence === 'dep' ? 'group.inferred.conf_dep' : 'group.inferred.conf_prefix');
   toggle.append(chevronSvg(doc), el(doc, 'span', 'grp-proj', sg.project), el(doc, 'span', 'grp-title', sg.title),
-    el(doc, 'span', 'grp-inferred-badge', `建議群組（${sg.confidence === 'dep' ? '依賴推斷' : '前綴推斷'}・唯讀）`),
-    el(doc, 'span', 'grp-inferred-count', `${tasksToShow.length} 筆`));
-  const promote = btn(doc, 'grp-promote-btn', '一鍵轉正成群組', e => {
+    el(doc, 'span', 'grp-inferred-badge', tr('group.inferred.badge', { conf: confLabel })),
+    el(doc, 'span', 'grp-inferred-count', tr('group.inferred.count', { n: tasksToShow.length })));
+  const promote = btn(doc, 'grp-promote-btn', tr('group.inferred.promote'), e => {
     e.stopPropagation();
     handlers.onPromoteInferred && handlers.onPromoteInferred(sg, promote);
   });
@@ -344,7 +366,7 @@ function renderProjectBuckets(doc, parent, tasks, headingTag, headingCls, uiStat
   for (const t of tasks) (map.get(t.project) || map.set(t.project, []).get(t.project)).push(t);
   for (const [proj, items] of [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const bucket = el(doc, 'div', 'grp-proj-bucket');
-    bucket.append(el(doc, headingTag, headingCls, `${proj}（${items.length} 筆）`));
+    bucket.append(el(doc, headingTag, headingCls, tr('group.bucket_head', { proj, n: items.length })));
     for (const t of items) {
       bucket.append(renderTaskRow(doc, t, {
         orderNum: null, groupProject: proj, isBottleneck: false,
@@ -410,9 +432,9 @@ export function renderGroupsView(container, tree, uiState, handlers = {}) {
   const root = el(doc, 'div', 'grp-root');
   if (!matchedGroups.length && !matchedInferred.length && !matchedStandalone.length && !matchedClosed.length) {
     const empty = el(doc, 'div', 'grp-empty'), act = el(doc, 'div', 'grp-empty-actions');
-    empty.append(el(doc, 'p', null, filterActive ? '沒有符合篩選條件的需求群組或任務。' : '目前尚無需求群組或未結任務。'));
-    if (filterActive && handlers.onClearFilters) act.append(btn(doc, 'tt-btn', '清除篩選', () => handlers.onClearFilters()));
-    else if (handlers.onNewGroup) act.append(btn(doc, 'tt-btn tt-primary', '＋ 新增群組', e => handlers.onNewGroup(e.currentTarget)));
+    empty.append(el(doc, 'p', null, tr(filterActive ? 'group.empty_filtered' : 'group.empty_all')));
+    if (filterActive && handlers.onClearFilters) act.append(btn(doc, 'tt-btn', tr('tools.clear_filters'), () => handlers.onClearFilters()));
+    else if (handlers.onNewGroup) act.append(btn(doc, 'tt-btn tt-primary', tr('tools.new_group'), e => handlers.onNewGroup(e.currentTarget)));
     empty.append(act);
     root.append(empty);
     container.replaceChildren(root);
@@ -422,7 +444,7 @@ export function renderGroupsView(container, tree, uiState, handlers = {}) {
 
   if (matchedGroups.length) {
     const sec = el(doc, 'section', 'grp-list');
-    sec.setAttribute('aria-label', '正式需求群組');
+    sec.setAttribute('aria-label', tr('group.formal_aria'));
     for (const { g, tasks, autoExpand } of matchedGroups) sec.append(renderGroupCard(doc, g, tasks, uiState, handlers, autoExpand));
     root.append(sec);
   }
@@ -436,20 +458,20 @@ export function renderGroupsView(container, tree, uiState, handlers = {}) {
     fold.dataset.section = 'ungrouped';
     const toggle = btn(doc, 'grp-ungrouped-toggle', null, () => handlers.onToggleUngrouped && handlers.onToggleUngrouped(!isOpen));
     toggle.setAttribute('aria-expanded', String(isOpen));
-    const suffix = matchedClosed.length ? ` · 已結案 ${matchedClosed.length} 筆` : '';
-    toggle.append(chevronSvg(doc), el(doc, 'span', 'grp-ungrouped-title', `未歸組的未結任務（${ungroupedOpenCount} 筆）${suffix}`));
+    const suffix = matchedClosed.length ? tr('group.ungrouped_closed_suffix', { n: matchedClosed.length }) : '';
+    toggle.append(chevronSvg(doc), el(doc, 'span', 'grp-ungrouped-title', tr('group.ungrouped_title', { open: ungroupedOpenCount, suffix })));
     fold.append(toggle);
 
     if (isOpen) {
       const body = el(doc, 'div', 'grp-ungrouped-body');
       if (matchedInferred.length) {
-        body.append(el(doc, 'p', 'grp-sub-note', '以下建議群組為唯讀推斷，點「一鍵轉正成群組」即可建立正式需求群組。'));
+        body.append(el(doc, 'p', 'grp-sub-note', tr('group.inferred.note')));
         for (const { sg, tasks, autoExpand } of matchedInferred) body.append(renderInferredCard(doc, sg, tasks, uiState, handlers, autoExpand));
       }
       if (matchedStandalone.length) renderProjectBuckets(doc, body, matchedStandalone, 'h4', 'grp-bucket-head', uiState, handlers);
       if (matchedClosed.length) {
         const closedBox = el(doc, 'div', 'grp-closed-bucket');
-        closedBox.append(el(doc, 'h4', 'grp-bucket-head', `已結案的未歸組任務（${matchedClosed.length} 筆）`));
+        closedBox.append(el(doc, 'h4', 'grp-bucket-head', tr('group.closed_bucket_head', { n: matchedClosed.length })));
         renderProjectBuckets(doc, closedBox, matchedClosed, 'h5', 'grp-bucket-sub', uiState, handlers);
         body.append(closedBox);
       }
@@ -463,7 +485,7 @@ export function renderGroupsView(container, tree, uiState, handlers = {}) {
   return { visibleTaskIds, visibleGroupIds, totalShownTasks: visibleTaskIds.length };
 }
 
-// Layer 3: drawer "詳情" requirement context card + full metrics & timeline card.
+// Layer 3: drawer details requirement context card + full metrics & timeline card.
 export function renderDrawerExtras(task, handlers = {}, doc = globalThis.document) {
   const groupCard = task
     ? renderRequirementDetailCard(doc, task, {
@@ -479,23 +501,23 @@ export function renderDrawerExtras(task, handlers = {}, doc = globalThis.documen
     metricsCard = el(doc, 'section', 'grp-drawer-card');
     metricsCard.dataset.drawerCard = 'metrics';
     const top = el(doc, 'div', 'grp-drawer-head');
-    top.append(el(doc, 'h3', null, '追蹤指標與時間軸'),
-      el(doc, 'span', `grp-quality q-${m.metrics_quality || 'unknown'}`, QUALITY_ZH[m.metrics_quality] || '歷史紀錄不足'));
-    const createdStr = m.created_at != null ? formatDateTime(m.created_at) + (m.created_at_source === 'first_event' ? '（首事件回推）' : '') : '—';
-    const queueStr = m.queue_sec != null ? formatDurationZh(m.queue_sec) + (m.queue_pending ? '（排隊中）' : '') : '—';
-    const blockedStr = m.blocked_sec != null ? formatDurationZh(m.blocked_sec) + (m.blocked_ratio != null ? `（佔比 ${Math.round(m.blocked_ratio * 100)}%）` : '') : '—';
-    const leadStr = m.lead_sec != null ? formatDurationZh(m.lead_sec) : (m.elapsed_sec != null ? `${formatDurationZh(m.elapsed_sec)}（尚未結案）` : '—');
+    top.append(el(doc, 'h3', null, tr('group.drawer.metrics_title')),
+      el(doc, 'span', `grp-quality q-${m.metrics_quality || 'unknown'}`, qualityLabel(m.metrics_quality)));
+    const createdStr = m.created_at != null ? formatDateTime(m.created_at) + (m.created_at_source === 'first_event' ? tr('group.drawer.first_event') : '') : '—';
+    const queueStr = m.queue_sec != null ? formatDurationZh(m.queue_sec) + (m.queue_pending ? tr('group.drawer.queue_pending') : '') : '—';
+    const blockedStr = m.blocked_sec != null ? formatDurationZh(m.blocked_sec) + (m.blocked_ratio != null ? tr('group.drawer.blocked_ratio', { pct: Math.round(m.blocked_ratio * 100) }) : '') : '—';
+    const leadStr = m.lead_sec != null ? formatDurationZh(m.lead_sec) : (m.elapsed_sec != null ? tr('group.drawer.not_closed', { dur: formatDurationZh(m.elapsed_sec) }) : '—');
     const dl = el(doc, 'dl', 'grp-metrics-dl');
     for (const [k, v] of [
-      ['開立時間', createdStr], ['首次開工', formatDateTime(m.started_at)], ['結案時間', formatDateTime(m.closed_at)],
-      ['排隊等待', queueStr], ['累計純執行', formatDurationZh(m.active_run_sec)], ['受阻與等待', blockedStr],
-      ['目前狀態停留', formatDurationZh(m.stage_dwell_sec)], ['總交付時長', leadStr], ['距上次進展', formatDurationZh(m.stale_sec)],
-      ['輪次紀錄', `派工 ${m.dispatch_count || 0} 次 · 審查 ${m.review_rounds || 0} 輪 · 交接 ${m.handoff_count || 0} 次`],
-      ['執行工具', m.last_harness || '未記錄'],
+      [tr('group.drawer.dt_created'), createdStr], [tr('group.drawer.dt_started'), formatDateTime(m.started_at)], [tr('group.drawer.dt_closed'), formatDateTime(m.closed_at)],
+      [tr('group.drawer.dt_queue'), queueStr], [tr('group.drawer.dt_run'), formatDurationZh(m.active_run_sec)], [tr('group.drawer.dt_blocked'), blockedStr],
+      [tr('group.drawer.dt_dwell'), formatDurationZh(m.stage_dwell_sec)], [tr('group.drawer.dt_lead'), leadStr], [tr('group.drawer.dt_stale'), formatDurationZh(m.stale_sec)],
+      [tr('group.drawer.dt_rounds'), tr('group.drawer.rounds_val', { dispatches: m.dispatch_count || 0, reviews: m.review_rounds || 0, handoffs: m.handoff_count || 0 })],
+      [tr('group.drawer.dt_harness'), m.last_harness || tr('group.drawer.unrecorded')],
     ]) dl.append(el(doc, 'dt', null, k), el(doc, 'dd', null, v));
     metricsCard.append(top, dl);
     if (m.metrics_quality === 'unknown' || m.metrics_quality === 'partial' || m.active_run_sec == null) {
-      metricsCard.append(el(doc, 'p', 'grp-drawer-muted', '標示「—」表示歷史紀錄不足，系統不推估。'));
+      metricsCard.append(el(doc, 'p', 'grp-drawer-muted', tr('group.drawer.dash_note')));
     }
   }
   return { groupCard, metricsCard };
@@ -507,17 +529,17 @@ export function validateGroupForm(values) {
   const id = String(values.id ?? '').trim(), project = String(values.project ?? '').trim(), title = String(values.title ?? '').trim();
   const refined_spec = norm(values.refined_spec), original_quote = norm(values.original_quote), split_criteria = norm(values.split_criteria);
   const priority = Number(values.priority ?? 2);
-  if (!id) errs.id = '請填寫群組代號。';
-  else if (!GROUP_ID_RE.test(id)) errs.id = '群組代號須以英數開頭，僅限英文、數字、底線與連字號，最多 64 字。';
-  else if (RESERVED_IDS.has(id.toLowerCase())) errs.id = '這個代號是系統保留字，請換一個。';
-  if (!project) errs.project = '請填寫專案代號。';
-  else if (!PROJECT_RE.test(project)) errs.project = '專案代號僅限英文、數字、底線與連字號，最多 64 字。';
-  if (!title) errs.title = '請填寫需求標題。';
-  else if (title.length > 120) errs.title = '需求標題最多 120 字。';
-  else if (CONTROL_RE.test(title)) errs.title = '需求標題不可包含換行或控制字元。';
-  if (refined_spec.length > 32768 || MULTILINE_CTRL_RE.test(refined_spec)) errs.refined_spec = '精煉後需求格式或長度不符。';
-  if (original_quote.length > 32768 || MULTILINE_CTRL_RE.test(original_quote)) errs.original_quote = '原始需求原話格式或長度不符。';
-  if (split_criteria.length > 8192 || MULTILINE_CTRL_RE.test(split_criteria)) errs.split_criteria = '整體拆刀基準格式或長度不符。';
+  if (!id) errs.id = tr('group.form.err_id_req');
+  else if (!GROUP_ID_RE.test(id)) errs.id = tr('group.form.err_id_fmt');
+  else if (RESERVED_IDS.has(id.toLowerCase())) errs.id = tr('group.form.err_id_reserved');
+  if (!project) errs.project = tr('group.form.err_proj_req');
+  else if (!PROJECT_RE.test(project)) errs.project = tr('group.form.err_proj_fmt');
+  if (!title) errs.title = tr('group.form.err_title_req');
+  else if (title.length > 120) errs.title = tr('group.form.err_title_len');
+  else if (CONTROL_RE.test(title)) errs.title = tr('group.form.err_title_ctrl');
+  if (refined_spec.length > 32768 || MULTILINE_CTRL_RE.test(refined_spec)) errs.refined_spec = tr('group.form.err_spec');
+  if (original_quote.length > 32768 || MULTILINE_CTRL_RE.test(original_quote)) errs.original_quote = tr('group.form.err_quote');
+  if (split_criteria.length > 8192 || MULTILINE_CTRL_RE.test(split_criteria)) errs.split_criteria = tr('group.form.err_criteria');
   return {
     ok: Object.keys(errs).length === 0, fieldErrors: errs,
     normalized: { id, project, title, priority: Number.isInteger(priority) && priority >= 0 && priority <= 3 ? priority : 2, refined_spec, original_quote, split_criteria },
@@ -531,11 +553,11 @@ const newRequestId = () => (globalThis.crypto && globalThis.crypto.randomUUID
 // Create / Promote group dialog (POST /api/groups).
 export function createGroupModal({ dialogEl, apiPost, onCreated = () => {}, onNotice = () => {} }) {
   const doc = dialogEl.ownerDocument;
-  let opener = null, dirty = false, busy = false, requestId = null, initialTasks = [];
-  const inputs = {}, errors = {};
+  let opener = null, dirty = false, busy = false, requestId = null, initialTasks = [], promoteMode = false;
+  const inputs = {}, errors = {}, fieldCaptions = {};
 
   dialogEl.classList.add('tt-dialog', 'grp-dialog');
-  const heading = el(doc, 'h2', null, '新增需求群組');
+  const heading = el(doc, 'h2', null, tr('group.form.title_new'));
   heading.id = 'grpDialogTitle';
   dialogEl.setAttribute('aria-labelledby', heading.id);
   const form = el(doc, 'form', 'tt-form');
@@ -547,23 +569,26 @@ export function createGroupModal({ dialogEl, apiPost, onCreated = () => {}, onNo
   attachNote.hidden = true;
   form.append(banner, attachNote);
 
-  for (const [name, labelText, kind, hint, required] of [
-    ['id', '群組代號', 'input', '例如 grp-auth-redesign', true],
-    ['project', '專案代號', 'input', '例如 web-app', true],
-    ['title', '需求標題', 'input', '一句話摘要這項需求', true],
-    ['priority', '優先度', 'select', '', false],
-    ['refined_spec', '精煉後需求（選填）', 'textarea', '支援條列與重點整理', false],
-    ['original_quote', '原始需求原話（選填）', 'textarea', '貼上最初需求原話，主清單預設收合', false],
-    ['split_criteria', '整體拆刀基準（選填）', 'textarea', '說明為何切成這些 PR 與先後順序', false],
-  ]) {
+  const FIELD_DEFS = [
+    ['id', 'group.form.id_label', 'input', 'group.form.id_hint', true],
+    ['project', 'group.form.project_label', 'input', 'group.form.project_hint', true],
+    ['title', 'group.form.title_label', 'input', 'group.form.title_hint', true],
+    ['priority', 'group.form.priority_label', 'select', '', false],
+    ['refined_spec', 'group.form.spec_label', 'textarea', 'group.form.spec_hint', false],
+    ['original_quote', 'group.form.quote_label', 'textarea', 'group.form.quote_hint', false],
+    ['split_criteria', 'group.form.criteria_label', 'textarea', 'group.form.criteria_hint', false],
+  ];
+
+  for (const [name, labelKey, kind, hintKey, required] of FIELD_DEFS) {
     const wrap = el(doc, 'label', 'tt-field');
-    wrap.append(el(doc, 'span', 'tt-field-label', labelText));
+    const cap = el(doc, 'span', 'tt-field-label', tr(labelKey));
+    wrap.append(cap);
     const ctrl = el(doc, kind);
     if (kind === 'select') {
-      PRIO_LABEL.forEach((lbl, idx) => { const opt = el(doc, 'option', null, lbl); opt.value = String(idx); ctrl.append(opt); });
+      PRIO_LABEL.forEach((_, idx) => { const opt = el(doc, 'option', null, priorityLabel(idx)); opt.value = String(idx); ctrl.append(opt); });
       ctrl.value = '2';
     } else {
-      ctrl.placeholder = hint;
+      ctrl.placeholder = hintKey ? tr(hintKey) : '';
       ctrl.autocomplete = 'off';
       if (kind === 'textarea') ctrl.rows = name === 'split_criteria' ? 2 : 3;
       if (name === 'project') ctrl.setAttribute('list', 'projects');
@@ -579,15 +604,37 @@ export function createGroupModal({ dialogEl, apiPost, onCreated = () => {}, onNo
     form.append(wrap);
     inputs[name] = ctrl;
     errors[name] = err;
+    fieldCaptions[name] = { cap, labelKey, hintKey, kind };
   }
 
   const actions = el(doc, 'div', 'tt-actions');
-  const cancel = btn(doc, 'tt-btn', '取消', () => api.close());
-  const submit = el(doc, 'button', 'tt-btn tt-primary', '建立群組');
+  const cancel = btn(doc, 'tt-btn', tr('group.form.cancel'), () => api.close());
+  const submit = el(doc, 'button', 'tt-btn tt-primary', tr('group.form.submit_new'));
   submit.type = 'submit';
   actions.append(cancel, submit);
   form.append(actions);
   dialogEl.replaceChildren(heading, form);
+
+  function syncLabels() {
+    heading.textContent = tr(promoteMode ? 'group.form.title_promote' : 'group.form.title_new');
+    submit.textContent = tr(promoteMode ? 'group.form.submit_promote' : 'group.form.submit_new');
+    cancel.textContent = tr('group.form.cancel');
+    for (const [name, meta] of Object.entries(fieldCaptions)) {
+      meta.cap.textContent = tr(meta.labelKey);
+      if (meta.kind === 'select') {
+        [...inputs[name].options].forEach((opt, idx) => { opt.textContent = priorityLabel(idx); });
+      } else if (meta.hintKey) {
+        inputs[name].placeholder = tr(meta.hintKey);
+      }
+    }
+    if (initialTasks.length) {
+      const sep = getLang() === 'en' ? ', ' : '、';
+      const preview = initialTasks.slice(0, 5).map(x => x.task_id).join(sep)
+        + (initialTasks.length > 5 ? tr('group.form.attach_more', { n: initialTasks.length }) : '');
+      attachNote.textContent = tr('group.form.attach_note', { n: initialTasks.length, preview });
+    }
+    check(false);
+  }
 
   const showBanner = msg => { banner.textContent = msg || ''; banner.hidden = !msg; };
   function check(showAll) {
@@ -615,11 +662,13 @@ export function createGroupModal({ dialogEl, apiPost, onCreated = () => {}, onNo
       });
       dirty = false;
       api.close();
-      onNotice(initialTasks.length ? `已將 ${initialTasks.length} 筆任務轉正為需求群組` : `已建立需求群組「${created.title}」`);
+      onNotice(initialTasks.length
+        ? tr('group.form.notice_promoted', { n: initialTasks.length })
+        : tr('group.form.notice_created', { title: created.title }));
       onCreated(created);
     } catch (err) {
-      if (err && err.code === 'group_exists') errors.id.textContent = '這個群組代號已經存在。';
-      showBanner((err && err.message) || '建立群組失敗，請稍後再試。');
+      if (err && err.code === 'group_exists') errors.id.textContent = tr('group.form.err_id_exists');
+      showBanner((err && err.message) || tr('group.form.err_failed'));
       if (err && err.code === 'request_reused') requestId = newRequestId();
     } finally { busy = false; submit.disabled = false; }
   });
@@ -634,26 +683,25 @@ export function createGroupModal({ dialogEl, apiPost, onCreated = () => {}, onNo
       opener = trigger || doc.activeElement;
       requestId = newRequestId();
       dirty = busy = false;
+      promoteMode = Boolean(promote);
       showBanner('');
       initialTasks = promote ? (promote.tasks || []).map((t, i) => ({
         task_id: t.id, pr_order: t.pr_order || (i + 1) * 10, allow_cross_project: t.project !== promote.project,
       })) : [];
-      heading.textContent = promote ? '轉為正式需求群組' : '新增需求群組';
-      submit.textContent = promote ? '確認轉正成群組' : '建立群組';
       const vals = promote
         ? { id: promote.suggested_id || promote.id || '', project: promote.project || '', title: promote.title || '', priority: '2' }
         : { project: defaultProject || '', priority: '2' };
       for (const [k, ctrl] of Object.entries(inputs)) { ctrl.value = vals[k] ?? ''; ctrl.setAttribute('aria-invalid', 'false'); }
       for (const err of Object.values(errors)) err.textContent = '';
+      syncLabels();
       if (initialTasks.length) {
-        const preview = initialTasks.slice(0, 5).map(x => x.task_id).join('、') + (initialTasks.length > 5 ? ` 等共 ${initialTasks.length} 筆` : '');
-        attachNote.textContent = `將一併歸入 ${initialTasks.length} 筆任務：${preview}`;
         attachNote.hidden = false;
       } else { attachNote.textContent = ''; attachNote.hidden = true; }
       submit.disabled = false;
       if (!dialogEl.open) dialogEl.showModal();
       (promote ? inputs.title : inputs.id).focus();
     },
+    rerender: syncLabels,
     close() { if (dialogEl.open) dialogEl.close(); dirty = false; },
     isOpen: () => Boolean(dialogEl.open),
     isDirty: () => dirty,

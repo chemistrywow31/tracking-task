@@ -3,6 +3,7 @@
 // and the walk-up briefing dialogue with its per-Bot drafts.
 // Feature module of office-view.js: createOfficeDialogue(ctx) is built once per controller and closes over ctx.
 
+import { getLang, t as tr } from '../i18n.js';
 import {
   getStationById,
   DIVERGENCE_METER_INTERACT_PT,
@@ -45,6 +46,12 @@ import {
   isBossNearChair,
   isBossNearDivergenceMeter,
   E_CARD_ACTIONS,
+  localizeEActionLabel,
+  localizeAskSourceLabel,
+  localizeAskAnsweredToast as formatAskAnsweredToast,
+  localizeAskErrorDetail,
+  localizeAskAnswerPayload,
+  localizeBotTalkToast as formatBotTalkToast,
   COMMAND_DECK_WIDTH_PX,
   BOT_TALK_REACH_PX,
   STATUS_DOCK,
@@ -69,9 +76,7 @@ import {
   stripRecommendationPrefix,
   asksForProject,
   askSourceLabel,
-  formatAskAnsweredToast,
   formatAskErrorDetail,
-  formatBotTalkToast,
   askSignature,
   isApprovalPartial,
   formatDetailRefHint,
@@ -159,9 +164,24 @@ export function createOfficeDialogue(ctx) {
       renderDrawerAsks, buildTaskReplyControls, updateDemoBar, updateTicker, updateZoomReadout, sidePanelWidth,
       refreshStageLayoutCache, resolveEAction, performEAction, seatBossAtDesk, currentTalkTarget, positionRoomCard,
       selectAgent, clearAgentSelection, updateRoomCard, updateTelemetryAttrs, positionBotDialogue, closeBotDialogue,
-      openBotDialogue, cancelPendingTalk, requestBotTalk, stepPendingTalk,
+      openBotDialogue, cancelPendingTalk, requestBotTalk, stepPendingTalk, refreshDialogueLocale,
     },
   };
+
+  function refreshDialogueLocale() {
+    lastCardSig = '';
+    lastDemoSig = '';
+    approvalSignature = '';
+    for (const draft of askDrafts.values()) draft.forceRepaint = true;
+    const filters = bossHudEl.querySelector('[data-role="approval-filters"]');
+    if (filters) filters.dataset.sourcesSig = '';
+    const diag = bossHudEl.querySelector('[data-role="approval-diagnostics"]');
+    if (diag) diag.dataset.diagSig = '';
+    updateDemoBar(true);
+    updateRoomCard(true);
+    if (botDialogueTarget) renderBotDialogue();
+    refreshAskSurfaces();
+  }
 
   // ---------------- PR-3F blocked asks: load, draw and answer the questions that wait on the owner
 
@@ -256,7 +276,7 @@ export function createOfficeDialogue(ctx) {
     if (typeof state.handlers.onAnswerBlockedAsk === 'function') {
       return state.handlers.onAnswerBlockedAsk(payload);
     }
-    if (typeof win.fetch !== 'function') throw new Error('目前無法送出回覆');
+    if (typeof win.fetch !== 'function') throw new Error(tr('office.dlg.err_no_fetch'));
     const resp = await win.fetch('/api/office/blocked-asks/answer', {
       method: 'POST',
       headers: {
@@ -268,7 +288,7 @@ export function createOfficeDialogue(ctx) {
     const parsed = await readJsonResponse(resp);
     const body = parsed.data && typeof parsed.data === 'object' ? parsed.data : {};
     if (!parsed.ok) {
-      const err = new Error(formatAskErrorDetail(body, '回覆送出失敗，請再試一次', parsed.status));
+      const err = new Error(localizeAskErrorDetail(body, tr('office.dlg.err_send'), parsed.status));
       err.status = parsed.status;
       err.code = typeof body.code === 'string' ? body.code : '';
       err.detail = typeof body.detail === 'string' ? body.detail.trim() : '';
@@ -309,9 +329,9 @@ export function createOfficeDialogue(ctx) {
     }
   }
 
-  function buildTaskDetailLink(taskId, label = '看任務詳情', action = 'open-ask-task') {
+  function buildTaskDetailLink(taskId, label = '', action = 'open-ask-task') {
     if (!taskId || sim.state.demoMode || typeof state.handlers.onOpenTask !== 'function') return null;
-    const btn = el(doc, 'button', 'of-ask-link-btn', label);
+    const btn = el(doc, 'button', 'of-ask-link-btn', label || tr('office.dlg.view_task'));
     btn.type = 'button';
     btn.dataset.action = action;
     btn.dataset.taskId = taskId;
@@ -326,7 +346,7 @@ export function createOfficeDialogue(ctx) {
     wrap.dataset.role = 'ap-origin-demand';
     const row = el(doc, 'div', 'of-ap-demand-row');
     if (od.orderLabel) row.append(el(doc, 'span', 'of-ap-demand-order', od.orderLabel));
-    row.append(el(doc, 'span', 'of-ap-demand-title', `原始需求：${od.title}`));
+    row.append(el(doc, 'span', 'of-ap-demand-title', tr('req.origin_prefix', { title: od.title })));
     const toggleBtn = el(doc, 'button', 'of-ap-demand-toggle', '');
     toggleBtn.type = 'button';
     toggleBtn.dataset.action = 'toggle-ap-origin';
@@ -334,7 +354,7 @@ export function createOfficeDialogue(ctx) {
     const body = el(doc, 'div', 'of-ap-demand-body');
     body.dataset.role = 'ap-origin-body';
     const rootLink = od.rootTaskId && od.rootExists
-      ? buildTaskDetailLink(od.rootTaskId, '開啟父任務', 'open-ap-root-task')
+      ? buildTaskDetailLink(od.rootTaskId, tr('office.dlg.open_parent'), 'open-ap-root-task')
       : null;
     if (od.hasQuote) {
       body.append(el(doc, 'p', 'of-ap-demand-quote', od.originalQuote));
@@ -343,22 +363,22 @@ export function createOfficeDialogue(ctx) {
         doc,
         'p',
         'of-ap-demand-empty',
-        rootLink ? '此任務未保存原始需求全文，可點擊父任務或任務詳情查看背景' : '此任務未保存原始需求全文，可點擊任務詳情查看背景',
+        rootLink ? tr('office.dlg.orig_no_full_parent') : tr('office.dlg.orig_no_full'),
       ));
     }
     if (od.splitRationale) {
-      body.append(el(doc, 'p', 'of-ap-demand-rat', `拆單理由：${od.splitRationale}`));
+      body.append(el(doc, 'p', 'of-ap-demand-rat', tr('office.cards.rationale', { text: od.splitRationale })));
     }
     const metaRow = el(doc, 'div', 'of-ap-demand-meta');
     if (od.orderTotal > 0) {
-      metaRow.append(el(doc, 'span', 'of-ap-demand-prog', `進度 ${od.completedCount}/${od.orderTotal} 已完成`));
+      metaRow.append(el(doc, 'span', 'of-ap-demand-prog', tr('office.dlg.orig_prog', { done: od.completedCount, total: od.orderTotal })));
     }
     if (rootLink) metaRow.append(rootLink);
     if (metaRow.childNodes.length > 0) body.append(metaRow);
     const applyOrigin = () => {
       const open = Boolean(draft.originOpen);
       toggleBtn.setAttribute('aria-expanded', String(open));
-      toggleBtn.textContent = open ? '收合原始需求' : '展開原始需求';
+      toggleBtn.textContent = open ? tr('office.dlg.orig_hide') : tr('office.dlg.orig_show');
       body.hidden = !open;
       card.dataset.askSig = askSignature(ask, draft);
     };
@@ -375,7 +395,7 @@ export function createOfficeDialogue(ctx) {
     if (!model.background) return null;
     const box = el(doc, 'div', 'of-ask-bg-box');
     box.dataset.role = 'ask-bg-box';
-    box.append(el(doc, 'span', 'of-ask-sec-lbl', '前情脈絡'));
+    box.append(el(doc, 'span', 'of-ask-sec-lbl', tr('office.dlg.bg_lbl')));
     const body = el(doc, 'div', variant === 'drawer' ? 'of-ask-bg-body' : 'of-ask-bg-body of-ask-context');
     body.dataset.role = 'ask-bg-body';
     box.append(body);
@@ -393,7 +413,7 @@ export function createOfficeDialogue(ctx) {
       renderProseBlocks(body, blocks, raw);
       if (toggleBtn) {
         toggleBtn.setAttribute('aria-expanded', String(open));
-        toggleBtn.textContent = open ? '收合前情脈絡' : `展開全部前情（共 ${model.backgroundLength} 字）`;
+        toggleBtn.textContent = open ? tr('office.dlg.bg_hide') : tr('office.dlg.bg_show', { len: model.backgroundLength });
       }
       card.dataset.askSig = askSignature(ask, draft);
     };
@@ -422,16 +442,21 @@ export function createOfficeDialogue(ctx) {
     }
     draft.cardKey = cardKey;
     draft.forceRepaint = false;
-    const who = askSourceLabel(ask);
+    const who = localizeAskSourceLabel(ask);
     const isPausedBot = ask.bot_paused === true;
     const card = el(doc, 'article', `of-ask-card is-${variant}${ask.snoozed ? ' is-snoozed' : ''}${isPausedBot ? ' is-paused' : ''}`);
     card.dataset.askId = ask.ask_id;
     card.dataset.askKind = ask.kind;
     card.dataset.askVariant = variant;
     card.dataset.askCardKey = cardKey;
+    card.dataset.askLang = getLang();
     card.dataset.askSig = askSignature(ask, draft);
 
     const model = buildAskDisplayModel(ask);
+    const hasExplicitOwner = Boolean(model.projectLabel || model.projectCode || model.botName);
+    const projChipText = hasExplicitOwner
+      ? model.projectChip
+      : (ask.kind === 'runner_gate' ? tr('office.dlg.gate_ref') : tr('office.dlg.standalone_ask'));
     const groups = model.optionGroups;
     const detailSections = Array.isArray(ask.detail_sections)
       ? ask.detail_sections.filter((s) => s && typeof s.text === 'string' && s.text.trim())
@@ -452,8 +477,8 @@ export function createOfficeDialogue(ctx) {
       const age = el(doc, 'span', 'of-ask-meta', approvalAge(since, blockedAsksState.now || Date.now() / 1000));
       age.dataset.approvalSince = String(since);
       head.append(
-        el(doc, 'span', 'of-ask-proj-chip', model.projectChip),
-        el(doc, 'span', `of-pill ${isPausedBot ? 'is-paused' : 'is-cat-owner'}`, isPausedBot ? 'Bot 已暫停' : approvalSource(ask)),
+        el(doc, 'span', 'of-ask-proj-chip', projChipText),
+        el(doc, 'span', `of-pill ${isPausedBot ? 'is-paused' : 'is-cat-owner'}`, isPausedBot ? tr('office.dlg.bot_paused') : approvalSource(ask)),
         age,
       );
       originBar.append(head);
@@ -463,13 +488,13 @@ export function createOfficeDialogue(ctx) {
       if (taskLink) originRow.append(taskLink);
       originBar.append(originRow);
       if (ask.title && ask.title !== ask.worktree) originBar.append(el(doc, 'strong', 'of-ask-title', ask.title));
-      if (model.taskTitle) originBar.append(el(doc, 'span', 'of-ask-task-sub', `關聯任務：${model.taskTitle}`));
+      if (model.taskTitle) originBar.append(el(doc, 'span', 'of-ask-task-sub', tr('office.dlg.linked_task', { title: model.taskTitle })));
       const demandStrip = buildOriginalDemandStrip(ask, draft, model, card);
       if (demandStrip) originBar.append(demandStrip);
       card.append(originBar);
     } else if (variant !== 'inline') {
       const head = el(doc, 'div', 'of-ask-head');
-      const ref = ask.kind === 'runner_item' ? `#${ask.item_number}` : ask.kind === 'runner_gate' ? '決策關卡' : '';
+      const ref = ask.kind === 'runner_item' ? `#${ask.item_number}` : ask.kind === 'runner_gate' ? tr('office.dlg.gate_ref') : '';
       const projMeta = model.projectLabel && model.projectLabel !== who
         ? model.projectLabel
         : (ask.project && ask.project !== who ? ask.project : '');
@@ -479,7 +504,7 @@ export function createOfficeDialogue(ctx) {
         ask.updated_at ? formatRelativeZh(ask.updated_at) : '',
       ].filter(Boolean);
       const pillCls = isPausedBot ? 'is-paused' : 'is-cat-owner';
-      const pillTxt = isPausedBot ? 'Bot 已暫停' : (ask.snoozed ? '已延後' : '等你回覆');
+      const pillTxt = isPausedBot ? tr('office.dlg.bot_paused') : (ask.snoozed ? tr('office.dlg.snoozed') : tr('office.dlg.awaiting'));
       head.append(
         el(doc, 'span', `of-pill ${pillCls}`, pillTxt),
         el(doc, 'strong', 'of-ask-who', who),
@@ -499,7 +524,7 @@ export function createOfficeDialogue(ctx) {
     if (model.question) {
       const qBox = el(doc, 'div', 'of-ask-q-box');
       qBox.dataset.role = 'ask-q-box';
-      if (variant !== 'inline') qBox.append(el(doc, 'span', 'of-ask-sec-lbl is-q', '需要你拍板'));
+      if (variant !== 'inline') qBox.append(el(doc, 'span', 'of-ask-sec-lbl is-q', tr('office.dlg.need_decision')));
       const qEl = el(doc, 'div', 'of-ask-question');
       qEl.dataset.role = 'ask-question';
       renderProseBlocks(qEl, model.questionBlocks, model.question);
@@ -508,14 +533,13 @@ export function createOfficeDialogue(ctx) {
     }
 
     if (isPausedBot) {
-      card.append(el(doc, 'p', 'of-ask-context', 'Bot 已暫停・請回 Orca 處理'));
+      card.append(el(doc, 'p', 'of-ask-context', tr('office.dlg.bot_paused_hint')));
       return card;
     }
 
     if (ask.can_answer === false) {
       const cli = ask.kind === 'cli_session';
-      const guide = cli ? '請回原終端機操作。清除提示不會送出批准。'
-        : '請在 Orca 的對應工作區回覆或授權。網頁無法代為批准。';
+      const guide = cli ? tr('office.dlg.guide_cli') : tr('office.dlg.guide_orca');
       card.append(el(doc, 'p', 'of-ask-question', guide));
       if (cli || ask.terminal) card.append(terminalAction(ask, draft, cli));
       return card;
@@ -524,7 +548,7 @@ export function createOfficeDialogue(ctx) {
     if (variant === 'center' && groups.length === 0 && !hasExpandableDetail) {
       const hintBox = el(doc, 'div', 'of-ap-empty-hint');
       hintBox.dataset.role = 'ap-empty-hint';
-      hintBox.append(el(doc, 'p', 'of-ap-empty-hint-main', '來源僅附簡短摘要，尚未附選項或詳細決策卡'));
+      hintBox.append(el(doc, 'p', 'of-ap-empty-hint-main', tr('office.dlg.brief_only')));
       const subHint = formatDetailRefHint(ask.detail_ref, ask.project);
       if (subHint) hintBox.append(el(doc, 'p', 'of-ap-empty-hint-sub', subHint));
       card.append(hintBox);
@@ -534,7 +558,7 @@ export function createOfficeDialogue(ctx) {
       const recBar = el(doc, 'div', 'of-ap-rec-bar');
       recBar.dataset.role = 'ap-rec-bar';
       recBar.append(
-        el(doc, 'span', 'of-ap-rec-tag', '推薦'),
+        el(doc, 'span', 'of-ap-rec-tag', tr('office.dlg.rec')),
         el(doc, 'span', 'of-ap-rec-text', stripRecommendationPrefix(model.recommendationReason)),
       );
       card.append(recBar);
@@ -542,7 +566,7 @@ export function createOfficeDialogue(ctx) {
 
     const optionButtons = [];
     const groupStateBadges = new Map();
-    const recBadgeText = variant === 'center' ? '推薦' : '建議';
+    const recBadgeText = variant === 'center' ? tr('office.dlg.rec') : tr('office.dlg.suggest');
     const isMultiGroup = groups.length > 1;
     const groupsContainer = isMultiGroup ? el(doc, 'div', 'of-ask-groups') : card;
     if (isMultiGroup) {
@@ -554,12 +578,12 @@ export function createOfficeDialogue(ctx) {
       const box = el(doc, 'div', `of-ask-options${isMultiGroup ? ' is-grouped' : ''}`);
       box.setAttribute('role', 'group');
       box.dataset.askGroupBox = String(group.key);
-      box.setAttribute('aria-label', group.question || (isMultiGroup ? `第 ${gi + 1} 題` : '回覆選項'));
+      box.setAttribute('aria-label', group.question || (isMultiGroup ? tr('office.dlg.q_num_aria', { num: gi + 1 }) : tr('office.dlg.opt_aria')));
       if (isMultiGroup) {
         const gHead = el(doc, 'div', 'of-ask-group-head');
-        const gNum = el(doc, 'span', 'of-ask-group-num', `第 ${gi + 1} / ${groups.length} 題`);
-        const gTitle = el(doc, 'span', 'of-ask-group', group.question || `子題 ${gi + 1}`);
-        const gState = el(doc, 'span', 'of-ask-group-state', '未選');
+        const gNum = el(doc, 'span', 'of-ask-group-num', tr('office.dlg.q_of', { num: gi + 1, total: groups.length }));
+        const gTitle = el(doc, 'span', 'of-ask-group', group.question || tr('office.dlg.sub_q', { num: gi + 1 }));
+        const gState = el(doc, 'span', 'of-ask-group-state', tr('office.dlg.unpicked'));
         gState.dataset.role = 'group-state';
         gState.dataset.askGroup = String(group.key);
         groupStateBadges.set(String(group.key), gState);
@@ -579,7 +603,7 @@ export function createOfficeDialogue(ctx) {
         line.append(el(doc, 'span', 'of-ask-opt-label', opt.label));
         const badges = el(doc, 'span', 'of-ask-opt-badges');
         if (opt.recommended) badges.append(el(doc, 'span', 'of-ask-rec', recBadgeText));
-        const pickedTag = el(doc, 'span', 'of-ask-opt-picked', '已選');
+        const pickedTag = el(doc, 'span', 'of-ask-opt-picked', tr('office.dlg.picked'));
         pickedTag.hidden = !picked;
         badges.append(pickedTag);
         line.append(badges);
@@ -620,10 +644,10 @@ export function createOfficeDialogue(ctx) {
     const draftLines = draft.text ? draft.text.split('\n').length : 1;
     input.rows = Math.min(4, Math.max(baseRows, draftLines));
     input.maxLength = ASK_ANSWER_MAX_CHARS;
-    input.placeholder = groups.length > 0 ? '補充附註（可留空），Enter 送出' : '輸入你的回覆，Enter 送出';
-    input.setAttribute('aria-label', `回覆 ${who}`);
+    input.placeholder = groups.length > 0 ? tr('office.dlg.note_ph') : tr('office.dlg.reply_ph');
+    input.setAttribute('aria-label', tr('office.dlg.reply_aria', { who }));
     input.value = draft.text;
-    const sendBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-accent of-ask-send', '送出回覆並喚醒');
+    const sendBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-accent of-ask-send', tr('office.dlg.send_wake'));
     sendBtn.type = 'submit';
     sendBtn.dataset.action = 'ask-send';
     form.append(input, sendBtn);
@@ -637,7 +661,7 @@ export function createOfficeDialogue(ctx) {
         const badge = groupStateBadges.get(String(group.key));
         if (!badge) continue;
         const hasPick = summary.items.some((item) => String(item.key) === String(group.key));
-        badge.textContent = hasPick ? '已選' : '未選';
+        badge.textContent = hasPick ? tr('office.dlg.picked') : tr('office.dlg.unpicked');
         badge.classList.toggle('is-picked', hasPick);
       }
       if (groups.length > 0) {
@@ -649,34 +673,34 @@ export function createOfficeDialogue(ctx) {
             const headLine = el(doc, 'div', 'of-ap-selected-head');
             const missing = summary.totalGroups - summary.pickedCount;
             let statusText = missing > 0
-              ? `已選回覆預覽（${summary.pickedCount}/${summary.totalGroups} 題 · 尚有 ${missing} 題未選）`
-              : `已選回覆預覽（${summary.pickedCount}/${summary.totalGroups} 題皆已選）`;
+              ? tr('office.dlg.preview_missing', { picked: summary.pickedCount, total: summary.totalGroups, missing })
+              : tr('office.dlg.preview_all', { picked: summary.pickedCount, total: summary.totalGroups });
             if (summary.truncated) {
-              statusText = `已選回覆預覽（${summary.pickedCount}/${summary.totalGroups} 題 · 超出 ${ASK_OPTION_MAX_CHARS} 字上限，部分尾端選項將截斷）`;
+              statusText = tr('office.dlg.preview_trunc', { picked: summary.pickedCount, total: summary.totalGroups, max: ASK_OPTION_MAX_CHARS });
             }
             headLine.append(el(doc, 'span', 'of-ap-selected-title', statusText));
             selectedBar.append(headLine);
             const listEl = el(doc, 'ul', 'of-ap-selected-list');
             for (const item of summary.items) {
               const li = el(doc, 'li', 'of-ap-selected-item');
-              const prefix = item.question ? `${item.index + 1}. ${item.question}：` : `第 ${item.index + 1} 題：`;
+              const prefix = item.question ? `${item.index + 1}. ${item.question}${getLang() === 'en' ? ': ' : '：'}` : tr('office.dlg.preview_item_prefix', { num: item.index + 1 });
               li.append(el(doc, 'span', 'of-ap-selected-q', prefix), el(doc, 'span', 'of-ap-selected-a', item.label));
               listEl.append(li);
             }
             selectedBar.append(listEl);
             if (summary.truncated) {
-              selectedBar.append(el(doc, 'p', 'of-ap-selected-warn', `組合選項達 ${summary.fullLength} 字，送出上限為 ${ASK_OPTION_MAX_CHARS} 字；建議在下方輸入框補充簡短結論以確保完整傳達。`));
+              selectedBar.append(el(doc, 'p', 'of-ap-selected-warn', tr('office.dlg.preview_warn', { len: summary.fullLength, max: ASK_OPTION_MAX_CHARS })));
             }
           } else {
             const singleMsg = summary.truncated
-              ? `已選：${pickedText}…（超出 ${ASK_OPTION_MAX_CHARS} 字上限已截斷，建議於下方補充重點）`
-              : `已選：${pickedText}（點下方按鈕即可送出，或補充附註）`;
+              ? tr('office.dlg.picked_trunc', { text: pickedText, max: ASK_OPTION_MAX_CHARS })
+              : tr('office.dlg.picked_ok', { text: pickedText });
             selectedBar.append(el(doc, 'p', 'of-ap-selected-single', singleMsg));
           }
         }
       }
       if (!draft.submitting) {
-        sendBtn.textContent = (variant === 'center' && pickedText) ? '確認送出所選並喚醒' : '送出回覆並喚醒';
+        sendBtn.textContent = (variant === 'center' && pickedText) ? tr('office.dlg.send_picked_wake') : tr('office.dlg.send_wake');
       }
     }
 
@@ -690,7 +714,7 @@ export function createOfficeDialogue(ctx) {
       card.setAttribute('aria-busy', String(draft.submitting));
       input.disabled = draft.submitting;
       sendBtn.disabled = draft.submitting;
-      if (draft.submitting) sendBtn.textContent = '送出中…';
+      if (draft.submitting) sendBtn.textContent = tr('office.dlg.sending');
       else syncSelectedState();
       for (const btn of optionButtons) btn.disabled = draft.submitting;
     };
@@ -703,7 +727,7 @@ export function createOfficeDialogue(ctx) {
 
     const submit = async () => {
       if (draft.submitting) return; // one answer at a time per ask, however fast the clicks come
-      const probe = buildAskAnswerPayload(ask, draft, '');
+      const probe = localizeAskAnswerPayload(ask, draft, '');
       if (!probe.ok) {
         setError(probe.error);
         input.focus({ preventScroll: true });
@@ -723,11 +747,12 @@ export function createOfficeDialogue(ctx) {
       } catch (err) {
         draft.submitting = false;
         draft.error = err?.message || '回覆送出失敗，請再試一次';
+        if (getLang() === 'en' && !err?.message) draft.error = tr('office.dlg.err_send');
         if (err?.code === 'ask_changed' || (err?.status === 409 && !err?.code)) {
           draft.picks = {};
           draft.forceRepaint = true;
-          draft.error = '題目已更新，已重新載入最新內容';
-          showFloorToast('題目已更新，已重新載入最新內容');
+          draft.error = tr('office.dlg.ask_changed');
+          showFloorToast(tr('office.dlg.ask_changed'));
           fetchBlockedAsks({ refresh: true }).catch(() => {});
         }
         // The card on screen may be a rebuilt copy by now: repaint whichever one is there
@@ -772,7 +797,7 @@ export function createOfficeDialogue(ctx) {
         }
         if (detailPreview) {
           const prevSec = el(doc, 'div', 'of-ap-detail-sec');
-          const headText = `來源預覽：${detailPreview.ref || detailPreview.title || '關聯文件'}${detailPreview.truncated ? '（已截斷）' : ''}`;
+          const headText = tr('office.dlg.src_preview', { ref: detailPreview.ref || detailPreview.title || tr('office.dlg.src_doc_fallback'), trunc: detailPreview.truncated ? tr('office.dlg.truncated') : '' });
           prevSec.append(el(doc, 'span', 'of-ap-detail-lbl', headText));
           const pre = el(doc, 'pre', 'of-ap-preview-pre', detailPreview.content);
           prevSec.append(pre);
@@ -782,8 +807,8 @@ export function createOfficeDialogue(ctx) {
           const open = Boolean(draft.detailOpen);
           detBtn.setAttribute('aria-expanded', String(open));
           detBtn.textContent = open
-            ? '收合完整詳情'
-            : (detailPreview ? '展開完整詳情／預覽來源' : '展開完整詳情');
+            ? tr('office.dlg.detail_hide')
+            : (detailPreview ? tr('office.dlg.detail_show_preview') : tr('office.dlg.detail_show'));
           detBody.hidden = !open;
           card.dataset.askSig = askSignature(ask, draft);
         };
@@ -810,7 +835,7 @@ export function createOfficeDialogue(ctx) {
         const applyTech = () => {
           const open = Boolean(draft.techOpen);
           techBtn.setAttribute('aria-expanded', String(open));
-          techBtn.textContent = open ? '收合技術細節' : `技術細節／原始狀態（${techDetails.length}）`;
+          techBtn.textContent = open ? tr('office.dlg.tech_hide') : tr('office.dlg.tech_show', { count: techDetails.length });
           techList.hidden = !open;
           card.dataset.askSig = askSignature(ask, draft);
         };
@@ -889,8 +914,9 @@ export function createOfficeDialogue(ctx) {
       const cardKey = `${ask.card_id || ''}:${ask.card_rev ?? ''}`;
       const cardChanged = Boolean(node) && node.dataset.askCardKey !== cardKey;
       const typingInText = typing && doc.activeElement?.tagName === 'TEXTAREA';
-      const skipForFocus = draft.forceRepaint ? false : (cardChanged ? typingInText : (typing || selecting));
-      if (!node || (!skipForFocus && node.dataset.askSig !== askSignature(ask, draft))) {
+      const langChanged = Boolean(node) && node.dataset.askLang !== getLang();
+      const skipForFocus = (draft.forceRepaint || langChanged) ? false : (cardChanged ? typingInText : (typing || selecting));
+      if (!node || langChanged || (!skipForFocus && node.dataset.askSig !== askSignature(ask, draft))) {
         const fresh = buildAskCard(ask, variant);
         if (node) node.replaceWith(fresh);
         else if (prev) prev.after(fresh);
@@ -904,7 +930,7 @@ export function createOfficeDialogue(ctx) {
   function terminalAction(ask, draft, cli) {
     const box = el(doc, 'div');
     const action = cli ? 'dismiss' : 'locate';
-    const button = el(doc, 'button', 'of-btn of-btn-xs', cli ? '清除過期提示' : '定位終端機');
+    const button = el(doc, 'button', 'of-btn of-btn-xs', cli ? tr('office.dlg.dismiss_cli') : tr('office.dlg.locate_term'));
     button.type = 'button';
     button.dataset.action = action;
     button.disabled = draft.submitting;
@@ -918,18 +944,18 @@ export function createOfficeDialogue(ctx) {
           body: JSON.stringify({ ask_id: ask.ask_id, request_id: makeAskRequestId(), wait_token: ask.wait_token }),
         });
         const parsed = await readJsonResponse(response);
-        if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, '操作失敗');
+        if (!parsed.ok) throw buildHttpError(parsed.data, parsed.status, tr('office.dlg.op_failed'));
         if (parsed.invalidJson || !parsed.data || typeof parsed.data !== 'object') throw buildInvalidJsonError(parsed.status);
         const data = parsed.data;
-        if (!data.ok) throw new Error(data.message || '操作失敗');
+        if (!data.ok) throw new Error(data.message || tr('office.dlg.op_failed'));
         draft.error = '';
         if (cli) {
           if (data.dismissed) state.handlers.approvalFeed?.remove(ask.ask_id);
           fetchBlockedAsks().catch(() => {});
         }
-        showFloorToast(data.message || (cli ? '已清除提示，未送出批准' : '已請 Orca 顯示終端機，請在該處操作'));
+        showFloorToast(data.message || (cli ? tr('office.dlg.dismissed_toast') : tr('office.dlg.located_toast')));
       } catch (err) {
-        draft.error = err.message || '操作失敗，請再試一次';
+        draft.error = err.message || tr('office.dlg.op_failed_retry');
       } finally {
         draft.submitting = false;
         repaintAskCards(ask);
@@ -978,7 +1004,7 @@ export function createOfficeDialogue(ctx) {
       filters.dataset.sourcesSig = sourcesSig;
       if (sources.length > 1) {
         for (const source of ['', ...sources]) {
-          const b = el(doc, 'button', `of-dec-chip${approvalFilter === source ? ' is-active' : ''}`, source || '全部');
+          const b = el(doc, 'button', `of-dec-chip${approvalFilter === source ? ' is-active' : ''}`, source || tr('office.panels.all'));
           b.type = 'button';
           b.dataset.approvalFilter = source;
           b.setAttribute('aria-pressed', String(approvalFilter === source));
@@ -997,11 +1023,11 @@ export function createOfficeDialogue(ctx) {
     }
     filters.hidden = sources.length <= 1;
     const note = bossHudEl.querySelector('[data-role="approval-note"]');
-    note.textContent = sim.state.demoMode ? '展示期間暫停顯示真實待辦'
-      : blockedAsksState.stale ? '連線中斷，清單可能已過期'
-      : !blockedAsksState.loaded ? '讀取待批准項目中…'
-      : blockedAsksState.partial ? '部分來源暫時無法讀取，僅顯示已確認的項目'
-      : all.length ? '' : '目前沒有待批准或待審核項目';
+    note.textContent = sim.state.demoMode ? tr('office.dlg.note_demo')
+      : blockedAsksState.stale ? tr('office.dlg.note_stale')
+      : !blockedAsksState.loaded ? tr('office.dlg.note_loading')
+      : blockedAsksState.partial ? tr('office.dlg.note_partial')
+      : all.length ? '' : tr('office.dlg.note_empty');
     note.hidden = !note.textContent;
     const diag = bossHudEl.querySelector('[data-role="approval-diagnostics"]');
     if (diag) {
@@ -1020,11 +1046,11 @@ export function createOfficeDialogue(ctx) {
           diagBtn.dataset.action = 'toggle-approval-diag';
           const diagList = el(doc, 'ul', 'of-approval-diag-list');
           for (const iss of issues) {
-            diagList.append(el(doc, 'li', 'of-approval-diag-item', `${iss.label || iss.source}：${iss.reason || 'unavailable'}`));
+            diagList.append(el(doc, 'li', 'of-approval-diag-item', `${iss.label || iss.source}${getLang() === 'en' ? ': ' : '：'}${iss.reason || 'unavailable'}`));
           }
           const applyDiag = () => {
             diagBtn.setAttribute('aria-expanded', String(approvalDiagOpen));
-            diagBtn.textContent = approvalDiagOpen ? '收合來源診斷摘要' : `查看來源診斷摘要（${issues.length}）`;
+            diagBtn.textContent = approvalDiagOpen ? tr('office.dlg.diag_hide') : tr('office.dlg.diag_show', { count: issues.length });
             diagList.hidden = !approvalDiagOpen;
           };
           diagBtn.addEventListener('click', () => {
@@ -1080,12 +1106,12 @@ export function createOfficeDialogue(ctx) {
     const moreBtn = zone.querySelector('[data-action="deck-asks-more"]');
     const beyond = cards.length - DECK_ASK_PREVIEW;
     moreBtn.hidden = beyond <= 0;
-    moreBtn.textContent = deckFoldOpen.asks ? '收合' : `還有 ${beyond} 則提問`;
+    moreBtn.textContent = deckFoldOpen.asks ? tr('office.hud.collapse') : tr('office.dlg.more_asks', { count: beyond });
     moreBtn.setAttribute('aria-expanded', String(Boolean(deckFoldOpen.asks)));
     zone.hidden = cards.length === 0;
     const count = bossHudEl.querySelector('[data-role="asks-count"]');
     if (count) {
-      count.textContent = cards.length > 0 ? `可直答 ${cards.length} 則` : '';
+      count.textContent = cards.length > 0 ? tr('office.dlg.answerable_cnt', { count: cards.length }) : '';
       count.hidden = cards.length === 0;
     }
     const emptyNote = bossHudEl.querySelector('[data-role="decide-empty"]');
@@ -1103,8 +1129,8 @@ export function createOfficeDialogue(ctx) {
       const open = Boolean(deckFoldOpen.pausedAsks);
       if (toggle) {
         toggle.textContent = open
-          ? `收合已暫停 Bot 項目（${pausedAsks.length}）`
-          : `已暫停 Bot 項目（${pausedAsks.length}）· 請回 Orca 處理`;
+          ? tr('office.dlg.paused_hide', { count: pausedAsks.length })
+          : tr('office.dlg.paused_show', { count: pausedAsks.length });
         toggle.setAttribute('aria-expanded', String(open));
       }
       if (pausedList) {
@@ -1122,7 +1148,7 @@ export function createOfficeDialogue(ctx) {
     const mine = asksForProject(currentAskSplit().cards, projectId);
     reconcileAskList(zone.querySelector('[data-role="ask-list"]'), mine, 'drawer');
     const count = zone.querySelector('[data-role="drawer-asks-count"]');
-    if (count) count.textContent = `${mine.length} 則`;
+    if (count) count.textContent = tr('office.dlg.mine_cnt', { count: mine.length });
     zone.hidden = mine.length === 0;
   }
 
@@ -1131,11 +1157,11 @@ export function createOfficeDialogue(ctx) {
     const ask = currentAskSplit().taskAsks.get(String(taskId || ''));
     if (!ask) return null;
     const draft = askDraftFor(ask.ask_id);
-    const button = el(doc, 'button', 'of-btn of-btn-xs', '回覆');
+    const button = el(doc, 'button', 'of-btn of-btn-xs', tr('office.dlg.reply_btn'));
     button.type = 'button';
     button.dataset.action = 'ask-reply';
     button.dataset.askFor = ask.ask_id;
-    button.title = '直接在這裡回覆，不用切回外部工具';
+    button.title = tr('office.dlg.reply_tip');
     const panel = buildAskCard(ask, 'inline');
     const apply = () => {
       panel.hidden = !draft.open;
@@ -1184,7 +1210,7 @@ export function createOfficeDialogue(ctx) {
     stageWrap.classList.toggle('has-demo', isDemo);
     if (isDemo) {
       demoBadge.textContent = `DEMO ${sim.state.demoStep + 1}/${DEMO_STEP_COUNT}`;
-      demoText.textContent = sim.state.demoCaption || '全公司自動化流程展示中';
+      demoText.textContent = sim.state.demoCaption || tr('office.hud.demo_default');
     }
     refreshStageLayoutCache();
     positionRoomCard(true);
@@ -1645,45 +1671,45 @@ export function createOfficeDialogue(ctx) {
     title.title = displayTitle;
     head.append(dot, title);
     if (target.mode === 'select') {
-      head.append(el(doc, 'span', 'of-rc-hint', '已選取'));
+      head.append(el(doc, 'span', 'of-rc-hint', tr('office.rc.selected')));
     }
 
     const counts = el(doc, 'div', 'of-rc-counts');
     if (isDispatcherCard) {
       const dispStateTxt = info.dispatcherActive
-        ? '即時運作中'
-        : (sim.state.dispatcherStale ? '感測待更新' : '待命中');
+        ? tr('office.rc.live')
+        : (sim.state.dispatcherStale ? tr('office.sim.disp_stale') : tr('office.sim.standby'));
       counts.append(
         el(doc, 'span', 'of-pill ' + (info.dispatcherActive ? 'is-work' : 'is-queue'), dispStateTxt),
-        el(doc, 'span', 'of-pill is-work', `派工任務 ${info.dispatchTaskCount || 0}`),
+        el(doc, 'span', 'of-pill is-work', tr('office.rc.dispatch_cnt', { count: info.dispatchTaskCount || 0 })),
       );
     } else {
       counts.append(
         el(doc, 'span', 'of-pill is-work', `${packLabels[0]} ${workCnt}`),
         el(doc, 'span', 'of-pill is-queue', `${packLabels[1]} ${queueCnt}`),
-        ...(decisionCnt > 0 ? [el(doc, 'span', 'of-pill is-decision', `待拍板 ${decisionCnt}`)] : []),
+        ...(decisionCnt > 0 ? [el(doc, 'span', 'of-pill is-decision', tr('office.cards.dec_pill', { count: decisionCnt }))] : []),
         el(doc, 'span', 'of-pill is-block' + (blockCnt > 0 ? ' is-hot' : ''), `${packLabels[2]} ${blockCnt}`),
       );
     }
 
     const lines = el(doc, 'div', 'of-rc-lines');
+    const qWrap = (s) => (s ? (getLang() === 'en' ? ` "${s}"` : ` 「${s}」`) : '');
+    const bubbleTxt = leadAgent?.speechBubble ? (typeof leadAgent.speechBubble === 'object' ? leadAgent.speechBubble.text : leadAgent.speechBubble) : '';
     if (isDispatcherCard) {
-      const quote = leadAgent?.speechBubble ? `「${leadAgent.speechBubble}」` : '';
-      lines.append(el(doc, 'p', 'of-rc-rpg', `總指揮 · 受理／分流／派工${quote ? ' ' + quote : ''}`));
-      lines.append(el(doc, 'p', 'of-rc-task', leadAgent?.activityLabel || '待命受理'));
+      lines.append(el(doc, 'p', 'of-rc-rpg', `${tr('office.dispatcher_default')} · ${tr('office.dispatcher_sub')}${qWrap(bubbleTxt)}`));
+      lines.append(el(doc, 'p', 'of-rc-task', leadAgent?.activityLabel || tr('office.sim.disp_idle')));
     } else if (isCommanderCard) {
-      const quote = leadAgent?.speechBubble ? `「${leadAgent.speechBubble}」` : '';
-      lines.append(el(doc, 'p', 'of-rc-rpg', `指揮官 · 規劃與切 PR${quote ? ' ' + quote : ''}`));
+      lines.append(el(doc, 'p', 'of-rc-rpg', `${tr('office.commander_default')} · ${tr('office.commander_sub')}${qWrap(bubbleTxt)}`));
       if (!primaryTask) {
-        lines.append(el(doc, 'p', 'of-rc-task', leadAgent?.activityLabel || '待命規劃'));
+        lines.append(el(doc, 'p', 'of-rc-task', leadAgent?.activityLabel || tr('office.rc.cmd_idle')));
       }
     } else if (leadAgent) {
-      const quote = leadAgent.speechBubble ? `「${leadAgent.speechBubble}」` : '';
-      lines.append(el(doc, 'p', 'of-rc-rpg', `${leadAgent.label}：${leadAgent.activityLabel || '待命中'}${quote ? ' ' + quote : ''}`));
+      const sep = getLang() === 'en' ? ': ' : '：';
+      lines.append(el(doc, 'p', 'of-rc-rpg', `${leadAgent.label}${sep}${leadAgent.activityLabel || tr('office.sim.standby')}${qWrap(bubbleTxt)}`));
     } else if (info.roomId === 'boss') {
-      lines.append(el(doc, 'p', 'of-rc-rpg', '老闆的位子 · 入座即開啟指令台'));
+      lines.append(el(doc, 'p', 'of-rc-rpg', tr('office.rc.boss_seat')));
     } else if (info.roomId === 'lounge') {
-      lines.append(el(doc, 'p', 'of-rc-rpg', `休息中 ${info.presentAgents.length} 位同事 · 收發櫃檯運作中`));
+      lines.append(el(doc, 'p', 'of-rc-rpg', tr('office.rc.lounge_line', { count: info.presentAgents.length })));
     }
     if (primaryTask) {
       lines.append(el(doc, 'p', 'of-rc-task', `${primaryTask.title || primaryTask.id}`));
@@ -1693,9 +1719,12 @@ export function createOfficeDialogue(ctx) {
     // key is the Command Deck instead, and the middle key always names what E does right now (details, sit, ride).
     const acts = el(doc, 'div', 'of-rc-actions');
     acts.setAttribute('role', 'group');
-    acts.setAttribute('aria-label', '目標動作');
+    acts.setAttribute('aria-label', tr('office.rc.acts_aria'));
     const makeAct = (slot, label, action, onClick, gold = false) => {
-      const btn = el(doc, 'button', `of-btn of-btn-xs of-rc-act${gold ? ' of-btn-gold' : ''}`, label);
+      const displayLabel = getLang() === 'en'
+        ? (slot === 'detail' ? localizeEActionLabel(eActionType) : slot === 'focus' ? tr('office.rc.focus') : label)
+        : label;
+      const btn = el(doc, 'button', `of-btn of-btn-xs of-rc-act${gold ? ' of-btn-gold' : ''}`, displayLabel);
       btn.type = 'button';
       btn.dataset.slot = slot;
       btn.dataset.action = action;
@@ -1708,20 +1737,20 @@ export function createOfficeDialogue(ctx) {
     };
     let talkBtn;
     if (info.roomId === 'boss') {
-      talkBtn = makeAct('talk', '指令台 (B)', 'card-open-boss-hud', () => toggleBossHud(), true);
+      talkBtn = makeAct('talk', tr('office.hud.deck_btn'), 'card-open-boss-hud', () => toggleBossHud(), true);
     } else {
-      talkBtn = makeAct('talk', walkingOver ? '走近中…' : '交辦 (T)', 'card-bot-talk', () => {
+      talkBtn = makeAct('talk', walkingOver ? tr('office.rc.walking') : (getLang() === 'en' ? tr('office.rc.talk_t') : '交辦 (T)'), 'card-bot-talk', () => {
         const live = currentTalkTarget();
         if (live) requestBotTalk(live.bot);
       }, true);
       talkBtn.disabled = !talk || walkingOver;
-      talkBtn.title = talk ? `交辦給 ${talk.bot.name || talk.bot.label || talk.bot.id}` : '這裡目前沒有可交辦的同事';
+      talkBtn.title = talk ? tr('office.rc.talk_tip', { name: talk.bot.name || talk.bot.label || talk.bot.id }) : tr('office.rc.talk_none');
       if (talk) talkBtn.dataset.botId = String(talk.bot.id);
     }
     const eCard = E_CARD_ACTIONS[eActionType] || E_CARD_ACTIONS.room;
     const detailBtn = makeAct('detail', eCard.label, eCard.action, () => performEAction());
     const focusBtn = makeAct('focus', '對焦', 'card-focus', () => focusCardTarget());
-    focusBtn.title = '鏡頭對焦到這個目標';
+    focusBtn.title = tr('office.rc.focus_tip');
     acts.append(talkBtn, detailBtn, focusBtn);
 
     roomCard.append(head, counts, lines, acts);
@@ -1925,9 +1954,9 @@ export function createOfficeDialogue(ctx) {
     idBox.append(buildAgentPortraitEl(doc, bot.avatar, bot.pose, false, 40, 0.56));
     const nameWrap = el(doc, 'div', 'of-bot-dlg-namewrap');
     const roleMetaTxt = bot.role === 'dispatcher'
-      ? '受理・分流・派工 · DISPATCHER'
+      ? tr('office.talk.sub_disp')
       : bot.role === 'spec'
-        ? '規劃・切 PR · SPEC'
+        ? tr('office.talk.sub_cmd')
         : `${bot.project} · ${bot.role.toUpperCase()}`;
     nameWrap.append(
       el(doc, 'strong', 'of-bot-dlg-name', bot.name),
@@ -1937,7 +1966,7 @@ export function createOfficeDialogue(ctx) {
 
     const headActs = el(doc, 'div', 'of-bot-dlg-head-acts');
     if (bot.roomId && sim.state.floorplan?.roomsById?.[bot.roomId]) {
-      const inspectBtn = el(doc, 'button', 'of-btn of-btn-xs', '檢視空間');
+      const inspectBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.talk.inspect'));
       inspectBtn.type = 'button';
       inspectBtn.addEventListener('click', () => {
         const rid = bot.roomId;
@@ -1949,7 +1978,7 @@ export function createOfficeDialogue(ctx) {
     const closeBtn = el(doc, 'button', 'of-icon-btn');
     closeBtn.type = 'button';
     closeBtn.dataset.action = 'close-bot-dialogue';
-    closeBtn.setAttribute('aria-label', '取消交辦');
+    closeBtn.setAttribute('aria-label', tr('office.talk.cancel_aria'));
     closeBtn.append(makeIcon(doc, 'close', 13));
     closeBtn.addEventListener('click', closeBotDialogue);
     headActs.append(closeBtn);
@@ -1967,9 +1996,9 @@ export function createOfficeDialogue(ctx) {
     };
 
     const prioRow = el(doc, 'div', 'of-bot-dlg-prios');
-    prioRow.append(el(doc, 'span', 'of-bot-dlg-plabel', '優先度'));
+    prioRow.append(el(doc, 'span', 'of-bot-dlg-plabel', tr('filter.priority')));
     const prioButtons = [];
-    for (const [pVal, pTxt] of [[0, 'P0 緊急'], [1, 'P1 優先'], [2, 'P2 一般']]) {
+    for (const [pVal, pTxt] of [[0, tr('priority.0')], [1, tr('priority.1')], [2, tr('priority.2')]]) {
       const pb = el(doc, 'button', `of-mprio-btn${botDialoguePriority === pVal ? ' is-active' : ''}`, pTxt);
       pb.type = 'button';
       pb.dataset.botPrio = String(pVal);
@@ -1994,15 +2023,16 @@ export function createOfficeDialogue(ctx) {
     msgInp.maxLength = 500;
     msgInp.autocomplete = 'off';
     msgInp.placeholder = '交代任務…';
-    msgInp.setAttribute('aria-label', `交代給 ${bot.name} 的任務內容`);
+    if (getLang() === 'en') msgInp.placeholder = tr('office.talk.ph');
+    msgInp.setAttribute('aria-label', tr('office.talk.aria', { name: bot.name }));
     msgInp.value = botDialogueDrafts.get(draftKey)?.text || '';
 
-    const sendBtn = el(doc, 'button', 'of-btn of-btn-gold', '交辦');
+    const sendBtn = el(doc, 'button', 'of-btn of-btn-gold', tr('office.talk.send'));
     sendBtn.type = 'submit';
     sendBtn.dataset.action = 'submit-bot-talk';
     inputRow.append(msgInp, sendBtn);
 
-    const hintLine = el(doc, 'p', 'of-bot-dlg-hint', 'Enter 送出 · Shift+Enter 換行');
+    const hintLine = el(doc, 'p', 'of-bot-dlg-hint', tr('office.talk.hint', null, 'Enter 送出 · Shift+Enter 換行'));
     hintLine.dataset.role = 'bot-talk-hint';
     const errLine = el(doc, 'p', 'of-bot-dlg-err', '');
     errLine.dataset.role = 'bot-talk-error';
@@ -2010,7 +2040,7 @@ export function createOfficeDialogue(ctx) {
     errLine.hidden = true;
 
     const showError = (text) => {
-      errLine.textContent = text;
+      errLine.textContent = getLang() === 'en' && text === '請先輸入要交代的任務內容' ? tr('office.talk.err_empty') : text;
       errLine.hidden = false;
       msgInp.setAttribute('aria-invalid', 'true');
     };
@@ -2038,7 +2068,7 @@ export function createOfficeDialogue(ctx) {
         return;
       }
       if (text.length > BRIEFING_MAX_CHARS) {
-        showError(`交辦內容請控制在 ${BRIEFING_MAX_CHARS} 字以內（目前 ${text.length} 字）`);
+        showError(tr('office.talk.err_len', { max: BRIEFING_MAX_CHARS, len: text.length }));
         msgInp.focus({ preventScroll: true });
         return;
       }
@@ -2069,7 +2099,7 @@ export function createOfficeDialogue(ctx) {
           ...(slot.requestId ? { request_id: slot.requestId } : {}),
         });
         botTalkRequestSlots.delete(draftKey); // HTTP 200: this draft is spent, the next briefing starts a new id
-        const replyText = res?.bot_reply || '收到，馬上處理！';
+        const replyText = res?.bot_reply || tr('office.sim.bot_reply_default');
         sim.triggerBotReply(bot.id, replyText, {
           project: res?.project || bot.project,
           taskId: res?.task_id,
@@ -2089,7 +2119,7 @@ export function createOfficeDialogue(ctx) {
           Promise.resolve(state.handlers.onRefresh()).catch(() => {});
         }
       } catch (err) {
-        showError(err?.message || '交辦任務失敗，請檢查內容');
+        showError(err?.message || tr('office.talk.err_send'));
         sendBtn.disabled = false;
         botDialogueSubmitting = false;
       }

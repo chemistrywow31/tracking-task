@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -49,6 +48,7 @@ class OfficeApiTests(unittest.TestCase):
         self.pipe_path = Path(self.folder.name) / 'pipelines.json'
         self.prefs_path = Path(self.folder.name) / 'office.json'
         self.packs_dir = Path(self.folder.name) / 'office-packs'
+        self.skins_dir = Path(self.folder.name) / 'office-skins'
         self.relay_path = Path(self.folder.name) / 'relay.json'
         self.static_dir = Path(self.folder.name) / 'static'
         self.static_dir.mkdir()
@@ -80,6 +80,7 @@ class OfficeApiTests(unittest.TestCase):
         srv.pipelines_path = str(self.pipe_path)
         srv.office_prefs_path = str(self.prefs_path)
         srv.office_packs_dir = str(self.packs_dir)
+        srv.office_skins_dir = str(self.skins_dir)
         srv.office_relay_path = str(self.relay_path)
         srv.static_dir = Path(static_dir) if static_dir is not None else self.static_dir
         srv.csrf = 'csrf-' + uuid.uuid4().hex
@@ -903,7 +904,9 @@ class OfficeApiTests(unittest.TestCase):
             '/assets/office/diorama/masks/2f_boss_desk_day.png',
             '/assets/office/rig/base/head_front.png',
             '/assets/office/rig/hair/bob_front.png',
-            '/assets/office/rig/special/cloud/arm.png',
+            '/assets/office/rig/special/legacy/arm.png',
+            '/assets/office/props/divergence_table_day.png',
+            '/assets/office/props/divergence_table_night.png',
         ]
         for url in retired_urls:
             st_r, _, _ = self._raw_request(srv_real, 'GET', url)
@@ -1095,51 +1098,40 @@ class OfficeApiTests(unittest.TestCase):
             self.assertEqual(st_bp, 400, f'expected 400 for {bad_p!r}')
             self.assertEqual(body_bp['code'], 'invalid_lounge_tv')
 
-    def test_special_characters_prefs_merge_validation_and_asset_serving(self):
-        self.assertEqual(
-            office_mod.VALID_CHARACTER_IDS,
-            (
-                'cloud', 'tifa', 'mj', 'heisenberg', 'saul', 'kurisu', 'kyouma',
-                'gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji',
-                'bikini_fish',
-            ),
-        )
+    def test_original_characters_default_and_local_skins_plugin(self):
+        self.assertEqual(office_mod.VALID_CHARACTER_IDS, ())
         srv = self._start_server()
 
-        # 1) Defaults include empty boss_avatar.character_id and empty agent_characters dict
+        # 1) Clean default install (no local skins directory) -> {"skins": []}, empty character_id
+        st_ls, _, ls_body = self._call(srv, 'GET', '/api/office/local-skins')
+        self.assertEqual(st_ls, 200)
+        self.assertEqual(ls_body, {'skins': []})
+
         st, _, snap = self._call(srv, 'GET', '/api/office/prefs')
         self.assertEqual(st, 200)
         self.assertEqual(snap['boss_avatar']['character_id'], '')
         self.assertEqual(snap['agent_characters'], {})
 
-        # 2) boss_avatar.character_id accepts all 16 valid IDs and clears with "" / None
-        for cid in office_mod.VALID_CHARACTER_IDS:
-            st_c, _, res_c = self._call(
+        # Stale character IDs saved in office.json gracefully fall back to original characters ('')
+        self.prefs_path.write_text(json.dumps({
+            'boss_avatar': {'character_id': 'removed_legacy_skin'},
+            'agent_characters': {'agent:dept:spec': 'removed_legacy_skin'},
+        }), encoding='utf-8')
+        st_stale, _, snap_stale = self._call(srv, 'GET', '/api/office/prefs')
+        self.assertEqual(st_stale, 200)
+        self.assertEqual(snap_stale['boss_avatar']['character_id'], '')
+        self.assertEqual(snap_stale['agent_characters'], {})
+
+        # Without installed local skins, non-empty character_id is rejected with 400 while "" / None pass
+        for ok_cid in ('', None):
+            st_ok, _, res_ok = self._call(
                 srv, 'POST', '/api/office/prefs',
-                dict(boss_avatar=dict(character_id=cid)),
+                dict(boss_avatar=dict(character_id=ok_cid)),
                 csrf=True,
             )
-            self.assertEqual(st_c, 200, cid)
-            self.assertEqual(res_c['boss_avatar']['character_id'], cid)
-
-        st_clr, _, res_clr = self._call(
-            srv, 'POST', '/api/office/prefs',
-            dict(boss_avatar=dict(character_id='')),
-            csrf=True,
-        )
-        self.assertEqual(st_clr, 200)
-        self.assertEqual(res_clr['boss_avatar']['character_id'], '')
-
-        st_none, _, res_none = self._call(
-            srv, 'POST', '/api/office/prefs',
-            dict(boss_avatar=dict(character_id=None)),
-            csrf=True,
-        )
-        self.assertEqual(st_none, 200)
-        self.assertEqual(res_none['boss_avatar']['character_id'], '')
-
-        # Invalid boss_avatar.character_id rejected cleanly with 400
-        for bad_cid in ('sephiroth', 'CLOUD', 123, True, ['cloud']):
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(res_ok['boss_avatar']['character_id'], '')
+        for bad_cid in ('unknown_skin', 'BAD_UPPER', 123, True, ['x']):
             st_b, _, _ = self._call(
                 srv, 'POST', '/api/office/prefs',
                 dict(boss_avatar=dict(character_id=bad_cid)),
@@ -1147,65 +1139,120 @@ class OfficeApiTests(unittest.TestCase):
             )
             self.assertEqual(st_b, 400, f'expected 400 for boss character_id={bad_cid!r}')
 
-        # 3) agent_characters partial patch merge, update, and removal via "" / None
+        # 2) Optional isolated local skins directory (TT_OFFICE_SKINS_DIR / srv.office_skins_dir)
+        custom_dir = self.skins_dir / 'custom'
+        special_dir = custom_dir / 'special'
+        chair_dir = custom_dir / 'chair_actions'
+        special_dir.mkdir(parents=True, exist_ok=True)
+        chair_dir.mkdir(parents=True, exist_ok=True)
+        png_bytes = b'\x89PNG\r\n\x1a\n' + b'\x00' * 32
+        (special_dir / 'studio_mascot_down_idle.png').write_bytes(png_bytes)
+        (special_dir / 'guest_coder_down_idle.png').write_bytes(png_bytes)
+        (chair_dir / 'studio_mascot_rush_down.png').write_bytes(png_bytes)
+        (custom_dir / 'secret.txt').write_text('not-a-png', encoding='utf-8')
+        outside_png = Path(self.folder.name) / 'outside.png'
+        outside_png.write_bytes(png_bytes)
+        symlink_png = special_dir / 'escape_link.png'
+        symlink_png.symlink_to(outside_png)
+
+        (custom_dir / 'skins.json').write_text(json.dumps({
+            'version': 1,
+            'skins': [
+                {
+                    'id': 'studio_mascot',
+                    'label': '工作室吉祥物',
+                    'label_en': 'Studio Mascot',
+                    'series': 'Original',
+                    'subtitle': '原創角色',
+                    'preview': 'custom/special/studio_mascot_down_idle.png',
+                    'sprites_dir': 'custom/special',
+                    'chair_actions_dir': 'custom/chair_actions',
+                },
+                {
+                    'id': 'guest_coder',
+                    'label': '客座工程師',
+                    'series': 'Original',
+                    'preview': 'custom/special/guest_coder_down_idle.png',
+                },
+                {
+                    'id': 'bad_traversal',
+                    'label': 'Bad',
+                    'preview': '../outside.png',
+                },
+                {
+                    'id': 'bad_symlink',
+                    'label': 'BadSym',
+                    'preview': 'custom/special/escape_link.png',
+                },
+            ],
+        }), encoding='utf-8')
+
+        st_ls2, _, ls_body2 = self._call(srv, 'GET', '/api/office/local-skins')
+        self.assertEqual(st_ls2, 200)
+        self.assertEqual([s['id'] for s in ls_body2['skins']], ['studio_mascot', 'guest_coder'])
+        self.assertEqual(ls_body2['skins'][0]['preview'], '/assets/local-skins/custom/special/studio_mascot_down_idle.png')
+        self.assertEqual(ls_body2['skins'][0]['sprites_base'], '/assets/local-skins/custom/special')
+        self.assertEqual(ls_body2['skins'][0]['chair_actions_base'], '/assets/local-skins/custom/chair_actions')
+
+        # Serving valid .png succeeds with 200 image/png; traversal, non-.png, dotfiles, and symlinks are blocked
+        st_ok_png, hdrs_ok, raw_ok = self._raw_request(srv, 'GET', '/assets/local-skins/custom/special/studio_mascot_down_idle.png')
+        self.assertEqual(st_ok_png, 200)
+        self.assertEqual(hdrs_ok.get('content-type'), 'image/png')
+        self.assertEqual(raw_ok, png_bytes)
+
+        for bad_url in (
+            '/assets/local-skins/../outside.png',
+            '/assets/local-skins/%2e%2e/outside.png',
+            '/assets/local-skins/custom/skins.json',
+            '/assets/local-skins/custom/secret.txt',
+            '/assets/local-skins/custom/special/escape_link.png',
+            '/assets/local-skins/.hidden.png',
+        ):
+            st_deny, _, _ = self._raw_request(srv, 'GET', bad_url)
+            self.assertIn(st_deny, (400, 403), f'expected 400/403 for {bad_url}')
+
+        # 3) Installed local skin IDs persist in boss_avatar & agent_characters with 0600 permissions
+        st_b1, _, res_b1 = self._call(
+            srv, 'POST', '/api/office/prefs',
+            dict(boss_avatar=dict(character_id='studio_mascot')),
+            csrf=True,
+        )
+        self.assertEqual(st_b1, 200)
+        self.assertEqual(res_b1['boss_avatar']['character_id'], 'studio_mascot')
+
         st_a1, _, res_a1 = self._call(
             srv, 'POST', '/api/office/prefs',
-            dict(agent_characters={'agent:dept:spec': 'heisenberg', 'agent:project:dev:alpha': 'tifa'}),
+            dict(agent_characters={'agent:dept:spec': 'studio_mascot', 'agent:project:dev:alpha': 'guest_coder'}),
             csrf=True,
         )
         self.assertEqual(st_a1, 200)
         self.assertEqual(res_a1['agent_characters'], {
-            'agent:dept:spec': 'heisenberg',
-            'agent:project:dev:alpha': 'tifa',
+            'agent:dept:spec': 'studio_mascot',
+            'agent:project:dev:alpha': 'guest_coder',
         })
 
-        # Partial patch adds another employee without wiping existing overrides
         st_a2, _, res_a2 = self._call(
             srv, 'POST', '/api/office/prefs',
-            dict(agent_characters={'agent:dept:review': 'saul', 'agent:project:dev:alpha#2': 'mj'}),
+            dict(agent_characters={'agent:project:dev:alpha': ''}),
             csrf=True,
         )
         self.assertEqual(st_a2, 200)
-        self.assertEqual(res_a2['agent_characters'], {
-            'agent:dept:spec': 'heisenberg',
-            'agent:project:dev:alpha': 'tifa',
-            'agent:dept:review': 'saul',
-            'agent:project:dev:alpha#2': 'mj',
-        })
+        self.assertEqual(res_a2['agent_characters'], {'agent:dept:spec': 'studio_mascot'})
 
-        # Updating one and deleting another with "" / None preserves untouched entries
-        st_a3, _, res_a3 = self._call(
-            srv, 'POST', '/api/office/prefs',
-            dict(agent_characters={
-                'agent:dept:spec': 'cloud',
-                'agent:project:dev:alpha': '',
-                'agent:dept:review': None,
-            }),
-            csrf=True,
-        )
-        self.assertEqual(st_a3, 200)
-        self.assertEqual(res_a3['agent_characters'], {
-            'agent:dept:spec': 'cloud',
-            'agent:project:dev:alpha#2': 'mj',
-        })
-
-        # Persists cleanly to disk with 0600 permissions
         disk_obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
-        self.assertEqual(disk_obj['agent_characters'], {
-            'agent:dept:spec': 'cloud',
-            'agent:project:dev:alpha#2': 'mj',
-        })
+        self.assertEqual(disk_obj['boss_avatar']['character_id'], 'studio_mascot')
+        self.assertEqual(disk_obj['agent_characters'], {'agent:dept:spec': 'studio_mascot'})
         self.assertEqual(stat.S_IMODE(self.prefs_path.stat().st_mode), 0o600)
 
-        # Invalid agent_characters payloads rejected with 400
+        # Invalid agent_characters payloads rejected cleanly with 400
         bad_agent_cases = [
             dict(agent_characters=None),
-            dict(agent_characters=['cloud']),
-            dict(agent_characters={'': 'cloud'}),
-            dict(agent_characters={'a' * 81: 'cloud'}),
-            dict(agent_characters={'bad space id': 'cloud'}),
-            dict(agent_characters={'../escape': 'cloud'}),
-            dict(agent_characters={'/leading/slash': 'cloud'}),
+            dict(agent_characters=['studio_mascot']),
+            dict(agent_characters={'': 'studio_mascot'}),
+            dict(agent_characters={'a' * 81: 'studio_mascot'}),
+            dict(agent_characters={'bad space id': 'studio_mascot'}),
+            dict(agent_characters={'../escape': 'studio_mascot'}),
+            dict(agent_characters={'/leading/slash': 'studio_mascot'}),
             dict(agent_characters={'agent:dept:spec': 'unknown_char'}),
             dict(agent_characters={'agent:dept:spec': 42}),
         ]
@@ -1213,286 +1260,53 @@ class OfficeApiTests(unittest.TestCase):
             st_ba, _, _ = self._call(srv, 'POST', '/api/office/prefs', bad, csrf=True)
             self.assertEqual(st_ba, 400, f'expected 400 for {bad!r}')
 
-        # Exceeding 64 agent_characters entries rejected cleanly with 400
-        too_many = {f'agent:proj:{i}': 'cloud' for i in range(65)}
+        too_many = {f'agent:proj:{i}': 'studio_mascot' for i in range(65)}
         st_cap, _, _ = self._call(srv, 'POST', '/api/office/prefs', dict(agent_characters=too_many), csrf=True)
         self.assertEqual(st_cap, 400)
 
-        # Disk load sanitization drops invalid character_id & invalid agent_characters entries safely
-        self.prefs_path.write_text(json.dumps({
-            'boss_avatar': {'character_id': 'bogus_hero'},
-            'agent_characters': {
-                'agent:dept:spec': 'saul',
-                'agent:dept:test': 'bogus_npc',
-                'bad id with spaces': 'cloud',
-                'agent:dept:review': '',
-            },
-        }), encoding='utf-8')
-        st_san, _, snap_san = self._call(srv, 'GET', '/api/office/prefs')
-        self.assertEqual(st_san, 200)
-        self.assertEqual(snap_san['boss_avatar']['character_id'], '')
-        self.assertEqual(snap_san['agent_characters'], {'agent:dept:spec': 'saul'})
+        # TT_OFFICE_SKINS_DIR environment override works directly via default_skins_dir()
+        with patch.dict(os.environ, {'TT_OFFICE_SKINS_DIR': str(self.skins_dir)}):
+            self.assertEqual(office_mod.default_skins_dir(), self.skins_dir)
+            self.assertEqual([s['id'] for s in office_mod.list_local_skins()['skins']], ['studio_mascot', 'guest_coder'])
 
-        # 4) Real bundled v8 assets (special 4-dir sprites, 70 Chair-Actors, Cyberpunk OLED monitor props, masks, variants) serve 200 OK
+        # 4) Real bundled original Office assets serve 200 OK (and sprites/special does not ship)
         srv_real = self._start_server(static_dir=SERVER['STATIC'])
-        special_poses = (
-            'down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b',
-            'right_idle', 'right_walk_a', 'right_walk_b', 'work_right', 'work_up', 'work_down', 'coffee_left',
-        )
-        special_urls = [
-            f'/assets/office/sprites/special/{cid}_{pose}.png'
-            for cid in office_mod.VALID_CHARACTER_IDS
-            for pose in special_poses
-        ]
-        special_urls.extend([
+        original_urls = [
             '/assets/office/sprites/work_down.png',
             '/assets/office/sprites/work_down_z.png',
             '/assets/office/sprites/down_walk_b.png',
             '/assets/office/sprites/down_walk_b_z.png',
             '/assets/office/sprites/up_walk_b.png',
             '/assets/office/sprites/up_walk_b_z.png',
-            # v8 Unified 5-Emotion Chair-Actors (base recolorable + 5 special chars)
-            '/assets/office/sprites/chair_actions/saul_happy_down.png',
             '/assets/office/sprites/chair_actions/base_rush_up_z.png',
             '/assets/office/sprites/chair_actions/base_rush_up.png',
-            '/assets/office/sprites/chair_actions/cloud_rock_down.png',
-            '/assets/office/sprites/chair_actions/tifa_frustrated_down.png',
-            '/assets/office/sprites/chair_actions/mj_happy_up.png',
-            '/assets/office/sprites/chair_actions/heisenberg_think_up.png',
-            # Independent Empty Chair Props
+            '/assets/office/sprites/chair_actions/base_work_left.png',
+            '/assets/office/sprites/chair_actions/boss_rock_down.png',
+            '/assets/office/sprites/chair_actions/boss_rock_down_z.png',
             '/assets/office/rig/furniture/chair_base.png',
             '/assets/office/rig/furniture/chair_back.png',
             '/assets/office/rig/furniture/chair_empty_back.png',
             '/assets/office/rig/furniture/chair_empty_front.png',
             '/assets/office/rig/furniture/chair_empty_left.png',
             '/assets/office/rig/furniture/exec_backrest.png',
-            # v2 Wave A Single-Level 2240x1472 Open-Plan Cyber-Penthouse Masters
             '/assets/office/diorama/hq_openplan_night.png',
             '/assets/office/diorama/hq_openplan_day.png',
-            # v2 Wave A wall screen & conference table props
             '/assets/office/props/war_command_screen.png',
             '/assets/office/props/holo_conference_table.png',
-            # v2 Wave A Addendum Left-Facing Seated Chair-Actors (base + 5 special chars)
-            '/assets/office/sprites/chair_actions/base_work_left.png',
-            '/assets/office/sprites/chair_actions/cloud_work_left.png',
-            '/assets/office/sprites/chair_actions/tifa_work_left.png',
-            '/assets/office/sprites/chair_actions/mj_work_left.png',
-            '/assets/office/sprites/chair_actions/heisenberg_work_left.png',
-            '/assets/office/sprites/chair_actions/saul_work_left.png',
-        ])
+        ]
         for v2_mask in (
             'v2_top_glass', 'v2_sre_glass', 'v2_boss_desk', 'v2_war_table',
             'v2_review_table', 'v2_tv_monolith', 'v2_sofa_backrest',
             'v2_nap_blanket', 'v2_coffee_bar', 'v2_sre_console',
         ):
             for theme_suffix in ('night', 'day'):
-                special_urls.append(f'/assets/office/diorama/masks/{v2_mask}_{theme_suffix}.png')
-        self.assertEqual(len(special_urls), 270)
-        for url in special_urls:
+                original_urls.append(f'/assets/office/diorama/masks/{v2_mask}_{theme_suffix}.png')
+        for url in original_urls:
             st_sp, hdrs_sp, raw_sp = self._raw_request(srv_real, 'GET', url)
             self.assertEqual(st_sp, 200, url)
             self.assertEqual(hdrs_sp.get('content-type'), 'image/png', url)
             self.assertEqual(hdrs_sp.get('content-security-policy'), SERVER['CSP'], url)
             self.assertTrue(raw_sp.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
-
-    def test_steins_gate_characters_and_divergence_table_assets(self):
-        # Both characters are selectable for the Boss and assignable to staff
-        srv = self._start_server()
-        for cid in ('kurisu', 'kyouma'):
-            self.assertIn(cid, office_mod.VALID_CHARACTER_IDS)
-            st, _, res = self._call(
-                srv, 'POST', '/api/office/prefs', {'boss_avatar': {'character_id': cid}}, csrf=True,
-            )
-            self.assertEqual(st, 200, cid)
-            self.assertEqual(res['boss_avatar']['character_id'], cid)
-        st_a, _, res_a = self._call(
-            srv, 'POST', '/api/office/prefs',
-            {'agent_characters': {'agent:dept:spec': 'kyouma', 'agent:project:dev:alpha': 'kurisu'}},
-            csrf=True,
-        )
-        self.assertEqual(st_a, 200)
-        self.assertEqual(res_a['agent_characters'], {
-            'agent:dept:spec': 'kyouma',
-            'agent:project:dev:alpha': 'kurisu',
-        })
-        disk_obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
-        self.assertEqual(disk_obj['boss_avatar']['character_id'], 'kyouma')
-        self.assertEqual(disk_obj['agent_characters']['agent:project:dev:alpha'], 'kurisu')
-
-        # All 48 character sheets (13 stand / walk / work / coffee + 11 chair actions each) and the two side-table
-        # props are served as PNG with the page CSP, at the delivered size
-        special_poses = (
-            'down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b',
-            'right_idle', 'right_walk_a', 'right_walk_b', 'work_right', 'work_up', 'work_down', 'coffee_left',
-        )
-        chair_poses = tuple(
-            f'{emotion}_{facing}'
-            for emotion in ('rock', 'rush', 'think', 'frustrated', 'happy')
-            for facing in ('down', 'up')
-        ) + ('work_left',)
-        sized = {}
-        for cid in ('kurisu', 'kyouma'):
-            for pose in special_poses:
-                walk = pose.split('_')[0] in ('down', 'up', 'right')
-                sized[f'/assets/office/sprites/special/{cid}_{pose}.png'] = (128, 136) if walk else None
-            for pose in chair_poses:
-                size = (128, 136) if pose == 'work_left' else None
-                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = size
-        self.assertEqual(len(sized), 48)
-        sized['/assets/office/props/divergence_table_day.png'] = (96, 84)
-        sized['/assets/office/props/divergence_table_night.png'] = (96, 84)
-
-        srv_real = self._start_server(static_dir=SERVER['STATIC'])
-        for url, size in sized.items():
-            st_png, hdrs, raw = self._raw_request(srv_real, 'GET', url)
-            self.assertEqual(st_png, 200, url)
-            self.assertEqual(hdrs.get('content-type'), 'image/png', url)
-            self.assertEqual(hdrs.get('content-security-policy'), SERVER['CSP'], url)
-            self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
-            if size:
-                self.assertEqual(struct.unpack('>II', raw[16:24]), size, url)
-
-    def test_hunter_titan_jujutsu_cast_prefs_and_assets(self):
-        cast = ('gon', 'killua', 'hisoka', 'chrollo', 'eren', 'mikasa', 'levi', 'gojo', 'yuji')
-        self.assertEqual(office_mod.VALID_CHARACTER_IDS[7:16], cast)
-
-        # Each of the nine is selectable for the Boss
-        srv = self._start_server()
-        for cid in cast:
-            st, _, res = self._call(
-                srv, 'POST', '/api/office/prefs', {'boss_avatar': {'character_id': cid}}, csrf=True,
-            )
-            self.assertEqual(st, 200, cid)
-            self.assertEqual(res['boss_avatar']['character_id'], cid)
-
-        # All nine cast onto nine staff seats in one save; the file on disk and a later read agree
-        seats = {f'agent:project:dev:seat{i}': cid for i, cid in enumerate(cast)}
-        st_a, _, res_a = self._call(srv, 'POST', '/api/office/prefs', {'agent_characters': seats}, csrf=True)
-        self.assertEqual(st_a, 200)
-        self.assertEqual(res_a['agent_characters'], seats)
-        disk_obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
-        self.assertEqual(disk_obj['agent_characters'], seats)
-        self.assertEqual(disk_obj['boss_avatar']['character_id'], 'yuji')
-        st_g, _, snap = self._call(srv, 'GET', '/api/office/prefs')
-        self.assertEqual(st_g, 200)
-        self.assertEqual(snap['agent_characters'], seats)
-        self.assertEqual(snap['boss_avatar']['character_id'], 'yuji')
-
-        # A near-miss id is refused and leaves the saved cast alone
-        st_bad, _, body_bad = self._call(
-            srv, 'POST', '/api/office/prefs', {'agent_characters': {'agent:project:dev:seat0': 'Gon'}}, csrf=True,
-        )
-        self.assertEqual(st_bad, 400)
-        self.assertEqual(body_bad['code'], 'invalid')
-        self.assertEqual(json.loads(self.prefs_path.read_text(encoding='utf-8'))['agent_characters'], seats)
-
-        # All 216 sheets (13 stand / walk / work / coffee + 11 chair actions each) are served as PNG with the page
-        # CSP, byte for byte as bundled; walk frames and the side-on work sheet at the unified 128 x 136
-        special_poses = (
-            'down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b',
-            'right_idle', 'right_walk_a', 'right_walk_b', 'work_right', 'work_up', 'work_down', 'coffee_left',
-        )
-        chair_poses = tuple(
-            f'{emotion}_{facing}'
-            for emotion in ('rock', 'rush', 'think', 'frustrated', 'happy')
-            for facing in ('down', 'up')
-        ) + ('work_left',)
-        sized = {}
-        for cid in cast:
-            for pose in special_poses:
-                walk = pose.split('_')[0] in ('down', 'up', 'right')
-                sized[f'/assets/office/sprites/special/{cid}_{pose}.png'] = (128, 136) if walk else None
-            for pose in chair_poses:
-                size = (128, 136) if pose == 'work_left' else None
-                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = size
-        self.assertEqual(len(sized), 216)
-
-        srv_real = self._start_server(static_dir=SERVER['STATIC'])
-        for url, size in sized.items():
-            st_png, hdrs, raw = self._raw_request(srv_real, 'GET', url)
-            self.assertEqual(st_png, 200, url)
-            self.assertEqual(hdrs.get('content-type'), 'image/png', url)
-            self.assertEqual(hdrs.get('content-security-policy'), SERVER['CSP'], url)
-            self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
-            self.assertEqual(raw, (Path(SERVER['STATIC'])/url.lstrip('/')).read_bytes(), url)
-            if size:
-                self.assertEqual(struct.unpack('>II', raw[16:24]), size, url)
-
-    def test_bikini_fish_prefs_and_assets(self):
-        cid = 'bikini_fish'
-        self.assertEqual(office_mod.VALID_CHARACTER_IDS[-1], cid)
-
-        # Selectable for both Boss and staff seats, persisted to disk and survives reload
-        srv = self._start_server()
-        st_b, _, res_b = self._call(
-            srv, 'POST', '/api/office/prefs', {'boss_avatar': {'character_id': cid}}, csrf=True,
-        )
-        self.assertEqual(st_b, 200)
-        self.assertEqual(res_b['boss_avatar']['character_id'], cid)
-
-        seats = {
-            'agent:project:dev:north_seat': cid,
-            'agent:project:dev:south_seat': cid,
-            'agent:dept:spec': cid,
-        }
-        st_a, _, res_a = self._call(srv, 'POST', '/api/office/prefs', {'agent_characters': seats}, csrf=True)
-        self.assertEqual(st_a, 200)
-        self.assertEqual(res_a['agent_characters'], seats)
-
-        disk_obj = json.loads(self.prefs_path.read_text(encoding='utf-8'))
-        self.assertEqual(disk_obj['boss_avatar']['character_id'], cid)
-        self.assertEqual(disk_obj['agent_characters'], seats)
-
-        st_g, _, snap = self._call(srv, 'GET', '/api/office/prefs')
-        self.assertEqual(st_g, 200)
-        self.assertEqual(snap['boss_avatar']['character_id'], cid)
-        self.assertEqual(snap['agent_characters'], seats)
-
-        # Near-miss IDs rejected cleanly without clobbering saved prefs
-        for bad in ('Bikini_Fish', 'bikini-fish', 'bikinifish'):
-            st_bad, _, body_bad = self._call(
-                srv, 'POST', '/api/office/prefs', {'boss_avatar': {'character_id': bad}}, csrf=True,
-            )
-            self.assertEqual(st_bad, 400, bad)
-            self.assertEqual(body_bad['code'], 'invalid')
-        self.assertEqual(json.loads(self.prefs_path.read_text(encoding='utf-8'))['boss_avatar']['character_id'], cid)
-
-        # All 24 sheets served 200 image/png with page CSP, exact bytes & expected heights
-        special_poses = (
-            'down_idle', 'down_walk_a', 'down_walk_b', 'up_idle', 'up_walk_a', 'up_walk_b',
-            'right_idle', 'right_walk_a', 'right_walk_b', 'work_right', 'work_up', 'work_down', 'coffee_left',
-        )
-        chair_poses = tuple(
-            f'{emotion}_{facing}'
-            for emotion in ('rock', 'rush', 'think', 'frustrated', 'happy')
-            for facing in ('down', 'up')
-        ) + ('work_left',)
-        sized = {}
-        for pose in special_poses:
-            walk = pose.split('_')[0] in ('down', 'up', 'right')
-            sized[f'/assets/office/sprites/special/{cid}_{pose}.png'] = (128, 136) if walk else ('h', 116)
-        for pose in chair_poses:
-            if pose == 'work_left':
-                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = (128, 136)
-            elif pose.startswith('happy_'):
-                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = ('h', 128)
-            else:
-                sized[f'/assets/office/sprites/chair_actions/{cid}_{pose}.png'] = ('h', 126)
-        self.assertEqual(len(sized), 24)
-
-        srv_real = self._start_server(static_dir=SERVER['STATIC'])
-        for url, spec in sized.items():
-            st_png, hdrs, raw = self._raw_request(srv_real, 'GET', url)
-            self.assertEqual(st_png, 200, url)
-            self.assertEqual(hdrs.get('content-type'), 'image/png', url)
-            self.assertEqual(hdrs.get('content-security-policy'), SERVER['CSP'], url)
-            self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'), f'{url} invalid PNG header')
-            self.assertEqual(raw, (Path(SERVER['STATIC']) / url.lstrip('/')).read_bytes(), url)
-            w, h = struct.unpack('>II', raw[16:24])
-            if spec[0] == 'h':
-                self.assertEqual(h, spec[1], f'{url} height {h} != {spec[1]}')
-            else:
-                self.assertEqual((w, h), spec, url)
 
     def test_wave_b_office_packs_discovery_validation_and_prefs(self):
         srv = self._start_server()
@@ -2384,6 +2198,30 @@ class OfficeApiTests(unittest.TestCase):
         )
         self.assertEqual(st_3, 201, res_3)
         self.assertEqual(res_3['stage'], 'dispatch')
+
+    def test_update_prefs_reads_local_skins_at_most_once_per_request(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            prefs_path = Path(tmp_dir) / 'office-once.json'
+            skins_dir = Path(tmp_dir) / 'empty-skins'
+            skins_dir.mkdir(exist_ok=True)
+            office_mod.update_prefs(prefs_path, {'boss_avatar': {'character_id': ''}}, skins_dir=skins_dir)
+
+            calls = 0
+            orig = office_mod._known_skin_ids
+
+            def counting_known(sdir=None):
+                nonlocal calls
+                calls += 1
+                return orig(sdir)
+
+            with unittest.mock.patch.object(office_mod, '_known_skin_ids', side_effect=counting_known):
+                res = office_mod.update_prefs(
+                    prefs_path,
+                    {'boss_avatar': {'character_id': ''}, 'agent_characters': {}},
+                    skins_dir=skins_dir,
+                )
+            self.assertTrue(res['ok'])
+            self.assertEqual(calls, 1)
 
 
 if __name__ == '__main__':

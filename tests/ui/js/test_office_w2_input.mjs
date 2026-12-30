@@ -25,6 +25,7 @@ import {
   composeAvatar,
   selectSpecialSpritePose,
   selectSpritePose,
+  setLocalSkins,
 } from '../../../src/tt/ui/static/office/office-avatar.js';
 import { createOfficeAudio } from '../../../src/tt/ui/static/office/office-audio.js';
 import { wheelZoomFactor } from '../../../src/tt/ui/static/office/office-camera.js';
@@ -114,64 +115,44 @@ function selectRegularStaffIdle() {
   throw new Error('no avatar seed resolves to the base down_idle sheet');
 }
 
-test('W2 P0-7: special characters stand within 3% of regular staff height, measured from the real down_idle PNGs', () => {
+test('W2 P0-7: regular staff down_idle stands in target height band and public repo bundles 0 IP special characters', () => {
   const regularSel = selectRegularStaffIdle();
   assert.equal(regularSel.poseName, 'down_idle');
   const regular = readOpaqueBounds(resolve(SPRITES_DIR, `${regularSel.poseName}.png`));
   const regularWorldH = regular.bodyH * regularSel.spriteScale;
   assert.ok(regularWorldH > 90 && regularWorldH < 110, `regular staff world height ${regularWorldH}`);
-
-  assert.deepEqual(
-    [...VALID_CHARACTER_IDS].sort(),
-    ['bikini_fish', 'chrollo', 'cloud', 'eren', 'gojo', 'gon', 'heisenberg', 'hisoka', 'killua', 'kurisu', 'kyouma', 'levi', 'mikasa', 'mj', 'saul', 'tifa', 'yuji'],
-  );
-  for (const cid of VALID_CHARACTER_IDS) {
-    const sel = selectSpecialSpritePose(cid, { facing: 'down', pose: 'idle' });
-    assert.equal(sel.poseKey, 'down_idle');
-    const png = readOpaqueBounds(resolve(SPRITES_DIR, 'special', `${cid}_${sel.poseKey}.png`));
-    const worldH = png.bodyH * sel.spriteScale;
-    const variance = Math.abs(worldH / regularWorldH - 1);
-    assert.ok(
-      variance <= 0.03,
-      `${cid}: stands ${worldH.toFixed(1)}px vs staff ${regularWorldH.toFixed(1)}px (${(variance * 100).toFixed(1)}% off, max 3%)`,
-    );
-    // Feet on the ground: the draw offset (bottomPad * scale) must cancel the sheet's transparent bottom rows
-    const floatGapPx = (png.bottomPad - sel.bottomPad) * sel.spriteScale;
-    assert.ok(Math.abs(floatGapPx) <= 1, `${cid}: feet float ${floatGapPx.toFixed(2)}px off the ground shadow`);
-  }
+  assert.deepEqual([...VALID_CHARACTER_IDS], []);
 });
 
-test('W2 P0-7: stand / walk / smoke use the special stand scale + foot pad; seated, coffee, tv and nap are untouched', () => {
+test('W2 P0-7: stand / walk / smoke use the special stand scale + foot pad for optional local skins; seated, coffee, tv and nap are untouched', () => {
   assert.equal(CHIBI_SPECIAL_STAND_SCALE, 0.83);
   assert.equal(BOSS_PRESENCE_SCALE, 1.06);
-  const grounded = [];
-  for (const facing of ['down', 'up', 'left', 'right']) {
-    for (const pose of ['idle', 'walk', 'carry_doc', 'smoke']) {
-      grounded.push(selectSpecialSpritePose('tifa', { facing, pose, step: 0 }));
-    }
-  }
-  for (const sel of grounded) {
-    assert.equal(sel.spriteScale, CHIBI_SPECIAL_STAND_SCALE, `${sel.poseKey} scale`);
-    assert.equal(sel.bottomPad, SPECIAL_STAND_BOTTOM_PAD_PX, `${sel.poseKey} foot pad`);
-  }
-  // Every walk-cycle frame of every character is drawn within the same 3% band and keeps its feet on the shadow
-  const regular = readOpaqueBounds(resolve(SPRITES_DIR, 'down_idle.png'));
-  const regularWorldH = regular.bodyH * selectRegularStaffIdle().spriteScale;
-  for (const cid of VALID_CHARACTER_IDS) {
-    for (const dir of ['down', 'up', 'right']) {
-      for (const frame of ['idle', 'walk_a', 'walk_b']) {
-        const png = readOpaqueBounds(resolve(SPRITES_DIR, 'special', `${cid}_${dir}_${frame}.png`));
-        const variance = Math.abs((png.bodyH * CHIBI_SPECIAL_STAND_SCALE) / regularWorldH - 1);
-        assert.ok(variance <= 0.03, `${cid}_${dir}_${frame}: ${(variance * 100).toFixed(1)}% off staff height`);
-        const floatGapPx = (png.bottomPad - SPECIAL_STAND_BOTTOM_PAD_PX) * CHIBI_SPECIAL_STAND_SCALE;
-        assert.ok(Math.abs(floatGapPx) <= 2, `${cid}_${dir}_${frame}: feet ${floatGapPx.toFixed(2)}px off the ground`);
+  try {
+    setLocalSkins([{
+      id: 'sample_guest',
+      label: '原創客座',
+      series: 'Custom',
+      preview: '/assets/local-skins/custom/special/sample_guest_down_idle.png',
+      sprites_base: '/assets/local-skins/custom/special',
+      chair_actions_base: '/assets/local-skins/custom/chair_actions',
+    }]);
+    const grounded = [];
+    for (const facing of ['down', 'up', 'left', 'right']) {
+      for (const pose of ['idle', 'walk', 'carry_doc', 'smoke']) {
+        grounded.push(selectSpecialSpritePose('sample_guest', { facing, pose, step: 0 }));
       }
     }
-  }
-  for (const pose of ['boss_desk', 'sit_type', 'coffee', 'tv', 'nap']) {
-    const sel = selectSpecialSpritePose('tifa', { facing: 'down', pose });
-    assert.notEqual(sel.spriteScale, CHIBI_SPECIAL_STAND_SCALE, `${pose} keeps its own scale`);
-    assert.equal(sel.bottomPad, undefined, `${pose} gets no foot pad`);
+    for (const sel of grounded) {
+      assert.equal(sel.spriteScale, CHIBI_SPECIAL_STAND_SCALE, `${sel.poseKey} scale`);
+      assert.equal(sel.bottomPad, SPECIAL_STAND_BOTTOM_PAD_PX, `${sel.poseKey} foot pad`);
+    }
+    for (const pose of ['boss_desk', 'sit_type', 'coffee', 'tv', 'nap']) {
+      const sel = selectSpecialSpritePose('sample_guest', { facing: 'down', pose });
+      assert.notEqual(sel.spriteScale, CHIBI_SPECIAL_STAND_SCALE, `${pose} keeps its own scale`);
+      assert.equal(sel.bottomPad, undefined, `${pose} gets no foot pad`);
+    }
+  } finally {
+    setLocalSkins([]);
   }
 });
 

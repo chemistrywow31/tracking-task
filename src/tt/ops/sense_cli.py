@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -39,6 +40,7 @@ from .. import messages, model_dispatch
 from ..config import FactoryConfig
 from ..hub import cmo_events, sre_events, sync_client
 from ..hub import store as hub_store
+from ..ui import sense as ui_sense
 from . import sync_cli
 
 ACTIONABLE_STALL_REASONS = frozenset(
@@ -178,7 +180,7 @@ def _normalize_headless_stage(raw: str | None) -> str:
     return st if st in STAGE_PRIORITY else ""
 
 
-def infer_worker_stage(worktree: str, last_asked: str = "") -> str:
+def infer_worker_stage(worktree: str, last_asked: str = "", *, default: str = "dev") -> str:
     """Infer pipeline stage ('dispatch'|'spec'|'dev'|'test'|'review'|'deploy') from worktree name and optional role prompt."""
     wt = (worktree or "").strip()
     m_role = EXPLICIT_ROLE_PREFIX_RE.match(wt)
@@ -204,22 +206,95 @@ def infer_worker_stage(worktree: str, last_asked: str = "") -> str:
             return "test"
         if SPEC_ASKED_RE.search(asked):
             return "spec"
-    return "dev"
+    return default
+
+
+_AGE_TOKEN_RE = re.compile(r"(\d+)\s*([dhms])\b", re.IGNORECASE)
+_AGE_UNIT_SEC: dict[str, int] = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def _parse_age_sec(age_text: str | None) -> int | None:
+    """Parse runner age text like '0m ago', '12m', '2h 15m ago', '30s ago' into seconds."""
+    raw = (age_text or "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("now", "just now"):
+        return 0
+    matches = _AGE_TOKEN_RE.findall(raw)
+    if not matches:
+        return None
+    total = 0
+    for num, unit in matches:
+        total += int(num) * _AGE_UNIT_SEC[unit.lower()]
+    return total
+
+
+def _asked_matches_item(asked: str, item_num: str) -> bool:
+    num = (item_num or "").strip()
+    if not num or not asked:
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9])item\s*[:#]\s*{re.escape(num)}(?!\d)", asked, re.IGNORECASE))
 
 
 def _worker_stage(worker: dict[str, Any]) -> str:
     return worker.get("stage") or infer_worker_stage(worker.get("worktree") or "", worker.get("last_asked") or "")
 
 
-def _best_stage_for_workers(workers_list: list[dict[str, Any]]) -> str:
-    best_stage = ""
-    best_prio = -1
+def _best_stage_for_workers(
+    workers_list: list[dict[str, Any]],
+    *,
+    task_stage: str = "",
+) -> str:
+    """Pick the best live_stage among workers matched to one task.
+
+    Supports any valid custom stage slug. When multiple workers match one task and any worker's
+    stage matches the task's ledger ``task_stage`` (``meta['stage']``), preserve ``task_stage``
+    so a background chat cannot drag the task back to an earlier stage; otherwise prefer the most
+    recently active worker (smallest ``age_sec``) for custom stages or highest ``STAGE_PRIORITY``.
+    """
+    candidates: list[tuple[str, dict[str, Any]]] = []
     for w in workers_list:
         st = _worker_stage(w)
+        if st:
+            candidates.append((st, w))
+    if not candidates:
+        return ""
+
+    norm_task_stage = ""
+    if task_stage:
+        try:
+            norm_task_stage = sync_cli.normalize_stage(task_stage) or ""
+        except ValueError:
+            norm_task_stage = ""
+    if norm_task_stage and any(st == norm_task_stage for st, _ in candidates):
+        return norm_task_stage
+
+    def _age_of(w: dict[str, Any]) -> int | None:
+        age = w.get("age_sec")
+        if isinstance(age, int):
+            return age
+        return _parse_age_sec(w.get("age_text"))
+
+    if any(st not in STAGE_PRIORITY for st, _ in candidates):
+        def _custom_key(pair: tuple[str, dict[str, Any]]) -> tuple[int, int, int]:
+            st, w = pair
+            age = _age_of(w)
+            return (0 if age is not None else 1, age if age is not None else 0, -STAGE_PRIORITY.get(st, -1))
+
+        return min(candidates, key=_custom_key)[0]
+
+    best_stage = ""
+    best_prio = -1
+    best_age: int | None = None
+    for st, w in candidates:
         prio = STAGE_PRIORITY.get(st, 0)
-        if prio > best_prio:
+        age = _age_of(w)
+        if prio > best_prio or (
+            prio == best_prio and age is not None and (best_age is None or age < best_age)
+        ):
             best_prio = prio
             best_stage = st
+            best_age = age
     return best_stage
 
 
@@ -273,18 +348,18 @@ def _collect_review_item_workers(
         bucket.add(wt)
         item_workers.setdefault(key, []).append(worker)
 
-    # Source (a): review workers paired to tasks carrying meta['item']
+    # Source (a): review workers paired to tasks carrying meta['item'] (exclude collab_bot from cross-project sharing)
     for tid, ws in task_workers_map.items():
         item_val = (task_meta.get(tid, {}).get("item") or "").strip()
         if not item_val:
             continue
         for w in ws:
-            if _worker_stage(w) == "review":
+            if _worker_stage(w) == "review" and w.get("role") != "collab_bot":
                 _add(item_val, w)
 
     # Source (b): explicit item references in review worker last_asked or worktree
     for w in working_workers:
-        if _worker_stage(w) != "review":
+        if _worker_stage(w) != "review" or w.get("role") == "collab_bot":
             continue
         for src in (w.get("last_asked") or "", w.get("worktree") or ""):
             for item_num in ITEM_REF_RE.findall(src):
@@ -355,6 +430,321 @@ def _classify_bot(bot_name: str, config: FactoryConfig) -> tuple[str, str]:
     if mapped:
         return mapped, "project_bot"
     return config.ops_project, "coordinator"
+
+
+_LABEL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_REDACTED_KV_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*\s*[:=]\s*\[REDACTED\]")
+
+
+def _sanitize_collab_text(raw: str | None, *, limit: int = 40) -> str:
+    """Scrub user paths, compound secret keys/tokens, control chars, and pipe delimiters before display/worktree use."""
+    clean = str(raw or "")
+    if not clean:
+        return ""
+    clean = _LABEL_CTRL_RE.sub(" ", clean)
+    clean = clean.replace("|", " / ")
+    clean = ui_sense.scrub_line(clean)
+    # Collapse `key=[REDACTED]` -> `[redacted]` so subsequent `·<bot_name>` suffix is never eaten by re-scrubbing.
+    clean = _REDACTED_KV_RE.sub("[redacted]", clean)
+    clean = " ".join(clean.split()).strip()
+    return clean[:limit]
+
+
+def _collab_session_prefix(session_prefix: str | None) -> str:
+    """Canonical <=16-char lowercase prefix for collab_bot harness_session keys."""
+    return ((session_prefix or "runner").strip().lower() or "runner")[:16]
+
+
+def _sensor_session_prefixes(session_prefix: str | None) -> tuple[str, ...]:
+    """All lowercase session_key prefixes recognized as legacy sensor rows when substrate is empty."""
+    raw = (session_prefix or "runner").strip().lower() or "runner"
+    prefixes = {"orca", "runner", raw, _collab_session_prefix(raw)}
+    return tuple(sorted(p for p in prefixes if p))
+
+
+def _is_sensor_session_row(session_key: str | None, substrate: str | None, session_prefix: str | None) -> bool:
+    """True when a harness_session row belongs to tt-sense rather than an external hook session.
+
+    Rows with `substrate == 'sense'` always belong to tt-sense; rows with any other explicit
+    non-empty substrate (such as `'hook'`) are external; legacy rows with empty/NULL substrate
+    fall back to the known sensor prefix set.
+    """
+    sub = (substrate or "").strip().lower()
+    if sub == "sense":
+        return True
+    if sub:
+        return False
+    low = (session_key or "").strip().lower()
+    return any(low.startswith(f"{p}:") for p in _sensor_session_prefixes(session_prefix))
+
+
+def _worker_session_key(session_prefix: str, worker: dict[str, Any]) -> str:
+    """Stable harness_session key; collab bots hash full (project, bot, chat_id) and always stay <= 80 chars."""
+    if worker.get("role") == "collab_bot":
+        proj = str(worker.get("project") or "").strip().lower()
+        bkey = _bot_key(str(worker.get("bot_name") or worker.get("worktree") or ""))
+        term_id = str(worker.get("terminal_id") or "").strip()
+        chat_id = f"term:{term_id}" if term_id else f"slot:{int(worker.get('_chat_slot') or 1)}"
+        digest16 = hashlib.sha256(f"{proj}\x00{bkey}\x00{chat_id}".encode()).hexdigest()[:16]
+        prefix = _collab_session_prefix(session_prefix)
+        return f"{prefix}:collab:{proj[:16]}:{bkey[:16]}:{digest16}"
+    return f"{session_prefix}:{worker['worktree']}"[:128]
+
+
+def _terminal_short_code(terminal_id: str | None) -> str:
+    raw = str(terminal_id or "").strip()
+    if not raw:
+        return ""
+    tail = raw.rsplit(":", 1)[-1]
+    alnum = re.sub(r"[^a-z0-9]", "", tail.lower())
+    if not alnum:
+        return ""
+    return alnum[-4:] if len(alnum) >= 4 else alnum
+
+
+def _text_contains_token(text: str, token: str) -> bool:
+    hay = (text or "").strip()
+    tok = (token or "").strip()
+    if not hay or len(tok) < 2:
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])", hay, re.IGNORECASE))
+
+
+def _resolve_collab_bot_workers(
+    active_bots: list[dict[str, Any]],
+    open_tasks: list[dict[str, Any]],
+    task_meta: dict[str, dict[str, str]],
+    *,
+    config: FactoryConfig,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Resolve collab bot working chats into single-attributed ``(active_bots, collab_workers)``.
+
+    Preserves static ``_bot_to_project`` / ``owner_bot_for`` sovereignty, guarantees every chat is
+    attributed to at most one project (zero double-counting), and strips internal raw fields
+    (``last_asked``, ``terminal_id``, ``age_sec``) from public ``active_bots``.
+    """
+    bot_owners = _bot_to_project(config)
+    sre_backup_key = _bot_key(config.sre.backup_bot)
+
+    open_by_project: dict[str, list[dict[str, Any]]] = {}
+    active_rr_projects: set[str] = set()
+    active_stages_by_project: dict[str, set[str]] = {}
+    for t in open_tasks:
+        proj = config.norm_project(t.get("project"))
+        if not proj:
+            continue
+        open_by_project.setdefault(proj, []).append(t)
+        if t.get("state") in ("running", "review") and int(t.get("paused") or 0) != 1:
+            active_rr_projects.add(proj)
+            st = (task_meta.get(t["id"], {}).get("stage") or "").strip().lower()
+            if st:
+                active_stages_by_project.setdefault(proj, set()).add(st)
+
+    def _asked_hits_project(asked: str, proj_slug: str, self_bot_key: str) -> bool:
+        if not asked:
+            return False
+        for t in open_by_project.get(proj_slug, ()):
+            tid = str(t.get("id") or "")
+            if tid and _text_contains_task_id(asked, tid):
+                return True
+            item_num = (task_meta.get(tid, {}).get("item") or "").strip()
+            if item_num and _asked_matches_item(asked, item_num):
+                return True
+        tokens: list[str] = [proj_slug]
+        pc = config.project_config(proj_slug)
+        if pc is not None:
+            tokens.extend(a for a in pc.aliases if a)
+            if pc.repo:
+                short_repo = pc.repo.rsplit("/", 1)[-1].strip()
+                if short_repo:
+                    tokens.append(short_repo)
+            owner = (pc.owner_bot or "").strip()
+            owner_key = _bot_key(owner)
+            if owner and owner_key and owner_key != self_bot_key:
+                tokens.append(owner)
+                tokens.append(owner_key)
+        return any(_text_contains_token(asked, tok) for tok in tokens)
+
+    # First pass: determine single attribution per working chat.
+    decisions: list[tuple[dict[str, Any], tuple[str, cfg_mod.CollabBotConfig] | None]] = []
+    collab_group_counts: dict[tuple[str, str], int] = {}
+
+    for raw_b in active_bots:
+        bot_name = str(raw_b.get("name") or "").strip()
+        bot_key = _bot_key(bot_name)
+        role = str(raw_b.get("role") or "")
+        is_sre_bot = bool(sre_backup_key) and bot_key == sre_backup_key and raw_b.get("project") == config.sre.project
+        if not bot_name or role == "dispatcher" or is_sre_bot:
+            decisions.append((raw_b, None))
+            continue
+
+        entries = config.collab_entries_for_bot(bot_name)
+        owned_project = bot_owners.get(bot_key)
+        if owned_project:
+            entries = tuple((p, cb) for p, cb in entries if p != owned_project)
+        if not entries:
+            decisions.append((raw_b, None))
+            continue
+
+        asked = str(raw_b.get("last_asked") or "")
+        chosen: tuple[str, cfg_mod.CollabBotConfig] | None = None
+
+        if owned_project is None:
+            # Exclusive collab bot: single attribution (explicit signal -> active same-stage -> active project -> first).
+            if len(entries) == 1:
+                chosen = entries[0]
+            else:
+                chosen = next((e for e in entries if _asked_hits_project(asked, e[0], bot_key)), None)
+                if chosen is None:
+                    chosen = next(
+                        (e for e in entries if e[1].stage and e[1].stage in active_stages_by_project.get(e[0], set())),
+                        None,
+                    )
+                if chosen is None:
+                    chosen = next((e for e in entries if e[0] in active_rr_projects), None)
+                if chosen is None:
+                    chosen = entries[0]
+        else:
+            # Dual-role collab bot (owns A, collaborates on B): 4-tier single-attribution precedence.
+            # (1) Explicit signal for B in last_asked -> B
+            chosen = next((e for e in entries if _asked_hits_project(asked, e[0], bot_key)), None)
+            if chosen is None:
+                # (2) Project A has an open running/review task -> stay in A
+                if owned_project in active_rr_projects:
+                    chosen = None
+                else:
+                    # (3) Project B has an open running/review task at collab.stage -> B
+                    chosen = next(
+                        (e for e in entries if e[1].stage and e[1].stage in active_stages_by_project.get(e[0], set())),
+                        None,
+                    )
+                    # (4) Default -> stay in A (chosen remains None)
+
+        decisions.append((raw_b, chosen))
+        if chosen is not None:
+            gk = (chosen[0], bot_key)
+            collab_group_counts[gk] = collab_group_counts.get(gk, 0) + 1
+
+    # Second pass: pre-assign deterministic suffixes for colliding 4-char terminal_id codes (M1),
+    # sanitize labels/names before building worktrees (H6), and emit clean active_bots + collab_workers.
+    code_ranks: dict[tuple[tuple[str, str], int], str] = {}
+    code_buckets: dict[tuple[tuple[str, str], str], list[tuple[str, int]]] = {}
+    for dec_idx, (raw_b, chosen) in enumerate(decisions):
+        if chosen is None:
+            continue
+        target_proj, _collab = chosen
+        gk = (target_proj, _bot_key(str(raw_b.get("name") or "")))
+        if collab_group_counts.get(gk, 1) <= 1:
+            continue
+        sc = _terminal_short_code(raw_b.get("terminal_id"))
+        if sc:
+            full_tid = str(raw_b.get("terminal_id") or "")
+            code_buckets.setdefault((gk, sc), []).append((full_tid, dec_idx))
+    for (gk, sc), bucket in code_buckets.items():
+        # Sort by full terminal_id so colliding 4-char suffixes remain order-independent.
+        bucket.sort(key=lambda pair: (pair[0], pair[1]))
+        for rank, (_full_tid, dec_idx) in enumerate(bucket):
+            code_ranks[(gk, dec_idx)] = sc if rank == 0 else f"{sc}-{rank + 1}"
+
+    resolved_bots: list[dict[str, Any]] = []
+    collab_workers: list[dict[str, Any]] = []
+    used_wt_by_group: dict[tuple[str, str], set[str]] = {}
+    fallback_seq_by_group: dict[tuple[str, str], int] = {}
+    slot_seq_by_group: dict[tuple[str, str], int] = {}
+
+    for dec_idx, (raw_b, chosen) in enumerate(decisions):
+        bot_name = str(raw_b.get("name") or "").strip()
+        if chosen is None:
+            pub: dict[str, Any] = {
+                "name": bot_name,
+                "project": str(raw_b.get("project") or ""),
+                "agent": str(raw_b.get("agent") or ""),
+                "role": str(raw_b.get("role") or ""),
+                "age_text": str(raw_b.get("age_text") or ""),
+            }
+            if raw_b.get("stage"):
+                pub["stage"] = str(raw_b["stage"])
+            if raw_b.get("label"):
+                safe_raw_lbl = _sanitize_collab_text(str(raw_b["label"]), limit=40)
+                if safe_raw_lbl:
+                    pub["label"] = safe_raw_lbl
+            resolved_bots.append(pub)
+            continue
+
+        target_proj, collab = chosen
+        bot_key = _bot_key(bot_name)
+        gk = (target_proj, bot_key)
+        safe_label = _sanitize_collab_text(collab.label, limit=40)
+        safe_bot = _sanitize_collab_text(bot_name, limit=64) or bot_name
+
+        pub_collab: dict[str, Any] = {
+            "name": safe_bot,
+            "project": target_proj,
+            "agent": str(raw_b.get("agent") or ""),
+            "role": "collab_bot",
+            "age_text": str(raw_b.get("age_text") or ""),
+        }
+        if collab.stage:
+            pub_collab["stage"] = collab.stage
+        if safe_label:
+            pub_collab["label"] = safe_label
+        resolved_bots.append(pub_collab)
+
+        chat_slot = slot_seq_by_group.get(gk, 0) + 1
+        slot_seq_by_group[gk] = chat_slot
+
+        base_wt = f"{safe_label}·{safe_bot}" if safe_label else safe_bot
+        if collab_group_counts.get(gk, 1) > 1:
+            used_set = used_wt_by_group.setdefault(gk, set())
+            assigned_code = code_ranks.get((gk, dec_idx))
+            if assigned_code:
+                cand = f"{base_wt}#{assigned_code}"
+                if cand in used_set:
+                    dup_idx = 2
+                    while f"{cand}-{dup_idx}" in used_set:
+                        dup_idx += 1
+                    cand = f"{cand}-{dup_idx}"
+            else:
+                seq = fallback_seq_by_group.get(gk, 0) + 1
+                while f"{base_wt}#{seq}" in used_set:
+                    seq += 1
+                fallback_seq_by_group[gk] = seq
+                cand = f"{base_wt}#{seq}"
+            used_set.add(cand)
+            wt_name = cand
+        else:
+            wt_name = base_wt
+
+        age_sec = raw_b.get("age_sec")
+        if age_sec is None:
+            age_sec = _parse_age_sec(raw_b.get("age_text"))
+
+        collab_workers.append(
+            {
+                "worktree": wt_name,
+                "worktree_path": None,
+                "branch": "",
+                "repo": BOT_HOME_REPO_LABEL,
+                "project": target_proj,
+                "host": "local",
+                "remote": False,
+                "owner_bot": config.owner_bot_for(target_proj),
+                "agent": str(raw_b.get("agent") or ""),
+                "status": "working",
+                "stage": collab.stage,
+                "age_text": str(raw_b.get("age_text") or ""),
+                "age_sec": age_sec,
+                "terminal_id": raw_b.get("terminal_id"),
+                "pr_num": None,
+                "last_asked": str(raw_b.get("last_asked") or ""),
+                "role": "collab_bot",
+                "bot_name": safe_bot,
+                "label": safe_label,
+                "_chat_slot": chat_slot,
+            }
+        )
+
+    return resolved_bots, collab_workers
 
 
 def _is_dispatch_stage(meta: dict[str, str]) -> bool:
@@ -672,12 +1062,16 @@ def parse_worktree_ps_full(
             )
             for ag in blk["agents"]:
                 if ag["status"] == "working":
+                    bot_age_sec = _parse_age_sec(ag["age_text"])
                     bot_entry: dict[str, Any] = {
                         "name": bot_name,
                         "project": config.sre.project if is_remote_sre_bot else bot_project,
                         "agent": ag["agent"],
                         "role": bot_role,
                         "age_text": ag["age_text"],
+                        "age_sec": bot_age_sec,
+                        "terminal_id": ag["terminal_id"],
+                        "last_asked": ag["last_asked"],
                     }
                     if bot_role == "dispatcher":
                         bot_entry["stage"] = "dispatch"
@@ -708,6 +1102,7 @@ def parse_worktree_ps_full(
                                 "status": "working",
                                 "stage": "deploy",
                                 "age_text": ag["age_text"],
+                                "age_sec": bot_age_sec,
                                 "terminal_id": ag["terminal_id"],
                                 "pr_num": pr_num,
                                 "last_asked": ag["last_asked"],
@@ -757,8 +1152,8 @@ def parse_worktree_ps_full(
                     pr_num = int(m_pr.group(1))
             if pr_num is None:
                 pr_num = _extract_worktree_pr(blk["worktree"])
-            inferred_stage = infer_worker_stage(blk["worktree"], ag["last_asked"])
-            if is_remote_sre_wt and inferred_stage == "dev":
+            inferred_stage = infer_worker_stage(blk["worktree"], ag["last_asked"], default="")
+            if is_remote_sre_wt and not inferred_stage:
                 inferred_stage = "deploy"
             worker_rec: dict[str, Any] = {
                 "worktree": blk["worktree"],
@@ -773,6 +1168,7 @@ def parse_worktree_ps_full(
                 "status": ag["status"],
                 "stage": inferred_stage,
                 "age_text": ag["age_text"],
+                "age_sec": _parse_age_sec(ag["age_text"]),
                 "terminal_id": ag["terminal_id"],
                 "pr_num": pr_num,
                 "last_asked": ag["last_asked"],
@@ -928,7 +1324,14 @@ def _match_workers_to_tasks_all(
         key=lambda t: (0 if t["state"] in ("running", "review") else 1, -len(t["id"]), -int(t.get("last_at") or 0)),
     )
 
-    # Priority 0: explicit task_id binding (cross-repo; e.g. virtual SRE workers or explicit worker task_id)
+    def worker_allows_task(w: dict[str, Any], t: dict[str, Any]) -> bool:
+        """Collab bots match strictly inside their attributed project; regular git workers keep cross-repo match."""
+        if w.get("role") == "collab_bot":
+            w_proj = w.get("project")
+            return bool(w_proj) and config.norm_project(t["project"]) == w_proj
+        return True
+
+    # Priority 0: explicit task_id binding (cross-repo for git worktrees; project-scoped for collab_bot)
     for wi, w in enumerate(working_workers):
         if wi in used_workers:
             continue
@@ -938,7 +1341,7 @@ def _match_workers_to_tasks_all(
         w_tid_low = w_tid.lower()
         for t in tid_ordered_tasks:
             tid = t["id"]
-            if tid not in matched and tid.lower() == w_tid_low:
+            if tid not in matched and tid.lower() == w_tid_low and worker_allows_task(w, t):
                 matched[tid] = w
                 used_workers.add(wi)
                 break
@@ -958,7 +1361,8 @@ def _match_workers_to_tasks_all(
                 used_workers.add(wi)
                 break
 
-    # Priority 2a: strict word-boundary task_id in worker worktree, branch, or last_asked (cross-repo)
+    # Priority 2a: strict word-boundary task_id in worker worktree, branch, or last_asked
+    # (cross-repo for regular git worktrees; strictly project-scoped for collab_bot)
     for wi, w in enumerate(working_workers):
         if wi in used_workers:
             continue
@@ -969,7 +1373,7 @@ def _match_workers_to_tasks_all(
         )
         for t in tid_ordered_tasks:
             tid = t["id"]
-            if tid in matched:
+            if tid in matched or not worker_allows_task(w, t):
                 continue
             if any(_text_contains_task_id(src, tid) for src in sources):
                 matched[tid] = w
@@ -984,25 +1388,68 @@ def _match_workers_to_tasks_all(
         w_proj = w.get("project")
         for t in eligible_tasks:
             tid = t["id"]
-            if tid in matched or t["state"] not in ("running", "review"):
+            if tid in matched or t["state"] not in ("running", "review") or not worker_allows_task(w, t):
                 continue
             item_num = task_meta[tid].get("item")
             if not item_num:
                 continue
             if w_proj and config.norm_project(t["project"]) != w_proj:
                 continue
-            if re.search(rf"\bitem\s*[:#]\s*{re.escape(item_num)}\b", asked, re.IGNORECASE):
+            if _asked_matches_item(asked, item_num):
                 matched[tid] = w
                 used_workers.add(wi)
                 break
 
+    # H1: Before Priority 3 fallback, attach remaining collab_bot workers that explicitly target a task
+    # (task_id or item:<N>) to that target task (even if already matched), so they never spill onto
+    # an unattended sibling task in Priority 3.
+    extra_attached: dict[str, list[dict[str, Any]]] = {}
+    skip_fallback_workers: set[int] = set()
+    for wi, w in enumerate(working_workers):
+        if wi in used_workers or w.get("role") != "collab_bot":
+            continue
+        asked = w.get("last_asked") or ""
+        sources = (w.get("worktree") or "", w.get("branch") or "", asked)
+        explicit_tid: str | None = None
+        for t in tid_ordered_tasks:
+            if not worker_allows_task(w, t):
+                continue
+            if any(_text_contains_task_id(src, t["id"]) for src in sources):
+                explicit_tid = t["id"]
+                break
+        if explicit_tid is None:
+            for t in eligible_tasks:
+                if t["state"] not in ("running", "review") or not worker_allows_task(w, t):
+                    continue
+                item_num = task_meta[t["id"]].get("item")
+                if item_num and _asked_matches_item(asked, item_num):
+                    explicit_tid = t["id"]
+                    break
+        if explicit_tid is not None:
+            extra_attached.setdefault(explicit_tid, []).append(w)
+            used_workers.add(wi)
+            continue
+        # If the collab worker explicitly names an ineligible open task in its project (e.g. waiting/paused),
+        # keep it out of Priority 3 fallback so it does not falsely claim another task.
+        for t in tasks:
+            if not worker_allows_task(w, t):
+                continue
+            tid = t["id"]
+            item_num = task_meta.get(tid, {}).get("item")
+            if any(_text_contains_task_id(src, tid) for src in sources) or (
+                item_num and _asked_matches_item(asked, item_num)
+            ):
+                skip_fallback_workers.add(wi)
+                break
+
     # Priority 3: worker project matches task project & task in ('running', 'review')
     for wi, w in enumerate(working_workers):
-        if wi in used_workers or not w.get("project"):
+        if wi in used_workers or wi in skip_fallback_workers or not w.get("project"):
             continue
         w_proj = w["project"]
         w_stage = w.get("stage") or infer_worker_stage(w.get("worktree") or "", w.get("last_asked") or "")
-        is_rev = w_stage == "review"
+        w_stage_norm = (w_stage or "").strip().lower()
+        is_rev = w_stage_norm == "review"
         candidates = [
             t
             for t in eligible_tasks
@@ -1014,22 +1461,30 @@ def _match_workers_to_tasks_all(
             continue
 
         preferred = "review" if is_rev else "running"
-        candidates.sort(key=lambda t, pref=preferred: (0 if t["state"] == pref else 1, -int(t.get("last_at") or 0)))
+        candidates.sort(
+            key=lambda t, pref=preferred, ws=w_stage_norm: (
+                0 if (ws and (task_meta.get(t["id"], {}).get("stage") or "").strip().lower() == ws) else 1,
+                0 if t["state"] == pref else 1,
+                -int(t.get("last_at") or 0),
+            )
+        )
         best = candidates[0]
         matched[best["id"]] = w
         used_workers.add(wi)
 
     # Pass 2: attach any remaining parallel working workers to matching eligible tasks
-    task_workers: dict[str, list[dict[str, Any]]] = {tid: [w] for tid, w in matched.items()}
+    task_workers: dict[str, list[dict[str, Any]]] = {
+        tid: [w, *extra_attached.get(tid, [])] for tid, w in matched.items()
+    }
     for wi, w in enumerate(working_workers):
-        if wi in used_workers:
+        if wi in used_workers or wi in skip_fallback_workers:
             continue
         attached_tid: str | None = None
         w_tid = (w.get("task_id") or "").strip()
         if w_tid:
             w_tid_low = w_tid.lower()
             for t in tid_ordered_tasks:
-                if t["id"].lower() == w_tid_low:
+                if t["id"].lower() == w_tid_low and worker_allows_task(w, t):
                     attached_tid = t["id"]
                     break
         if attached_tid is None and w.get("pr_num") is not None:
@@ -1048,6 +1503,8 @@ def _match_workers_to_tasks_all(
             )
             for t in tid_ordered_tasks:
                 tid = t["id"]
+                if not worker_allows_task(w, t):
+                    continue
                 if any(_text_contains_task_id(src, tid) for src in sources):
                     attached_tid = tid
                     break
@@ -1056,20 +1513,21 @@ def _match_workers_to_tasks_all(
             w_proj = w.get("project")
             for t in eligible_tasks:
                 tid = t["id"]
-                if t["state"] not in ("running", "review"):
+                if t["state"] not in ("running", "review") or not worker_allows_task(w, t):
                     continue
                 item_num = task_meta[tid].get("item")
                 if not item_num:
                     continue
                 if w_proj and config.norm_project(t["project"]) != w_proj:
                     continue
-                if re.search(rf"\bitem\s*[:#]\s*{re.escape(item_num)}\b", asked, re.IGNORECASE):
+                if _asked_matches_item(asked, item_num):
                     attached_tid = tid
                     break
         if attached_tid is None and w.get("project"):
             w_proj = w["project"]
             w_stage = w.get("stage") or infer_worker_stage(w.get("worktree") or "", w.get("last_asked") or "")
-            is_rev = w_stage == "review"
+            w_stage_norm = (w_stage or "").strip().lower()
+            is_rev = w_stage_norm == "review"
             candidates = [
                 t
                 for t in eligible_tasks
@@ -1078,7 +1536,13 @@ def _match_workers_to_tasks_all(
             ]
             if candidates:
                 preferred = "review" if is_rev else "running"
-                candidates.sort(key=lambda t, pref=preferred: (0 if t["state"] == pref else 1, -int(t.get("last_at") or 0)))
+                candidates.sort(
+                    key=lambda t, pref=preferred, ws=w_stage_norm: (
+                        0 if (ws and (task_meta.get(t["id"], {}).get("stage") or "").strip().lower() == ws) else 1,
+                        0 if t["state"] == pref else 1,
+                        -int(t.get("last_at") or 0),
+                    )
+                )
                 attached_tid = candidates[0]["id"]
         if attached_tid is not None:
             task_workers.setdefault(attached_tid, []).append(w)
@@ -1138,7 +1602,6 @@ def _collect_headless_live_signals(
     """
     signals: dict[str, dict[str, Any]] = {}
     cutoff = int(now) - max(0, int(ttl_sec))
-    runner_prefix = f"{(session_prefix or 'runner').strip().lower()}:"
 
     tables = {
         str(r[0])
@@ -1263,7 +1726,7 @@ def _collect_headless_live_signals(
                             veto_by_task[tid] = veto_ts
                     continue
 
-                if skey.lower().startswith(runner_prefix):
+                if _is_sensor_session_row(skey, substrate, session_prefix):
                     continue
                 if not tid or last_seen_raw is None or last_seen < cutoff:
                     continue
@@ -1416,23 +1879,44 @@ def _upsert_harness_session(
     harness = (worker.get("agent") or default_harness)[:64]
     wt_path = (worker.get("worktree_path") or "").strip()[:1024] or None
     ext_id = (worker.get("terminal_id") or "").strip()[:256] or None
-    conn.execute(
-        """
-        INSERT INTO harness_session (
-          session_key, task_id, harness, external_session_id, worktree_path,
-          state, started_at, last_seen_at, ended_at
-        ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL)
-        ON CONFLICT(session_key) DO UPDATE SET
-          task_id = excluded.task_id,
-          harness = excluded.harness,
-          external_session_id = COALESCE(excluded.external_session_id, harness_session.external_session_id),
-          worktree_path = COALESCE(excluded.worktree_path, harness_session.worktree_path),
-          state = 'active',
-          last_seen_at = excluded.last_seen_at,
-          ended_at = NULL
-        """,
-        (session_key[:128], task_id, harness, ext_id, wt_path, now, now),
-    )
+    hs_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(harness_session)").fetchall()}
+    if "substrate" in hs_cols:
+        conn.execute(
+            """
+            INSERT INTO harness_session (
+              session_key, task_id, harness, substrate, external_session_id, worktree_path,
+              state, started_at, last_seen_at, ended_at
+            ) VALUES (?, ?, ?, 'sense', ?, ?, 'active', ?, ?, NULL)
+            ON CONFLICT(session_key) DO UPDATE SET
+              task_id = excluded.task_id,
+              harness = excluded.harness,
+              substrate = 'sense',
+              external_session_id = COALESCE(excluded.external_session_id, harness_session.external_session_id),
+              worktree_path = COALESCE(excluded.worktree_path, harness_session.worktree_path),
+              state = 'active',
+              last_seen_at = excluded.last_seen_at,
+              ended_at = NULL
+            """,
+            (session_key[:128], task_id, harness, ext_id, wt_path, now, now),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO harness_session (
+              session_key, task_id, harness, external_session_id, worktree_path,
+              state, started_at, last_seen_at, ended_at
+            ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL)
+            ON CONFLICT(session_key) DO UPDATE SET
+              task_id = excluded.task_id,
+              harness = excluded.harness,
+              external_session_id = COALESCE(excluded.external_session_id, harness_session.external_session_id),
+              worktree_path = COALESCE(excluded.worktree_path, harness_session.worktree_path),
+              state = 'active',
+              last_seen_at = excluded.last_seen_at,
+              ended_at = NULL
+            """,
+            (session_key[:128], task_id, harness, ext_id, wt_path, now, now),
+        )
 
 
 # A wrapper that already owns an alerting channel installs a function here; it then replaces the
@@ -2666,6 +3150,23 @@ def _home_working_coordinators(active_bots: list[dict[str, Any]]) -> set[str]:
     }
 
 
+def _home_working_project_owners(
+    active_bots: list[dict[str, Any]],
+    *,
+    config: FactoryConfig,
+) -> set[tuple[str, str]]:
+    """Normalized ``(project, bot_key)`` pairs for ``project_bot`` owners actively working at home."""
+    pairs: set[tuple[str, str]] = set()
+    for b in active_bots:
+        if b.get("role") != "project_bot" or b.get("status", "working") != "working":
+            continue
+        proj = config.norm_project(b.get("project"))
+        bkey = _bot_key(str(b.get("name") or ""))
+        if proj and bkey:
+            pairs.add((proj, bkey))
+    return pairs
+
+
 def _worker_explicitly_bound_to_task(
     worker: dict[str, Any],
     task: dict[str, Any],
@@ -2677,11 +3178,13 @@ def _worker_explicitly_bound_to_task(
     tid = str(task.get("id") or "").strip()
     if not tid:
         return False
+    w_proj = config.norm_project(worker.get("project"))
+    t_proj = config.norm_project(task.get("project"))
+    if worker.get("role") == "collab_bot" and (not w_proj or w_proj != t_proj):
+        return False
     w_tid = (worker.get("task_id") or "").strip()
     if w_tid and w_tid.lower() == tid.lower():
         return True
-    w_proj = config.norm_project(worker.get("project"))
-    t_proj = config.norm_project(task.get("project"))
     if (
         worker.get("pr_num") is not None
         and w_proj
@@ -2693,10 +3196,7 @@ def _worker_explicitly_bound_to_task(
         if _text_contains_task_id(src, tid):
             return True
     item_num = (meta.get("item") or "").strip()
-    return bool(
-        item_num
-        and re.search(rf"\bitem\s*[:#]\s*{re.escape(item_num)}\b", worker.get("last_asked") or "", re.IGNORECASE)
-    )
+    return _asked_matches_item(worker.get("last_asked") or "", item_num)
 
 
 def _is_stall_recovered(ct: dict[str, Any], reason: str, *, runner_ok: bool) -> bool:
@@ -2971,6 +3471,28 @@ def _run_sense_locked(
                 if vw.get("project"):
                     live_worker_projects.add(vw["project"])
 
+        # Step 3c: Resolve collab bot working chats (single attribution + unique multi-chat workers)
+        collab_open_tasks = still_open
+        collab_task_meta = task_meta
+        if project_filter and any(cfg.collab_entries_for_bot(str(b.get("name") or "")) for b in active_bots):
+            collab_open_tasks = [
+                dict(r)
+                for r in tconn.execute("SELECT rowid, * FROM task WHERE state != 'closed'").fetchall()
+                if r["id"] not in auto_closed_ids
+            ]
+            collab_task_meta = {t["id"]: hub_store.parse_meta(t["handoff_ref"]) for t in collab_open_tasks}
+        active_bots, collab_workers = _resolve_collab_bot_workers(
+            active_bots,
+            collab_open_tasks,
+            collab_task_meta,
+            config=cfg,
+        )
+        if collab_workers:
+            working_workers = [*working_workers, *collab_workers]
+            for cw in collab_workers:
+                if cw.get("project"):
+                    live_worker_projects.add(cw["project"])
+
         # Step 4: Match active working workers to open tasks
         matched_map, task_workers_map = _match_workers_to_tasks_all(
             still_open, task_meta, unmet_map, working_workers, config=cfg
@@ -2980,7 +3502,8 @@ def _run_sense_locked(
         review_source_meta = task_meta
         review_source_workers = task_workers_map
         if project_filter and any(
-            _worker_stage(w) == "review" and w.get("project") != project_filter for w in working_workers
+            _worker_stage(w) == "review" and w.get("role") != "collab_bot" and w.get("project") != project_filter
+            for w in working_workers
         ):
             all_open_rows = [
                 dict(r)
@@ -2997,7 +3520,7 @@ def _run_sense_locked(
             review_source_meta, review_source_workers, working_workers
         )
         primary_session_keys = {
-            f"{session_prefix}:{w['worktree']}"[:128]
+            _worker_session_key(session_prefix, w)
             for ws in task_workers_map.values()
             for w in ws
             if w.get("worktree")
@@ -3033,9 +3556,10 @@ def _run_sense_locked(
                 worker_projects.add(proj_norm)
 
         # Stall holds: a running/review task without a worker of its own is still being driven when a
-        # split child is running/review, or when its owner is a coordinator bot working in its home folder.
+        # split child is running/review, or when its owner is working in its home folder for this project.
         parents_with_active_children = _parents_with_active_children(tconn, auto_closed_ids)
         home_working_coordinators = _home_working_coordinators(active_bots)
+        home_working_project_owners = _home_working_project_owners(active_bots, config=cfg)
 
         # Step 5 & 6: Classify & update tasks.sqlite3
         stall_sec = int(stall_min * 60)
@@ -3079,11 +3603,16 @@ def _run_sense_locked(
                 and pr_ci not in ("fail", "conflict")
                 and item_num in review_item_workers
             ):
-                shared_review_candidates = review_item_workers[item_num]
-                shared_review_worker = next(
-                    (w for w in shared_review_candidates if w.get("project") == proj_norm),
-                    shared_review_candidates[0],
-                )
+                shared_review_candidates = [
+                    w
+                    for w in review_item_workers[item_num]
+                    if w.get("role") != "collab_bot" or cfg.norm_project(w.get("project")) == proj_norm
+                ]
+                if shared_review_candidates:
+                    shared_review_worker = next(
+                        (w for w in shared_review_candidates if w.get("project") == proj_norm),
+                        shared_review_candidates[0],
+                    )
 
             new_runner = old_runner
             live_worker = ""
@@ -3102,11 +3631,16 @@ def _run_sense_locked(
             )
             stall_hold = ""
             if state in ("running", "review"):
+                owner_key = _bot_key(cfg.owner_bot_for_task(proj_norm, old_meta))
                 if tid in parents_with_active_children:
                     stall_hold = "active_children"
                 elif (
                     age_sec < OWNER_HOME_HOLD_MAX_SEC
-                    and _bot_key(cfg.owner_bot_for_task(proj_norm, old_meta)) in home_working_coordinators
+                    and owner_key
+                    and (
+                        owner_key in home_working_coordinators
+                        or (proj_norm, owner_key) in home_working_project_owners
+                    )
                 ):
                     stall_hold = "owner_at_home"
 
@@ -3124,11 +3658,27 @@ def _run_sense_locked(
             elif matched_worker is not None:
                 live_state = "live"
                 stall_reason = "none"
-                live_stage = _best_stage_for_workers(workers_for_task)
-                best_worker = next(
-                    (w for w in workers_for_task if _worker_stage(w) == live_stage),
-                    matched_worker,
-                )
+                live_stage = _best_stage_for_workers(workers_for_task, task_stage=old_meta.get("stage", ""))
+                stage_matched_workers = [w for w in workers_for_task if _worker_stage(w) == live_stage]
+                if len(stage_matched_workers) > 1:
+                    stage_matched_workers.sort(
+                        key=lambda w: (
+                            0
+                            if (
+                                w.get("age_sec")
+                                if isinstance(w.get("age_sec"), int)
+                                else _parse_age_sec(w.get("age_text"))
+                            )
+                            is not None
+                            else 1,
+                            int(
+                                w.get("age_sec")
+                                if isinstance(w.get("age_sec"), int)
+                                else (_parse_age_sec(w.get("age_text")) or 0)
+                            ),
+                        )
+                    )
+                best_worker = stage_matched_workers[0] if stage_matched_workers else matched_worker
                 live_worker = best_worker["worktree"]
                 used_shared_review = False
                 if live_stage not in ("review", "deploy") and shared_review_worker is not None:
@@ -3140,12 +3690,12 @@ def _run_sense_locked(
                 live_seen = str(now)
                 new_runner = "active"
                 for w in workers_for_task:
-                    skey = f"{session_prefix}:{w['worktree']}"[:128]
+                    skey = _worker_session_key(session_prefix, w)
                     active_session_keys.add(skey)
                     if has_hs and not args.dry_run:
                         _upsert_harness_session(tconn, session_key=skey, task_id=tid, worker=w, now=now, default_harness=session_prefix)
                 if used_shared_review and shared_review_worker is not None:
-                    skey = f"{session_prefix}:{shared_review_worker['worktree']}"[:128]
+                    skey = _worker_session_key(session_prefix, shared_review_worker)
                     if has_hs and not args.dry_run and skey not in primary_session_keys and skey not in active_session_keys:
                         _upsert_harness_session(tconn, session_key=skey, task_id=tid, worker=shared_review_worker, now=now, default_harness=session_prefix)
                     active_session_keys.add(skey)
@@ -3156,7 +3706,7 @@ def _run_sense_locked(
                 live_seen = str(now)
                 stall_reason = "none"
                 new_runner = "active"
-                skey = f"{session_prefix}:{shared_review_worker['worktree']}"[:128]
+                skey = _worker_session_key(session_prefix, shared_review_worker)
                 if has_hs and not args.dry_run and skey not in primary_session_keys and skey not in active_session_keys:
                     _upsert_harness_session(tconn, session_key=skey, task_id=tid, worker=shared_review_worker, now=now, default_harness=session_prefix)
                 active_session_keys.add(skey)
@@ -3287,17 +3837,20 @@ def _run_sense_locked(
                 }
             )
 
-        # Mark this runner's stale harness_session rows idle
+        # Mark stale sensor-owned harness_session rows idle (never touch explicit non-'sense' hook rows)
         if has_hs and not args.dry_run and runner_ok and not project_filter:
+            hs_cols = {str(r[1]) for r in tconn.execute("PRAGMA table_info(harness_session)").fetchall()}
+            sub_expr = "coalesce(substrate, '') AS substrate" if "substrate" in hs_cols else "'' AS substrate"
             hs_rows = tconn.execute(
-                "SELECT session_key FROM harness_session WHERE session_key LIKE ? AND state = 'active'",
-                (f"{session_prefix}:%",),
+                f"SELECT session_key, {sub_expr} FROM harness_session WHERE state = 'active'"
             ).fetchall()
             for hr in hs_rows:
-                if hr["session_key"] not in active_session_keys:
+                skey = str(hr["session_key"] or "")
+                sub = str(hr["substrate"] or "")
+                if _is_sensor_session_row(skey, sub, session_prefix) and skey not in active_session_keys:
                     tconn.execute(
                         "UPDATE harness_session SET state = 'idle', ended_at = ? WHERE session_key = ?",
-                        (now, hr["session_key"]),
+                        (now, skey),
                     )
 
         if not args.dry_run:
@@ -3688,23 +4241,122 @@ def _run_sense_locked(
         for tw in task_workers:
             worker_task.setdefault((tw.get("project"), tw.get("worktree")), tid)
 
+    # Index active direct-hook sessions (within 120s, open or unlinked) by (project, worktree, agent)
+    # so Hub active_workers_summary carries session_key and valid bindings whenever uniquely matched.
+    direct_by_key: dict[tuple[str, str, str], list[tuple[str, str]]] = {}
+    try:
+        t_tables = {r[0] for r in tconn.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall()}
+        direct_cutoff = now - 120
+        seen_skeys: set[str] = set()
+        if "harness_session" in t_tables:
+            hs_cols = {str(r[1]) for r in tconn.execute("PRAGMA table_info(harness_session)").fetchall()}
+            sensor_prefixes = _sensor_session_prefixes(session_prefix)
+            prefix_conds = " AND ".join("lower(hs.session_key) NOT LIKE ?" for _ in sensor_prefixes)
+            prefix_params = tuple(f"{p}:%" for p in sensor_prefixes)
+            if "substrate" in hs_cols:
+                hs_filter = (
+                    "((coalesce(hs.substrate, '') != '' AND lower(coalesce(hs.substrate, '')) != 'sense') "
+                    f"OR (coalesce(hs.substrate, '') = '' AND {prefix_conds}))"
+                )
+            else:
+                hs_filter = prefix_conds
+            for hs_row in tconn.execute(
+                f"""SELECT hs.session_key, hs.task_id, hs.harness, hs.handle, hs.worktree_path,
+                          coalesce(t.project, '') AS project
+                   FROM harness_session hs
+                   LEFT JOIN task t ON t.id = hs.task_id
+                   WHERE hs.state = 'active'
+                     AND hs.last_seen_at >= ?
+                     AND {hs_filter}
+                     AND (t.id IS NULL OR t.state != 'closed')""",
+                (direct_cutoff, *prefix_params),
+            ).fetchall():
+                skey = str(hs_row["session_key"] or "").strip()
+                if not skey:
+                    continue
+                seen_skeys.add(skey)
+                wt_p = str(hs_row["worktree_path"] or "").strip()
+                wt_n = (str(hs_row["handle"] or "").strip() or (Path(wt_p).name if wt_p else "")).lower()
+                proj_n = str(hs_row["project"] or "").strip().lower()
+                ag_n = str(hs_row["harness"] or "").strip().lower()
+                tid_n = str(hs_row["task_id"] or "").strip()
+                if wt_n:
+                    direct_by_key.setdefault((proj_n, wt_n, ag_n), []).append((skey, tid_n))
+        if "hook_delivery" in t_tables:
+            hd_tid_expr = (
+                "CASE WHEN t.state = 'closed' THEN '' ELSE coalesce(latest.task_id, '') END AS task_id"
+                if "task" in t_tables
+                else "coalesce(latest.task_id, '') AS task_id"
+            )
+            hd_task_join = "LEFT JOIN task t ON t.id = latest.task_id" if "task" in t_tables else ""
+            for hd_row in tconn.execute(
+                f"""SELECT latest.harness, latest.raw_event, latest.canonical_event,
+                           {hd_tid_expr}, latest.external_session_id, latest.detail_code
+                    FROM (
+                      SELECT harness, raw_event, canonical_event, task_id, external_session_id, detail_code,
+                             row_number() OVER (
+                               PARTITION BY external_session_id ORDER BY seen_at DESC, rowid DESC
+                             ) AS _rn
+                      FROM hook_delivery
+                      WHERE (canonical_event IN ('heartbeat_active', 'heartbeat_idle')
+                             OR canonical_event LIKE 'owner_wait.%')
+                        AND external_session_id IS NOT NULL AND external_session_id != ''
+                        AND seen_at >= ?
+                    ) latest
+                    {hd_task_join}
+                    WHERE latest._rn = 1""",
+                (direct_cutoff,),
+            ).fetchall():
+                skey = str(hd_row["external_session_id"] or "").strip()
+                if not skey or skey in seen_skeys or hd_row["canonical_event"] != "heartbeat_active":
+                    continue
+                detail = str(hd_row["detail_code"] or "").strip()
+                d_proj = (detail.rpartition(":")[0] if ":" in detail else detail).strip().lower()
+                wt_n = str(hd_row["raw_event"] or "").strip().lower()
+                ag_n = str(hd_row["harness"] or "").strip().lower()
+                tid_n = str(hd_row["task_id"] or "").strip()
+                if wt_n:
+                    direct_by_key.setdefault((d_proj, wt_n, ag_n), []).append((skey, tid_n))
+    except sqlite3.Error:
+        direct_by_key = {}
+
     active_workers_summary: list[dict[str, Any]] = []
     for w in working_workers:
+        # The task a worker names itself wins; otherwise unique direct hook binding or sensor match ("" = none).
+        w_task_id = w.get("task_id") or ""
+        d_matches = direct_by_key.get(
+            (str(w.get("project") or "").strip().lower(), str(w.get("worktree") or "").strip().lower(), str(w.get("agent") or "").strip().lower()),
+            [],
+        )
+        matched_skey = ""
+        if len(d_matches) == 1:
+            matched_skey, matched_direct_tid = d_matches[0]
+            if not w_task_id and matched_direct_tid:
+                w_task_id = matched_direct_tid
+        if not w_task_id:
+            w_task_id = worker_task.get((w.get("project"), w.get("worktree")), "")
         w_item: dict[str, Any] = {
             "worktree": w["worktree"],
             "project": w["project"],
             "agent": w["agent"],
-            "stage": w.get("stage") or infer_worker_stage(w["worktree"], w.get("last_asked", "")),
+            "stage": w.get("stage") or infer_worker_stage(
+                w["worktree"], w.get("last_asked", ""), default="dev" if w_task_id else ""
+            ),
             "owner_bot": w["owner_bot"],
             "pr_num": w.get("pr_num"),
             "age_text": w.get("age_text", ""),
         }
+        if matched_skey:
+            w_item["session_key"] = matched_skey
         if w.get("host"):
             w_item["host"] = w["host"]
         if w.get("runner"):
             w_item["runner"] = w["runner"]
-        # The task a worker names itself wins; otherwise the task the sensor matched it to ("" = none).
-        w_item["task_id"] = w.get("task_id") or worker_task.get((w.get("project"), w.get("worktree")), "")
+        if w.get("role") == "collab_bot":
+            w_item["role"] = "collab_bot"
+        if w.get("label"):
+            w_item["label"] = str(w["label"])
+        w_item["task_id"] = w_task_id
         active_workers_summary.append(w_item)
 
     dispatcher_status = _build_dispatcher_status(

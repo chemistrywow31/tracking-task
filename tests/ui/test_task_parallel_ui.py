@@ -260,12 +260,15 @@ class ParallelFrontEndTest(unittest.TestCase):
         nav_buttons = re.findall(r'<button id="([^"]+)">([^<]+)</button>', nav_match.group(1))
         self.assertEqual(
             nav_buttons,
-            [('navDashboard', '總覽'), ('navTrends', '趨勢報表'), ('navStudio', '實況'), ('navOffice', '辦公室'), ('navRpg', '魔導公會'), ('list', '列表'), ('board', '看板')],
+            [('navDashboard', '總覽'), ('navTrends', '趨勢報表'), ('navStudio', '實況'), ('navOffice', '辦公室'), ('list', '列表'), ('board', '看板')],
         )
-        # PR-5a U5-7: three groups split by two hairlines; 草稿 is no longer a tab
+        # PR-5a U5-7 + Slice 1: three groups split by two hairlines; 草稿 and disabled 魔導公會 are not tabs
         self.assertEqual(nav_match.group(1).count('<span class="nav-sep" aria-hidden="true"></span>'), 2)
         self.assertNotIn('navDrafts', html)
         self.assertNotIn('navParallel', html)
+        self.assertNotIn('navRpg', html)
+        self.assertNotIn('rpgCssLink', html)
+        self.assertNotIn('魔導公會', html)
         self.assertNotIn('平行', nav_match.group(1))
         for anchor in ('<section id="parallelView" aria-labelledby="parallelTitle" hidden>',
                        '<section id="scopeEditor" aria-label="工作範圍" hidden>', '<button id="scopeTab" hidden>'):

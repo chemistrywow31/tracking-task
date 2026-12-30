@@ -537,7 +537,7 @@ main .tools[hidden],
 
 .tt-row {
   display: grid;
-  grid-template-columns: minmax(156px, 1.85fr) repeat(7, minmax(42px, 0.55fr)) minmax(144px, 1.55fr);
+  grid-template-columns: minmax(156px, 1.85fr) repeat(7, minmax(48px, 0.6fr)) minmax(144px, 1.55fr);
   align-items: center;
   gap: 4px;
   border-top: 1px solid var(--border-subtle);

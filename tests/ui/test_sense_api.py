@@ -1338,6 +1338,178 @@ print(json.dumps({{'ok': True, 'woke': True}}))
         with patch.dict(os.environ, bad_env, clear=False), patch.object(Path, 'home', return_value=fake_home):
             self.assertIsNone(sense_mod.resolve_binary('TT_SENSE_BIN', 'tt-sense'))
 
+    def test_collab_bots_sense_fields_pass_through_scrubbed_and_pipelines_configured_projects(self):
+        from tt.ui import pipelines as pipelines_mod
+
+        fake_user_path = '/' + 'Users/' + 'alice/secret'
+        fake_token = 'sk' + '-secret1234567890'
+        workers = [
+            {
+                'worktree': 'Board·storyboard-director#c714',
+                'project': 'video-studio',
+                'agent': 'codex',
+                'stage': 'storyboard',
+                'task_id': 'vid-1',
+                'role': 'collab_bot',
+                'label': f'Board {fake_user_path}',
+            },
+        ]
+        bots = [
+            {
+                'name': 'storyboard-director',
+                'project': 'video-studio',
+                'agent': 'codex',
+                'role': 'collab_bot',
+                'stage': 'storyboard',
+                'label': f'Board token={fake_token}',
+                'age_text': '1m ago',
+            },
+        ]
+        _seed_hub_db(self.hub_path, self.now, stale=False, active_workers=workers)
+        db = sqlite3.connect(self.hub_path)
+        db.execute(
+            'INSERT OR REPLACE INTO sense_state(key, value, updated_at) VALUES (?,?,?)',
+            ('active_bots_json', json.dumps(bots, ensure_ascii=False), self.now - 10),
+        )
+        db.commit()
+        db.close()
+
+        snap = sense['read_hub_sense'](self.hub_path, now=self.now)
+        self.assertFalse(snap['stale_sensor'])
+        self.assertEqual(snap['active_workers'][0]['role'], 'collab_bot')
+        self.assertNotIn(fake_user_path, snap['active_workers'][0]['label'])
+        self.assertEqual(snap['active_bots'][0]['role'], 'collab_bot')
+        self.assertEqual(snap['active_bots'][0]['stage'], 'storyboard')
+        self.assertNotIn(fake_token, snap['active_bots'][0]['label'])
+
+        # Stale sensor with direct heartbeat still clears stale hub bots/workers cleanly
+        stale_snap = sense['read_hub_sense'](self.hub_path, now=self.now + 400)
+        self.assertTrue(stale_snap['stale_sensor'])
+
+        # /api/pipelines configured_projects includes projects declared in factory.toml (load_config fix)
+        cfg_with_video = Path(self.folder.name) / 'factory-video.toml'
+        cfg_with_video.write_text(
+            '[projects.video-studio]\n'
+            'owner_bot = "bot:studio-lead"\n\n'
+            '[projects.video-studio.collab_bots]\n'
+            '"bot:researcher" = "brief"\n',
+            encoding='utf-8',
+        )
+        pipe_path = Path(self.folder.name) / 'pipelines.json'
+        with patch.dict(os.environ, {'TT_FACTORY_CONFIG': str(cfg_with_video)}):
+            payload = pipelines_mod.load_pipelines(pipe_path)
+        self.assertIn('video-studio', payload['configured_projects'])
+
+    def test_h5_m2_sense_harness_session_not_duplicated_and_raw_fields_stripped(self):
+        from tt import config as cfg_mod
+        from tt.ops import sense_cli
+
+        # H5: Run tt sense with default runner_name ("" -> "runner") and migrated harness_session;
+        # read_hub_sense(tt_db_path=...) must return exactly 1 collab_bot worker (never a duplicate runner:* entry).
+        cfg_path = Path(self.folder.name) / 'h5-factory.toml'
+        cfg_path.write_text(
+            '[defaults]\nowner_bot = "bot:ProjectLead"\n\n'
+            '[projects.video-studio]\nowner_bot = "bot:studio-lead"\n\n'
+            '[projects.video-studio.collab_bots]\n'
+            '"bot:storyboard-director" = { stage = "storyboard", label = "Board" }\n',
+            encoding='utf-8',
+        )
+        h5_db = ui_synth.new_db(self.folder.name, name='h5_tasks.sqlite3')
+        migrate['ensure_ai_native'](h5_db)
+        h5_hub = Path(self.folder.name) / 'h5_hub.sqlite3'
+        db = sqlite3.connect(h5_db)
+        ui_synth.add_task(db, 'vid-h5', 'video-studio', 'running', self.now, title='Film H5', handoff_ref='stage=storyboard')
+        db.commit()
+        db.close()
+
+        ps_file = Path(self.folder.name) / 'h5-ps.txt'
+        ps_file.write_text(
+            'storyboard-director · Bots (folder) · host=local · active 0m ago · home of bot storyboard-director\n'
+            '  agent codex working, 1m ago (--terminal orca_session_id:sess-h5)\n'
+            '    last asked: Storyboard for vid-h5\n\n'
+            'scope: local\n',
+            encoding='utf-8',
+        )
+        args = sense_cli.build_parser().parse_args([
+            '--db', str(h5_db), '--hub-db', str(h5_hub), '--config', str(cfg_path),
+            '--ps-file', str(ps_file), '--now', str(self.now),
+            '--no-nudge', '--no-sync', '--no-gh', '--lock-file', 'none',
+        ])
+        with patch.dict(os.environ, {'TT_FACTORY_CONFIG': str(cfg_path), 'TT_MAIL_SKIP_WAKE': '1'}):
+            sense_cli.run_sense(args, config=cfg_mod.load_config(cfg_path))
+            snap = sense['read_hub_sense'](h5_hub, now=self.now, tt_db_path=h5_db)
+        self.assertEqual(snap['active_workers_count'], 1)
+        self.assertEqual(len(snap['active_workers']), 1)
+        self.assertEqual(snap['active_workers'][0]['role'], 'collab_bot')
+        self.assertEqual(snap['active_workers'][0]['worktree'], 'Board·storyboard-director')
+
+        # M2: Legacy Hub rows containing raw last_asked / terminal_id are stripped by read_hub_sense.
+        legacy_hub = Path(self.folder.name) / 'm2_hub.sqlite3'
+        _seed_hub_db(
+            legacy_hub,
+            self.now,
+            stale=False,
+            active_workers=[{
+                'worktree': 'Board·storyboard-director',
+                'project': 'video-studio',
+                'agent': 'codex',
+                'stage': 'storyboard',
+                'role': 'collab_bot',
+                'last_asked': 'private prompt text',
+                'terminal_id': 'orca_session_id:secret-term',
+            }],
+        )
+        ldb = sqlite3.connect(legacy_hub)
+        ldb.execute(
+            'INSERT OR REPLACE INTO sense_state(key, value, updated_at) VALUES (?,?,?)',
+            (
+                'active_bots_json',
+                json.dumps([{
+                    'name': 'storyboard-director',
+                    'project': 'video-studio',
+                    'agent': 'codex',
+                    'role': 'collab_bot',
+                    'last_asked': 'private prompt text',
+                    'terminal_id': 'orca_session_id:secret-term',
+                    'age_text': '1m ago',
+                }]),
+                self.now - 5,
+            ),
+        )
+        ldb.commit()
+        ldb.close()
+        m2_snap = sense['read_hub_sense'](legacy_hub, now=self.now)
+        self.assertNotIn('last_asked', m2_snap['active_workers'][0])
+        self.assertNotIn('terminal_id', m2_snap['active_workers'][0])
+        self.assertNotIn('last_asked', m2_snap['active_bots'][0])
+        self.assertNotIn('terminal_id', m2_snap['active_bots'][0])
+
+    def test_m3_explicit_hook_substrate_kept_even_with_runner_prefix(self):
+        m3_db = ui_synth.new_db(self.folder.name, name='m3_tasks.sqlite3')
+        migrate['ensure_ai_native'](m3_db)
+        m3_hub = Path(self.folder.name) / 'm3_missing_hub.sqlite3'
+        db = sqlite3.connect(m3_db)
+        ui_synth.add_task(db, 'm3-t1', 'alpha', 'running', self.now, title='M3 hook task')
+        ui_synth.add_task(db, 'm3-t2', 'alpha', 'running', self.now, title='M3 legacy sense task')
+        ui_synth.add_task(db, 'm3-t3', 'alpha', 'running', self.now, title='M3 sense task')
+        db.executemany(
+            """INSERT INTO harness_session (
+                 session_key, task_id, harness, role, substrate, handle, state, started_at, last_seen_at
+               ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)""",
+            [
+                ('runner:test', 'm3-t1', 'codex', 'dev', 'hook', 'hook-wt-1', self.now - 10, self.now - 10),
+                ('runner:legacy', 'm3-t2', 'codex', 'dev', None, 'legacy-wt-2', self.now - 10, self.now - 10),
+                ('custom:sense-row', 'm3-t3', 'codex', 'dev', 'sense', 'sense-wt-3', self.now - 10, self.now - 10),
+            ],
+        )
+        db.commit()
+        db.close()
+
+        snap = sense['read_hub_sense'](m3_hub, now=self.now, tt_db_path=m3_db)
+        self.assertEqual(snap['active_workers_count'], 1)
+        self.assertEqual(snap['active_workers'][0]['session_key'], 'runner:test')
+        self.assertEqual(snap['active_workers'][0]['task_id'], 'm3-t1')
+
 
 if __name__ == '__main__':
     unittest.main()

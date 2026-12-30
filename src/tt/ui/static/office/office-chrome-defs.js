@@ -4,12 +4,21 @@
 // Leaf of the office-view family: it imports the engine modules only, so no sibling can close an import cycle.
 
 import {
+  applyDomI18n,
+  getLang,
+  localizeApiError,
+  localizeAttentionReason,
+  localizeBottleneckReason,
+  localizeBuiltinPipeline,
+  t as tr,
+} from '../i18n.js';
+import {
   HAIR_STYLES,
   TOP_STYLES,
   PANTS_STYLES,
   SHOE_STYLES,
   ACCESSORIES,
-  VALID_CHARACTER_IDS,
+  isValidCharacterId,
   getSpecialCharacter,
   drawPaperDollSprite,
 } from './office-avatar.js';
@@ -62,8 +71,6 @@ const DEFAULT_BOSS_PREFS = Object.freeze({
   character_id: '',
 });
 
-const VALID_CHARACTER_ID_SET = new Set(VALID_CHARACTER_IDS);
-
 function resolveMovementKey(ev) {
   const code = String(ev?.code || '');
   if (code === 'KeyW') return 'w';
@@ -90,7 +97,7 @@ function normalizeAgentCharactersPrefs(raw) {
   for (const [k, v] of Object.entries(raw)) {
     const id = String(k || '').trim();
     const val = typeof v === 'string' ? v.trim() : '';
-    if (id && val && VALID_CHARACTER_ID_SET.has(val)) {
+    if (id && val && isValidCharacterId(val)) {
       out[id] = val;
     }
   }
@@ -216,6 +223,40 @@ const STATE_ZH = Object.freeze({
   closed: '已結案',
 });
 
+const UNTRACKED_STAGE_ZH = Object.freeze({
+  dispatch: '派工中',
+  spec: '規劃中',
+  dev: '開發中',
+  test: '測試中',
+  review: '審查中',
+  deploy: '部署中',
+});
+
+function untrackedStageLabel(task) {
+  if (task && task._hasExplicitStage) {
+    const st = String(task._explicitStage || task.stage || '').trim().toLowerCase();
+    if (UNTRACKED_STAGE_ZH[st]) return tr(`office.stage.${st}`, null, UNTRACKED_STAGE_ZH[st]);
+  }
+  return tr('office.state.running');
+}
+
+function trMap(prefix, key, fallbackMap) {
+  const k = String(key || '');
+  return tr(`${prefix}.${k}`, null, (fallbackMap && fallbackMap[k]) || k);
+}
+
+function localizeLightingMode(mode, full = false) {
+  const k = normalizeLightingMode(mode);
+  if (k === 'system') return tr(full ? 'office.lighting.system' : 'office.lighting.system_short');
+  return tr(`office.lighting.${k}`, null, LIGHTING_MODE_ZH[k] || k);
+}
+
+function localizeEActionLabel(kind) {
+  const entry = E_CARD_ACTIONS[kind];
+  if (!entry) return '';
+  return tr(`office.e_action.${kind}`, null, entry.label);
+}
+
 const PIXEL_ICON_PATHS = Object.freeze({
   moon: 'M6 2h5v1H6zM4 3h5v1H4zM3 4h4v1H3zM3 5h3v1H3zM2 6h3v4H2zM3 10h3v1H3zM3 11h4v1H3zM4 12h5v1H4zM6 13h5v1H6z',
   sun: 'M7 1h2v2H7zM7 13h2v2H7zM1 7h2v2H1zM13 7h2v2H13zM3 3h2v2H3zM11 3h2v2H11zM3 11h2v2H3zM11 11h2v2H11zM6 5h4v6H6zM5 6h6v4H5z',
@@ -295,7 +336,7 @@ function normalizeBossPrefs(raw) {
     shoe_style: SHOE_STYLES.includes(src.shoe_style) ? src.shoe_style : DEFAULT_BOSS_PREFS.shoe_style,
     shoe_color: typeof src.shoe_color === 'string' && /^#[0-9a-f]{6}$/i.test(src.shoe_color) ? src.shoe_color.toLowerCase() : DEFAULT_BOSS_PREFS.shoe_color,
     accessory: ACCESSORIES.includes(src.accessory) ? src.accessory : DEFAULT_BOSS_PREFS.accessory,
-    character_id: VALID_CHARACTER_ID_SET.has(rawChar) ? rawChar : '',
+    character_id: isValidCharacterId(rawChar) ? rawChar : '',
   };
 }
 
@@ -331,14 +372,14 @@ function normalizeCompanySignPrefs(raw) {
 
 function parseYouTubeTargetClient(rawInput) {
   if (typeof rawInput !== 'string') {
-    return { ok: false, error: '請輸入有效的 YouTube 網址或 11 碼影片 ID' };
+    return { ok: false, error: tr('office.yt.err_empty') };
   }
   const trimmed = rawInput.trim();
   if (!trimmed) {
     return { ok: true, videoId: '', playlistId: '', canonicalUrl: '' };
   }
   if (trimmed.length > 512) {
-    return { ok: false, error: '網址長度過長，請貼上標準 YouTube 影片連結' };
+    return { ok: false, error: tr('office.yt.err_len') };
   }
   if (YT_VIDEO_ID_RE.test(trimmed)) {
     return {
@@ -352,20 +393,20 @@ function parseYouTubeTargetClient(rawInput) {
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { ok: false, error: '請輸入標準 HTTPS YouTube 網址或 11 碼影片 ID' };
+    return { ok: false, error: tr('office.yt.err_scheme') };
   }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
-    return { ok: false, error: '僅支援標準 HTTPS 官方 YouTube 網址' };
+    return { ok: false, error: tr('office.yt.err_https') };
   }
   const host = parsed.hostname.toLowerCase();
   if (!YT_ALLOWED_HOSTS.has(host)) {
-    return { ok: false, error: '僅支援官方 YouTube 網域（youtube.com / youtu.be）' };
+    return { ok: false, error: tr('office.yt.err_host') };
   }
   const segs = parsed.pathname.split('/').filter(Boolean);
   let videoId = '';
   if (host === 'youtu.be') {
     if (segs.length !== 1) {
-      return { ok: false, error: 'youtu.be 短網址格式不正確' };
+      return { ok: false, error: tr('office.yt.err_short') };
     }
     videoId = segs[0];
   } else if (segs.length === 1 && segs[0] === 'watch') {
@@ -373,16 +414,16 @@ function parseYouTubeTargetClient(rawInput) {
   } else if (segs.length === 2 && (segs[0] === 'live' || segs[0] === 'shorts' || segs[0] === 'embed')) {
     videoId = segs[1];
   } else {
-    return { ok: false, error: '僅支援 watch、live、shorts、embed 或 youtu.be 影片網址' };
+    return { ok: false, error: tr('office.yt.err_path') };
   }
   if (!YT_VIDEO_ID_RE.test(videoId)) {
-    return { ok: false, error: 'YouTube 影片 ID 格式不正確（須為 11 碼）' };
+    return { ok: false, error: tr('office.yt.err_vid') };
   }
   let playlistId = '';
   const rawList = parsed.searchParams.get('list') || '';
   if (rawList) {
     if (!YT_PLAYLIST_ID_RE.test(rawList)) {
-      return { ok: false, error: 'YouTube 播放清單 ID 格式不正確' };
+      return { ok: false, error: tr('office.yt.err_pl') };
     }
     playlistId = rawList;
   }
@@ -629,7 +670,7 @@ function resolveBlueprint(options) {
   const found = list.find((p) => p && p.id === wantId)
     || list.find((p) => p && p.id === options?.defaultPipeline)
     || list[0];
-  return found || DEFAULT_OFFICE_BLUEPRINT;
+  return localizeBuiltinPipeline(found || DEFAULT_OFFICE_BLUEPRINT);
 }
 
 function buildProjectCatalog(tasks, options) {
@@ -804,17 +845,19 @@ function computeDeckProjectHealth(c) {
 
 function computeDeckProjectHealthReason(c, health) {
   if (health === 'red') {
-    const items = [['卡住', c.blocked || 0], ['逾期', c.overdue || 0], ['等你決定', c.needs_owner || 0]];
+    const items = [[tr('office.health.reason.blocked'), c.blocked || 0], [tr('office.health.reason.overdue'), c.overdue || 0], [tr('office.health.reason.owner'), c.needs_owner || 0]];
     return items.filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(' · ');
   }
   if (health === 'amber') {
-    const items = [['待拍板', c.needs_owner || 0], ['閒置', c.idle || 0], ['等前置', c.waiting_dep || 0], ['待審', c.review || 0]];
+    const items = [[tr('office.health.reason.decision'), c.needs_owner || 0], [tr('office.health.reason.idle'), c.idle || 0], [tr('office.health.reason.dep'), c.waiting_dep || 0], [tr('office.health.reason.review'), c.review || 0]];
     return items.filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(' · ');
   }
   if (health === 'normal') {
-    return (c.running || 0) > 0 ? `未結 ${c.open || 0} · 執行中 ${c.running || 0}` : `未結 ${c.open || 0}`;
+    return (c.running || 0) > 0
+      ? tr('office.health.reason.open_run', { open: c.open || 0, running: c.running || 0 })
+      : tr('office.health.reason.open', { open: c.open || 0 });
   }
-  return '靜止 · 0 未結';
+  return tr('office.health.reason.quiet');
 }
 
 // Boss Command Deck "專案健康": share the exact same case-insensitive merge & unconfigured 0-open-task residual
@@ -1006,19 +1049,20 @@ function extractUnmetParents(task) {
 
 function nextStageActionFor(task, blueprint) {
   const st = String(task?.state || '').toLowerCase();
-  const stages = Array.isArray(blueprint?.stages) ? blueprint.stages : DEFAULT_OFFICE_BLUEPRINT.stages;
+  const bp = localizeBuiltinPipeline(blueprint || DEFAULT_OFFICE_BLUEPRINT);
+  const stages = Array.isArray(bp?.stages) ? bp.stages : DEFAULT_OFFICE_BLUEPRINT.stages;
   const workStages = stages.filter((s) => s && s.staffing !== 'terminal');
   const curStage = String(task?.stage || '').toLowerCase();
   const idx = workStages.findIndex((s) => s.key === curStage);
   if (st === 'review') {
-    return { label: '核准上線', nextState: 'closed', nextStage: 'done' };
+    return { label: tr('office.action.approve_ship'), nextState: 'closed', nextStage: 'done' };
   }
   if (idx >= 0 && idx < workStages.length - 1) {
     const next = workStages[idx + 1];
     const nextState = next.state_hint === 'review' ? 'review' : 'running';
-    return { label: `進 ${next.short_label || next.label}`, nextState, nextStage: next.key };
+    return { label: tr('office.action.advance', { stage: next.short_label || next.label }), nextState, nextStage: next.key };
   }
-  return { label: '送審查', nextState: 'review', nextStage: 'review' };
+  return { label: tr('office.action.send_review'), nextState: 'review', nextStage: 'review' };
 }
 
 function buildAgentPortraitEl(doc, avatar, pose = 'idle', isBoss = false, size = 56, scale = 0.64, facing = 'down') {
@@ -1160,16 +1204,14 @@ export const E_CARD_ACTIONS = Object.freeze({
   room: { label: '詳情 (E)', action: 'card-open-drawer' },
   elevator: { label: '搭電梯 (E)', action: 'card-ride-elevator' },
   sit: { label: '入座 (E)', action: 'card-sit-boss-chair' },
-  meter: { label: '觀測世界線 (E)', action: 'card-open-divergence-meter' },
+  meter: { label: '輝光管時鐘 (E)', action: 'card-open-divergence-meter' },
 });
 
-// ---------------------------------------------------------------- Divergence meter (worldline detector) by the Boss doorway
+// ---------------------------------------------------------------- Studio Nixie clock & signal meter by the Boss doorway
 
 export const DIVERGENCE_METER_REACH_PX = 115;
-export const DIVERGENCE_TARGET = '1.048596';
+export const DIVERGENCE_TARGET = '1.000000';
 export const DIVERGENCE_ROLL_MS = 850;
-// Only ever the href of the "open the site" link: nothing in the office loads it
-export const DIVERGENCE_SITE_URL = 'https://chemistry-wow.com/worldline-detector/';
 const DIVERGENCE_ROLL_FIRST_LOCK_MS = 300;
 const DIVERGENCE_ROLL_LOCK_STEP_MS = 70;
 
@@ -1187,35 +1229,24 @@ export function formatDivergenceTime(date) {
   return `0.${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`;
 }
 
-// Mode 02: one observation, a divergence between 0.000000 and 1.999999
+// Mode 02: one observation, a signal calibration reading between 0.000000 and 1.999999
 export function sampleDivergenceReading(rand = Math.random) {
   const n = Math.min(1999999, Math.max(0, Math.floor((Number(rand()) || 0) * 2000000)));
   const s = String(n).padStart(7, '0');
   return `${s[0]}.${s.slice(1)}`;
 }
 
-const DIVERGENCE_GATE_VERDICT = Object.freeze({
-  label: '命運石之門',
-  title: '境界面上的命運石之門',
-  copy: '觀測值與 1.048596 完全一致。既定收束已被欺騙，未知的門扉此刻開啟。',
-});
-const DIVERGENCE_VERDICTS = Object.freeze([
-  { label: '極吉', title: '距離命運石之門，只餘一道觀測誤差。', copy: '收束正在鬆動。今日適合將擱置已久的決斷推過臨界點。' },
-  { label: '上吉', title: '世界線正朝有利座標偏移。', copy: '直覺會比計畫更早抵達答案。別忽略那個看似偶然的訊號。' },
-  { label: '安定', title: '吸引子場維持中性收束。', copy: '不必急著改寫一切。守住節奏、完成眼前一步，就能維持座標。' },
-  { label: '偏移', title: '觀測值正逐漸遠離目標收束。', copy: '再確認一次訊息與時間。一個小小誤差，可能將你帶往另一條世界線。' },
-  { label: '大凶', title: '世界線已逸出可預測的收束範圍。', copy: '今日先不要強行改寫結果。停下、校準，等待下一個可被觀測的訊號。' },
-]);
-
-// How far an observation sits from the 1.048596 convergence target: error, fate index 0-100 and its verdict
+// How far a reading sits from the 1.000000 calibration target: error, alignment score 0-100 and its verdict
 export function rateDivergence(reading) {
   const target = Number(DIVERGENCE_TARGET);
   const value = Number(reading);
   const distance = Number.isFinite(value) ? Math.abs(value - target) : target;
-  if (String(reading) === DIVERGENCE_TARGET) return { ...DIVERGENCE_GATE_VERDICT, score: 100, distance: 0, isSteinsGate: true };
+  if (String(reading) === DIVERGENCE_TARGET) {
+    return { label: tr('office.dm.tier.sg.label'), title: tr('office.dm.tier.sg.title'), copy: tr('office.dm.tier.sg.copy'), score: 100, distance: 0, isTargetMatch: true };
+  }
   const score = Math.min(99, Math.max(0, Math.round((1 - Math.min(distance, target) / target) * 100)));
   const tier = score >= 85 ? 0 : score >= 65 ? 1 : score >= 45 ? 2 : score >= 25 ? 3 : 4;
-  return { ...DIVERGENCE_VERDICTS[tier], score, distance, isSteinsGate: false };
+  return { label: tr(`office.dm.tier.${tier}.label`), title: tr(`office.dm.tier.${tier}.title`), copy: tr(`office.dm.tier.${tier}.copy`), score, distance, isTargetMatch: false };
 }
 
 // What the tubes show `elapsedMs` into an observation: they tumble and lock one by one, left to right, onto the reading
@@ -1251,6 +1282,15 @@ export function resolveStatusDockRect(stageW, stageH, cardH = STATUS_DOCK.maxHei
 // Every label the panels show for a stuck task is the same word. Server-made sentences (health reasons, attention
 // reasons, bottleneck summaries) still carry the older wording, so they pass through here on their way to the screen.
 export function unifyStatusTerms(text) {
+  if (getLang() === 'en') {
+    const raw = String(text ?? '');
+    if (!raw) return '';
+    if (raw === '目前進度正常') return tr('office.health.normal');
+    const attn = localizeAttentionReason(raw);
+    if (attn !== raw) return attn;
+    const bn = localizeBottleneckReason({ reason_zh: raw });
+    return (bn && bn !== raw) ? bn : raw;
+  }
   return String(text ?? '').replace(/受阻|阻擋/g, '卡住');
 }
 
@@ -1268,6 +1308,10 @@ export function formatDecisionSummary(shown, unfilteredTotal) {
 // The rules for answering an ask and for briefing a project are shared with the guild (?view=rpg): they live in the
 // dependency-free leaf rpg/shared-command-defs.js and are re-exported here unchanged.
 import {
+  ASK_ANSWER_MAX_CHARS,
+  buildAskAnswerPayload as sharedBuildAskAnswerPayload,
+  formatAskErrorDetail as sharedFormatAskErrorDetail,
+  groupAskOptions as sharedGroupAskOptions,
   normalizeAskProseCmp,
   stripStrictTrailingOptionsBlock,
 } from '../rpg/shared-command-defs.js';
@@ -1379,12 +1423,62 @@ const DETAIL_REF_STATUS_ZH = Object.freeze({
 
 export function formatDetailRefHint(detailRef, project = '') {
   const parts = [];
-  if (project) parts.push(`來源專案：${project}`);
+  if (project) parts.push(tr('office.detail_ref.project', { project }));
   if (detailRef && typeof detailRef === 'object' && detailRef.ref) {
-    const note = DETAIL_REF_STATUS_ZH[detailRef.status] || '';
-    parts.push(note ? `參考路徑：${detailRef.ref}（${note}）` : `參考路徑：${detailRef.ref}`);
+    const note = detailRef.status && DETAIL_REF_STATUS_ZH[detailRef.status]
+      ? tr(`office.detail_ref.${detailRef.status}`, null, DETAIL_REF_STATUS_ZH[detailRef.status])
+      : '';
+    parts.push(note
+      ? tr('office.detail_ref.path_note', { ref: detailRef.ref, note })
+      : tr('office.detail_ref.path', { ref: detailRef.ref }));
   }
   return parts.join(' · ');
+}
+
+function localizeAskSourceLabel(ask) {
+  return ask?.bot_name || ask?.project || (ask?.kind === 'runner_gate' ? tr('office.source.gate') : tr('office.source.task'));
+}
+
+function localizeAskAnsweredToast(result, ask) {
+  const who = result?.bot_name || localizeAskSourceLabel(ask);
+  if (result?.delivery === 'dispatched') return tr('office.dlg.toast_answered_dispatched', { who });
+  return tr('office.dlg.toast_answered_recorded', { target: ask?.title || who });
+}
+
+function localizeBotTalkToast(res, fallbackLabel = '') {
+  const label = res?.task_id || fallbackLabel || '';
+  const status = res?.relay?.status || 'task_only';
+  if (status === 'queued') return tr('office.dlg.toast_talk_queued', { target: res?.relay?.target || label });
+  if (status === 'dispatched') return tr('office.dlg.toast_talk_dispatched', { label });
+  return tr('office.dlg.toast_talk_plain', { label });
+}
+
+function localizeAskErrorDetail(body, fallback, status = 0) {
+  const fb = fallback || tr('office.dlg.err_send');
+  if (getLang() === 'en') {
+    const base = localizeApiError(body?.code, body?.message, fb, status) || fb;
+    const detail = typeof body?.detail === 'string' ? body.detail.trim() : '';
+    return detail && !base.includes(detail) ? `${base} (${detail})` : base;
+  }
+  return sharedFormatAskErrorDetail(body, fb, status);
+}
+
+function localizeAskAnswerPayload(ask, draft, requestId) {
+  const res = sharedBuildAskAnswerPayload(ask, draft, requestId);
+  if (res.ok || getLang() !== 'en') return res;
+  if (!ask || typeof ask.ask_id !== 'string') return { ok: false, error: tr('office.dlg.err_ask_missing') };
+  const text = String(draft?.text || '').trim();
+  if (text.length > ASK_ANSWER_MAX_CHARS) return { ok: false, error: tr('office.dlg.err_len', { max: ASK_ANSWER_MAX_CHARS, len: text.length }) };
+  if (!['runner_item', 'runner_gate', 'tt_task'].includes(ask.kind)) return { ok: false, error: tr('office.dlg.err_unsupported_kind') };
+  return { ok: false, error: sharedGroupAskOptions(ask.options).length > 0 ? tr('office.dlg.err_pick_or_type') : tr('office.dlg.err_type_req') };
+}
+
+function syncOfficeI18n(refs = {}) {
+  if (refs.root) applyDomI18n(refs.root);
+  if (refs.siteLangBtn) {
+    refs.siteLangBtn.textContent = tr('office.site_lang_btn');
+    refs.siteLangBtn.title = tr('office.site_lang_title');
+  }
 }
 
 export function resolveTalkTarget(ctx = {}) {
@@ -1599,7 +1693,7 @@ export function buildOfficeCommandVerbs({ projects = [], bots = [], totalFloors 
     const id = String(p?.id || '').trim();
     if (!id || seenProjects.has(id)) continue;
     seenProjects.add(id);
-    verbs.push({ kind: 'goto', id, label: `前往 ${String(p.label || id)}` });
+    verbs.push({ kind: 'goto', id, label: tr('office.cmd.goto', { label: String(p.label || id) }) });
   }
   const seenBots = new Set();
   for (const b of Array.isArray(bots) ? bots : []) {
@@ -1607,16 +1701,16 @@ export function buildOfficeCommandVerbs({ projects = [], bots = [], totalFloors 
     const name = String(b?.name || '').trim();
     if (!id || !name || seenBots.has(name)) continue;
     seenBots.add(name);
-    verbs.push({ kind: 'talk', id, label: `派工給 ${name}` });
+    verbs.push({ kind: 'talk', id, label: tr('office.cmd.talk', { name }) });
   }
   const mode = normalizeLightingMode(lightingMode);
   const next = nextLightingMode(mode);
-  verbs.push({ kind: 'lighting', next, label: `切日夜（${LIGHTING_MODE_ZH[mode]} → ${LIGHTING_MODE_ZH[next]}）` });
+  verbs.push({ kind: 'lighting', next, label: tr('office.cmd.lighting', { cur: localizeLightingMode(mode), next: localizeLightingMode(next) }) });
   const floors = Math.max(1, Math.floor(Number(totalFloors) || 1));
   if (floors > 1) {
     const cur = ((Math.floor(Number(floorIndex) || 0) % floors) + floors) % floors;
     const to = (cur + 1) % floors;
-    verbs.push({ kind: 'floor', next: to, label: `切樓層（F${cur + 1} → F${to + 1}）` });
+    verbs.push({ kind: 'floor', next: to, label: tr('office.cmd.floor', { cur: cur + 1, next: to + 1 }) });
   }
   return verbs;
 }
@@ -2061,9 +2155,9 @@ function normalizeInitialPrefs(raw) {
 // Module-private in the old single file; the split modules import them from here
 export {
   DECISION_CAT_ZH, DECISION_AUTH_ZH, DRAG_THRESHOLD_PX, MINIMAP_W, MINIMAP_H, DEFAULT_BOSS_PREFS,
-  VALID_CHARACTER_ID_SET, resolveMovementKey, normalizeAgentCharactersPrefs, SIGN_STYLES, SIGN_STYLE_LABELS,
+  isValidCharacterId, resolveMovementKey, normalizeAgentCharactersPrefs, SIGN_STYLES, SIGN_STYLE_LABELS,
   SIGN_COLORS, SIGN_PATHLIKE_RE, YT_VIDEO_ID_RE, HAIR_LABELS, TOP_LABELS, PANTS_LABELS, SHOE_LABELS, ACCESSORY_LABELS,
-  HEALTH_ZH, ATTN_CAT_ZH, PR_CI_ZH, STATE_ZH, HOTKEYS_AUTO_HIDE_MS, HOTKEYS_FADE_MS, el, makeIcon, isTypingTarget,
+  HEALTH_ZH, ATTN_CAT_ZH, PR_CI_ZH, STATE_ZH, untrackedStageLabel, HOTKEYS_AUTO_HIDE_MS, HOTKEYS_FADE_MS, el, makeIcon, isTypingTarget,
   normalizeBossPrefs, bossPrefsToAvatarOverrides, normalizeCompanySignPrefs, parseYouTubeTargetClient,
   buildSafeYouTubeEmbedSrc, normalizeLoungeTvPrefs, resolveBlueprint, buildProjectCatalog, filterDeckAttention,
   buildDeckProjectHealthList, extractUnmetParents,
@@ -2071,4 +2165,6 @@ export {
   mergeHandlers, normalizeInitialPrefs, MAX_HIDDEN_EMPTY_PROJECTS, normalizeHiddenEmptyProjects,
   canHideEmptyProject, reconcileHiddenProjects, resolveHiddenProjectEntries,
   resolveProjectFocusFloor, findProjectFocusRoom,
+  trMap, localizeLightingMode, localizeEActionLabel, localizeAskSourceLabel, localizeAskAnsweredToast,
+  localizeBotTalkToast, localizeAskErrorDetail, localizeAskAnswerPayload, syncOfficeI18n,
 };

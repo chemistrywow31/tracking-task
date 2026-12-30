@@ -4,7 +4,6 @@ import http.client
 import json
 import os
 from pathlib import Path
-import re
 import runpy
 import shutil
 import subprocess
@@ -76,9 +75,9 @@ class ServeCatalogTests(unittest.TestCase):
         harnesses = {h['id']: h for h in body['harnesses']}
         self.assertEqual([h['id'] for h in body['harnesses']], ['claude-code', 'codex', 'agy', 'gemini-cli', 'grok'])
         self.assertEqual((harnesses['codex']['selectable'], harnesses['codex']['blocked_code']), (False, 'harness_not_allowed'))
-        neon = next(m for m in harnesses['agy']['models'] if m['id'] == 'gemini-4-neon')
-        self.assertEqual((neon['selectable'], neon['blocked_code']), (False, 'unavailable'))
-        self.assertEqual(harnesses['grok']['blocked_code'], 'no_models')
+        cooldown = next(m for m in harnesses['agy']['models'] if m['id'] == 'gemini-2.5-pro')
+        self.assertEqual((cooldown['selectable'], cooldown['blocked_code']), (False, 'unavailable'))
+        self.assertEqual((harnesses['grok']['selectable'], harnesses['grok']['blocked_code']), (True, None))
         self.assertEqual(body['defaults']['spec']['rule'], 'global#1')
         self.assertNotIn('/Users/', json.dumps(body))
         self.assertEqual(self.client.request('GET', '/api/catalog?project=bad/x')[0], 400)
@@ -129,8 +128,8 @@ class ModelServerTests(unittest.TestCase):
         stale = dict(body, request_id=str(uuid.uuid4()), model='opus')
         status, result = self.client.post('/api/tasks/LAB-05/model/set', stale, self.token)
         self.assertEqual((status, result['code']), (409, 'revision'))
-        neon = dict(body, request_id=str(uuid.uuid4()), expected_ui_rev=detail['ui_rev']+1, harness='agy', model='gemini-4-neon', effort='high')
-        status, result = self.client.post('/api/tasks/LAB-05/model/set', neon, self.token)
+        cooldown = dict(body, request_id=str(uuid.uuid4()), expected_ui_rev=detail['ui_rev']+1, harness='agy', model='gemini-2.5-pro', effort='high')
+        status, result = self.client.post('/api/tasks/LAB-05/model/set', cooldown, self.token)
         self.assertEqual((status, result['code'], result['until']), (422, 'unavailable', '2099-01-01T00:00:00+08:00'))
         reset = dict(request_id=str(uuid.uuid4()), expected_ui_rev=detail['ui_rev']+1, force=False)
         status, result = self.client.post('/api/tasks/LAB-05/model/defaults', reset, self.token)

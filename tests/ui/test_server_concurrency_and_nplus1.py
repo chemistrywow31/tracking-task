@@ -98,8 +98,8 @@ def _build_synth_934_db(folder, now):
         ('T-0000', 'spec', 'claude-code', 'opus', 'high', 'default', 'global#1'),
         ('T-0000', 'dev', 'claude-code', 'opus', 'medium', 'default', 'retarget:global#1'),
         ('T-0000', 'ship', 'claude-code', 'sonnet', 'medium', 'ui', None),
-        ('T-0001', 'dev', 'codex', 'gpt-6.2-sol', 'high', 'cli', None),
-        ('T-0002', 'dev', 'agy', 'claude-opus-5-5', 'medium', 'ui', None),
+        ('T-0001', 'dev', 'codex', 'gpt-5.4', 'high', 'cli', None),
+        ('T-0002', 'dev', 'agy', 'claude-opus-4-6', 'medium', 'ui', None),
         ('T-0003', 'spec', 'unknown-harness', 'm1', 'high', 'cli', None),
         ('T-0004', 'dev', 'claude-code', 'opus', 'medium', 'default', 'global#1'),
         ('T-0005', 'dev', 'claude-code', 'opus', 'medium', 'ui', None),
@@ -148,7 +148,7 @@ def _build_synth_934_db(folder, now):
 
     # T-0006 dev: fallback used (fallback_index=1)!
     add_locked(
-        'T-0006', 'ready', 'c-fb', 'dev', 'agy', 'claude-opus-5-5', 'medium', now - 80, 'run-0006',
+        'T-0006', 'ready', 'c-fb', 'dev', 'agy', 'claude-opus-4-6', 'medium', now - 80, 'run-0006',
         requested_harness='claude-code', requested_model='opus', requested_effort='medium',
         fallback_index=1, fallback_reason='quota_exhausted', fallback_eval='{"candidates":[]}',
         quota_state='exhausted', quota_source='manual', quota_checked_at=now - 90, needs_manual=0,

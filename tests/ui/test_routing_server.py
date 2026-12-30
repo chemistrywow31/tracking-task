@@ -212,9 +212,9 @@ class FixtureDemoTests(RoutingServerBase):
         lab3 = next(t for t in tasks if t['id'] == 'LAB-03')
         fb = lab3['route_fallback']['dev']
         self.assertEqual((fb['used'], fb['requested_label'], fb['effective_label'], fb['reason'], fb['index']),
-                         (True, 'Claude·opus·medium', 'agy·claude-opus-5-5·medium', 'quota_exhausted', 2))
+                         (True, 'Claude·opus·medium', 'agy·claude-opus-4-6·medium', 'quota_exhausted', 2))
         self.assertTrue(lab3['routes']['dev']['locked'])
-        self.assertEqual(lab3['routes']['dev']['snapshot']['label'], 'agy·claude-opus-5-5·medium')
+        self.assertEqual(lab3['routes']['dev']['snapshot']['label'], 'agy·claude-opus-4-6·medium')
         ev = self.detail('LAB-03')['fallback']['dev']['last_eval']
         self.assertTrue(ev['handoff_first'])
         self.assertEqual([(c['class'], c['code']) for c in ev['candidates']],

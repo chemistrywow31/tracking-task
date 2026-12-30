@@ -14,7 +14,7 @@ _LEGACY_CATALOG_MESSAGES = {
 def _build_catalog_suggestions(catalog):
     if not isinstance(catalog, dict):
         return models.default_catalog_suggestions()
-    suggestions = [
+    return [
         {
             "runner": h["id"],
             "model": m["id"],
@@ -23,23 +23,6 @@ def _build_catalog_suggestions(catalog):
         for h in catalog["data"]["harnesses"]
         for m in h["models"]
     ]
-    leading = {
-        "runner": "codex",
-        "model": "gpt-6.3-astra",
-        "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
-    }
-    first_codex = next((i for i, item in enumerate(suggestions) if item["runner"] == "codex"), None)
-    cleaned = [
-        item
-        for item in suggestions
-        if not (item["runner"] == "codex" and item["model"] == "gpt-6.3-astra")
-    ]
-    if first_codex is not None:
-        insert_at = next((i for i, item in enumerate(cleaned) if item["runner"] == "codex"), len(cleaned))
-        cleaned.insert(insert_at, leading)
-    else:
-        cleaned.append(leading)
-    return cleaned
 
 
 def location(http):

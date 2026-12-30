@@ -291,7 +291,7 @@ test('Scope B: north-row fixed desk normalization, chair-actor parity when idle/
   ag06.facing = 'up';
   ag06.x = pod06.seatPoint.wx;
   ag06.y = pod06.seatPoint.wy;
-  ag06.avatar = { ...ag06.avatar, characterId: 'cloud' };
+  ag06.avatar = { ...ag06.avatar, characterId: '' };
   sim.state.occupiedSeatKeys.add(pod06.seatKey);
 
   const rigBank = makeMockRigBank();
@@ -300,7 +300,7 @@ test('Scope B: north-row fixed desk normalization, chair-actor parity when idle/
   const ctx = makeSpyCtx();
   renderer.renderWorld(ctx, 2240, 1472, sim.state, cam, { theme: 'dark' });
   assert.ok(
-    ctx.draws.some((d) => /^chair_actions\/cloud_[a-z]+_up$/.test(d.key)),
+    ctx.draws.some((d) => /^chair_actions\/base_[a-z]+_up$/.test(d.key)),
     'idle seated north-desk agent must draw unified Chair-Actor (*_up) with chair back, never chairless standing sprite',
   );
   renderer.dispose();

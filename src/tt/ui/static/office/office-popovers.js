@@ -1,9 +1,10 @@
 // ---------------- Boss Paper-Doll Customizer Popover, Company Signboard Popover, Lounge TV & Audio Popover
 // Office World (?view=office): the settings popovers and the lounge TV wall (world-synced YouTube overlay, its
 // control popover, the theater lightbox and the iframe lifecycle), with the rules that open and close them, and the
-// divergence meter (worldline detector) modal behind the side-table clock by the Boss doorway.
+// Studio Nixie clock & signal meter modal behind the side-table clock by the Boss doorway.
 // Feature module of office-view.js: createOfficePopovers(ctx) is built once per controller and closes over ctx.
 
+import { getLang, t as tr } from '../i18n.js';
 import {
   SKIN_TONES,
   HAIR_STYLES,
@@ -17,6 +18,8 @@ import {
   ACCESSORIES,
   SPECIAL_CHARACTERS,
   getSpecialCharacter,
+  specialCharLabel,
+  specialCharSubtitle,
   composeAvatar,
 } from './office-avatar.js';
 import {
@@ -49,12 +52,12 @@ import {
   createOfficeSelect,
   DIVERGENCE_TARGET,
   DIVERGENCE_ROLL_MS,
-  DIVERGENCE_SITE_URL,
   formatDivergenceTime,
   sampleDivergenceReading,
   rateDivergence,
   resolveDivergenceRoll,
   resolveHiddenProjectEntries,
+  trMap,
 } from './office-chrome-defs.js';
 
 // The modal's tube canvas is drawn in a fixed 620 x 210 box and scaled by CSS (HiDPI backing store up to 2x)
@@ -65,8 +68,8 @@ const DM_TUBE_GAP = 16;
 const DM_TUBE_TOP = 16;
 const DM_TUBE_BOTTOM = 146;
 const DM_ROLL_STEP_MS = 58;
-const DM_MODE_LABELS = Object.freeze({ time: '01 時間', worldline: '02 世界線' });
-const DM_KICKERS = Object.freeze({ time: '時序觀測 // El Psy Kongroo', worldline: '分歧率觀測 // El Psy Kongroo' });
+const DM_MODE_LABELS = Object.freeze({ time: '01 時間', worldline: '02 頻率校準' });
+const DM_KICKERS = Object.freeze({ time: '時序計時 // STUDIO NIXIE', worldline: '頻率校準 // STUDIO NIXIE' });
 
 export function createOfficePopovers(ctx) {
   const {
@@ -133,9 +136,24 @@ export function createOfficePopovers(ctx) {
       closeCustomizerPopover, closeSignPopover, closeTvPopover, closeTheaterLightbox, openSignPopover, openTvPopover,
       openTheaterLightbox, renderCustomizerPopover, unmountWallYouTubeIframe, computeLoungeTvScreenBox,
       syncLoungeTvOverlay, disableLoungeTvPlayback, renderAudioPopover, openDivergenceMeter, closeDivergenceMeter,
-      tickDivergenceMeter, renderSceneHiddenDesks,
+      tickDivergenceMeter, renderSceneHiddenDesks, refreshOpenPopovers,
     },
   };
+
+  function refreshOpenPopovers() {
+    if (customizerOpen) renderCustomizerPopover();
+    if (signPopoverOpen) renderSignPopover();
+    if (tvPopoverOpen) renderTvPopover();
+    if (theaterLightboxOpen) renderTheaterLightbox(getActiveLoungeTv());
+    if (state.audioPopoverOpen) renderAudioPopover();
+    renderSceneHiddenDesks();
+    if (divergenceDom) {
+      divergenceDom = buildDivergenceDom();
+      divergenceTextKey = '';
+      divergencePaintKey = '';
+      if (divergenceOpen) tickDivergenceMeter();
+    }
+  }
 
   function renderSceneHiddenDesks() {
     const body = scenePopEl?.querySelector('.of-scene-body');
@@ -155,15 +173,17 @@ export function createOfficePopovers(ctx) {
       box = el(doc, 'div', 'of-scene-group');
       box.dataset.role = 'scene-hidden-desks';
       box.setAttribute('role', 'group');
-      box.setAttribute('aria-label', '已隱藏空桌');
+      box.setAttribute('aria-label', tr('office.pop.hidden_aria'));
       const viewGroup = body.querySelector('[data-scene-group="view"]');
       if (viewGroup && typeof viewGroup.after === 'function') viewGroup.after(box);
       else body.append(box);
+    } else {
+      box.setAttribute('aria-label', tr('office.pop.hidden_aria'));
     }
     box.replaceChildren();
     const headRow = el(doc, 'div', 'of-scene-row');
-    headRow.append(el(doc, 'span', 'of-scene-title', `已隱藏空桌 (${hiddenEntries.length})`));
-    const allBtn = el(doc, 'button', 'of-btn of-btn-xs', '全部恢復');
+    headRow.append(el(doc, 'span', 'of-scene-title', tr('office.panels.hidden_head', { count: hiddenEntries.length })));
+    const allBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.panels.restore_all_btn'));
     allBtn.type = 'button';
     allBtn.dataset.action = 'restore-all-hidden-desks';
     allBtn.addEventListener('click', () => {
@@ -179,7 +199,7 @@ export function createOfficePopovers(ctx) {
       row.dataset.hiddenDeskProject = entry.id;
       const displayName = entry.label && entry.label !== entry.id ? `${entry.label} (${entry.id})` : entry.id;
       row.append(el(doc, 'span', 'of-muted', displayName));
-      const restoreBtn = el(doc, 'button', 'of-btn of-btn-xs', '恢復顯示');
+      const restoreBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.panels.restore_btn'));
       restoreBtn.type = 'button';
       restoreBtn.dataset.action = 'restore-hidden-desk';
       restoreBtn.dataset.project = entry.key;
@@ -293,10 +313,10 @@ export function createOfficePopovers(ctx) {
     customizerPopEl.replaceChildren();
 
     const head = el(doc, 'div', 'of-pop-head');
-    head.append(el(doc, 'strong', null, '老闆紙娃娃造型'));
+    head.append(el(doc, 'strong', null, tr('office.pop.avatar_title')));
     const closeBtn = el(doc, 'button', 'of-icon-btn');
     closeBtn.type = 'button';
-    closeBtn.setAttribute('aria-label', '關閉造型設定');
+    closeBtn.setAttribute('aria-label', tr('office.pop.avatar_close'));
     closeBtn.append(makeIcon(doc, 'close', 13));
     closeBtn.addEventListener('click', () => {
       // Revert live sprite to persisted prefs when closed without saving
@@ -314,7 +334,7 @@ export function createOfficePopovers(ctx) {
     const previewCanvas = drawPortraitCanvas(doc, previewAvatar, 'idle', true, 96, 1.24, customizerFacing);
     previewCanvas.classList.add('of-avatar-preview-canvas');
 
-    const turnBtn = el(doc, 'button', 'of-btn of-btn-xs', '轉身預覽');
+    const turnBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.pop.turn_preview'));
     turnBtn.type = 'button';
     turnBtn.addEventListener('click', () => {
       const dirs = ['down', 'right', 'up', 'left'];
@@ -327,10 +347,10 @@ export function createOfficePopovers(ctx) {
 
     // Special Character / Custom Paper-Doll Selector Grid (the custom card, then one card per special character)
     const charSection = el(doc, 'div', 'of-char-section');
-    charSection.append(el(doc, 'span', 'of-field-label', '角色選擇（特別角色 / 客製紙娃娃）'));
+    charSection.append(el(doc, 'span', 'of-field-label', tr('office.pop.char_section')));
     const charGrid = el(doc, 'div', 'of-char-grid');
     charGrid.setAttribute('role', 'radiogroup');
-    charGrid.setAttribute('aria-label', '老闆角色選擇');
+    charGrid.setAttribute('aria-label', tr('office.pop.char_grid_aria'));
 
     const pickBossChar = (cid) => {
       state.bossAvatarDraft.character_id = cid;
@@ -355,7 +375,7 @@ export function createOfficePopovers(ctx) {
     customThumbWrap.append(customMiniCanvas);
     customCard.append(
       customThumbWrap,
-      el(doc, 'span', 'of-char-name', '客製紙娃娃'),
+      el(doc, 'span', 'of-char-name', tr('office.pop.custom_doll')),
       el(doc, 'span', 'of-char-series', 'Custom'),
     );
     customCard.addEventListener('click', () => pickBossChar(''));
@@ -369,17 +389,19 @@ export function createOfficePopovers(ctx) {
       cBtn.dataset.bossCharCard = sp.id;
       cBtn.setAttribute('role', 'radio');
       cBtn.setAttribute('aria-checked', String(picked));
-      cBtn.title = `${sp.label} (${sp.series}) · ${sp.subtitle}`;
+      const spLbl = specialCharLabel(sp);
+      const spSub = specialCharSubtitle(sp);
+      cBtn.title = `${spLbl} (${sp.series}) · ${spSub}`;
       const thumbWrap = el(doc, 'div', 'of-char-thumb-wrap');
       const img = el(doc, 'img', 'of-char-thumb');
       img.src = sp.preview;
-      img.alt = sp.label;
+      img.alt = spLbl;
       img.loading = 'lazy';
       img.decoding = 'async';
       thumbWrap.append(img);
       cBtn.append(
         thumbWrap,
-        el(doc, 'span', 'of-char-name', sp.label),
+        el(doc, 'span', 'of-char-name', spLbl),
         el(doc, 'span', 'of-char-series', sp.series),
       );
       cBtn.addEventListener('click', () => pickBossChar(sp.id));
@@ -390,12 +412,13 @@ export function createOfficePopovers(ctx) {
     const hasSpecialChar = Boolean(state.bossAvatarDraft.character_id);
     if (hasSpecialChar) {
       const activeSp = getSpecialCharacter(state.bossAvatarDraft.character_id);
+      const activeName = activeSp ? `${specialCharLabel(activeSp)} (${activeSp.series})` : state.bossAvatarDraft.character_id;
       charSection.append(
         el(
           doc,
           'p',
           'of-char-note',
-          `目前角色：${activeSp ? `${activeSp.label} (${activeSp.series})` : state.bossAvatarDraft.character_id}；切回「客製紙娃娃」即可調整膚色與服裝。`,
+          tr('office.pop.char_active_note', { name: activeName }),
         ),
       );
     }
@@ -428,14 +451,14 @@ export function createOfficePopovers(ctx) {
       customGroup.append(grp);
     };
 
-    const addSelect = (label, key, list, labelsMap) => {
+    const addSelect = (label, key, list, labelsMap, i18nPrefix) => {
       const grp = el(doc, 'div', 'of-field');
       grp.append(el(doc, 'span', 'of-field-label', label));
       const sel = createOfficeSelect({
         id: `of-avatar-${key}`,
         name: key,
         ariaLabel: label,
-        options: list.map((item) => ({ value: item, label: labelsMap[item] || item })),
+        options: list.map((item) => ({ value: item, label: trMap(i18nPrefix, item, labelsMap) })),
         value: state.bossAvatarDraft[key],
         dropUp: key === 'shoe_style' || key === 'accessory',
         className: 'of-cselect-block',
@@ -450,20 +473,20 @@ export function createOfficePopovers(ctx) {
       customGroup.append(grp);
     };
 
-    addSwatches('膚色', 'skin', SKIN_TONES);
-    addSelect('髮型（10 款）', 'hair_style', HAIR_STYLES, HAIR_LABELS);
-    addSwatches('髮色', 'hair_color', HAIR_COLORS);
-    addSelect('上衣款式', 'top_style', TOP_STYLES, TOP_LABELS);
-    addSwatches('上衣顏色', 'top_color', TOP_COLORS);
-    addSelect('褲款', 'pants_style', PANTS_STYLES, PANTS_LABELS);
-    addSwatches('褲色', 'pants_color', PANTS_COLORS);
-    addSelect('鞋款', 'shoe_style', SHOE_STYLES, SHOE_LABELS);
-    addSwatches('鞋色', 'shoe_color', SHOE_COLORS);
-    addSelect('配件', 'accessory', ACCESSORIES, ACCESSORY_LABELS);
+    addSwatches(tr('office.pop.f_skin'), 'skin', SKIN_TONES);
+    addSelect(tr('office.pop.f_hair_style'), 'hair_style', HAIR_STYLES, HAIR_LABELS, 'office.avatar.hair');
+    addSwatches(tr('office.pop.f_hair_color'), 'hair_color', HAIR_COLORS);
+    addSelect(tr('office.pop.f_top_style'), 'top_style', TOP_STYLES, TOP_LABELS, 'office.avatar.top');
+    addSwatches(tr('office.pop.f_top_color'), 'top_color', TOP_COLORS);
+    addSelect(tr('office.pop.f_pants_style'), 'pants_style', PANTS_STYLES, PANTS_LABELS, 'office.avatar.pants');
+    addSwatches(tr('office.pop.f_pants_color'), 'pants_color', PANTS_COLORS);
+    addSelect(tr('office.pop.f_shoe_style'), 'shoe_style', SHOE_STYLES, SHOE_LABELS, 'office.avatar.shoe');
+    addSwatches(tr('office.pop.f_shoe_color'), 'shoe_color', SHOE_COLORS);
+    addSelect(tr('office.pop.f_acc'), 'accessory', ACCESSORIES, ACCESSORY_LABELS, 'office.avatar.acc');
     fields.append(customGroup);
 
     const foot = el(doc, 'div', 'of-pop-foot');
-    const resetBtn = el(doc, 'button', 'of-btn of-btn-xs', '重設預設');
+    const resetBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.pop.reset_default'));
     resetBtn.type = 'button';
     resetBtn.addEventListener('click', () => {
       state.bossAvatarDraft = { ...DEFAULT_BOSS_PREFS };
@@ -471,7 +494,7 @@ export function createOfficePopovers(ctx) {
       renderCustomizerPopover();
     });
 
-    const saveBtn = el(doc, 'button', 'of-btn of-btn-gold', '儲存造型');
+    const saveBtn = el(doc, 'button', 'of-btn of-btn-gold', tr('office.pop.save_avatar'));
     saveBtn.type = 'button';
     saveBtn.dataset.action = 'save-avatar';
     saveBtn.addEventListener('click', async () => {
@@ -479,7 +502,7 @@ export function createOfficePopovers(ctx) {
       const payload = normalizeBossPrefs(state.bossAvatarDraft);
       const res = await persistPrefs({ boss_avatar: payload });
       if (saveBtn.isConnected) saveBtn.disabled = false;
-      if (res && state.handlers.onNotice) state.handlers.onNotice('已儲存老闆造型設定');
+      if (res && state.handlers.onNotice) state.handlers.onNotice(tr('office.pop.saved_avatar'));
       customizerOpen = false;
       syncOverlayVisibility();
     });
@@ -496,11 +519,11 @@ export function createOfficePopovers(ctx) {
 
     const head = el(doc, 'div', 'of-pop-head');
     const headTitle = el(doc, 'span', 'of-pop-title-inline');
-    headTitle.append(makeIcon(doc, 'sign', 14), el(doc, 'strong', null, '公司招牌設定'));
+    headTitle.append(makeIcon(doc, 'sign', 14), el(doc, 'strong', null, tr('office.pop.sign_title')));
     const closeBtn = el(doc, 'button', 'of-icon-btn');
     closeBtn.type = 'button';
     closeBtn.dataset.action = 'close-sign';
-    closeBtn.setAttribute('aria-label', '關閉公司招牌設定');
+    closeBtn.setAttribute('aria-label', tr('office.pop.sign_close'));
     closeBtn.append(makeIcon(doc, 'close', 13));
     closeBtn.addEventListener('click', () => {
       closeSignPopover({ revert: true });
@@ -514,7 +537,7 @@ export function createOfficePopovers(ctx) {
     const previewName = el(doc, 'div', 'of-sign-preview-name', '');
     const previewSub = el(doc, 'div', 'of-sign-preview-sub', '');
     previewPlate.append(previewName, previewSub);
-    previewWrap.append(previewPlate, el(doc, 'span', 'of-sign-preview-hint', '即時同步至屋頂天際線看板'));
+    previewWrap.append(previewPlate, el(doc, 'span', 'of-sign-preview-hint', tr('office.pop.sign_hint')));
 
     const form = el(doc, 'form', 'of-sign-form');
     form.noValidate = true;
@@ -524,7 +547,7 @@ export function createOfficePopovers(ctx) {
     // Field 1: 公司名稱 (required, maxlength 28)
     const nameField = el(doc, 'div', 'of-field');
     const nameHead = el(doc, 'div', 'of-sign-field-head');
-    const nameLabel = el(doc, 'label', 'of-field-label', '公司名稱');
+    const nameLabel = el(doc, 'label', 'of-field-label', tr('office.pop.sign_name'));
     nameLabel.htmlFor = 'of-sign-name';
     const nameCounter = el(doc, 'span', 'of-sign-counter', '');
     nameHead.append(nameLabel, nameCounter);
@@ -536,7 +559,7 @@ export function createOfficePopovers(ctx) {
     nameInp.maxLength = 28;
     nameInp.required = true;
     nameInp.autocomplete = 'off';
-    nameInp.placeholder = `例如：${DEFAULT_COMPANY_SIGN.name}`;
+    nameInp.placeholder = tr('office.pop.sign_name_ph', { example: DEFAULT_COMPANY_SIGN.name });
     nameInp.dataset.signField = 'name';
     nameInp.value = state.companySignDraft.name;
     nameField.append(nameHead, nameInp);
@@ -544,7 +567,7 @@ export function createOfficePopovers(ctx) {
     // Field 2: 副標小字 (optional, maxlength 36)
     const subField = el(doc, 'div', 'of-field');
     const subHead = el(doc, 'div', 'of-sign-field-head');
-    const subLabel = el(doc, 'label', 'of-field-label', '副標小字');
+    const subLabel = el(doc, 'label', 'of-field-label', tr('office.pop.sign_sub'));
     subLabel.htmlFor = 'of-sign-subtitle';
     const subCounter = el(doc, 'span', 'of-sign-counter', '');
     subHead.append(subLabel, subCounter);
@@ -555,19 +578,19 @@ export function createOfficePopovers(ctx) {
     subInp.type = 'text';
     subInp.maxLength = 36;
     subInp.autocomplete = 'off';
-    subInp.placeholder = `選填，例如：${DEFAULT_COMPANY_SIGN.subtitle}`;
+    subInp.placeholder = tr('office.pop.sign_sub_ph', { example: DEFAULT_COMPANY_SIGN.subtitle });
     subInp.dataset.signField = 'subtitle';
     subInp.value = state.companySignDraft.subtitle;
     subField.append(subHead, subInp);
 
     // Field 3: 招牌風格 (custom createOfficeSelect)
     const styleField = el(doc, 'div', 'of-field');
-    styleField.append(el(doc, 'span', 'of-field-label', '招牌風格'));
+    styleField.append(el(doc, 'span', 'of-field-label', tr('office.pop.sign_style')));
     const styleSel = createOfficeSelect({
       id: 'of-sign-style',
       name: 'style',
-      ariaLabel: '招牌風格',
-      options: SIGN_STYLES.map((st) => ({ value: st, label: SIGN_STYLE_LABELS[st] || st })),
+      ariaLabel: tr('office.pop.sign_style'),
+      options: SIGN_STYLES.map((st) => ({ value: st, label: trMap('office.sign.style', st, SIGN_STYLE_LABELS) })),
       value: state.companySignDraft.style,
       dropUp: false,
       className: 'of-cselect-block',
@@ -585,7 +608,7 @@ export function createOfficePopovers(ctx) {
     const colorField = el(doc, 'div', 'of-field');
     const colorHead = el(doc, 'div', 'of-sign-field-head');
     const colorTag = el(doc, 'span', 'of-sign-color-tag', '');
-    colorHead.append(el(doc, 'span', 'of-field-label', '霓虹／主題色票'), colorTag);
+    colorHead.append(el(doc, 'span', 'of-field-label', tr('office.pop.sign_color')), colorTag);
     const swatchRow = el(doc, 'div', 'of-swatch-row of-sign-swatches');
     const swatchBtns = [];
     for (const item of SIGN_COLORS) {
@@ -595,7 +618,7 @@ export function createOfficePopovers(ctx) {
       sw.dataset.signField = 'color';
       sw.dataset.signVal = item.hex;
       sw.title = `${item.label} (${item.hex})`;
-      sw.setAttribute('aria-label', `招牌色票 ${item.label} ${item.hex}`);
+      sw.setAttribute('aria-label', tr('office.pop.sign_color_aria', { label: item.label, hex: item.hex }));
       sw.addEventListener('click', () => {
         state.companySignDraft.color = item.hex;
         syncSignControls();
@@ -612,11 +635,11 @@ export function createOfficePopovers(ctx) {
     fields.append(nameField, subField, styleField, colorField, errEl);
 
     const foot = el(doc, 'div', 'of-pop-foot');
-    const resetBtn = el(doc, 'button', 'of-btn of-btn-xs', '重設預設');
+    const resetBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.pop.reset_default'));
     resetBtn.type = 'button';
     resetBtn.dataset.action = 'reset-sign';
 
-    const saveBtn = el(doc, 'button', 'of-btn of-btn-gold', '儲存招牌');
+    const saveBtn = el(doc, 'button', 'of-btn of-btn-gold', tr('office.pop.save_sign'));
     saveBtn.type = 'submit';
     saveBtn.dataset.action = 'save-sign';
     foot.append(resetBtn, saveBtn);
@@ -624,11 +647,11 @@ export function createOfficePopovers(ctx) {
     function validateDraft() {
       const trimmedName = String(state.companySignDraft.name || '').trim();
       const trimmedSub = String(state.companySignDraft.subtitle || '').trim();
-      if (!trimmedName) return '公司名稱不可為空白';
-      if (trimmedName.length > 28) return '公司名稱最多 28 字';
-      if (trimmedSub.length > 36) return '副標小字最多 36 字';
+      if (!trimmedName) return tr('office.pop.sign_err_empty');
+      if (trimmedName.length > 28) return tr('office.pop.sign_err_name_len');
+      if (trimmedSub.length > 36) return tr('office.pop.sign_err_sub_len');
       if (SIGN_PATHLIKE_RE.test(trimmedName) || SIGN_PATHLIKE_RE.test(trimmedSub)) {
-        return '招牌文字不可含路徑字元（/、\\、..）';
+        return tr('office.pop.sign_err_path');
       }
       return '';
     }
@@ -707,7 +730,7 @@ export function createOfficePopovers(ctx) {
       }
       state.prefs.company_sign = normalizeCompanySignPrefs(res?.company_sign || payload);
       state.companySignDraft = { ...state.prefs.company_sign };
-      if (state.handlers.onNotice) state.handlers.onNotice('已更新公司招牌設定');
+      if (state.handlers.onNotice) state.handlers.onNotice(tr('office.pop.saved_sign'));
       signPopoverOpen = false;
       syncOverlayVisibility();
     });
@@ -811,14 +834,14 @@ export function createOfficePopovers(ctx) {
       ytIframeEl.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture');
       ytIframeEl.setAttribute('allowfullscreen', '');
       ytIframeEl.referrerPolicy = 'strict-origin-when-cross-origin';
-      ytIframeEl.title = '休息室 YouTube 電視牆';
+      ytIframeEl.title = tr('office.pop.tv_iframe_title');
       ytFrameSlot.replaceChildren(ytIframeEl);
     }
     if (mountedWallEmbedSrc !== embedSrc) {
       mountedWallEmbedSrc = embedSrc;
       ytIframeEl.src = embedSrc;
     }
-    const ytLabel = tv.playlist_id ? `YouTube · ${tv.video_id} (清單)` : `YouTube · ${tv.video_id}`;
+    const ytLabel = tv.playlist_id ? tr('office.pop.tv_label_pl', { id: tv.video_id }) : `YouTube · ${tv.video_id}`;
     if (ytTitleEl.textContent !== ytLabel) {
       ytTitleEl.textContent = ytLabel;
       ytTitleEl.title = ytLabel;
@@ -843,7 +866,7 @@ export function createOfficePopovers(ctx) {
     if (theaterLightboxOpen) closeTheaterLightbox();
     if (tvPopoverOpen) renderTvPopover();
     updateTopHudStates();
-    if (state.handlers.onNotice) state.handlers.onNotice('電視牆已切換為 Lo-Fi 待機畫面');
+    if (state.handlers.onNotice) state.handlers.onNotice(tr('office.pop.tv_off_notice'));
     return true;
   }
 
@@ -863,20 +886,20 @@ export function createOfficePopovers(ctx) {
     const titleWrap = el(doc, 'div', 'of-pop-title-inline');
     titleWrap.append(
       makeIcon(doc, 'tv', 15),
-      el(doc, 'strong', null, '休息室劇院模式'),
+      el(doc, 'strong', null, tr('office.pop.theater_title')),
       el(doc, 'span', 'of-chip', tv.video_id),
     );
     if (tv.playlist_id) {
-      titleWrap.append(el(doc, 'span', 'of-chip is-work', '播放清單'));
+      titleWrap.append(el(doc, 'span', 'of-chip is-work', tr('office.pop.playlist_chip')));
     }
 
     const headActs = el(doc, 'div', 'office-yt-lightbox-acts');
-    const cfgBtn = el(doc, 'button', 'of-btn of-btn-xs', '換片設定');
+    const cfgBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.pop.tv_change_cfg'));
     cfgBtn.type = 'button';
     cfgBtn.addEventListener('click', () => {
       openTvPopover();
     });
-    const closeBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', '關閉劇院 (Esc)');
+    const closeBtn = el(doc, 'button', 'of-btn of-btn-xs of-btn-gold', tr('office.pop.theater_close'));
     closeBtn.type = 'button';
     closeBtn.dataset.action = 'close-theater';
     closeBtn.addEventListener('click', () => {
@@ -891,7 +914,7 @@ export function createOfficePopovers(ctx) {
     theaterIframeEl.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture');
     theaterIframeEl.setAttribute('allowfullscreen', '');
     theaterIframeEl.referrerPolicy = 'strict-origin-when-cross-origin';
-    theaterIframeEl.title = '休息室 YouTube 劇院模式';
+    theaterIframeEl.title = tr('office.pop.theater_iframe_title');
     mountedTheaterEmbedSrc = embedSrc;
     theaterIframeEl.src = embedSrc;
     stage.append(theaterIframeEl);
@@ -911,13 +934,13 @@ export function createOfficePopovers(ctx) {
     const headTitle = el(doc, 'span', 'of-pop-title-inline');
     headTitle.append(
       makeIcon(doc, 'tv', 14),
-      el(doc, 'strong', null, '休息室 YouTube 電視牆'),
-      el(doc, 'span', 'of-pill ' + (isLive ? 'is-work' : 'is-idle'), isLive ? '播放中' : '待機中'),
+      el(doc, 'strong', null, tr('office.pop.tv_iframe_title')),
+      el(doc, 'span', 'of-pill ' + (isLive ? 'is-work' : 'is-idle'), isLive ? tr('office.pop.tv_playing') : tr('office.pop.tv_standby')),
     );
     const closeBtn = el(doc, 'button', 'of-icon-btn');
     closeBtn.type = 'button';
     closeBtn.dataset.action = 'close-tv';
-    closeBtn.setAttribute('aria-label', '關閉電視牆設定');
+    closeBtn.setAttribute('aria-label', tr('office.pop.tv_close'));
     closeBtn.append(makeIcon(doc, 'close', 13));
     closeBtn.addEventListener('click', () => {
       closeTvPopover({ revert: true });
@@ -933,9 +956,9 @@ export function createOfficePopovers(ctx) {
     // URL / Video ID Input
     const urlField = el(doc, 'div', 'of-field');
     const urlHead = el(doc, 'div', 'of-sign-field-head');
-    const urlLabel = el(doc, 'label', 'of-field-label', 'YouTube 網址 / 直播 / Shorts / 11 碼 ID');
+    const urlLabel = el(doc, 'label', 'of-field-label', tr('office.pop.tv_url_lbl'));
     urlLabel.htmlFor = 'of-tv-url';
-    const clearUrlBtn = el(doc, 'button', 'of-tv-clear-link', '清除');
+    const clearUrlBtn = el(doc, 'button', 'of-tv-clear-link', tr('studio.roster.clear'));
     clearUrlBtn.type = 'button';
     urlHead.append(urlLabel, clearUrlBtn);
 
@@ -946,7 +969,7 @@ export function createOfficePopovers(ctx) {
     urlInp.autocomplete = 'off';
     urlInp.spellcheck = false;
     urlInp.maxLength = 512;
-    urlInp.placeholder = '例如：https://youtu.be/jfKfPfyJRdk 或 jfKfPfyJRdk';
+    urlInp.placeholder = tr('office.pop.tv_url_ph', { example: 'https://youtu.be/jfKfPfyJRdk', id: 'jfKfPfyJRdk' });
     urlInp.dataset.tvField = 'url';
     urlInp.value = state.loungeTvDraft.url || state.loungeTvDraft.video_id || '';
 
@@ -974,22 +997,22 @@ export function createOfficePopovers(ctx) {
       doc,
       'p',
       'of-tv-privacy-note',
-      '僅採用 youtube-nocookie.com 隱私嵌入 · 待機畫面零外部連線',
+      tr('office.pop.tv_privacy'),
     );
 
     fields.append(urlField, togglesRow, errEl, privacyNote);
 
     const foot = el(doc, 'div', 'of-pop-foot of-tv-foot');
-    const offBtn = el(doc, 'button', 'of-btn of-btn-xs', '關閉待機');
+    const offBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.pop.tv_off_btn'));
     offBtn.type = 'button';
     offBtn.dataset.action = 'disable-tv';
 
     const footRight = el(doc, 'div', 'of-tv-foot-right');
-    const theaterBtn = el(doc, 'button', 'of-btn of-btn-xs', '劇院放大');
+    const theaterBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.pop.tv_theater_btn'));
     theaterBtn.type = 'button';
     theaterBtn.dataset.action = 'open-theater';
 
-    const saveBtn = el(doc, 'button', 'of-btn of-btn-gold', '套用播放');
+    const saveBtn = el(doc, 'button', 'of-btn of-btn-gold', tr('office.pop.tv_apply_btn'));
     saveBtn.type = 'submit';
     saveBtn.dataset.action = 'save-tv';
 
@@ -998,9 +1021,9 @@ export function createOfficePopovers(ctx) {
 
     function syncTvControls(showErr = false) {
       const parsed = parseYouTubeTargetClient(urlInp.value);
-      enableToggleBtn.textContent = state.loungeTvDraft.enabled ? '開啟播放：開' : '待機畫面：關';
+      enableToggleBtn.textContent = state.loungeTvDraft.enabled ? tr('office.pop.tv_enable_on') : tr('office.pop.tv_enable_off');
       enableToggleBtn.setAttribute('aria-pressed', String(Boolean(state.loungeTvDraft.enabled)));
-      muteToggleBtn.textContent = state.loungeTvDraft.muted ? '預設靜音：開' : '預設靜音：關';
+      muteToggleBtn.textContent = state.loungeTvDraft.muted ? tr('office.pop.tv_mute_on') : tr('office.pop.tv_mute_off');
       muteToggleBtn.setAttribute('aria-pressed', String(Boolean(state.loungeTvDraft.muted)));
 
       if (!parsed.ok) {
@@ -1014,11 +1037,11 @@ export function createOfficePopovers(ctx) {
         errEl.hidden = true;
         if (parsed.videoId) {
           parsedMeta.textContent = parsed.playlistId
-            ? `已解析影片 ID：${parsed.videoId} · 清單：${parsed.playlistId.slice(0, 14)}…`
-            : `已解析影片 ID：${parsed.videoId}`;
+            ? tr('office.pop.tv_parsed_pl', { vid: parsed.videoId, pl: parsed.playlistId.slice(0, 14) })
+            : tr('office.pop.tv_parsed', { vid: parsed.videoId });
           parsedMeta.hidden = false;
         } else {
-          parsedMeta.textContent = '目前為空白（顯示 Lo-Fi 待機畫面）';
+          parsedMeta.textContent = tr('office.pop.tv_empty_meta');
           parsedMeta.hidden = false;
         }
       }
@@ -1075,7 +1098,7 @@ export function createOfficePopovers(ctx) {
         return;
       }
       if (openTheaterAfter && !parsed.videoId) {
-        errEl.textContent = '請先輸入有效的 YouTube 影片網址或 ID 再開啟劇院模式';
+        errEl.textContent = tr('office.pop.tv_need_url');
         errEl.hidden = false;
         urlInp.focus();
         return;
@@ -1114,8 +1137,8 @@ export function createOfficePopovers(ctx) {
       if (state.handlers.onNotice) {
         state.handlers.onNotice(
           state.prefs.lounge_tv.enabled && state.prefs.lounge_tv.video_id
-            ? `休息室電視牆已開始播放（${state.prefs.lounge_tv.video_id}）`
-            : '已更新休息室電視牆設定',
+            ? tr('office.pop.tv_started', { vid: state.prefs.lounge_tv.video_id })
+            : tr('office.pop.tv_saved'),
         );
       }
     }
@@ -1150,10 +1173,10 @@ export function createOfficePopovers(ctx) {
     audioPopEl.replaceChildren();
 
     const head = el(doc, 'div', 'of-pop-head');
-    head.append(el(doc, 'strong', null, '辦公室音效與 Lo-Fi BGM'));
+    head.append(el(doc, 'strong', null, tr('office.pop.audio_title')));
     const closeBtn = el(doc, 'button', 'of-icon-btn');
     closeBtn.type = 'button';
-    closeBtn.setAttribute('aria-label', '關閉音效設定');
+    closeBtn.setAttribute('aria-label', tr('office.pop.audio_close'));
     closeBtn.append(makeIcon(doc, 'close', 13));
     closeBtn.addEventListener('click', () => {
       state.audioPopoverOpen = false;
@@ -1177,7 +1200,7 @@ export function createOfficePopovers(ctx) {
 
     // SFX Toggle + Slider
     const sfxRow = el(doc, 'div', 'of-audio-row');
-    const sfxToggle = el(doc, 'button', 'of-btn of-btn-xs', state.prefs.audio.sfx_enabled ? '音效 SFX：開' : '音效 SFX：關');
+    const sfxToggle = el(doc, 'button', 'of-btn of-btn-xs', state.prefs.audio.sfx_enabled ? tr('office.pop.sfx_on') : tr('office.pop.sfx_off'));
     sfxToggle.type = 'button';
     sfxToggle.dataset.control = 'sfx-toggle';
     sfxToggle.setAttribute('aria-pressed', String(state.prefs.audio.sfx_enabled));
@@ -1188,7 +1211,7 @@ export function createOfficePopovers(ctx) {
       renderAudioPopover();
     });
 
-    const testBtn = el(doc, 'button', 'of-btn of-btn-xs', '試聽');
+    const testBtn = el(doc, 'button', 'of-btn of-btn-xs', tr('office.pop.sfx_test'));
     testBtn.type = 'button';
     testBtn.addEventListener('click', () => {
       audio.unlock();
@@ -1204,7 +1227,7 @@ export function createOfficePopovers(ctx) {
     sfxSlider.min = '0';
     sfxSlider.max = '100';
     sfxSlider.value = String(Math.round(state.prefs.audio.sfx_volume * 100));
-    sfxSlider.setAttribute('aria-label', '音效音量');
+    sfxSlider.setAttribute('aria-label', tr('office.pop.sfx_vol_aria'));
     sfxSlider.addEventListener('input', () => {
       state.prefs.audio.sfx_volume = Number(sfxSlider.value) / 100;
       audio.setConfig({ sfxVolume: state.prefs.audio.sfx_volume });
@@ -1213,7 +1236,7 @@ export function createOfficePopovers(ctx) {
 
     // BGM Toggle + Slider
     const bgmRow = el(doc, 'div', 'of-audio-row');
-    const bgmToggle = el(doc, 'button', 'of-btn of-btn-xs', state.prefs.audio.bgm_enabled ? 'Lo-Fi BGM：開' : 'Lo-Fi BGM：關');
+    const bgmToggle = el(doc, 'button', 'of-btn of-btn-xs', state.prefs.audio.bgm_enabled ? tr('office.pop.bgm_on') : tr('office.pop.bgm_off'));
     bgmToggle.type = 'button';
     bgmToggle.dataset.control = 'bgm-toggle';
     bgmToggle.setAttribute('aria-pressed', String(state.prefs.audio.bgm_enabled));
@@ -1222,14 +1245,14 @@ export function createOfficePopovers(ctx) {
       saveAudioState();
       renderAudioPopover();
     });
-    bgmRow.append(bgmToggle, el(doc, 'span', 'of-muted', '純本機合成 · 預設靜音'));
+    bgmRow.append(bgmToggle, el(doc, 'span', 'of-muted', tr('office.pop.bgm_note')));
 
     const bgmSlider = el(doc, 'input', 'of-slider');
     bgmSlider.type = 'range';
     bgmSlider.min = '0';
     bgmSlider.max = '100';
     bgmSlider.value = String(Math.round(state.prefs.audio.bgm_volume * 100));
-    bgmSlider.setAttribute('aria-label', 'Lo-Fi BGM 音量');
+    bgmSlider.setAttribute('aria-label', tr('office.pop.bgm_vol_aria'));
     bgmSlider.addEventListener('input', () => {
       state.prefs.audio.bgm_volume = Number(bgmSlider.value) / 100;
       audio.setConfig({ bgmVolume: state.prefs.audio.bgm_volume });
@@ -1318,7 +1341,7 @@ export function createOfficePopovers(ctx) {
     if (!divergenceOpen || !divergenceDom) return;
 
     const verdict = divergenceMode === 'worldline' && !rolling ? rateDivergence(reading) : null;
-    const gate = Boolean(verdict && verdict.isSteinsGate);
+    const gate = Boolean(verdict && verdict.isTargetMatch);
     // The filament glow breathes in twelve steps a second; a still meter repaints only when a digit changes
     const breathStep = still ? 0 : Math.floor(performance.now() / 83) % 48;
     const paintKey = `${reading}|${gate}|${breathStep}`;
@@ -1338,24 +1361,25 @@ export function createOfficePopovers(ctx) {
     const card = el(doc, 'div', 'of-dm-card');
     card.tabIndex = -1; // takes focus on open, so Tab starts inside the modal
     const head = el(doc, 'div', 'of-dm-head');
-    const kicker = el(doc, 'span', 'of-dm-kicker', DM_KICKERS.time);
+    const kicker = el(doc, 'span', 'of-dm-kicker', tr('office.dm.kicker.time'));
     const closeBtn = el(doc, 'button', 'of-dm-close');
     closeBtn.type = 'button';
     closeBtn.dataset.action = 'close-divergence';
-    closeBtn.setAttribute('aria-label', '關閉世界線探測儀');
+    closeBtn.setAttribute('aria-label', tr('office.dm.close_aria'));
     closeBtn.append(makeIcon(doc, 'close', 13));
     closeBtn.addEventListener('click', () => {
       closeDivergenceMeter();
       syncOverlayVisibility();
     });
-    head.append(el(doc, 'strong', 'of-dm-brand', 'FGL // 世界線探測儀'), kicker, closeBtn);
+    head.append(el(doc, 'strong', 'of-dm-brand', getLang() === 'en' ? `STUDIO // ${tr('office.render.dm_tag')}` : 'STUDIO // 輝光管時鐘'), kicker, closeBtn);
 
     const tabRow = el(doc, 'div', 'of-dm-tabs');
     tabRow.setAttribute('role', 'tablist');
-    tabRow.setAttribute('aria-label', '顯示模式');
+    tabRow.setAttribute('aria-label', tr('office.dm.mode_aria'));
     const tabs = {};
     for (const mode of ['time', 'worldline']) {
-      const tab = el(doc, 'button', 'of-dm-tab', DM_MODE_LABELS[mode]);
+      const label = tr(`office.dm.mode.${mode}`, null, DM_MODE_LABELS[mode]);
+      const tab = el(doc, 'button', 'of-dm-tab', label);
       tab.type = 'button';
       tab.dataset.dmMode = mode;
       tab.setAttribute('role', 'tab');
@@ -1377,12 +1401,12 @@ export function createOfficePopovers(ctx) {
       return { box, value };
     };
     const cells = {
-      date: cell('date', '當地日期'),
-      clock: cell('clock', '當地時間'),
-      reading: cell('reading', '觀測讀數'),
-      target: cell('target', '收束目標'),
-      error: cell('error', '觀測誤差'),
-      score: cell('score', '命運指數'),
+      date: cell('date', tr('office.dm.cell.date')),
+      clock: cell('clock', tr('office.dm.cell.clock')),
+      reading: cell('reading', tr('office.dm.cell.reading')),
+      target: cell('target', tr('office.dm.cell.target')),
+      error: cell('error', tr('office.dm.cell.error')),
+      score: cell('score', tr('office.dm.cell.score')),
     };
     const readout = el(doc, 'div', 'of-dm-readout');
     readout.append(...Object.values(cells).map((c) => c.box));
@@ -1397,29 +1421,22 @@ export function createOfficePopovers(ctx) {
     verdictBox.append(verdictLabel, verdictText);
 
     const actions = el(doc, 'div', 'of-dm-actions');
-    const rescanBtn = el(doc, 'button', 'of-dm-btn', '重新觀測世界線');
+    const rescanBtn = el(doc, 'button', 'of-dm-btn', tr('office.dm.rescan', null, '重新校準訊號'));
     rescanBtn.type = 'button';
     rescanBtn.dataset.action = 'divergence-rescan';
     rescanBtn.addEventListener('click', () => {
       observeDivergence(sampleDivergenceReading());
       tickDivergenceMeter();
     });
-    const gateBtn = el(doc, 'button', 'of-dm-btn of-dm-btn-gate', `收束至 ${DIVERGENCE_TARGET}`);
+    const gateBtn = el(doc, 'button', 'of-dm-btn of-dm-btn-gate', tr('office.dm.gate', { target: DIVERGENCE_TARGET }, `對齊基準 ${DIVERGENCE_TARGET}`));
     gateBtn.type = 'button';
     gateBtn.dataset.action = 'divergence-gate';
-    gateBtn.title = '直達 Steins;Gate 世界線';
+    gateBtn.title = tr('office.dm.gate_title');
     gateBtn.addEventListener('click', () => {
       observeDivergence(DIVERGENCE_TARGET);
       tickDivergenceMeter();
     });
-    // Plain link, opened by the user only: the office itself never requests the site
-    const siteLink = el(doc, 'a', 'of-dm-link');
-    siteLink.href = DIVERGENCE_SITE_URL;
-    siteLink.target = '_blank';
-    siteLink.rel = 'noopener noreferrer';
-    siteLink.dataset.action = 'divergence-site';
-    siteLink.append(el(doc, 'span', null, '開啟 FGL 世界線探測儀網站'), makeIcon(doc, 'external', 13));
-    actions.append(rescanBtn, gateBtn, siteLink);
+    actions.append(rescanBtn, gateBtn);
 
     card.append(head, tabRow, stage, readout, verdictBox, actions);
     divergencePopEl.replaceChildren(card);
@@ -1432,9 +1449,9 @@ export function createOfficePopovers(ctx) {
     dom.card.dataset.mode = divergenceMode;
     dom.card.dataset.reading = reading;
     dom.card.dataset.rolling = String(rolling);
-    dom.card.dataset.gate = String(Boolean(verdict && verdict.isSteinsGate));
-    dom.kicker.textContent = DM_KICKERS[divergenceMode];
-    dom.canvas.setAttribute('aria-label', isTime ? `目前時間 ${reading}` : `世界線變動率 ${reading}`);
+    dom.card.dataset.gate = String(Boolean(verdict && verdict.isTargetMatch));
+    dom.kicker.textContent = tr(`office.dm.kicker.${divergenceMode}`, null, DM_KICKERS[divergenceMode]);
+    dom.canvas.setAttribute('aria-label', isTime ? tr('office.dm.canvas_time', { reading }) : tr('office.dm.canvas_wl', { reading }));
     for (const mode of ['time', 'worldline']) {
       dom.tabs[mode].setAttribute('aria-selected', String(mode === divergenceMode));
     }
@@ -1446,20 +1463,20 @@ export function createOfficePopovers(ctx) {
     if (isTime) {
       let dateText = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')}`;
       try {
-        dateText = new Intl.DateTimeFormat('zh-TW', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' }).format(now);
+        dateText = new Intl.DateTimeFormat(getLang() === 'en' ? 'en-US' : 'zh-TW', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' }).format(now);
       } catch { /* keep the numeric date */ }
       dom.cells.date.value.textContent = dateText;
       dom.cells.clock.value.textContent = `${reading.slice(2, 4)}:${reading.slice(4, 6)}:${reading.slice(6, 8)} LOCAL`;
       return;
     }
-    dom.cells.reading.value.textContent = rolling ? '觀測中…' : reading;
+    dom.cells.reading.value.textContent = rolling ? tr('office.dm.rolling') : reading;
     dom.cells.error.value.textContent = verdict ? verdict.distance.toFixed(6) : '—';
     dom.cells.score.value.textContent = verdict ? `${verdict.score} / 100` : '—';
-    dom.verdictLabel.textContent = verdict ? verdict.label : '觀測中';
-    dom.verdictTitle.textContent = verdict ? verdict.title : '此刻的可能性，正在被觀測。';
+    dom.verdictLabel.textContent = verdict ? verdict.label : tr('office.dm.rolling_short');
+    dom.verdictTitle.textContent = verdict ? verdict.title : tr('office.dm.rolling_title');
     dom.verdictCopy.textContent = verdict
       ? verdict.copy
-      : `每次觀測都會產生新讀數；越接近 ${DIVERGENCE_TARGET}，命運指數越高。`;
+      : tr('office.dm.rolling_copy', { target: DIVERGENCE_TARGET });
   }
 
   // Eight IN-14 style Nixie tubes on a dark metal base with an amber perfboard, drawn in canvas so the glow can be
@@ -1516,9 +1533,9 @@ export function createOfficePopovers(ctx) {
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillStyle = '#77766f';
-    g.fillText('DIVERGENCE METER', 34, 178);
+    g.fillText('NIXIE CHRONOMETER', 34, 178);
     g.textAlign = 'right';
-    g.fillText('FGL // IN-14 x 8', DM_W - 34, 178);
+    g.fillText('STUDIO // IN-14 x 8', DM_W - 34, 178);
 
     const x0 = (DM_W - (DM_TUBE_W * 8 + DM_TUBE_GAP * 7)) / 2;
     const r = DM_TUBE_W / 2;

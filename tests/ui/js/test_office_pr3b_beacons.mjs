@@ -46,7 +46,7 @@ const RENDER_SRC = readFileSync(resolve(STATIC_DIR, 'office/office-render.js'), 
 const VIEW_SRC = readOfficeViewFamily();
 const BP = BUILTIN_BLUEPRINTS['software-factory'];
 
-// The 23 delivered art files plus the divergence meter side table (day / night), pinned byte-for-byte:
+// The 23 delivered original art files, pinned byte-for-byte:
 // [path under assets/office, width, height, sha256]
 const ART_FILES = [
   ['props/pod_desk_south_day.png', 184, 100, '24c96881b21c887a8136f29d9d3233e233e319971bb75fc1eaf8c455fa557eea'],
@@ -74,8 +74,6 @@ const ART_FILES = [
   ['props/plaque_compact_night.png', 132, 28, '697fa9a01364af76bdeb314105e7cb71ff137c163b118e0cae4058e960bb7843'],
   ['props/plaque_wide_day.png', 176, 28, '8e2bffdb4f226f66e1e54392c6129dfc80506a81e23d79230d70935a44b58343'],
   ['props/plaque_wide_night.png', 176, 28, 'c21845f263416a2101788ad3e1f24256036d67fa3a867a5b46e31b7b36888fb4'],
-  ['props/divergence_table_day.png', 96, 84, '5aa7751f84af4cd7075ecab788f14f07e98befe3b0875140d1381a4c521994cc'],
-  ['props/divergence_table_night.png', 96, 84, 'd40c2186227d721176b0b81b70835436584b71b3effec419d071f799e061a6af'],
 ];
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -223,8 +221,8 @@ const identityCam = () => createCameraState({ worldW: 2240, worldH: 1472, viewW:
 // What the F key gives on a 1440x900 window: the whole floor at roughly half scale
 const panoramaCam = () => createCameraState({ worldW: 2240, worldH: 1472, viewW: 1404, viewH: 772, x: 1120, y: 736, zoom: 0.5 });
 
-test('PR-3B art: all 25 delivered PNGs sit at their target paths, byte-identical to the delivery, at native size', () => {
-  assert.equal(ART_FILES.length, 25);
+test('PR-3B art: all 23 delivered original PNGs sit at their target paths, byte-identical to the delivery, at native size', () => {
+  assert.equal(ART_FILES.length, 23);
   for (const [rel, w, h, sha] of ART_FILES) {
     const buf = readFileSync(resolve(ASSETS_OFFICE_DIR, rel));
     assert.equal(buf.subarray(0, 8).equals(PNG_SIG), true, `${rel} must have a valid PNG header`);

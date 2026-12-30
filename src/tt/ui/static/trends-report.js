@@ -11,6 +11,7 @@ import {
   selectRequirementMembers,
 } from './requirement-view.js';
 import { captureScrollState } from './scroll-guard.js';
+import { getLang, localizeApiError, stageLabel, stateLabel, t as tr } from './i18n.js';
 
 const TRENDS_VOLATILE_KEY = /^(?:generated_at|data_rev|now)$/;
 
@@ -108,9 +109,15 @@ export function parsePrOrderNum(prOrder) {
   return parseReqOrderNum(prOrder);
 }
 
+function trendStateLabel(st) {
+  if (st === 'closed') return tr('trends.state.closed');
+  if (getLang() !== 'en') return STATE_ZH[st] || st;
+  return stateLabel(st);
+}
+
 export function formatDeltaBadge(deltaObj, { isRate = false } = {}) {
   if (!deltaObj || typeof deltaObj !== 'object' || deltaObj.previous == null) {
-    return { text: '全期統計', tone: 'neutral', title: '全部區間無前段可對比' };
+    return { text: tr('trends.delta.all_text'), tone: 'neutral', title: tr('trends.delta.all_title') };
   }
   const cur = Number(deltaObj.current) || 0;
   const prev = Number(deltaObj.previous) || 0;
@@ -120,19 +127,19 @@ export function formatDeltaBadge(deltaObj, { isRate = false } = {}) {
 
   if (prev === 0) {
     if (cur === 0) {
-      return { text: '前段 0 · 持平', tone: 'flat', title: '前段同長度區間為 0，本期亦為 0' };
+      return { text: tr('trends.delta.zero_flat_text'), tone: 'flat', title: tr('trends.delta.zero_flat_title') };
     }
     return {
-      text: `前段 0 · 新增 +${fmtVal(cur)}`,
+      text: tr('trends.delta.zero_up_text', { val: fmtVal(cur) }),
       tone: 'up',
-      title: `前段同長度區間為 0，本期新增 ${fmtVal(cur)}`,
+      title: tr('trends.delta.zero_up_title', { val: fmtVal(cur) }),
     };
   }
   if (diff === 0) {
     return {
-      text: `持平（前段 ${fmtVal(prev)}）`,
+      text: tr('trends.delta.flat_text', { prev: fmtVal(prev) }),
       tone: 'flat',
-      title: `與前段同長度區間（${fmtVal(prev)}）持平`,
+      title: tr('trends.delta.flat_title', { prev: fmtVal(prev) }),
     };
   }
   const sign = diff > 0 ? '+' : '';
@@ -140,9 +147,9 @@ export function formatDeltaBadge(deltaObj, { isRate = false } = {}) {
     ? ` (${sign}${Math.round(pct)}%)`
     : '';
   return {
-    text: `${sign}${fmtVal(diff)}${pctStr} 較前段`,
+    text: tr('trends.delta.change_text', { sign, diff: fmtVal(diff), pct: pctStr }),
     tone: diff > 0 ? 'up' : 'down',
-    title: `前段同長度區間：${fmtVal(prev)}`,
+    title: tr('trends.delta.change_title', { prev: fmtVal(prev) }),
   };
 }
 
@@ -298,14 +305,14 @@ function buildTrendChart(doc, data, { compact = false } = {}) {
   const head = el(doc, 'div', 'tr-panel-head');
   const titleWrap = el(doc, 'div', 'tr-panel-title-wrap');
   titleWrap.append(
-    el(doc, 'h3', 'tr-panel-title', gran === 'week' ? '每週開發交付趨勢' : '每日開發交付趨勢'),
-    el(doc, 'span', 'tr-panel-sub', gran === 'week' ? '依週分桶 · 滑鼠懸停或鍵盤聚焦看各專案明細' : '依本機日界線分桶 · 滑鼠懸停或鍵盤聚焦看各專案明細'),
+    el(doc, 'h3', 'tr-panel-title', tr(gran === 'week' ? 'trends.chart.title_week' : 'trends.chart.title_day')),
+    el(doc, 'span', 'tr-panel-sub', tr(gran === 'week' ? 'trends.chart.sub_week' : 'trends.chart.sub_day')),
   );
   const legend = el(doc, 'div', 'tr-legend');
   const legPr = el(doc, 'span', 'tr-legend-item');
-  legPr.append(el(doc, 'span', 'tr-swatch is-pr'), el(doc, 'span', null, '具 PR 編號交付'));
+  legPr.append(el(doc, 'span', 'tr-swatch is-pr'), el(doc, 'span', null, tr('trends.chart.leg_pr')));
   const legLocal = el(doc, 'span', 'tr-legend-item');
-  legLocal.append(el(doc, 'span', 'tr-swatch is-local'), el(doc, 'span', null, '本機／無 PR 交付'));
+  legLocal.append(el(doc, 'span', 'tr-swatch is-local'), el(doc, 'span', null, tr('trends.chart.leg_local')));
   legend.append(legPr, legLocal);
   head.append(titleWrap, legend);
   wrap.append(head);
@@ -316,7 +323,7 @@ function buildTrendChart(doc, data, { compact = false } = {}) {
   tooltip.hidden = true;
 
   if (series.length === 0) {
-    stage.append(el(doc, 'p', 'tr-empty-note', '此區間尚無交付資料。'));
+    stage.append(el(doc, 'p', 'tr-empty-note', tr('trends.chart.empty')));
     wrap.append(stage);
     return wrap;
   }
@@ -338,7 +345,7 @@ function buildTrendChart(doc, data, { compact = false } = {}) {
     class: 'tr-svg',
     viewBox: `0 0 ${vbW} ${vbH}`,
     role: 'img',
-    'aria-label': '開發交付趨勢長條圖',
+    'aria-label': tr('trends.chart.svg_aria'),
   });
 
   // Horizontal grid lines + Y-axis labels
@@ -379,27 +386,27 @@ function buildTrendChart(doc, data, { compact = false } = {}) {
     const stats = el(doc, 'div', 'tr-tip-stats');
     const rowPr = el(doc, 'div', 'tr-tip-row');
     rowPr.append(
-      el(doc, 'span', 'tr-tip-lbl', '具 PR 交付（去重）'),
-      el(doc, 'strong', 'tr-tip-val is-pr mono', `${bucket.pr_count || 0} PR`),
+      el(doc, 'span', 'tr-tip-lbl', tr('trends.tip.pr_dedup')),
+      el(doc, 'strong', 'tr-tip-val is-pr mono', tr('trends.tip.pr_val', { n: bucket.pr_count || 0 })),
     );
     stats.append(rowPr);
     if ((bucket.pr_task_count || 0) > (bucket.pr_count || 0)) {
       const rowPrTask = el(doc, 'div', 'tr-tip-row is-sub');
       rowPrTask.append(
-        el(doc, 'span', 'tr-tip-lbl', '關聯 PR 任務數'),
-        el(doc, 'span', 'tr-tip-val mono', `${bucket.pr_task_count} 筆`),
+        el(doc, 'span', 'tr-tip-lbl', tr('trends.tip.pr_tasks')),
+        el(doc, 'span', 'tr-tip-val mono', tr('trends.tip.count_unit', { n: bucket.pr_task_count })),
       );
       stats.append(rowPrTask);
     }
     const rowLocal = el(doc, 'div', 'tr-tip-row');
     rowLocal.append(
-      el(doc, 'span', 'tr-tip-lbl', '本機無 PR 交付'),
-      el(doc, 'strong', 'tr-tip-val mono', `${bucket.local_delivered || 0} 筆`),
+      el(doc, 'span', 'tr-tip-lbl', tr('trends.tip.no_pr')),
+      el(doc, 'strong', 'tr-tip-val mono', tr('trends.tip.count_unit', { n: bucket.local_delivered || 0 })),
     );
     const rowTot = el(doc, 'div', 'tr-tip-row is-total');
     rowTot.append(
-      el(doc, 'span', 'tr-tip-lbl', '總交付任務'),
-      el(doc, 'strong', 'tr-tip-val mono', `${bucket.total_delivered || 0} 筆`),
+      el(doc, 'span', 'tr-tip-lbl', tr('trends.tip.total')),
+      el(doc, 'strong', 'tr-tip-val mono', tr('trends.tip.count_unit', { n: bucket.total_delivered || 0 })),
     );
     stats.append(rowLocal, rowTot);
     tooltip.append(stats);
@@ -407,13 +414,13 @@ function buildTrendChart(doc, data, { compact = false } = {}) {
     const tops = Array.isArray(bucket.top_projects) ? bucket.top_projects : [];
     if (tops.length > 0) {
       const projWrap = el(doc, 'div', 'tr-tip-projs');
-      projWrap.append(el(doc, 'div', 'tr-tip-sec', '當期主要專案'));
+      projWrap.append(el(doc, 'div', 'tr-tip-sec', tr('trends.tip.top_projs')));
       for (const tp of tops.slice(0, 4)) {
         const prow = el(doc, 'div', 'tr-tip-proj');
         const prPart = tp.pr_count > 0 ? `${tp.pr_count} PR · ` : '';
         prow.append(
           el(doc, 'span', 'tr-tip-pname', tp.project),
-          el(doc, 'span', 'tr-tip-pnum mono', `${prPart}${tp.delivered_tasks} 筆`),
+          el(doc, 'span', 'tr-tip-pnum mono', `${prPart}${tr('trends.tip.count_unit', { n: tp.delivered_tasks })}`),
         );
         projWrap.append(prow);
       }
@@ -464,7 +471,7 @@ function buildTrendChart(doc, data, { compact = false } = {}) {
       class: 'tr-bar-col',
       tabindex: '0',
       role: 'button',
-      'aria-label': `${b.date}：具 PR ${b.pr_count || 0} 個，本機交付 ${localCnt} 筆，總交付 ${totalCnt} 筆`,
+      'aria-label': tr('trends.bar.aria', { date: b.date, pr: b.pr_count || 0, local: localCnt, total: totalCnt }),
       'data-bucket-date': b.date,
     });
 
@@ -574,7 +581,7 @@ function buildSplitGroupBox(doc, group, uiState, handlers) {
   const left = el(doc, 'div', 'tr-group-head-left');
   left.append(
     makeChevron(doc, 'tr-chev'),
-    el(doc, 'span', 'tr-group-tag', group.source === 'formal' ? '需求群組' : '原始需求'),
+    el(doc, 'span', 'tr-group-tag', tr(group.source === 'formal' ? 'trends.group.formal' : 'trends.group.split')),
     el(doc, 'strong', 'tr-group-title', group.title || group.group_id),
   );
 
@@ -583,7 +590,7 @@ function buildSplitGroupBox(doc, group, uiState, handlers) {
   const miniFill = el(doc, 'span', 'tr-mini-bar-fill');
   miniFill.style.width = `${pct}%`;
   miniBar.append(miniFill);
-  const progBase = formatCompletionLabel(prog.closed, prog.total) || `已完成 ${prog.closed}/${prog.total}`;
+  const progBase = formatCompletionLabel(prog.closed, prog.total) || tr('req.completed', { done: prog.closed, total: prog.total });
   const progLabel = progBase + (prog.pr_count > 0 ? ` · ${prog.pr_count} PR` : '');
   right.append(miniBar, el(doc, 'span', 'tr-group-prog mono', progLabel));
 
@@ -617,10 +624,10 @@ function buildSplitGroupBox(doc, group, uiState, handlers) {
       const rowRight = el(doc, 'div', 'tr-pr-right');
       if (item.merge_sha) rowRight.append(el(doc, 'span', 'tr-sha mono', item.merge_sha));
       if (item.stage && item.state !== 'closed') {
-        rowRight.append(el(doc, 'span', `tr-stage is-${item.stage}`, STAGE_ZH[item.stage] || item.stage));
+        rowRight.append(el(doc, 'span', `tr-stage is-${item.stage}`, stageLabel(item.stage) || STAGE_ZH[item.stage] || item.stage));
       }
       rowRight.append(
-        el(doc, 'span', `tr-state is-${item.state}`, STATE_ZH[item.state] || item.state),
+        el(doc, 'span', `tr-state is-${item.state}`, trendStateLabel(item.state)),
         el(doc, 'span', 'tr-pr-time mono', formatShortDate(item.updated_at)),
       );
       rowTop.append(rowLeft, rowRight);
@@ -628,7 +635,7 @@ function buildSplitGroupBox(doc, group, uiState, handlers) {
 
       if (item.split_rationale) {
         const rat = el(doc, 'p', 'tr-pr-rationale');
-        rat.append(el(doc, 'span', 'tr-pr-rat-lbl', '拆單理由：'), el(doc, 'span', null, item.split_rationale));
+        rat.append(el(doc, 'span', 'tr-pr-rat-lbl', tr('board.split_rationale_prefix')), el(doc, 'span', null, item.split_rationale));
         li.append(rat);
       }
       list.append(li);
@@ -646,14 +653,14 @@ function buildProjectsTable(doc, data, uiState, handlers) {
   const head = el(doc, 'div', 'tr-panel-head');
   const titleWrap = el(doc, 'div', 'tr-panel-title-wrap');
   titleWrap.append(
-    el(doc, 'h3', 'tr-panel-title', '各專案 PR 數與產出對照'),
-    el(doc, 'span', 'tr-panel-sub', '點選專案展開「原始需求 → 拆分 PR 清單」與獨立交付紀錄'),
+    el(doc, 'h3', 'tr-panel-title', tr('trends.projects.title')),
+    el(doc, 'span', 'tr-panel-sub', tr('trends.projects.sub')),
   );
-  head.append(titleWrap, el(doc, 'span', 'tr-count-badge mono', `${projects.length} 個專案`));
+  head.append(titleWrap, el(doc, 'span', 'tr-count-badge mono', tr('trends.projects.count', { n: projects.length })));
   wrap.append(head);
 
   if (projects.length === 0) {
-    wrap.append(el(doc, 'p', 'tr-empty-note', '此篩選條件下尚無專案交付或進行中任務。'));
+    wrap.append(el(doc, 'p', 'tr-empty-note', tr('trends.projects.empty')));
     return wrap;
   }
 
@@ -667,12 +674,12 @@ function buildProjectsTable(doc, data, uiState, handlers) {
   const hdr = el(doc, 'div', 'tr-proj-hdr');
   hdr.setAttribute('aria-hidden', 'true');
   hdr.append(
-    el(doc, 'span', null, '專案'),
-    el(doc, 'span', null, '產出結構（PR / 本機）'),
-    el(doc, 'span', 'tr-col-num', 'PR 數'),
-    el(doc, 'span', 'tr-col-num', '總完成'),
-    el(doc, 'span', 'tr-col-num', '進行 / 待拍板'),
-    el(doc, 'span', 'tr-col-num', '最近交付'),
+    el(doc, 'span', null, tr('trends.projects.col_project')),
+    el(doc, 'span', null, tr('trends.projects.col_output')),
+    el(doc, 'span', 'tr-col-num', tr('trends.projects.col_pr')),
+    el(doc, 'span', 'tr-col-num', tr('trends.projects.col_done')),
+    el(doc, 'span', 'tr-col-num', tr('trends.projects.col_wip')),
+    el(doc, 'span', 'tr-col-num', tr('trends.projects.col_last')),
   );
   list.append(hdr);
 
@@ -697,7 +704,7 @@ function buildProjectsTable(doc, data, uiState, handlers) {
       nameStack.append(el(doc, 'span', 'tr-proj-slug mono', p.project));
     }
     if ((p.groups || []).length > 0) {
-      nameStack.append(el(doc, 'span', 'tr-proj-grp-pill mono', `${p.groups.length} 組拆單`));
+      nameStack.append(el(doc, 'span', 'tr-proj-grp-pill mono', tr('trends.projects.groups_pill', { n: p.groups.length })));
     }
     nameCell.append(nameStack);
 
@@ -725,9 +732,9 @@ function buildProjectsTable(doc, data, uiState, handlers) {
     const delivCell = el(doc, 'div', 'tr-col-num mono');
     delivCell.append(el(doc, 'strong', null, String(p.delivered_tasks || 0)));
     if ((p.local_delivered_tasks || 0) > 0 && (p.pr_count || 0) > 0) {
-      delivCell.append(el(doc, 'small', 'tr-sub-num', `含本機 ${p.local_delivered_tasks}`));
+      delivCell.append(el(doc, 'small', 'tr-sub-num', tr('trends.projects.incl_local', { n: p.local_delivered_tasks })));
     } else if ((p.local_delivered_tasks || 0) > 0) {
-      delivCell.append(el(doc, 'small', 'tr-sub-num', '本機交付'));
+      delivCell.append(el(doc, 'small', 'tr-sub-num', tr('trends.projects.local_only')));
     }
 
     const wipCell = el(doc, 'div', 'tr-col-num tr-wip-cell mono');
@@ -750,7 +757,7 @@ function buildProjectsTable(doc, data, uiState, handlers) {
 
       if (groups.length > 0) {
         const gSec = el(doc, 'div', 'tr-detail-section');
-        gSec.append(el(doc, 'h4', 'tr-detail-head', `原始需求與拆分 PR（${groups.length} 組）`));
+        gSec.append(el(doc, 'h4', 'tr-detail-head', tr('trends.projects.detail_groups', { n: groups.length })));
         for (const g of groups) {
           gSec.append(buildSplitGroupBox(doc, g, uiState, handlers));
         }
@@ -760,8 +767,10 @@ function buildProjectsTable(doc, data, uiState, handlers) {
       if (standalone.length > 0) {
         const sSec = el(doc, 'div', 'tr-detail-section');
         const totalStand = Number(p.standalone_total) || standalone.length;
-        const capNote = totalStand > standalone.length ? `顯示最新 ${standalone.length} / 共 ${totalStand} 筆` : `${totalStand} 筆`;
-        sSec.append(el(doc, 'h4', 'tr-detail-head', `獨立交付與單飛任務（${capNote}）`));
+        const capNote = totalStand > standalone.length
+          ? tr('trends.projects.standalone_cap', { shown: standalone.length, total: totalStand })
+          : tr('trends.projects.standalone_count', { total: totalStand });
+        sSec.append(el(doc, 'h4', 'tr-detail-head', tr('trends.projects.detail_standalone', { note: capNote })));
         const sList = el(doc, 'ul', 'tr-pr-list is-standalone');
         for (const item of standalone) {
           const li = el(doc, 'li', `tr-pr-item${item.state === 'closed' ? ' is-closed' : ''}`);
@@ -769,7 +778,7 @@ function buildProjectsTable(doc, data, uiState, handlers) {
           const rowTop = el(doc, 'div', 'tr-pr-row');
           const rowLeft = el(doc, 'div', 'tr-pr-left');
           if (item.pr) rowLeft.append(el(doc, 'span', 'tr-pr-num mono', `#${item.pr}`));
-          else rowLeft.append(el(doc, 'span', 'tr-local-tag', '本機'));
+          else rowLeft.append(el(doc, 'span', 'tr-local-tag', tr('trends.projects.local_tag')));
           const titleNode = handlers.onOpenTask
             ? el(doc, 'button', 'tr-pr-link', item.title || item.id)
             : el(doc, 'span', 'tr-pr-title', item.title || item.id);
@@ -781,7 +790,7 @@ function buildProjectsTable(doc, data, uiState, handlers) {
           const rowRight = el(doc, 'div', 'tr-pr-right');
           if (item.merge_sha) rowRight.append(el(doc, 'span', 'tr-sha mono', item.merge_sha));
           rowRight.append(
-            el(doc, 'span', `tr-state is-${item.state}`, STATE_ZH[item.state] || item.state),
+            el(doc, 'span', `tr-state is-${item.state}`, trendStateLabel(item.state)),
             el(doc, 'span', 'tr-pr-time mono', formatShortDate(item.updated_at)),
           );
           rowTop.append(rowLeft, rowRight);
@@ -793,7 +802,7 @@ function buildProjectsTable(doc, data, uiState, handlers) {
       }
 
       if (groups.length === 0 && standalone.length === 0) {
-        detail.append(el(doc, 'p', 'tr-empty-note', '此專案在選定區間無展開明細。'));
+        detail.append(el(doc, 'p', 'tr-empty-note', tr('trends.projects.detail_empty')));
       }
       rowCard.append(detail);
     }
@@ -813,17 +822,17 @@ export function renderTrendsSkeleton(container) {
   if (!container) return;
   const doc = container.ownerDocument;
   const root = el(doc, 'div', 'tr-root tr-skeleton');
-  root.append(el(doc, 'p', 'tr-loading-msg', '正在彙整開發趨勢與各專案 PR 報表…'));
+  root.append(el(doc, 'p', 'tr-loading-msg', tr('trends.loading')));
   container.replaceChildren(root);
 }
 
-export function renderTrendsError(container, onRetry, message = '無法讀取趨勢報表資料') {
+export function renderTrendsError(container, onRetry, message = null) {
   if (!container) return;
   const doc = container.ownerDocument;
   const root = el(doc, 'div', 'tr-root tr-error-box');
-  root.append(el(doc, 'p', 'tr-error-msg', message));
+  root.append(el(doc, 'p', 'tr-error-msg', message || tr('trends.error')));
   if (typeof onRetry === 'function') {
-    const btn = el(doc, 'button', 'tr-btn', '重試');
+    const btn = el(doc, 'button', 'tr-btn', tr('trends.retry'));
     btn.type = 'button';
     btn.addEventListener('click', onRetry);
     root.append(btn);
@@ -856,19 +865,22 @@ export function renderTrendsReport(container, data, uiState = {}, handlers = {})
   // 1. Top Control Strip: Title + Segmented Window + Custom Project Filter (zero native <select>)
   const topBar = el(doc, 'div', 'tr-topbar');
   const headInfo = el(doc, 'div', 'tr-head-info');
+  const methodNote = getLang() === 'en'
+    ? tr('trends.methodology')
+    : (data?.methodology || tr('trends.methodology'));
   headInfo.append(
-    el(doc, compact ? 'h3' : 'h2', 'tr-title', data?.project ? `${data.project} · 開發趨勢與 PR 報表` : '開發趨勢與各專案 PR 報表'),
-    el(doc, 'p', 'tr-method-note', data?.methodology || '去重 PR 數僅計具 PR 編號交付；本機無 PR 交付另列。'),
+    el(doc, compact ? 'h3' : 'h2', 'tr-title', data?.project ? tr('trends.title_project', { project: data.project }) : tr('trends.title')),
+    el(doc, 'p', 'tr-method-note', methodNote),
   );
 
   const controls = el(doc, 'div', 'tr-controls');
   const winSeg = el(doc, 'div', 'tr-seg');
   winSeg.setAttribute('role', 'group');
-  winSeg.setAttribute('aria-label', '統計時間區間');
+  winSeg.setAttribute('aria-label', tr('trends.win_aria'));
   const curWin = String(data?.window ?? '14');
   for (const w of TREND_WINDOWS) {
     const active = curWin === String(w.value);
-    const b = el(doc, 'button', `tr-seg-btn${active ? ' is-active' : ''}`, w.label);
+    const b = el(doc, 'button', `tr-seg-btn${active ? ' is-active' : ''}`, tr(`trends.win.${w.value}`));
     b.type = 'button';
     b.dataset.trendWindow = String(w.value);
     b.setAttribute('aria-pressed', String(active));
@@ -889,7 +901,7 @@ export function renderTrendsReport(container, data, uiState = {}, handlers = {})
   filterBtn.dataset.role = 'trends-project-filter';
   filterBtn.setAttribute('aria-haspopup', 'listbox');
   filterBtn.setAttribute('aria-expanded', String(state.projectMenuOpen));
-  filterBtn.textContent = curProj ? `專案：${curProjInfo?.label || curProj}` : '專案：全部';
+  filterBtn.textContent = curProj ? tr('trends.filter_proj', { name: curProjInfo?.label || curProj }) : tr('trends.filter_all');
   filterBtn.addEventListener('click', (ev) => {
     ev.stopPropagation();
     if (handlers.onToggleProjectMenu) handlers.onToggleProjectMenu(!state.projectMenuOpen);
@@ -899,7 +911,7 @@ export function renderTrendsReport(container, data, uiState = {}, handlers = {})
   if (state.projectMenuOpen) {
     const menu = el(doc, 'div', 'tr-filter-menu');
     menu.setAttribute('role', 'listbox');
-    menu.setAttribute('aria-label', '篩選單一專案');
+    menu.setAttribute('aria-label', tr('trends.filter_menu_aria'));
     const addOpt = (id, labelText, subText) => {
       const isSel = id.toLowerCase() === curProj.toLowerCase();
       const opt = el(doc, 'button', `tr-filter-opt${isSel ? ' is-selected' : ''}`);
@@ -915,9 +927,10 @@ export function renderTrendsReport(container, data, uiState = {}, handlers = {})
       });
       menu.append(opt);
     };
-    addOpt('', '全部專案', `${availProjs.length} 個`);
+    addOpt('', tr('trends.filter_all_opt'), tr('trends.filter_count', { n: availProjs.length }));
     for (const ap of availProjs) {
-      const meta = ap.pr_count > 0 ? `${ap.pr_count} PR · ${ap.delivered_tasks} 筆` : `${ap.delivered_tasks} 筆`;
+      const cntTxt = tr('trends.tip.count_unit', { n: ap.delivered_tasks });
+      const meta = ap.pr_count > 0 ? `${ap.pr_count} PR · ${cntTxt}` : cntTxt;
       addOpt(ap.id, ap.label && ap.label !== ap.id ? `${ap.label} (${ap.id})` : ap.id, meta);
     }
     projFilterWrap.append(menu);
@@ -925,7 +938,7 @@ export function renderTrendsReport(container, data, uiState = {}, handlers = {})
   controls.append(projFilterWrap);
 
   if (typeof handlers.onRefresh === 'function') {
-    const refBtn = el(doc, 'button', 'tr-btn', '重整');
+    const refBtn = el(doc, 'button', 'tr-btn', tr('trends.refresh'));
     refBtn.type = 'button';
     refBtn.dataset.action = 'trends-refresh';
     refBtn.addEventListener('click', handlers.onRefresh);
@@ -939,49 +952,53 @@ export function renderTrendsReport(container, data, uiState = {}, handlers = {})
   const s = data?.summary || {};
   const cmp = data?.comparison || null;
   const kpiGrid = el(doc, 'section', 'tr-kpis');
-  kpiGrid.setAttribute('aria-label', '核心交付指標');
+  kpiGrid.setAttribute('aria-label', tr('trends.kpis_aria'));
 
+  const dailyDeliv = Number(s.daily_delivered_avg ?? 0).toFixed(1).replace(/\.0$/, '');
+  const dailyPr = Number(s.daily_pr_avg ?? 0).toFixed(1).replace(/\.0$/, '');
   const kpiDefs = [
     {
       key: 'pr_count',
-      label: 'PR 交付數（去重）',
+      label: tr('trends.kpi.pr_label'),
       val: String(s.pr_count ?? 0),
       sub: (s.pr_task_count ?? 0) > (s.pr_count ?? 0)
-        ? `對應 ${s.pr_task_count} 筆關聯任務`
-        : '僅計具 PR 編號交付',
+        ? tr('trends.kpi.pr_sub_tasks', { n: s.pr_task_count })
+        : tr('trends.kpi.pr_sub_only'),
       delta: formatDeltaBadge(cmp?.pr_count),
       accent: true,
     },
     {
       key: 'delivered_tasks',
-      label: '完成任務總數',
+      label: tr('trends.kpi.delivered_label'),
       val: String(s.delivered_tasks ?? 0),
-      sub: `含本機無 PR 交付 ${s.local_delivered_tasks ?? 0} 筆`,
+      sub: tr('trends.kpi.delivered_sub', { n: s.local_delivered_tasks ?? 0 }),
       delta: formatDeltaBadge(cmp?.delivered_tasks),
     },
     {
       key: 'active_projects',
-      label: '活躍專案數',
+      label: tr('trends.kpi.active_projs_label'),
       val: String(s.active_projects ?? 0),
-      sub: `期內有交付 ${s.delivered_projects ?? 0} 個專案`,
+      sub: tr('trends.kpi.active_projs_sub', { n: s.delivered_projects ?? 0 }),
       delta: formatDeltaBadge(cmp?.delivered_projects),
     },
     {
       key: 'daily_pace',
-      label: '日均交付節奏',
-      val: `${Number(s.daily_delivered_avg ?? 0).toFixed(1).replace(/\.0$/, '')} /日`,
-      sub: `PR 日均 ${Number(s.daily_pr_avg ?? 0).toFixed(1).replace(/\.0$/, '')} /日`,
+      label: tr('trends.kpi.pace_label'),
+      val: tr('trends.kpi.pace_val', { val: dailyDeliv }),
+      sub: tr('trends.kpi.pace_sub', { val: dailyPr }),
       delta: formatDeltaBadge(cmp?.daily_delivered_avg, { isRate: true }),
     },
     {
       key: 'wip_decision',
-      label: '進行中 / 待拍板',
+      label: tr('trends.kpi.wip_label'),
       val: `${s.in_progress_count ?? 0} / ${s.decision_count ?? 0}`,
-      sub: `目前未結共 ${s.open_tasks ?? 0} 筆${(s.blocked_count ?? 0) > 0 ? ` · 卡住 ${s.blocked_count}` : ''}`,
+      sub: (s.blocked_count ?? 0) > 0
+        ? tr('trends.kpi.wip_sub_blocked', { open: s.open_tasks ?? 0, blocked: s.blocked_count })
+        : tr('trends.kpi.wip_sub', { open: s.open_tasks ?? 0 }),
       delta: {
-        text: (s.decision_count ?? 0) > 0 ? `${s.decision_count} 項等你拍板` : '目前無待拍板',
+        text: (s.decision_count ?? 0) > 0 ? tr('trends.kpi.wip_dec_some', { n: s.decision_count }) : tr('trends.kpi.wip_dec_none'),
         tone: (s.decision_count ?? 0) > 0 ? 'warn' : 'neutral',
-        title: '即時未結工作狀態',
+        title: tr('trends.kpi.wip_title'),
       },
     },
   ];
@@ -1027,15 +1044,28 @@ export function createTrendsController({
   let days = initialDays ?? 14;
   let project = initialProject || null;
   let data = null;
+  let loadError = null;
   let lastDataSig = '';
   let reqSeq = 0;
   let projectMenuOpen = false;
   const expandedProjects = new Set();
   const expandedGroups = new Set();
 
+  const formatLoadError = (errObj) => {
+    if (!errObj) return tr('trends.error');
+    if (errObj.code || errObj.status) {
+      return localizeApiError(errObj.code, errObj.serverMessage, errObj.fallbackKey || 'trends.error', errObj.status);
+    }
+    return errObj.message || tr('trends.error');
+  };
+
   const draw = () => {
     if (!container) return;
     if (!data) {
+      if (loadError) {
+        renderTrendsError(container, () => load(), formatLoadError(loadError));
+        return;
+      }
       renderTrendsSkeleton(container);
       return;
     }
@@ -1087,10 +1117,14 @@ export function createTrendsController({
 
   async function load({ silent = false } = {}) {
     const seq = ++reqSeq;
-    if (!data && !silent) renderTrendsSkeleton(container);
+    if (!data && !silent) {
+      loadError = null;
+      renderTrendsSkeleton(container);
+    }
     try {
       const res = await fetchTrends({ days, project });
       if (seq !== reqSeq) return null;
+      loadError = null;
       const nextSig = trendsDataFingerprint(res);
       if (silent && data && nextSig === lastDataSig) {
         data = res;
@@ -1106,7 +1140,16 @@ export function createTrendsController({
       return res;
     } catch (err) {
       if (seq !== reqSeq) return null;
-      if (!data) renderTrendsError(container, () => load(), err?.message || '無法讀取趨勢報表資料');
+      if (!data) {
+        loadError = {
+          code: err?.code || '',
+          serverMessage: err?.serverMessage ?? '',
+          message: err?.message || '',
+          status: Number.isInteger(err?.status) ? err.status : 0,
+          fallbackKey: err?.fallbackKey || (Number.isInteger(err?.status) && err.status > 0 ? 'err.load_failed' : 'trends.error'),
+        };
+        renderTrendsError(container, () => load(), formatLoadError(loadError));
+      }
       return null;
     }
   }

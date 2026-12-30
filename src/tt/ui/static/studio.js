@@ -5,6 +5,18 @@
 
 import { formatDurationZh, formatRelativeZh } from './dashboard.js';
 import {
+  formatDuration,
+  formatRelative,
+  getLang,
+  localizeBuiltinPipeline,
+  onLangChange,
+  prCiLabel,
+  priorityLabel,
+  stageLabel as i18nStageLabel,
+  stallReasonLabel,
+  t as tr,
+} from './i18n.js';
+import {
   BAYS,
   SHELVES,
   STAGE_W,
@@ -235,25 +247,82 @@ const OPS_DEMO_CAPTIONS = Object.freeze([
   'vendor 執行完畢 → 送入完成歸檔口完成本輪作業流！',
 ]);
 
+const roomLabel = (rk) => {
+  const key = `studio.room.${rk}`;
+  return ROOM_LABELS_ZH[rk] ? tr(key) : rk;
+};
+const staffingLabel = (sk) => {
+  const key = `studio.staffing.${sk}`;
+  return STAFFING_LABELS_ZH[sk] ? tr(key) : sk;
+};
+const stateHintLabel = (hk) => {
+  const key = `studio.hint.${hk}`;
+  return STATE_HINT_LABELS_ZH[hk] ? tr(key) : hk;
+};
+const studioStageMeta = (key) => {
+  const base = STAGE_META[key] || STAGE_META.dev;
+  const k = base.key;
+  return {
+    ...base,
+    label: tr(`studio.stage_meta.${k}.label`),
+    short: tr(`studio.stage_meta.${k}.short`),
+  };
+};
+const studioSummaryStages = (isSeven) => {
+  const base = isSeven ? SUMMARY_STAGES_7 : SUMMARY_STAGES;
+  return base.map((s) => ({
+    ...s,
+    label: s.id === 'alert' ? tr('studio.stage_meta.alert_filter') : tr(`studio.stage_meta.${s.id}.label`),
+    sub: tr(`studio.stage_meta.${s.id}.sub`),
+  }));
+};
+const studioPipeSteps = (fastTrack, isSeven) => {
+  const keys = fastTrack
+    ? (isSeven ? ['dispatch', 'spec', 'dev', 'test', 'done'] : ['spec', 'dev', 'test', 'done'])
+    : (isSeven ? ['dispatch', 'spec', 'dev', 'test', 'review', 'deploy', 'done'] : ['spec', 'dev', 'test', 'review', 'deploy', 'done']);
+  return keys.map((k) => i18nStageLabel(k));
+};
+const studioComplexityTitle = (tier) => (VALID_COMPLEXITIES.has(tier) ? tr(`studio.cx.${tier}`) : tier);
+const studioQueueStateLabel = (st) => (
+  Object.prototype.hasOwnProperty.call(QUEUE_STATE_LABELS, st)
+    ? tr(`studio.queue_state.${st}`)
+    : tr('studio.stage_meta.queue.short')
+);
+const studioCapsuleLabel = (st) => (
+  Object.prototype.hasOwnProperty.call(TASK_STATE_CAPSULE_ZH, st)
+    ? tr(`studio.capsule.${st}`)
+    : st
+);
+const studioEventKindLabel = (kind) => {
+  if (!kind) return '';
+  if (kind === 'set-state') return tr('studio.ev.set_state');
+  return Object.prototype.hasOwnProperty.call(EVENT_KIND_ZH, kind) ? tr(`studio.ev.${kind}`) : '';
+};
+const studioFormatDur = (sec) => (getLang() === 'en' ? formatDuration(sec) : formatDurationZh(sec));
+const studioFormatRel = (ts, nowSec) => (getLang() === 'en' ? formatRelative(ts, nowSec) : formatRelativeZh(ts, nowSec));
+const studioListJoin = (arr) => (arr || []).join(getLang() === 'en' ? ', ' : '、');
+
 function getFallbackBlueprints() {
   return [
     BUILTIN_BLUEPRINTS['software-factory'],
     BUILTIN_BLUEPRINTS['content-studio'],
     BUILTIN_BLUEPRINTS['ops-desk'],
-  ];
+  ].map(localizeBuiltinPipeline);
 }
 
 function getAvailableBlueprints(uiState = {}) {
   const list = Array.isArray(uiState?.pipelines) && uiState.pipelines.length > 0
     ? uiState.pipelines
     : getFallbackBlueprints();
-  return list.filter(bp => bp && bp.id && Array.isArray(bp.stages) && bp.stages.length >= 3);
+  return list
+    .filter(bp => bp && bp.id && Array.isArray(bp.stages) && bp.stages.length >= 3)
+    .map(localizeBuiltinPipeline);
 }
 
 function resolveActiveBlueprint(uiState = {}) {
   const list = getAvailableBlueprints(uiState);
   const wantId = String(uiState?.pipelineId || uiState?.defaultPipeline || 'software-factory').trim();
-  return list.find(bp => bp.id === wantId) || list[0] || BUILTIN_BLUEPRINTS['software-factory'];
+  return list.find(bp => bp.id === wantId) || list[0] || localizeBuiltinPipeline(BUILTIN_BLUEPRINTS['software-factory']);
 }
 
 export function resolveProjectPipelineId(project, projectBindings = {}, defaultId = 'software-factory', validIds = null) {
@@ -708,20 +777,20 @@ export function buildDemoTasksForBlueprint(blueprint = DEFAULT_SOFTWARE_BLUEPRIN
 export function getDemoCaptionForBlueprint(blueprint = DEFAULT_SOFTWARE_BLUEPRINT, stepIndex = 0) {
   const step = ((Math.floor(Number(stepIndex) || 0) % DEMO_STEP_COUNT) + DEMO_STEP_COUNT) % DEMO_STEP_COUNT;
   if (!blueprint || blueprint.id === 'software-factory') {
-    return DEMO_STEP_CAPTIONS[step] || DEMO_STEP_CAPTIONS[0];
+    return tr(`studio.demo.sw.${step}`);
   }
   if (blueprint.id === 'content-studio') {
-    return CONTENT_DEMO_CAPTIONS[step] || CONTENT_DEMO_CAPTIONS[0];
+    return tr(`studio.demo.content.${step}`);
   }
   if (blueprint.id === 'ops-desk') {
-    return OPS_DEMO_CAPTIONS[step] || OPS_DEMO_CAPTIONS[0];
+    return tr(`studio.demo.ops.${step}`);
   }
   const stages = Array.isArray(blueprint.stages) ? blueprint.stages : [];
   const flow = stages.map(s => s.label || s.key).join(' → ');
-  if (step === 0) return `${blueprint.name}全線就位（${flow}）`;
+  if (step === 0) return tr('studio.demo.custom_0', { name: blueprint.name, flow });
   const terminal = stages[stages.length - 1];
   const st = stages[Math.min(step, stages.length - 1)];
-  return `${blueprint.name}輸送帶演練：任務推進至「${(st || terminal)?.label || '下一站'}」`;
+  return tr('studio.demo.custom_step', { name: blueprint.name, stage: (st || terminal)?.label || tr('studio.demo.next_stage') });
 }
 
 // Active stage controller registry keyed by container so SSE refreshes & demo steps keep
@@ -1318,6 +1387,7 @@ export function projectUntrackedLiveWorkers(
   for (const raw of workers) {
     if (!raw) continue;
     const isObj = typeof raw === 'object';
+    if (isObj && String(raw.role || '').trim().toLowerCase() === 'collab_bot') continue;
     const worktree = workerNameOf(raw);
     const workerKey = workerKeyOf(raw);
     if (!worktree || seenWorkers.has(workerKey)) continue;
@@ -1344,9 +1414,11 @@ export function projectUntrackedLiveWorkers(
       : (rawStage === 'sre' || rawStage === 'ship')
         ? 'deploy'
         : rawStage;
-    const candidateStage = (normRawStage && normRawStage !== 'none' && normRawStage !== 'null')
+    const explicitCandidate = (normRawStage && normRawStage !== 'none' && normRawStage !== 'null')
       ? normRawStage
-      : inferWorkerStage(worktree);
+      : inferWorkerStage(worktree, { fallback: '' });
+    const hasExplicitStage = Boolean(explicitCandidate);
+    const candidateStage = explicitCandidate || primaryDevStage.key;
     let stage = workKeySet.has(candidateStage) ? candidateStage : '';
     if (!stage) {
       if (candidateStage === 'review' || candidateStage === 'deploy') stage = reviewStage.key;
@@ -1367,7 +1439,9 @@ export function projectUntrackedLiveWorkers(
       live_state: 'live',
       live_worker: worktree,
       _untrackedLive: true,
+      _hasExplicitStage: hasExplicitStage,
     };
+    if (isObj && raw.session_key) item.session_key = String(raw.session_key).trim();
     if (isObj && raw.agent) item.agent = String(raw.agent).trim();
     if (isObj && raw.runner) item.runner = String(raw.runner).trim();
     if (isObj && raw.host) item.host = String(raw.host).trim();
@@ -1512,6 +1586,12 @@ export function resolveStageForBlueprint(task, blueprint = DEFAULT_SOFTWARE_BLUE
   }
 
   if (liveState === 'live' || state === 'running' || state === 'claiming' || state === 'saved' || state === 'review') {
+    // 0) Live sensing stage matching a valid workstation (aligned with office-sim.js)
+    const liveStage = String(task.live_stage || '').trim().toLowerCase();
+    if (liveState === 'live' && liveStage && workKeySet.has(liveStage)) {
+      return liveStage;
+    }
+
     // 1) Explicit task.stage matching a valid workstation
     const explicitStage = String(task.stage || '').trim().toLowerCase();
     if (explicitStage && workKeySet.has(explicitStage)) {
@@ -1565,7 +1645,7 @@ function isStageActiveInGeom(stage, geom) {
 
 function getStageVisualMeta(stage, geom = null) {
   if (!geom || geom.isGoldenSoftware) {
-    const base = STAGE_META[stage] || STAGE_META.dev;
+    const base = studioStageMeta(stage);
     const idx = geom && geom.stageIndexByKey.has(stage) ? geom.stageIndexByKey.get(stage) : (base.stepIndex ?? 1);
     const st = geom && geom.stages[idx] ? geom.stages[idx] : null;
     return {
@@ -1575,7 +1655,7 @@ function getStageVisualMeta(stage, geom = null) {
     };
   }
   if (stage === 'alert' || stage === 'decision' || stage === 'blocked' || stage === 'paused' || stage === 'queue') {
-    const base = STAGE_META[stage];
+    const base = studioStageMeta(stage);
     return {
       ...base,
       accentIndex: -1,
@@ -1586,9 +1666,11 @@ function getStageVisualMeta(stage, geom = null) {
   const st = idx != null ? geom.stages[idx] : geom.stages[0];
   const isTerminal = st.staffing === 'terminal';
   const short = st.short_label || st.label;
-  const label = isTerminal
-    ? (short.startsWith('已') ? short : `已${short}`)
-    : (short.endsWith('中') ? short : `${short}中`);
+  const label = getLang() === 'en'
+    ? (isTerminal ? tr('studio.stage_meta.done_prefix', { short }) : tr('studio.stage_meta.working_suffix', { short }))
+    : (isTerminal
+      ? (short.startsWith('已') ? short : `已${short}`)
+      : (short.endsWith('中') ? short : `${short}中`));
   return {
     key: st.key,
     filter: isTerminal ? 'done' : st.key,
@@ -1600,6 +1682,37 @@ function getStageVisualMeta(stage, geom = null) {
     accentIndex: st.accentIndex,
     sceneKind: ROOM_SCENE_KIND[st.room] || 'dev',
   };
+}
+
+function getTaskStageVisualMeta(task, stage, geom = null) {
+  const meta = getStageVisualMeta(stage, geom);
+  if (
+    task
+    && task._untrackedLive
+    && task._hasExplicitStage === false
+    && (!geom || geom.isGoldenSoftware || stage === 'dev')
+  ) {
+    const lbl = tr('studio.stage_meta.in_progress');
+    return { ...meta, label: lbl, short: lbl };
+  }
+  return meta;
+}
+
+const getUntrackedInfoTooltip = () => tr('studio.untracked.tooltip');
+
+function isGenericUntrackedWorker(w) {
+  if (!w || typeof w !== 'object') return false;
+  if (w.task_id) return false;
+  if (w.hasExplicitStage === true) return false;
+  const rawSt = typeof w.stage === 'string' ? w.stage.trim().toLowerCase() : '';
+  if (rawSt && rawSt !== 'none' && rawSt !== 'null') return false;
+  return !inferWorkerStage(workerNameOf(w), { fallback: '' });
+}
+
+function isGenericUntrackedWorkerList(workers = []) {
+  const list = Array.isArray(workers) ? workers.filter(Boolean) : [];
+  if (list.length === 0) return false;
+  return list.every(isGenericUntrackedWorker);
 }
 
 export function getBlueprintStageActions(task, stage, blueprint = DEFAULT_SOFTWARE_BLUEPRINT, options = {}) {
@@ -1629,17 +1742,17 @@ export function getBlueprintStageActions(task, stage, blueprint = DEFAULT_SOFTWA
 
   const terminalAction = {
     label: geom.isGoldenSoftware
-      ? (isDeployStage ? '完成上線交付' : (isReviewStage ? '交付' : '標記交付'))
+      ? (isDeployStage ? tr('studio.act.ship_deploy') : (isReviewStage ? tr('studio.act.ship_short') : tr('studio.act.ship_mark')))
       : terminal.label,
     compactLabel: geom.isGoldenSoftware
-      ? (isDeployStage ? '完成上線交付' : '交付')
+      ? (isDeployStage ? tr('studio.act.ship_deploy') : tr('studio.act.ship_short'))
       : terminal.label,
     state: 'closed',
     stage: terminal.key,
     fromStage: curKey,
     toastText: geom.isGoldenSoftware
-      ? (isDeployStage ? '已完成 SRE 上線交付！' : '已標記交付！')
-      : `已${terminal.label}！`,
+      ? (isDeployStage ? tr('studio.act.toast_ship_deploy') : tr('studio.act.toast_ship_mark'))
+      : tr('studio.act.toast_terminal', { label: terminal.label }),
   };
 
   let nextAction = null;
@@ -1648,52 +1761,52 @@ export function getBlueprintStageActions(task, stage, blueprint = DEFAULT_SOFTWA
       nextAction = null;
     } else if (stage === 'review' || task?.state === 'review') {
       nextAction = {
-        label: '送 SRE 部署',
+        label: tr('studio.act.send_deploy'),
         state: 'running',
         stage: 'deploy',
         fromStage: 'review',
-        toastText: '已送交 SRE 部署台',
+        toastText: tr('studio.act.toast_send_deploy'),
         isReview: false,
         isDeploy: true,
       };
     } else if ((stage === 'dev' || stage === 'test') && task?.state !== 'review') {
       nextAction = {
-        label: '送審查',
+        label: tr('studio.act.send_review'),
         state: 'review',
         stage: 'review',
         fromStage: curKey || 'dev',
-        toastText: '已送交首席架構師審查',
+        toastText: tr('studio.act.toast_send_review'),
         isReview: true,
         isDeploy: false,
       };
     } else if (stage === 'spec') {
       nextAction = {
-        label: '送往專案開發線',
+        label: tr('studio.act.send_dev'),
         state: 'running',
         stage: 'dev',
         fromStage: 'spec',
-        toastText: '已送往專案開發線',
+        toastText: tr('studio.act.toast_send_dev'),
         isReview: false,
         isDeploy: false,
       };
     } else if (stage === 'dispatch') {
       nextAction = {
-        label: '送往指揮官室',
+        label: tr('studio.act.send_spec'),
         state: 'running',
         stage: 'spec',
         fromStage: 'dispatch',
-        toastText: '已送往指揮官室規劃',
+        toastText: tr('studio.act.toast_send_spec'),
         isReview: false,
         isDeploy: false,
       };
     }
   } else if (nextStage) {
     nextAction = {
-      label: `送往${nextStage.label}`,
+      label: tr('studio.act.send_stage', { label: nextStage.label }),
       state: nextStage.state_hint || 'running',
       stage: nextStage.key,
       fromStage: curKey,
-      toastText: `已送往${nextStage.label}`,
+      toastText: tr('studio.act.toast_send_stage', { label: nextStage.label }),
       isReview: nextStage.state_hint === 'review',
       isDeploy: nextStage.key === 'deploy',
     };
@@ -1701,21 +1814,23 @@ export function getBlueprintStageActions(task, stage, blueprint = DEFAULT_SOFTWA
 
   const startAction = curStage && curStage.staffing !== 'terminal'
     ? {
-      label: `開始${curStage.short_label}`,
+      label: tr('studio.act.start_stage', { label: curStage.short_label }),
       state: curStage.state_hint || 'running',
       stage: curStage.key,
       fromStage: curKey,
-      toastText: `已送往${curStage.label}`,
+      toastText: tr('studio.act.toast_send_stage', { label: curStage.label }),
     }
     : null;
 
   const reworkTarget = primaryWork || workStages[0];
   const reworkToShelfAction = {
-    label: isDeployStage ? '退回開發' : '退回貨架',
+    label: isDeployStage ? tr('studio.act.rework_dev') : tr('studio.act.rework_shelf'),
     state: 'ready',
     stage: reworkTarget.key,
     fromStage: curKey,
-    toastText: isDeployStage ? '已退回開發線修正' : `已退回${reworkTarget.shelf_label || '貨架'}`,
+    toastText: isDeployStage
+      ? tr('studio.act.toast_rework_dev')
+      : tr('studio.act.toast_rework_shelf', { shelf: reworkTarget.shelf_label || tr('studio.act.shelf_word') }),
   };
 
   return {
@@ -1732,31 +1847,31 @@ export function getBlueprintStageActions(task, stage, blueprint = DEFAULT_SOFTWA
 export function buildBlueprintPayload(draft = {}) {
   const errors = [];
   if (!draft || typeof draft !== 'object') {
-    return { ok: false, errors: ['流水線藍圖必須是物件'], payload: null };
+    return { ok: false, errors: [tr('studio.pmod.val.obj')], payload: null };
   }
   const id = String(draft.id || '').trim().toLowerCase();
   if (!PIPE_ID_RE.test(id)) {
-    errors.push('藍圖 id 須以小寫英數字開頭，僅限小寫英文、數字、底線與連字號（1..40 字）');
+    errors.push(tr('studio.pmod.val.id_fmt'));
   } else if (PIPE_RESERVED_IDS.has(id)) {
-    errors.push(`藍圖 id「${id}」為系統保留字，請更換代號`);
+    errors.push(tr('studio.pmod.val.id_reserved', { id }));
   } else if (id === 'software-factory') {
-    errors.push('預設軟體工程產線（software-factory）受保護不可修改，請另存新代號');
+    errors.push(tr('studio.pmod.val.sw_protected'));
   }
 
   const name = String(draft.name || '').trim();
   if (!name || name.length > 40) {
-    errors.push('藍圖名稱須為 1..40 字');
+    errors.push(tr('studio.pmod.val.name_len'));
   }
 
   const description = String(draft.description || '').trim();
   if (description.length > 160) {
-    errors.push('藍圖簡介最多 160 字');
+    errors.push(tr('studio.pmod.val.desc_len'));
   }
 
   const rawTheme = String(draft.theme || 'factory').trim().toLowerCase();
   const theme = (rawTheme === 'factory' || rawTheme === 'office') ? rawTheme : '';
   if (!theme) {
-    errors.push('場景主題須為 factory 或 office');
+    errors.push(tr('studio.pmod.val.theme'));
   }
 
   const sensing = {
@@ -1773,7 +1888,7 @@ export function buildBlueprintPayload(draft = {}) {
     const clean = String(tok || '').trim();
     if (!clean) continue;
     if (clean.length > 16) {
-      errors.push(`快車道標記「${clean}」超過 16 字`);
+      errors.push(tr('studio.pmod.val.ft_item', { tag: clean }));
       continue;
     }
     if (!seenFt.has(clean)) {
@@ -1782,12 +1897,12 @@ export function buildBlueprintPayload(draft = {}) {
     }
   }
   if (fast_tracks.length > 8) {
-    errors.push('快車道標記最多 8 項');
+    errors.push(tr('studio.pmod.val.ft_max'));
   }
 
   const rawStages = Array.isArray(draft.stages) ? draft.stages : [];
   if (rawStages.length < 3 || rawStages.length > 8) {
-    errors.push(`流水線站點數量須介於 3 至 8 站之間（目前為 ${rawStages.length} 站）`);
+    errors.push(tr('studio.pmod.val.stage_cnt', { count: rawStages.length }));
   }
 
   const stages = [];
@@ -1796,45 +1911,45 @@ export function buildBlueprintPayload(draft = {}) {
   let nonTerminalCount = 0;
 
   rawStages.forEach((raw, idx) => {
-    const prefix = `第 ${idx + 1} 站`;
+    const num = idx + 1;
     const key = String(raw?.key || '').trim().toLowerCase();
     if (!PIPE_STAGE_KEY_RE.test(key)) {
-      errors.push(`${prefix}代號須以小寫英數字開頭，僅限小寫英文、數字、底線與連字號（1..25 字）`);
+      errors.push(tr('studio.pmod.val.stage_key', { num }));
     } else if (seenKeys.has(key)) {
-      errors.push(`${prefix}代號「${key}」重複`);
+      errors.push(tr('studio.pmod.val.stage_dup', { num, key }));
     } else {
       seenKeys.add(key);
     }
 
     const label = String(raw?.label || '').trim();
     if (!label || label.length > 16) {
-      errors.push(`${prefix}名稱須為 1..16 字`);
+      errors.push(tr('studio.pmod.val.stage_lbl', { num }));
     }
     const short_label = String(raw?.short_label || label.slice(0, 4)).trim();
     if (!short_label || short_label.length > 6) {
-      errors.push(`${prefix}簡稱須為 1..6 字`);
+      errors.push(tr('studio.pmod.val.stage_short', { num }));
     }
 
     const room = String(raw?.room || (idx === lastIdx ? 'publish_gate' : 'multi_desk')).trim();
     if (!VALID_PIPE_ROOMS.includes(room)) {
-      errors.push(`${prefix}房間積木無效`);
+      errors.push(tr('studio.pmod.val.stage_room', { num }));
     }
 
     const staffing = String(raw?.staffing || (idx === lastIdx ? 'terminal' : 'singleton')).trim();
     if (!VALID_PIPE_STAFFING.includes(staffing)) {
-      errors.push(`${prefix}人力類型無效`);
+      errors.push(tr('studio.pmod.val.stage_staff', { num }));
     } else {
       if (staffing !== 'terminal') nonTerminalCount += 1;
       if (idx === lastIdx && staffing !== 'terminal') {
-        errors.push('最後一站的人力類型必須為 terminal（終點交付）');
+        errors.push(tr('studio.pmod.val.last_term'));
       } else if (idx !== lastIdx && staffing === 'terminal') {
-        errors.push(`${prefix}非最終站，不可設為 terminal`);
+        errors.push(tr('studio.pmod.val.nonlast_term', { num }));
       }
     }
 
     const state_hint = String(raw?.state_hint || (staffing === 'terminal' ? 'closed' : 'running')).trim();
     if (!VALID_PIPE_STATE_HINTS.includes(state_hint)) {
-      errors.push(`${prefix}狀態提示無效`);
+      errors.push(tr('studio.pmod.val.stage_hint', { num }));
     }
 
     const isTerm = staffing === 'terminal';
@@ -1873,7 +1988,7 @@ export function buildBlueprintPayload(draft = {}) {
     if (raw?.weight != null && raw.weight !== '') {
       const w = Number(raw.weight);
       if (!Number.isFinite(w) || w < 0.7 || w > 2.2) {
-        errors.push(`${prefix}寬度權重須介於 0.7 至 2.2 之間`);
+        errors.push(tr('studio.pmod.val.stage_weight', { num }));
       } else {
         stageObj.weight = Math.round(w * 1000) / 1000;
       }
@@ -1882,7 +1997,7 @@ export function buildBlueprintPayload(draft = {}) {
   });
 
   if (rawStages.length >= 3 && nonTerminalCount < 1) {
-    errors.push('流水線必須至少包含 1 個非終點工作站');
+    errors.push(tr('studio.pmod.val.need_work'));
   }
 
   const payload = {
@@ -2542,10 +2657,10 @@ export function formatLiveElapsedZh(ts, mode, nowSec = Date.now() / 1000) {
   if (!Number.isFinite(Number(ts))) return '—';
   const diff = Math.max(0, Math.floor(nowSec - Number(ts)));
   if (mode === 'active') {
-    if (diff < 10) return '剛更新';
-    return '已運行 ' + formatDurationZh(diff);
+    if (diff < 10) return tr('studio.elapsed.just_now');
+    return tr('studio.elapsed.running', { dur: studioFormatDur(diff) });
   }
-  return formatRelativeZh(Number(ts), nowSec);
+  return studioFormatRel(Number(ts), nowSec);
 }
 
 // Lightweight DOM-only timer ticker: updates elapsed text nodes without restarting canvas/SVG motion.
@@ -2602,11 +2717,11 @@ function buildTinyIconSvg(doc, kind) {
 
 function stallLabelFor(task) {
   const r = String(task?.stall_reason || '');
-  if (r && STALL_REASON_ZH[r]) return STALL_REASON_ZH[r];
-  if (task?.pr_ci === 'fail') return 'CI 失敗';
-  if (task?.pr_ci === 'conflict') return '合併衝突';
-  if (task?.live_state === 'starved') return '專案閒置待開工';
-  return '需介入確認';
+  if (r && STALL_REASON_ZH[r]) return stallReasonLabel(r);
+  if (task?.pr_ci === 'fail') return prCiLabel('fail');
+  if (task?.pr_ci === 'conflict') return prCiLabel('conflict');
+  if (task?.live_state === 'starved') return stallReasonLabel('starved_project_idle');
+  return tr('stall.fallback');
 }
 
 function buildComplexityBadge(doc, raw) {
@@ -2614,7 +2729,7 @@ function buildComplexityBadge(doc, raw) {
   if (!tier) return null;
   const badge = el(doc, 'span', 'st-tier st-tier-' + tier.toLowerCase(), tier);
   badge.dataset.complexity = tier;
-  badge.title = COMPLEXITY_TITLES[tier] || tier;
+  badge.title = studioComplexityTitle(tier);
   return badge;
 }
 
@@ -2630,9 +2745,9 @@ function buildEpicProgressBadge(doc, task, splitEpicMap, compact = false) {
   const row = el(doc, 'div', 'st-epic-badge' + (compact ? ' is-compact' : ''));
   row.dataset.parentId = String(info.parentTask?.id || parentId);
   row.dataset.epicProgress = `${info.done}/${info.total}`;
-  row.title = `所屬母單：${rawTitle}（已完成 ${info.done} / 共 ${info.total} 筆子任務）`;
+  row.title = tr('studio.epic.title', { title: rawTitle, done: info.done, total: info.total });
   row.append(
-    el(doc, 'span', 'st-epic-count', `母單 ${info.done}/${info.total}`),
+    el(doc, 'span', 'st-epic-count', tr('studio.epic.count', { done: info.done, total: info.total })),
     el(doc, 'span', 'st-epic-sep', ' · '),
     el(doc, 'span', 'st-epic-title', shortTitle),
   );
@@ -2651,7 +2766,7 @@ function renderPipeline(doc, task, stage, geom = null) {
   if (isGolden) {
     const isSeven = Boolean(geom?.isGoldenSoftware7);
     fastTrack = matchesFast && stage !== 'deploy';
-    steps = fastTrack ? (isSeven ? PIPE_STEPS_FAST_7 : PIPE_STEPS_FAST) : (isSeven ? PIPE_STEPS_7 : PIPE_STEPS);
+    steps = studioPipeSteps(fastTrack, isSeven);
     idx = fastTrack ? stepIndexForFast(task, stage, isSeven) : stepIndexFor(task, stage, isSeven);
   } else {
     const reviewIdx = geom.stages.findIndex(s => s.staffing !== 'terminal' && s.state_hint === 'review');
@@ -2666,7 +2781,7 @@ function renderPipeline(doc, task, stage, geom = null) {
 
   const bar = el(doc, 'div', 'st-pipe' + (fastTrack ? ' is-fast-track' : ''));
   bar.dataset.pipelineMode = fastTrack ? 'fast' : 'full';
-  bar.setAttribute('aria-label', fastTrack ? '精簡直出流程進度' : '流程進度');
+  bar.setAttribute('aria-label', fastTrack ? tr('studio.pipe.aria_fast') : tr('studio.pipe.aria'));
   const isAlert = isStageAlert(stage);
   steps.forEach((label, i) => {
     if (i > 0) bar.append(el(doc, 'span', 'st-pipe-link' + (i <= idx ? ' is-done' : '')));
@@ -2680,8 +2795,8 @@ function renderPipeline(doc, task, stage, geom = null) {
     bar.append(step);
   });
   if (fastTrack) {
-    const fastTag = el(doc, 'span', 'st-pipe-fast-tag', '精簡直出');
-    fastTag.title = '精簡快車道流程：可跳過審核關直接交付';
+    const fastTag = el(doc, 'span', 'st-pipe-fast-tag', tr('studio.pipe.fast_tag'));
+    fastTag.title = tr('studio.pipe.fast_title');
     bar.append(fastTag);
   }
   return bar;
@@ -2691,12 +2806,12 @@ function openTaskSafe(task, handlers) {
   if (!task) return;
   if (task._untrackedLive) {
     if (handlers.onUntrackedLiveClick) handlers.onUntrackedLiveClick(task);
-    else if (handlers.onNotice) handlers.onNotice('此工位為即時感測到的未建單活躍執行器，可點擊「＋ 補建追蹤單」納入追蹤。');
+    else if (handlers.onNotice) handlers.onNotice(tr('studio.untracked.notice'));
     return;
   }
   if (task._demo) {
     if (handlers.onDemoTaskClick) handlers.onDemoTaskClick(task);
-    else if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽項目，點選「返回真實實況」即可檢視真實任務。');
+    else if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_item'));
     return;
   }
   if (handlers.onOpenTask) handlers.onOpenTask(task.id);
@@ -2715,6 +2830,27 @@ function attachCardActivate(node, task, handlers) {
   });
 }
 
+function filterMatchedTaskWorkers(workers, task) {
+  if (!Array.isArray(workers) || !workers.length || !task) return [];
+  const tid = task.id ? String(task.id).trim() : '';
+  const liveWt = task.live_worker ? String(task.live_worker).trim() : '';
+  const byTid = tid
+    ? workers.filter(w => w && typeof w === 'object' && String(w.task_id || '').trim() === tid)
+    : [];
+  if (byTid.length > 0) return byTid;
+  if (task.live_state === 'live' && liveWt) {
+    return workers.filter(w => {
+      if (!w) return false;
+      if (typeof w === 'object' && String(w.task_id || '').trim()) return false;
+      const label = typeof w === 'string'
+        ? w.trim()
+        : String(w.worktree || w.worker || w.name || w.handle || w.label || '').trim();
+      return label === liveWt;
+    });
+  }
+  return [];
+}
+
 function collectLiveWorkerLabels(liveWorkers = [], fallbackWorker = null) {
   const out = [];
   const add = raw => {
@@ -2723,7 +2859,7 @@ function collectLiveWorkerLabels(liveWorkers = [], fallbackWorker = null) {
   };
   for (const w of Array.isArray(liveWorkers) ? liveWorkers : []) {
     if (!w) continue;
-    add(typeof w === 'string' ? w : (w.label || w.worktree || w.worker || w.name || w.task_id));
+    add(typeof w === 'string' ? w : (w.worktree || w.worker || w.name || w.handle || w.label || w.task_id));
   }
   if (fallbackWorker) add(fallbackWorker);
   return out;
@@ -2834,10 +2970,14 @@ export function resolveEmployeeHeaderStatus(
   }
 
   const stageVerb = st => {
-    const raw = String(st?.short_label || st?.label || '運作').trim() || '運作';
+    const raw = String(st?.short_label || st?.label || tr('studio.stage_meta.in_progress')).trim() || tr('studio.stage_meta.in_progress');
+    if (getLang() === 'en') return raw;
     return raw.endsWith('中') ? raw : `${raw}中`;
   };
-  const ownVerb = geom.isGoldenSoftware ? '開發中' : stageVerb(ownStageObj);
+  const hasOnlyGenericUntracked = !hasActiveLocalTask && ownLiveEntries.length > 0 && isGenericUntrackedWorkerList(workers);
+  const ownVerb = hasOnlyGenericUntracked
+    ? tr('studio.stage_meta.in_progress')
+    : (geom.isGoldenSoftware ? tr('studio.stage_meta.dev.label') : stageVerb(ownStageObj));
 
   if (hasActiveLocalTask || ownLiveEntries.length > 0) {
     return {
@@ -2846,15 +2986,15 @@ export function resolveEmployeeHeaderStatus(
     };
   }
   if (hasUnlockedReady) {
-    return { statusText: '待開工', statusCls: 'is-ready' };
+    return { statusText: tr('studio.emp.status_ready'), statusCls: 'is-ready' };
   }
   if (hasLockedReady) {
-    return { statusText: '等前置', statusCls: 'is-waiting' };
+    return { statusText: tr('studio.emp.status_dep'), statusCls: 'is-waiting' };
   }
   if (hasWaiting) {
-    return { statusText: '等待中', statusCls: 'is-waiting' };
+    return { statusText: tr('studio.emp.status_waiting'), statusCls: 'is-waiting' };
   }
-  return { statusText: '待命', statusCls: 'is-standby' };
+  return { statusText: tr('studio.emp.status_standby'), statusCls: 'is-standby' };
 }
 
 export function partitionEmployeeTasks(
@@ -2904,7 +3044,7 @@ function buildWorkersRowNode(doc, liveLabels, seenAt, nowSec) {
     el(doc, 'span', 'st-live-sq'),
     el(doc, 'span', null, `LIVE ×${liveLabels.length}`),
   );
-  if (seenAt) head.title = `最後感測：${formatRelativeZh(seenAt, nowSec)}`;
+  if (seenAt) head.title = tr('sense.last_seen', { time: studioFormatRel(seenAt, nowSec) });
   row.append(head);
   for (const lbl of liveLabels) {
     row.append(el(doc, 'span', 'st-worker-pill mono', lbl));
@@ -2919,7 +3059,7 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
   const sensingCi = activeGeom.isGoldenSoftware || Boolean(activeGeom.blueprint?.sensing?.pr_ci);
   const sensingRoles = activeGeom.isGoldenSoftware || Boolean(activeGeom.blueprint?.sensing?.worktree_roles);
   const isCiTest = sensingCi && isCiTestingTask(task, stage, isWorkStage ? projectWorkers : []);
-  const stageBadgeLabel = isCiTest ? 'CI 測試中' : meta.label;
+  const stageBadgeLabel = isCiTest ? tr('studio.card.ci_testing') : meta.label;
   const accCls = meta.accentIndex >= 0 ? ` st-acc-${meta.accentIndex}` : '';
   const card = el(doc, 'article', `st-station${accCls} st-stage-${stage}` + (isCiTest ? ' is-ci-testing' : ''));
   card.dataset.stage = stage;
@@ -2959,9 +3099,13 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
       ? projectWorkers.filter(w => workerStageOf(w) === 'deploy' || (task.id && w && typeof w === 'object' && String(w.task_id || '') === String(task.id)))
       : [])
     : projectWorkers;
-  const liveLabels = sensingRoles
+  const matchedCardWorkers = isWorkStage && !isCiTest
+    ? (sensingRoles ? stageWorkers : filterMatchedTaskWorkers(stageWorkers, task))
+    : [];
+  const showCardLive = sensingRoles || task.live_state === 'live' || matchedCardWorkers.length > 0;
+  const liveLabels = showCardLive
     ? collectLiveWorkerLabels(
-      isWorkStage && !isCiTest ? stageWorkers : [],
+      matchedCardWorkers,
       (task.live_state === 'live' || (stage === 'deploy' && task.live_worker)) ? task.live_worker : null,
     )
     : [];
@@ -2980,9 +3124,9 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
   if (liveLabels.length >= 2) {
     const multiBadge = el(doc, 'span', 'st-live-chip st-live-multi' + (stage === 'deploy' ? ' is-stage-deploy' : ''));
     multiBadge.append(el(doc, 'span', 'st-live-sq'), el(doc, 'span', null, `LIVE ×${liveLabels.length}`));
-    if (task.live_seen_at) multiBadge.title = `最後感測：${formatRelativeZh(task.live_seen_at, nowSec)}`;
+    if (task.live_seen_at) multiBadge.title = tr('sense.last_seen', { time: studioFormatRel(task.live_seen_at, nowSec) });
     sub.append(multiBadge);
-  } else if (sensingRoles && (task.live_state === 'live' || liveLabels.length === 1)) {
+  } else if (showCardLive && (task.live_state === 'live' || liveLabels.length === 1)) {
     const workerText = liveLabels[0] || task.live_worker || '';
     const liveChip = el(doc, 'span', 'st-live-chip' + (stage === 'deploy' ? ' is-stage-deploy' : ''));
     const showSeparateDeployPill = stage === 'deploy' && Boolean(workerText || runnerHint);
@@ -2990,7 +3134,7 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
       el(doc, 'span', 'st-live-sq'),
       el(doc, 'span', null, showSeparateDeployPill ? 'LIVE' : (workerText ? `LIVE · ${workerText}` : 'LIVE')),
     );
-    if (task.live_seen_at) liveChip.title = `最後感測：${formatRelativeZh(task.live_seen_at, nowSec)}`;
+    if (task.live_seen_at) liveChip.title = tr('sense.last_seen', { time: studioFormatRel(task.live_seen_at, nowSec) });
     sub.append(liveChip);
     if (showSeparateDeployPill) {
       if (workerText) {
@@ -3008,9 +3152,9 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
     }
   }
   if (sensingCi && (task.pr_ci === 'fail' || task.pr_ci === 'conflict')) {
-    sub.append(el(doc, 'span', 'st-ci-chip', task.pr_ci === 'fail' ? 'CI 失敗' : '合併衝突'));
+    sub.append(el(doc, 'span', 'st-ci-chip', prCiLabel(task.pr_ci)));
   } else if (isCiTest) {
-    sub.append(el(doc, 'span', 'st-ci-chip is-pending', '自動 CI 驗證'));
+    sub.append(el(doc, 'span', 'st-ci-chip is-pending', tr('studio.card.ci_auto')));
   }
 
   focus.append(title, sub);
@@ -3035,13 +3179,13 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
     const reasonText = stallLabelFor(task);
     const idleMins = Number.isFinite(Number(task.idle_mins)) ? Number(task.idle_mins) : 0;
     const summary = task.live_state === 'stalled' && idleMins > 0
-      ? `卡住 ${formatDurationZh(idleMins * 60)} · ${reasonText}`
+      ? tr('sense.badge_stuck_dur', { dur: studioFormatDur(idleMins * 60), reason: reasonText })
       : reasonText;
     info.append(doc.createTextNode(' ' + summary));
     strip.append(info);
     if (!task._demo && task.state !== 'closed' && handlers.onNudgeTask) {
       const nudged = Boolean(uiState && uiState.nudgedIds && uiState.nudgedIds.has(task.id));
-      const nudgeBtn = el(doc, 'button', 'st-nudge-btn' + (nudged ? ' is-nudged' : ''), nudged ? '已催辦' : '催辦');
+      const nudgeBtn = el(doc, 'button', 'st-nudge-btn' + (nudged ? ' is-nudged' : ''), nudged ? tr('nudge.done') : tr('nudge.btn'));
       nudgeBtn.type = 'button';
       nudgeBtn.dataset.nudgeTask = task.id;
       nudgeBtn.disabled = nudged;
@@ -3055,8 +3199,8 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
   }
 
   const nowBox = el(doc, 'div', 'st-now-box');
-  const liveText = String(task.next_action || task.last_action || '').trim() || '等待最新進度回報';
-  nowBox.append(el(doc, 'span', 'st-now-tag', '現況'), el(doc, 'p', 'st-now-text', liveText));
+  const liveText = String(task.next_action || task.last_action || '').trim() || tr('studio.card.now_empty');
+  nowBox.append(el(doc, 'span', 'st-now-tag', tr('studio.card.now_tag')), el(doc, 'p', 'st-now-text', liveText));
 
   focus.append(nowBox);
   body.append(stageBox, focus);
@@ -3065,27 +3209,27 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
   const cardActions = el(doc, 'div', 'st-card-actions');
   if (task.state !== 'closed') {
     const nudged = Boolean(uiState && uiState.nudgedIds && uiState.nudgedIds.has(task.id));
-    const nudgeQuick = el(doc, 'button', 'st-qact-btn' + (nudged ? ' is-done' : ''), nudged ? '已催辦' : '催辦');
+    const nudgeQuick = el(doc, 'button', 'st-qact-btn' + (nudged ? ' is-done' : ''), nudged ? tr('nudge.done') : tr('nudge.btn'));
     nudgeQuick.type = 'button';
     nudgeQuick.dataset.cardNudge = task.id;
     nudgeQuick.disabled = nudged;
     nudgeQuick.addEventListener('click', e => {
       if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
       if (task._demo) {
-        if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可執行催辦。');
+        if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_nudge'));
         return;
       }
       if (handlers.onNudgeTask) handlers.onNudgeTask(task, nudgeQuick);
     });
     cardActions.append(nudgeQuick);
 
-    const pauseQuick = el(doc, 'button', 'st-qact-btn' + (task.paused ? ' is-warn' : ''), task.paused ? '恢復' : '暫停');
+    const pauseQuick = el(doc, 'button', 'st-qact-btn' + (task.paused ? ' is-warn' : ''), task.paused ? tr('status.resume') : tr('status.pause'));
     pauseQuick.type = 'button';
     pauseQuick.dataset.cardPause = task.id;
     pauseQuick.addEventListener('click', e => {
       if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
       if (task._demo) {
-        if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可暫停或恢復任務。');
+        if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_pause'));
         return;
       }
       if (handlers.onTogglePause) handlers.onTogglePause(task, pauseQuick);
@@ -3109,7 +3253,7 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
       nextQuick.addEventListener('click', e => {
         if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
         if (task._demo) {
-          if (handlers.onNotice) handlers.onNotice(`目前為滿載展示預覽，返回真實實況即可一鍵${na.label}。`);
+          if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_action', { action: na.label }));
           return;
         }
         if (handlers.onTaskState) {
@@ -3133,7 +3277,7 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
       rwQuick.addEventListener('click', e => {
         if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
         if (task._demo) {
-          if (handlers.onNotice) handlers.onNotice(`目前為滿載展示預覽，返回真實實況即可${rw.label}。`);
+          if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_rework', { action: rw.label }));
           return;
         }
         if (handlers.onTaskState) {
@@ -3156,7 +3300,7 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
     closeQuick.addEventListener('click', e => {
       if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
       if (task._demo) {
-        if (handlers.onNotice) handlers.onNotice(`目前為滿載展示預覽，返回真實實況即可一鍵${ta.label}。`);
+        if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_action', { action: ta.label }));
         return;
       }
       if (handlers.onTaskState) {
@@ -3170,7 +3314,7 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
     });
     cardActions.append(closeQuick);
   }
-  const detailQuick = el(doc, 'button', 'st-qact-btn is-detail', '詳情');
+  const detailQuick = el(doc, 'button', 'st-qact-btn is-detail', tr('studio.card.detail'));
   detailQuick.type = 'button';
   detailQuick.dataset.cardDetail = task.id;
   detailQuick.addEventListener('click', e => {
@@ -3185,15 +3329,15 @@ function renderStationCard(doc, task, stage, nowSec, handlers, uiState, onHoverS
 
 function renderUntrackedLiveCard(doc, task, stage, onHoverSync, onQuickCreate, geom = null, projectMeta = null, hoverKey = null) {
   const activeGeom = geom || computePipelineGeometry(DEFAULT_SOFTWARE_BLUEPRINT);
-  const meta = getStageVisualMeta(stage, activeGeom);
+  const meta = getTaskStageVisualMeta(task, stage, activeGeom);
   const accCls = meta.accentIndex >= 0 ? ` st-acc-${meta.accentIndex}` : '';
   const card = el(doc, 'article', `st-live-station${accCls} st-stage-${stage} is-untracked-live`);
   card.dataset.id = String(task.id);
   card.dataset.stage = stage;
   card.dataset.untrackedLive = '1';
   if (task.project) card.dataset.project = String(task.project);
-  const projDisplay = task.project ? projectDisplayName(task.project, projectMeta) : '未歸類';
-  card.setAttribute('aria-label', `${meta.label} · 即時感測 · 未建單 · ${projDisplay} · ${task.title}`);
+  const projDisplay = task.project ? projectDisplayName(task.project, projectMeta) : tr('studio.unclassified');
+  card.setAttribute('aria-label', `${meta.label} · ${tr('studio.untracked.badge')} · ${projDisplay} · ${task.title}`);
 
   const syncId = hoverKey || String(task.id);
   if (onHoverSync) {
@@ -3207,8 +3351,9 @@ function renderUntrackedLiveCard(doc, task, stage, onHoverSync, onQuickCreate, g
   const badge = el(doc, 'span', 'st-stage-badge');
   badge.append(el(doc, 'span', 'st-blink-sq'), el(doc, 'span', null, meta.label));
   const proj = el(doc, 'span', 'st-proj', projDisplay);
-  const untrackedTag = el(doc, 'span', 'st-untracked-badge', '即時感測 · 未建單');
-  const ageText = task.age_text ? `活躍 ${task.age_text}` : 'LIVE';
+  const untrackedTag = el(doc, 'span', 'st-untracked-badge', tr('studio.untracked.badge'));
+  untrackedTag.title = getUntrackedInfoTooltip();
+  const ageText = task.age_text ? tr('studio.card.active_age', { age: task.age_text }) : 'LIVE';
   head.append(badge, proj, untrackedTag, el(doc, 'span', 'st-spacer'), el(doc, 'span', 'st-elapsed', ageText));
 
   const body = el(doc, 'div', 'st-live-body');
@@ -3226,19 +3371,28 @@ function renderUntrackedLiveCard(doc, task, stage, onHoverSync, onQuickCreate, g
   if (task.host) sub.append(el(doc, 'span', 'st-actor mono', task.host));
   if (task.agent) sub.append(el(doc, 'span', 'st-actor mono', task.agent));
   if (task.pr_num != null && String(task.pr_num).trim()) sub.append(el(doc, 'span', 'st-actor mono', `PR #${task.pr_num}`));
-  const note = el(doc, 'p', 'st-live-note', '外部執行器運作中，尚未建立追蹤單；補建後可納入完整交接與進度紀錄。');
+  const note = el(
+    doc,
+    'p',
+    'st-live-note',
+    tr('studio.untracked.card_hint'),
+  );
   focus.append(title, sub, note);
   body.append(stageBox, focus);
 
   const cardActions = el(doc, 'div', 'st-card-actions');
-  const createBtn = el(doc, 'button', 'st-qact-btn is-create-track', '＋ 補建追蹤單');
+  const createBtn = el(doc, 'button', 'st-qact-btn is-create-track', tr('studio.untracked.create_btn'));
   createBtn.type = 'button';
+  createBtn.title = task.session_key
+    ? tr('studio.untracked.create_title_bound')
+    : tr('studio.untracked.create_title_plain');
   createBtn.dataset.untrackedCreate = String(task.live_worker || task.title);
   createBtn.dataset.project = String(task.project || '');
-  createBtn.dataset.stage = String(stage || 'dev');
+  createBtn.dataset.stage = String(task._hasExplicitStage ? (stage || '') : '');
+  if (task.session_key) createBtn.dataset.sessionKey = String(task.session_key);
   createBtn.addEventListener('click', e => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-    if (onQuickCreate) onQuickCreate(task, stage);
+    if (onQuickCreate) onQuickCreate(task, stage, createBtn);
   });
   cardActions.append(createBtn);
 
@@ -3253,34 +3407,34 @@ function renderIdleBench(doc, { hasFilter, queueCount, onClearFilters, onNewDraf
 
   const copy = el(doc, 'div', 'st-idle-copy');
   copy.append(
-    el(doc, 'h3', 'st-idle-title', hasFilter ? '此篩選下無進行中的產線' : '目前無進行中的產線'),
+    el(doc, 'h3', 'st-idle-title', hasFilter ? tr('studio.idle.title_filtered') : tr('studio.idle.title_empty')),
     el(doc, 'p', 'st-idle-desc', hasFilter
-      ? '切換其他階段或清除篩選即可檢視所有運作中的工位。'
+      ? tr('studio.idle.desc_filtered')
       : queueCount > 0
-        ? `待命佇列中有 ${queueCount} 筆任務可隨時派工，或開啟滿載展示預覽全工位真實交接。`
-        : '所有產線均已完成待命中，可建立新草稿開啟下一項任務。'),
+        ? tr('studio.idle.desc_queue', { count: queueCount })
+        : tr('studio.idle.desc_empty')),
   );
   const actions = el(doc, 'div', 'st-idle-actions');
   if (hasFilter && onClearFilters) {
-    const clr = el(doc, 'button', 'st-btn primary', '顯示全部產線');
+    const clr = el(doc, 'button', 'st-btn primary', tr('studio.idle.show_all'));
     clr.type = 'button';
     clr.addEventListener('click', () => onClearFilters());
     actions.append(clr);
   } else {
     if (queueCount > 0 && onJumpQueue) {
-      const qBtn = el(doc, 'button', 'st-btn', '檢視待命佇列');
+      const qBtn = el(doc, 'button', 'st-btn', tr('studio.idle.view_queue'));
       qBtn.type = 'button';
       qBtn.addEventListener('click', () => onJumpQueue());
       actions.append(qBtn);
     }
     if (onToggleDemo) {
-      const demoBtn = el(doc, 'button', 'st-btn', '預覽滿載產線');
+      const demoBtn = el(doc, 'button', 'st-btn', tr('studio.demo.preview_btn'));
       demoBtn.type = 'button';
       demoBtn.addEventListener('click', () => onToggleDemo(true));
       actions.append(demoBtn);
     }
     if (onNewDraft) {
-      const dBtn = el(doc, 'button', 'st-btn primary', '＋ 新增草稿');
+      const dBtn = el(doc, 'button', 'st-btn primary', tr('topbar.new_draft'));
       dBtn.type = 'button';
       dBtn.addEventListener('click', () => onNewDraft());
       actions.append(dBtn);
@@ -3300,8 +3454,12 @@ function renderQueueRow(doc, task, stage, handlers, uiState = null, splitEpicMap
   );
   attachCardActivate(row, task, handlers);
   const unmet = Array.isArray(task.unmet_deps) ? task.unmet_deps : [];
-  const stateLabel = stage === 'paused' ? '已暫停' : task.live_state === 'queued' ? '依賴排隊' : (QUEUE_STATE_LABELS[task.state] || '待命');
-  const preview = String(task.next_action || (task.wait_for ? '等待 ' + task.wait_for : '') || '').trim();
+  const stateLabel = stage === 'paused'
+    ? tr('status.paused')
+    : task.live_state === 'queued'
+      ? tr('studio.queue_state.dep_queue')
+      : studioQueueStateLabel(task.state);
+  const preview = String(task.next_action || (task.wait_for ? tr('board.waiting_prefix', { text: task.wait_for }) : '') || '').trim();
 
   const main = el(doc, 'div', 'st-q-main');
   const top = el(doc, 'div', 'st-q-top');
@@ -3317,19 +3475,19 @@ function renderQueueRow(doc, task, stage, handlers, uiState = null, splitEpicMap
     el(doc, 'span', 'st-task-id mono', task.id),
   );
   if (isStarved) {
-    const stTag = el(doc, 'span', 'st-q-starved', '待開工');
-    stTag.title = '專案閒置待開工，可點擊派工喚醒';
+    const stTag = el(doc, 'span', 'st-q-starved', tr('studio.queue.starved_badge'));
+    stTag.title = tr('studio.queue.starved_title');
     top.append(stTag);
   } else if (task.live_state === 'queued' && unmet.length > 0) {
     const depTag = el(doc, 'span', 'st-q-dep');
     const suffix = unmet.length > 1 ? ` +${unmet.length - 1}` : '';
-    depTag.append(buildTinyIconSvg(doc, 'hourglass'), doc.createTextNode(` 等前置 ${unmet[0]}${suffix}`));
-    depTag.title = '等待前置任務：' + unmet.join('、');
+    depTag.append(buildTinyIconSvg(doc, 'hourglass'), doc.createTextNode(' ' + tr('sense.badge_queued', { dep: `${unmet[0]}${suffix}` })));
+    depTag.title = tr('sense.badge_queued_title', { list: studioListJoin(unmet) });
     top.append(depTag);
   } else if (task.stall_reason === 'backlog_aging') {
     const ageTag = el(doc, 'span', 'st-q-aging');
     const ageSec = Math.max(3600, (Number(task.idle_mins) || 60) * 60);
-    ageTag.append(buildTinyIconSvg(doc, 'clock'), doc.createTextNode(` 待排 ${formatDurationZh(ageSec)}`));
+    ageTag.append(buildTinyIconSvg(doc, 'clock'), doc.createTextNode(' ' + tr('sense.badge_aging_dur', { dur: studioFormatDur(ageSec) })));
     top.append(ageTag);
   }
   main.append(top, el(doc, 'div', 'st-q-title', task.title));
@@ -3338,7 +3496,7 @@ function renderQueueRow(doc, task, stage, handlers, uiState = null, splitEpicMap
   if (preview) main.append(el(doc, 'div', 'st-q-sub', preview));
   row.append(buildMiniBotSvg(doc, stage === 'paused'), main);
   if (stage === 'paused' && !task._demo && handlers.onTogglePause) {
-    const resBtn = el(doc, 'button', 'st-qact-btn is-warn', '恢復');
+    const resBtn = el(doc, 'button', 'st-qact-btn is-warn', tr('status.resume'));
     resBtn.type = 'button';
     resBtn.addEventListener('click', e => {
       if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
@@ -3347,7 +3505,7 @@ function renderQueueRow(doc, task, stage, handlers, uiState = null, splitEpicMap
     row.append(resBtn);
   } else if (isStarved && !task._demo && handlers.onNudgeTask) {
     const nudged = Boolean(uiState && uiState.nudgedIds && uiState.nudgedIds.has(task.id));
-    const wakeBtn = el(doc, 'button', 'st-qact-btn ' + (nudged ? 'is-done' : 'is-warn'), nudged ? '已喚醒' : '派工喚醒');
+    const wakeBtn = el(doc, 'button', 'st-qact-btn ' + (nudged ? 'is-done' : 'is-warn'), nudged ? tr('studio.queue.wake_done') : tr('studio.queue.wake_btn'));
     wakeBtn.type = 'button';
     wakeBtn.disabled = nudged;
     wakeBtn.dataset.queueWake = String(task.id);
@@ -3369,7 +3527,7 @@ function renderPulseRow(doc, task, stage, nowSec, handlers, geom = null) {
   const row = el(doc, 'div', `st-pulse-row${accCls} st-pulse-${stage}`);
   attachCardActivate(row, task, handlers);
 
-  const badge = el(doc, 'span', 'st-pulse-badge', isCiTest ? 'CI 測試中' : meta.label);
+  const badge = el(doc, 'span', 'st-pulse-badge', isCiTest ? tr('studio.card.ci_testing') : meta.label);
   const body = el(doc, 'div', 'st-pulse-body');
   const top = el(doc, 'div', 'st-pulse-top');
   top.append(el(doc, 'span', 'st-proj', task.project), el(doc, 'span', 'st-pulse-title', task.title));
@@ -3418,29 +3576,31 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
 
   if (agent.task) {
     const { task, stage } = agent;
-    const meta = getStageVisualMeta(stage, activeGeom);
+    const meta = getTaskStageVisualMeta(task, stage, activeGeom);
     const isUntracked = Boolean(task._untrackedLive);
     const isCiTest = !isUntracked && sensingCi && isCiTestingTask(task, stage, agent.liveWorkers);
-    const stageLabel = isCiTest ? 'CI 測試中' : meta.label;
+    const stageLabel = isCiTest ? tr('studio.card.ci_testing') : meta.label;
     const roleTag = activeGeom.isGoldenSoftware
       ? (agent.role === 'dispatcher'
-        ? (agent.dispatcherLabel || '總指揮')
+        ? (agent.dispatcherLabel || tr('studio.dispatcher_default'))
         : agent.role === 'commander'
-          ? (activeGeom.isGoldenSoftware7 ? '指揮官' : '總指揮')
+          ? (activeGeom.isGoldenSoftware7 ? tr('studio.commander_short') : tr('studio.dispatcher_default'))
           : agent.role === 'architect'
-            ? '總架構師'
+            ? tr('studio.architect_full')
             : agent.role === 'sre'
-              ? 'SRE 部署'
-              : '專案工位')
-      : (bayStage?.label || '工作站');
+              ? tr('studio.sre_full')
+              : tr('studio.project_station'))
+      : (bayStage?.label || tr('studio.station_fallback'));
     const accCls = meta.accentIndex >= 0 ? ` st-acc-${meta.accentIndex}` : '';
     const head = el(doc, 'div', 'st-hc-head');
     head.append(
       el(doc, 'span', `st-hc-badge${accCls} st-stage-${stage}`, `${roleTag} · ${stageLabel}`),
-      el(doc, 'span', 'st-proj', task.project ? projectDisplayName(task.project, projectMeta) : '未歸類'),
+      el(doc, 'span', 'st-proj', task.project ? projectDisplayName(task.project, projectMeta) : tr('studio.unclassified')),
     );
     if (isUntracked) {
-      head.append(el(doc, 'span', 'st-untracked-badge', '即時感測 · 未建單'));
+      const uBadge = el(doc, 'span', 'st-untracked-badge', tr('studio.untracked.badge'));
+      uBadge.title = getUntrackedInfoTooltip();
+      head.append(uBadge);
     } else {
       head.append(el(doc, 'span', 'st-prio p' + task.priority, 'P' + task.priority));
       const tierBadge = buildComplexityBadge(doc, task.complexity);
@@ -3452,15 +3612,26 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
     );
     const title = el(doc, 'div', 'st-hc-title', task.title);
     const children = [head, title];
-    const liveLabels = sensingRoles
+    const roleCanShowWorkers = !isCiTest && (
+      agent.role === 'project_bot'
+      || agent.role === 'architect'
+      || agent.role === 'commander'
+      || agent.role === 'sre'
+      || agent.role === 'specialist'
+    );
+    const matchedHoverWorkers = roleCanShowWorkers
+      ? (sensingRoles ? agent.liveWorkers : filterMatchedTaskWorkers(agent.liveWorkers, task))
+      : [];
+    const showHoverLive = sensingRoles || task.live_state === 'live' || matchedHoverWorkers.length > 0;
+    const liveLabels = showHoverLive
       ? collectLiveWorkerLabels(
-        !isCiTest && (agent.role === 'project_bot' || agent.role === 'architect' || agent.role === 'commander' || agent.role === 'sre') ? agent.liveWorkers : [],
+        matchedHoverWorkers,
         (task.live_state === 'live' || (agent.role === 'sre' && task.live_worker)) ? task.live_worker : null,
       )
       : [];
     if (liveLabels.length >= 2) {
       children.push(buildWorkersRowNode(doc, liveLabels, task.live_seen_at, nowSec));
-    } else if (sensingRoles && (task.live_state === 'live' || liveLabels.length === 1)) {
+    } else if (showHoverLive && (task.live_state === 'live' || liveLabels.length === 1)) {
       const workerText = liveLabels[0] || task.live_worker || '';
       const liveChip = el(doc, 'span', 'st-live-chip' + (stage === 'deploy' ? ' is-stage-deploy' : ''));
       liveChip.append(
@@ -3469,12 +3640,12 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
       );
       children.push(liveChip);
     } else if (isCiTest) {
-      children.push(el(doc, 'span', 'st-ci-chip is-pending', '自動 CI 驗證'));
+      children.push(el(doc, 'span', 'st-ci-chip is-pending', tr('studio.card.ci_auto')));
     } else if (stage === 'alert' || task.live_state === 'stalled' || (sensingCi && (task.pr_ci === 'fail' || task.pr_ci === 'conflict'))) {
       const reasonText = stallLabelFor(task);
       const idleMins = Number.isFinite(Number(task.idle_mins)) ? Number(task.idle_mins) : 0;
       const msg = task.live_state === 'stalled' && idleMins > 0
-        ? `卡住 ${formatDurationZh(idleMins * 60)} · ${reasonText}`
+        ? tr('sense.badge_stuck_dur', { dur: studioFormatDur(idleMins * 60), reason: reasonText })
         : reasonText;
       const alertLine = el(doc, 'div', 'st-sense-alert');
       const txt = el(doc, 'span', 'st-sense-alert-text');
@@ -3483,22 +3654,22 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
       children.push(alertLine);
     }
     const liveText = isUntracked
-      ? '即時感測偵測到活躍外部執行器運作中（尚未建立追蹤單）。'
-      : (String(task.next_action || task.last_action || '').trim() || '等待最新進度回報');
-    const action = el(doc, 'div', 'st-hc-action', '現況：' + liveText);
+      ? tr('studio.untracked.hover_hint')
+      : (String(task.next_action || task.last_action || '').trim() || tr('studio.card.now_empty'));
+    const action = el(doc, 'div', 'st-hc-action', tr('studio.hover.now_prefix', { text: liveText }));
     children.push(action);
     if (agent.queuedCount > 0) {
       const qLabel = activeGeom.isGoldenSoftware
         ? (agent.role === 'dispatcher'
-          ? `同區待派工：另有 ${agent.queuedCount} 筆待分流任務排隊中`
+          ? tr('studio.hover.queue_dispatch', { count: agent.queuedCount })
           : agent.role === 'commander'
-            ? `同區待切分：另有 ${agent.queuedCount} 筆規格任務排隊中`
+            ? tr('studio.hover.queue_spec', { count: agent.queuedCount })
             : agent.role === 'architect'
-              ? `同區待審查：另有 ${agent.queuedCount} 筆 PR 疊放待審`
+              ? tr('studio.hover.queue_review', { count: agent.queuedCount })
               : agent.role === 'sre'
-                ? `同區待部署：另有 ${agent.queuedCount} 筆任務排隊上線`
-                : `同專案排隊：另有 ${agent.queuedCount} 筆開發任務`)
-        : `同站排隊：另有 ${agent.queuedCount} 筆「${bayStage?.label || ''}」任務`;
+                ? tr('studio.hover.queue_deploy', { count: agent.queuedCount })
+                : tr('studio.hover.queue_dev', { count: agent.queuedCount }))
+        : tr('studio.hover.queue_stage', { count: agent.queuedCount, label: bayStage?.label || '' });
       children.push(el(doc, 'div', 'st-hc-queue', qLabel));
     }
     const foot = el(
@@ -3506,12 +3677,14 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
       'div',
       'st-hc-foot',
       isPerProjEmp
-        ? '點擊開啟員工檔案與指令卡'
+        ? tr('studio.hover.foot_emp')
         : isUntracked
-          ? '點擊展開快速派單並補建追蹤單'
+          ? (task.session_key
+            ? tr('studio.hover.foot_reg_bound')
+            : tr('studio.hover.foot_reg_plain'))
           : task._demo
-            ? '展示預覽項目 · 點擊「返回真實實況」切換'
-            : '點擊開啟任務詳情',
+            ? tr('studio.hover.foot_demo')
+            : tr('studio.hover.foot_detail'),
     );
     children.push(foot);
 
@@ -3526,34 +3699,43 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
   if (sensingRoles && agent.role === 'project_bot' && agent.status === 'working' && (agent.workerCount || 0) > 0) {
     const liveEntries = collectLiveWorkerEntries(agent.liveWorkers, null, activeGeom, sensingRoles);
     const liveLabels = liveEntries.map(e => e.label);
+    const genericUntracked = isGenericUntrackedWorkerList(agent.liveWorkers);
     const distinctStages = [...new Set(liveEntries.map(e => e.stage).filter(Boolean))];
     const singleStage = distinctStages.length === 1 ? distinctStages[0] : '';
-    const nonDevHoverVerbs = { review: '審查中', test: '測試中', spec: '規劃中', deploy: '部署中' };
+    const nonDevHoverVerbs = {
+      review: tr('studio.stage_meta.review.label'),
+      test: tr('studio.stage_meta.test.label'),
+      spec: tr('studio.stage_meta.spec.label'),
+      deploy: tr('studio.stage_meta.deploy.label'),
+    };
     const dominantStage = nonDevHoverVerbs[singleStage] ? singleStage : 'dev';
-    const stageVerb = nonDevHoverVerbs[singleStage] || '開發中';
+    const stageVerb = nonDevHoverVerbs[singleStage] || (genericUntracked ? tr('studio.stage_meta.in_progress') : tr('studio.stage_meta.dev.label'));
     const head = el(doc, 'div', 'st-hc-head');
     head.append(
-      el(doc, 'span', `st-hc-badge st-stage-${dominantStage}`, `專案工位 · ${stageVerb}`),
+      el(doc, 'span', `st-hc-badge st-stage-${dominantStage}`, tr('studio.hover.multi_badge', { verb: stageVerb })),
       el(doc, 'span', 'st-proj', projLabel || agent.project || 'tt'),
-      el(doc, 'span', 'st-hc-time', liveLabels.length >= 2 ? `×${liveLabels.length} 併發` : 'LIVE'),
+      el(doc, 'span', 'st-hc-time', liveLabels.length >= 2 ? tr('studio.hover.multi_conc', { count: liveLabels.length }) : 'LIVE'),
     );
     const children = [
       head,
-      el(doc, 'div', 'st-hc-title', `${projLabel || agent.project} 專案工位（${liveLabels.length} 個活躍 Worker）`),
+      el(doc, 'div', 'st-hc-title', tr('studio.hover.multi_title', { proj: projLabel || agent.project, count: liveLabels.length })),
     ];
     if (liveLabels.length >= 2) {
       children.push(buildWorkersRowNode(doc, liveLabels, null, nowSec));
     } else if (liveEntries.length === 1) {
       const only = liveEntries[0];
       const chipCls = 'st-live-chip' + (only.stage && only.stage !== 'dev' ? ' is-stage-' + only.stage : '');
-      const chipText = only.stageShort ? `LIVE · ${only.stageShort} · ${only.label}` : `LIVE · ${only.label}`;
+      const chipStageShort = genericUntracked ? tr('studio.stage_meta.in_progress') : only.stageShort;
+      const chipText = chipStageShort ? `LIVE · ${chipStageShort} · ${only.label}` : `LIVE · ${only.label}`;
       const chip = el(doc, 'span', chipCls);
       chip.append(el(doc, 'span', 'st-live-sq'), el(doc, 'span', null, chipText));
       children.push(chip);
     }
     children.push(
-      el(doc, 'div', 'st-hc-action', '即時感測偵測到活躍外部執行器運作中。'),
-      el(doc, 'div', 'st-hc-foot', isPerProjEmp ? '點擊開啟員工檔案與指令卡' : `點擊篩選 ${agent.project} 專案任務`),
+      el(doc, 'div', 'st-hc-action', genericUntracked
+        ? tr('studio.hover.multi_untracked')
+        : tr('studio.hover.multi_live')),
+      el(doc, 'div', 'st-hc-foot', isPerProjEmp ? tr('studio.hover.foot_emp') : tr('studio.hover.foot_filter_proj', { proj: agent.project })),
     );
     cardEl.className = 'st-hover-card st-stage-' + dominantStage;
     cardEl.replaceChildren(...children);
@@ -3564,28 +3746,28 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
 
   // Active dispatcher driven by real dispatcher_status / active_bots signal without a tracked task yet
   if (agent.role === 'dispatcher' && agent.status === 'working' && !agent.task) {
-    const dispLbl = String(agent.dispatcherLabel || '總指揮').trim() || '總指揮';
+    const dispLbl = String(agent.dispatcherLabel || tr('studio.dispatcher_default')).trim() || tr('studio.dispatcher_default');
     const ds = agent.dispatcherStatus || {};
     const recentCount = Array.isArray(ds.recent_dispatches) ? ds.recent_dispatches.length : 0;
     const activeDispCount = Array.isArray(ds.active_dispatch_tasks) ? ds.active_dispatch_tasks.length : 0;
     const head = el(doc, 'div', 'st-hc-head');
     head.append(
-      el(doc, 'span', 'st-hc-badge st-acc-7 st-stage-dispatch', `${dispLbl} · 派工中`),
+      el(doc, 'span', 'st-hc-badge st-acc-7 st-stage-dispatch', tr('studio.hover.disp_working_badge', { label: dispLbl })),
       el(doc, 'span', 'st-hc-time', 'LIVE'),
     );
     const metaParts = [];
-    if (ds.bot_working) metaParts.push('總指揮即時運作中');
-    if (activeDispCount > 0) metaParts.push(`${activeDispCount} 筆待分流任務`);
-    if (recentCount > 0) metaParts.push(`近期派工 ${recentCount} 筆`);
+    if (ds.bot_working) metaParts.push(tr('studio.hover.disp_bot_working'));
+    if (activeDispCount > 0) metaParts.push(tr('studio.hover.disp_active_cnt', { count: activeDispCount }));
+    if (recentCount > 0) metaParts.push(tr('studio.hover.disp_recent_cnt', { count: recentCount }));
     const desc = metaParts.length > 0
-      ? `真實感測訊號：${metaParts.join(' · ')}。`
-      : '即時感測偵測到總指揮受理與分流派工中。';
+      ? tr('studio.hover.disp_signal', { parts: metaParts.join(' · ') })
+      : tr('studio.hover.disp_detect');
     cardEl.className = 'st-hover-card st-acc-7 st-stage-dispatch';
     cardEl.replaceChildren(
       head,
-      el(doc, 'div', 'st-hc-title', `${dispLbl}（派工運作中）`),
+      el(doc, 'div', 'st-hc-title', tr('studio.hover.disp_working_title', { label: dispLbl })),
       el(doc, 'div', 'st-hc-action', desc),
-      el(doc, 'div', 'st-hc-foot', '點擊篩選派工階段任務'),
+      el(doc, 'div', 'st-hc-foot', tr('studio.hover.disp_foot')),
     );
     cardEl.hidden = false;
     positionHoverCard(cardEl, agent.cx);
@@ -3600,63 +3782,61 @@ function updateHoverCard(doc, cardEl, agent, nowSec, projectMeta = null, geom = 
   let stageCls = bayStage ? `st-acc-${bayStage.accentIndex}` : 'st-stage-dev';
 
   if (agent.role === 'dispatcher') {
-    const dispLbl = String(agent.dispatcherLabel || '總指揮').trim() || '總指揮';
+    const dispLbl = String(agent.dispatcherLabel || tr('studio.dispatcher_default')).trim() || tr('studio.dispatcher_default');
     stageCls = 'st-acc-7 st-stage-dispatch';
-    head.append(el(doc, 'span', 'st-hc-badge st-acc-7 st-stage-dispatch', `${dispLbl} · 單一編制`));
-    titleText = `${dispLbl}（待命中）`;
-    descText = '負責受理需求、跨專案分流並派工至各產線；僅在偵測到真實派工訊號時亮起。';
-    footText = '點擊篩選派工階段任務';
+    head.append(el(doc, 'span', 'st-hc-badge st-acc-7 st-stage-dispatch', tr('studio.hover.singleton_badge', { label: dispLbl })));
+    titleText = tr('studio.hover.idle_title', { label: dispLbl });
+    descText = tr('studio.hover.disp_desc');
+    footText = tr('studio.hover.disp_foot');
   } else if (activeGeom.isGoldenSoftware && agent.role === 'commander') {
     stageCls = 'st-stage-spec';
-    const cmdTitle = activeGeom.isGoldenSoftware7 ? '指揮官 · 單一編制' : '總指揮 · 單一編制';
+    const cmdTitle = tr('studio.hover.singleton_badge', { label: activeGeom.isGoldenSoftware7 ? tr('studio.commander_short') : tr('studio.dispatcher_default') });
     head.append(el(doc, 'span', 'st-hc-badge st-stage-spec', cmdTitle));
-    titleText = '規劃與 PR 切分指揮官（待命中）';
-    descText = activeGeom.isGoldenSoftware7
-      ? '負責收單後拆解規格、切分 PR 並透過輸送帶派發任務箱給各專案機器人。'
-      : '全廠僅配置 1 位總指揮，負責拆解規格並透過輸送帶將任務箱派發給各專案機器人。';
-    footText = '點擊篩選規劃階段任務';
+    titleText = tr('studio.hover.cmd_title');
+    descText = activeGeom.isGoldenSoftware7 ? tr('studio.hover.cmd_desc7') : tr('studio.hover.cmd_desc6');
+    footText = tr('studio.hover.cmd_foot');
   } else if (activeGeom.isGoldenSoftware && agent.role === 'architect') {
     stageCls = 'st-stage-review';
-    head.append(el(doc, 'span', 'st-hc-badge st-stage-review', '總架構師 · 單一編制'));
-    titleText = '獨立審查與放行把關（待命中）';
-    descText = '全廠僅配置 1 位總架構師，通過的任務可送 SRE 部署或直接封箱交付，退回時輸送帶將反轉送回專案線。';
-    footText = '點擊篩選審查階段任務';
+    head.append(el(doc, 'span', 'st-hc-badge st-stage-review', tr('studio.hover.singleton_badge', { label: tr('studio.architect_full') })));
+    titleText = tr('studio.hover.arch_title');
+    descText = tr('studio.hover.arch_desc');
+    footText = tr('studio.hover.arch_foot');
   } else if (activeGeom.isGoldenSoftware && agent.role === 'sre') {
     stageCls = 'st-stage-deploy';
-    head.append(el(doc, 'span', 'st-hc-badge st-stage-deploy', 'SRE 部署 · 單一編制'));
-    titleText = 'SRE 部署與上線守門（待命中）';
-    descText = '負責正式節點滾動部署、服務重啟與健康巡檢；非部署項目可自審查關直接跳轉 06 出貨口。';
-    footText = '點擊篩選部署階段任務';
+    head.append(el(doc, 'span', 'st-hc-badge st-stage-deploy', tr('studio.hover.singleton_badge', { label: tr('studio.sre_full') })));
+    titleText = tr('studio.hover.sre_title');
+    descText = tr('studio.hover.sre_desc');
+    footText = tr('studio.hover.sre_foot');
   } else if (agent.role === 'shipper') {
     stageCls = activeGeom.isGoldenSoftware ? 'st-stage-test' : `st-acc-${bayStage?.accentIndex ?? 4}`;
-    const termLbl = activeGeom.isGoldenSoftware ? '交付員 · 出貨口' : `${bayStage?.label || '終點站'} · 終點守門`;
+    const termLbl = activeGeom.isGoldenSoftware
+      ? tr('studio.hover.term_badge_sw')
+      : tr('studio.hover.term_badge_custom', { label: bayStage?.label || tr('studio.terminal_fallback') });
     head.append(el(doc, 'span', `st-hc-badge ${stageCls}`, termLbl));
-    titleText = activeGeom.isGoldenSoftware ? '交付入倉守門員' : `${bayStage?.label || '交付'}終點站`;
+    titleText = activeGeom.isGoldenSoftware
+      ? tr('studio.hover.term_title_sw')
+      : tr('studio.hover.term_title_custom', { label: bayStage?.label || tr('stage.done') });
     descText = activeGeom.isGoldenSoftware
-      ? '僅在真實完成任務箱滾入出貨口時觸發亮燈與慶祝彩帶。'
-      : `任務完成送入「${bayStage?.label || '終點站'}」時會觸發亮燈與交付慶祝。`;
-    footText = '點擊捲動至近期交付動態';
+      ? tr('studio.hover.term_desc_sw')
+      : tr('studio.hover.term_desc_custom', { label: bayStage?.label || tr('studio.terminal_fallback') });
+    footText = tr('studio.hover.term_foot');
   } else if (agent.role !== 'project_bot') {
-    head.append(el(doc, 'span', `st-hc-badge ${stageCls}`, `${bayStage?.label || '專責站'} · 單一編制`));
-    titleText = `${bayStage?.label || '專責工作站'}（待命中）`;
-    descText = `此站點採單例專責編制，負責處理「${bayStage?.label || ''}」並將完成品送上輸送帶。`;
-    footText = `點擊篩選「${bayStage?.label || ''}」階段任務`;
+    head.append(el(doc, 'span', `st-hc-badge ${stageCls}`, tr('studio.hover.singleton_badge', { label: bayStage?.label || tr('studio.station_fallback') })));
+    titleText = tr('studio.hover.idle_title', { label: bayStage?.label || tr('studio.station_fallback') });
+    descText = tr('studio.hover.custom_single_desc', { label: bayStage?.label || '' });
+    footText = tr('studio.hover.custom_single_foot', { label: bayStage?.label || '' });
   } else {
-    const statusMap = {
-      waiting_deploy: ['部署中', '此專案任務已送至 SRE 部署台執行上線，專屬員工在原位待命接應。'],
-      waiting_review: ['送審中', '此專案任務已送至審核站，專屬員工在原位待命接應。'],
-      waiting_spec: ['前置中', '上游站點正在處理此專案需求，完成後將由輸送帶送達此工位。'],
-      standby: ['待命中', '專屬此專案的常駐員工，有新任務派發時將自動起身接箱開工。'],
-    };
-    const [badgeLbl, desc] = statusMap[agent.status] || statusMap.standby;
+    const stKey = ['waiting_deploy', 'waiting_review', 'waiting_spec', 'standby'].includes(agent.status) ? agent.status : 'standby';
+    const badgeLbl = tr(`studio.hover.proj_status.${stKey}.lbl`);
+    const desc = tr(`studio.hover.proj_status.${stKey}.desc`);
     head.append(
-      el(doc, 'span', `st-hc-badge ${stageCls}`, activeGeom.isGoldenSoftware ? '專案專屬機器人' : `${bayStage?.label || '專案工位'}`),
+      el(doc, 'span', `st-hc-badge ${stageCls}`, activeGeom.isGoldenSoftware ? tr('studio.hover.proj_bot_badge') : `${bayStage?.label || tr('studio.project_station')}`),
       el(doc, 'span', 'st-proj', projLabel || agent.project || 'tt'),
       el(doc, 'span', 'st-hc-time', badgeLbl),
     );
-    titleText = `${projLabel || agent.project} 專案工位（${badgeLbl}）`;
+    titleText = tr('studio.hover.proj_idle_title', { proj: projLabel || agent.project, status: badgeLbl });
     descText = desc;
-    footText = isPerProjEmp ? '點擊開啟員工檔案與指令卡' : `點擊篩選 ${agent.project} 專案任務`;
+    footText = isPerProjEmp ? tr('studio.hover.foot_emp') : tr('studio.hover.foot_filter_proj', { proj: agent.project });
   }
 
   cardEl.className = 'st-hover-card ' + stageCls;
@@ -3732,29 +3912,45 @@ function buildAgentPinNode(doc, agent, pinOpts = false) {
   pin.append(dot);
 
   if (agent.role === 'dispatcher' || agent.role === 'commander' || agent.role === 'architect' || agent.role === 'sre' || agent.role === 'specialist') {
-    const dispLbl = String(agent.dispatcherLabel || (typeof pinOpts === 'object' ? pinOpts.dispatcherLabel : '') || '總指揮').trim() || '總指揮';
+    const dispLbl = String(agent.dispatcherLabel || (typeof pinOpts === 'object' ? pinOpts.dispatcherLabel : '') || tr('studio.dispatcher_default')).trim() || tr('studio.dispatcher_default');
     const roleShort = agent.role === 'dispatcher'
       ? dispLbl
       : geom.isGoldenSoftware
-        ? (agent.role === 'commander' ? '指揮官' : agent.role === 'architect' ? '架構師' : agent.role === 'sre' ? 'SRE' : (bayStage?.short_label || '專員'))
-        : (bayStage?.short_label || '專員');
+        ? (agent.role === 'commander' ? tr('studio.commander_short') : agent.role === 'architect' ? tr('studio.architect_short') : agent.role === 'sre' ? tr('studio.sre_short') : (bayStage?.short_label || tr('studio.specialist')))
+        : (bayStage?.short_label || tr('studio.specialist'));
     const roleFull = agent.role === 'dispatcher'
-      ? `${dispLbl}派工中`
+      ? tr('studio.pin.working_aria', { label: dispLbl })
       : geom.isGoldenSoftware
-        ? (agent.role === 'commander' ? (geom.isGoldenSoftware7 ? '指揮官規劃中' : '總指揮規劃中') : agent.role === 'architect' ? '總架構師審查中' : agent.role === 'sre' ? 'SRE 部署中' : `${bayStage?.label || '專員'}運作中`)
-        : `${bayStage?.label || roleShort}運作中`;
+        ? (agent.role === 'commander'
+          ? tr('studio.pin.working_aria', { label: geom.isGoldenSoftware7 ? tr('studio.commander_short') : tr('studio.dispatcher_default') })
+          : agent.role === 'architect'
+            ? tr('studio.pin.working_aria', { label: tr('studio.architect_full') })
+            : agent.role === 'sre'
+              ? tr('studio.pin.working_aria', { label: tr('studio.sre_full') })
+              : tr('studio.pin.working_aria', { label: bayStage?.label || tr('studio.specialist') }))
+        : tr('studio.pin.working_aria', { label: bayStage?.label || roleShort });
     const roleIdle = agent.role === 'dispatcher'
-      ? `${dispLbl}待命中`
+      ? tr('studio.pin.idle_aria', { label: dispLbl })
       : geom.isGoldenSoftware
-        ? (agent.role === 'commander' ? (geom.isGoldenSoftware7 ? '指揮官待命中' : '總指揮待命中') : agent.role === 'architect' ? '總架構師待命中' : agent.role === 'sre' ? 'SRE 部署待命中' : `${bayStage?.label || '專員'}待命中`)
-        : `${bayStage?.label || roleShort}待命中`;
+        ? (agent.role === 'commander'
+          ? tr('studio.pin.idle_aria', { label: geom.isGoldenSoftware7 ? tr('studio.commander_short') : tr('studio.dispatcher_default') })
+          : agent.role === 'architect'
+            ? tr('studio.pin.idle_aria', { label: tr('studio.architect_full') })
+            : agent.role === 'sre'
+              ? tr('studio.pin.idle_aria', { label: tr('studio.sre_full') })
+              : tr('studio.pin.idle_aria', { label: bayStage?.label || tr('studio.specialist') }))
+        : tr('studio.pin.idle_aria', { label: bayStage?.label || roleShort });
     const qSuffix = agent.role === 'dispatcher'
-      ? '待派'
+      ? tr('studio.pin.q_dispatch')
       : geom.isGoldenSoftware
-        ? (agent.role === 'commander' ? '待切' : agent.role === 'sre' ? '待部署' : '待審')
-        : '排隊';
+        ? (agent.role === 'commander' ? tr('studio.pin.q_spec') : agent.role === 'sre' ? tr('studio.pin.q_deploy') : tr('studio.pin.q_review'))
+        : tr('studio.pin.q_queue');
     if (agent.task) {
-      const workerCount = sensingRoles ? (Number(agent.workerCount) || 0) : 0;
+      const matchedPinWorkers = sensingRoles
+        ? []
+        : filterMatchedTaskWorkers(agent.liveWorkers, agent.task);
+      const workerCount = sensingRoles ? (Number(agent.workerCount) || 0) : matchedPinWorkers.length;
+      const pinLive = workerCount === 1 || (!sensingRoles && agent.task.live_state === 'live') || (agent.role === 'sre' && agent.task.live_state === 'live');
       const sreRunner = agent.role === 'sre'
         ? String(
           agent.liveWorkers?.[0]?.runner
@@ -3769,36 +3965,36 @@ function buildAgentPinNode(doc, agent, pinOpts = false) {
       );
       if (workerCount >= 2) {
         pin.append(el(doc, 'span', 'st-pin-multi', `LIVE ×${workerCount}`));
-      } else if (workerCount === 1 || (agent.role === 'sre' && agent.task.live_state === 'live')) {
+      } else if (pinLive) {
         pin.append(el(doc, 'span', 'st-pin-multi', 'LIVE'));
       }
       if (sreRunner) {
         const runnerEl = el(doc, 'span', 'st-pin-runner mono', sreRunner);
-        runnerEl.title = `執行器：${sreRunner}`;
+        runnerEl.title = tr('studio.pin.runner_title', { runner: sreRunner });
         pin.append(runnerEl);
       }
       if (agent.queuedCount > 0) pin.append(el(doc, 'span', 'st-pin-q', `+${agent.queuedCount} ${qSuffix}`));
-      const multiAria = workerCount >= 2 ? ` · LIVE ×${workerCount}` : ((workerCount === 1 || (agent.role === 'sre' && agent.task.live_state === 'live')) ? ' · LIVE' : '');
+      const multiAria = workerCount >= 2 ? ` · LIVE ×${workerCount}` : (pinLive ? ' · LIVE' : '');
       const runnerAria = sreRunner ? ` · ${sreRunner}` : '';
       pin.setAttribute('aria-label', `${roleFull} · ${projDisplay}${multiAria}${runnerAria} · ${agent.task.title}`);
     } else if (isDispLiveOnly) {
       pin.append(
         el(doc, 'span', 'st-pin-stage', roleShort),
-        el(doc, 'span', 'st-pin-proj', '派工中'),
+        el(doc, 'span', 'st-pin-proj', tr('studio.stage_meta.dispatch.label')),
         el(doc, 'span', 'st-pin-multi', 'LIVE'),
       );
       pin.setAttribute('aria-label', `${roleFull} · LIVE`);
     } else {
-      pin.append(el(doc, 'span', 'st-pin-stage', roleShort), el(doc, 'span', 'st-pin-proj', '待命'));
+      pin.append(el(doc, 'span', 'st-pin-stage', roleShort), el(doc, 'span', 'st-pin-proj', tr('studio.emp.status_standby')));
       pin.setAttribute('aria-label', roleIdle);
     }
     return pin;
   }
 
   if (agent.role === 'shipper') {
-    const termLbl = geom.isGoldenSoftware ? '交付員' : (bayStage?.short_label || '交付');
+    const termLbl = geom.isGoldenSoftware ? tr('studio.courier_title') : (bayStage?.short_label || tr('stage.done'));
     pin.append(el(doc, 'span', 'st-pin-stage', termLbl));
-    pin.setAttribute('aria-label', geom.isGoldenSoftware ? '出貨口交付員' : `${bayStage?.label || '終點站'}交付員`);
+    pin.setAttribute('aria-label', geom.isGoldenSoftware ? tr('studio.pin.term_aria_sw') : tr('studio.pin.term_aria_custom', { label: bayStage?.label || tr('studio.terminal_fallback') }));
     return pin;
   }
 
@@ -3807,49 +4003,55 @@ function buildAgentPinNode(doc, agent, pinOpts = false) {
     pin.classList.add('is-paused');
     pin.append(
       el(doc, 'span', 'st-pin-proj', projDisplay),
-      el(doc, 'span', 'st-pin-stage', '暫停'),
+      el(doc, 'span', 'st-pin-stage', tr('studio.stage_meta.paused.short')),
     );
-    pin.setAttribute('aria-label', `${projDisplay} 專案機器人 已暫停`);
+    pin.setAttribute('aria-label', tr('studio.pin.paused_aria', { proj: projDisplay }));
     return pin;
   }
-  const workerCount = sensingRoles ? (Number(agent.workerCount) || 0) : 0;
+  const matchedProjWorkers = sensingRoles
+    ? []
+    : filterMatchedTaskWorkers(agent.liveWorkers, agent.task);
+  const workerCount = sensingRoles ? (Number(agent.workerCount) || 0) : matchedProjWorkers.length;
   if (agent.task) {
-    const meta = getStageVisualMeta(agent.stage, geom);
+    const meta = getTaskStageVisualMeta(agent.task, agent.stage, geom);
     pin.append(
       el(doc, 'span', 'st-pin-proj', projDisplay),
-      el(doc, 'span', 'st-pin-stage' + (isCiTest ? ' is-ci-testing' : ''), isCiTest ? 'CI 測試中' : meta.short),
+      el(doc, 'span', 'st-pin-stage' + (isCiTest ? ' is-ci-testing' : ''), isCiTest ? tr('studio.card.ci_testing') : meta.short),
     );
     if (!isCiTest && workerCount >= 2) {
       pin.append(el(doc, 'span', 'st-pin-multi', (geom.isGoldenSoftware && agent.bayIndex === testBayIdx) ? `LIVE ×${workerCount}` : `×${workerCount}`));
-    } else if (!isCiTest && geom.isGoldenSoftware && agent.bayIndex === testBayIdx && workerCount === 1) {
+    } else if (!isCiTest && ((geom.isGoldenSoftware && agent.bayIndex === testBayIdx && workerCount === 1) || (!sensingRoles && (workerCount === 1 || agent.task.live_state === 'live')))) {
       pin.append(el(doc, 'span', 'st-pin-multi', 'LIVE'));
     } else if (agent.queuedCount > 0) {
       pin.append(el(doc, 'span', 'st-pin-q', `+${agent.queuedCount}`));
     }
-    const multiAria = !isCiTest && workerCount >= 2 ? ` · ×${workerCount} 併發` : '';
-    pin.setAttribute('aria-label', `${isCiTest ? 'CI 測試中' : meta.label} · ${projDisplay}${multiAria} · ${agent.task.title}`);
+    const multiAria = !isCiTest && workerCount >= 2 ? ` · ${tr('studio.hover.multi_conc', { count: workerCount })}` : '';
+    pin.setAttribute('aria-label', tr('studio.pin.active_aria', { stage: isCiTest ? tr('studio.card.ci_testing') : meta.label, proj: projDisplay, multi: multiAria, title: agent.task.title }));
   } else if (isLiveOnly) {
+    const genericLive = isGenericUntrackedWorkerList(agent.liveWorkers);
+    const liveShort = genericLive ? tr('studio.stage_meta.in_progress') : (bayStage?.short_label || tr('stage.dev'));
+    const liveAriaVerb = genericLive ? tr('studio.stage_meta.in_progress') : tr('studio.stage_meta.dev.label');
     pin.append(
       el(doc, 'span', 'st-pin-proj', projDisplay),
-      el(doc, 'span', 'st-pin-stage', bayStage?.short_label || '開發'),
+      el(doc, 'span', 'st-pin-stage', liveShort),
     );
     if (workerCount >= 2) {
       pin.append(el(doc, 'span', 'st-pin-multi', `×${workerCount}`));
     }
-    pin.setAttribute('aria-label', `${projDisplay} 開發中 · ${workerCount} 個活躍 Worker`);
+    pin.setAttribute('aria-label', tr('studio.pin.live_aria', { proj: projDisplay, verb: liveAriaVerb, count: workerCount }));
   } else {
     const sub = agent.status === 'waiting_deploy'
-      ? '部署'
+      ? tr('studio.pin.sub_deploy')
       : agent.status === 'waiting_review'
-        ? '送審'
+        ? tr('studio.pin.sub_review')
         : agent.status === 'waiting_spec'
-          ? (geom.isGoldenSoftware ? '規劃' : (geom.stages[0]?.short_label || '前置'))
-          : '待命';
+          ? (geom.isGoldenSoftware ? tr('studio.pin.sub_spec') : (geom.stages[0]?.short_label || tr('studio.pin.sub_upstream')))
+          : tr('studio.pin.sub_standby');
     pin.append(
       el(doc, 'span', 'st-pin-proj', projDisplay),
       el(doc, 'span', 'st-pin-stage', sub),
     );
-    pin.setAttribute('aria-label', `${projDisplay} 專案機器人 ${sub}中`);
+    pin.setAttribute('aria-label', tr('studio.pin.idle_proj_aria', { proj: projDisplay, sub }));
   }
   return pin;
 }
@@ -3858,6 +4060,7 @@ function buildAgentPinNode(doc, agent, pinOpts = false) {
 
 const EVENT_KIND_ZH = Object.freeze({
   task_add: '上架派單',
+  register_track: '補建登記',
   add: '新增任務',
   dispatch: '進入開發',
   launch: '啟動執行',
@@ -3906,7 +4109,7 @@ function buildShelfPinNode(doc, shelf, isSelected) {
   btn.type = 'button';
   btn.dataset.shelfIndex = String(shelf.index);
   btn.setAttribute('aria-expanded', String(Boolean(isSelected)));
-  btn.setAttribute('aria-label', `${shelf.label}：${shelf.count} 筆排隊任務，點擊檢視或插隊`);
+  btn.setAttribute('aria-label', tr('studio.shelf.aria', { label: shelf.label, count: shelf.count }));
   if (shelf.align === 'left') {
     btn.style.left = '0.6%';
   } else {
@@ -3923,16 +4126,16 @@ function buildShelfPinNode(doc, shelf, isSelected) {
 
 function shelfItemHint(task, nowSec) {
   const unmet = Array.isArray(task.unmet_deps) ? task.unmet_deps : [];
-  if (unmet.length > 0) return { locked: true, starved: false, text: '等待前置：' + unmet.join('、') };
-  if (task.state === 'waiting' && task.wait_for) return { locked: true, starved: false, text: '等待前置：' + task.wait_for };
-  if (task.paused) return { locked: false, starved: false, text: '已暫停，可於詳情或列表恢復' };
-  if (task.state === 'draft') return { locked: false, starved: false, text: '草稿待總指揮拆解' };
+  if (unmet.length > 0) return { locked: true, starved: false, text: tr('studio.shelf.hint_dep', { list: studioListJoin(unmet) }) };
+  if (task.state === 'waiting' && task.wait_for) return { locked: true, starved: false, text: tr('studio.shelf.hint_dep', { list: task.wait_for }) };
+  if (task.paused) return { locked: false, starved: false, text: tr('studio.shelf.hint_paused') };
+  if (task.state === 'draft') return { locked: false, starved: false, text: tr('studio.shelf.hint_draft') };
   const waitSec = task.last_at ? Math.max(0, Math.floor(nowSec - Number(task.last_at))) : 0;
-  const ageSuffix = waitSec >= 120 ? ` · 排隊 ${formatDurationZh(waitSec)}` : '';
-  if (task.live_state === 'starved') return { locked: false, starved: true, text: '專案閒置待開工' + ageSuffix };
-  if (task.state === 'review') return { locked: false, starved: false, text: '排隊待總架構師審查' + ageSuffix };
-  if (normalizeWorkStage(task.stage) === 'deploy') return { locked: false, starved: false, text: '排隊待 SRE 部署上線' + ageSuffix };
-  return { locked: false, starved: false, text: '可立即派工' + ageSuffix };
+  const age = waitSec >= 120 ? tr('studio.shelf.hint_age', { dur: studioFormatDur(waitSec) }) : '';
+  if (task.live_state === 'starved') return { locked: false, starved: true, text: tr('studio.shelf.hint_starved', { age }) };
+  if (task.state === 'review') return { locked: false, starved: false, text: tr('studio.shelf.hint_review', { age }) };
+  if (normalizeWorkStage(task.stage) === 'deploy') return { locked: false, starved: false, text: tr('studio.shelf.hint_deploy', { age }) };
+  return { locked: false, starved: false, text: tr('studio.shelf.hint_ready', { age }) };
 }
 
 function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiState, handlers, onClose, onOpenDispatchForShelf, geometry = null, splitEpicMap = null }) {
@@ -3964,11 +4167,11 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
   const titleBox = el(doc, 'div', 'st-spop-title-wrap');
   titleBox.append(
     el(doc, 'span', 'st-spop-badge', shelf.label),
-    el(doc, 'span', 'st-spop-count', `${shelf.count} 筆`),
+    el(doc, 'span', 'st-spop-count', tr('studio.shelf.count', { count: shelf.count })),
   );
   const closeBtn = el(doc, 'button', 'st-spop-close', '×');
   closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', '關閉貨架檢視');
+  closeBtn.setAttribute('aria-label', tr('studio.shelf.close_aria'));
   closeBtn.addEventListener('click', e => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
     onClose();
@@ -3978,8 +4181,8 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
   const body = el(doc, 'div', 'st-spop-body');
   if (shelf.tasks.length === 0) {
     const empty = el(doc, 'div', 'st-spop-empty');
-    empty.append(el(doc, 'p', 'st-spop-empty-msg', '此貨架目前清空，產線順暢'));
-    const addBtn = el(doc, 'button', 'st-btn primary st-spop-quick-add', '＋ 快速派單至此階段');
+    empty.append(el(doc, 'p', 'st-spop-empty-msg', tr('studio.shelf.empty')));
+    const addBtn = el(doc, 'button', 'st-btn primary st-spop-quick-add', tr('studio.shelf.quick_add'));
     addBtn.type = 'button';
     addBtn.addEventListener('click', e => {
       if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
@@ -4004,7 +4207,7 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
         el(doc, 'span', 'st-task-id mono', String(t.id)),
       );
       if (isStarved) {
-        top.append(el(doc, 'span', 'st-starved-badge', '待開工'));
+        top.append(el(doc, 'span', 'st-starved-badge', tr('studio.queue.starved_badge')));
       }
       const hint = shelfItemHint(t, nowSec);
       const hintEl = el(doc, 'div', 'st-spop-hint' + (hint.locked ? ' is-locked' : '') + (hint.starved ? ' is-starved' : ''));
@@ -4013,13 +4216,13 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
 
       const acts = el(doc, 'div', 'st-spop-actions');
       if (Number(t.priority ?? 2) > 0) {
-        const p0Btn = el(doc, 'button', 'st-spop-btn is-p0', '升 P0');
+        const p0Btn = el(doc, 'button', 'st-spop-btn is-p0', tr('studio.shelf.promote_p0'));
         p0Btn.type = 'button';
         p0Btn.dataset.shelfPromote = String(t.id);
         p0Btn.addEventListener('click', e => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
           if (isDemo || t._demo) {
-            if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可插隊升 P0。');
+            if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_p0'));
             return;
           }
           if (handlers.onPromoteP0) handlers.onPromoteP0(t, p0Btn);
@@ -4028,14 +4231,14 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
       }
 
       const nudged = Boolean(uiState && uiState.nudgedIds && uiState.nudgedIds.has(t.id));
-      const wakeBtn = el(doc, 'button', 'st-spop-btn is-wake' + (nudged ? ' is-done' : ''), nudged ? '已喚醒' : '派工喚醒');
+      const wakeBtn = el(doc, 'button', 'st-spop-btn is-wake' + (nudged ? ' is-done' : ''), nudged ? tr('studio.queue.wake_done') : tr('studio.queue.wake_btn'));
       wakeBtn.type = 'button';
       wakeBtn.disabled = nudged;
       wakeBtn.dataset.shelfWake = String(t.id);
       wakeBtn.addEventListener('click', e => {
         if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
         if (isDemo || t._demo) {
-          if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可派工喚醒。');
+          if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_wake'));
           return;
         }
         if (handlers.onNudgeTask) handlers.onNudgeTask(t, wakeBtn);
@@ -4053,7 +4256,7 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
           startBtn.addEventListener('click', e => {
             if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
             if (isDemo || t._demo) {
-              if (handlers.onNotice) handlers.onNotice(`目前為滿載展示預覽，返回真實實況即可${sa.label}。`);
+              if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_rework', { action: sa.label }));
               return;
             }
             if (handlers.onTaskState) {
@@ -4062,28 +4265,28 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
           });
           acts.append(startBtn);
         }
-        const waitBtn = el(doc, 'button', 'st-spop-btn is-wait', '改待命');
+        const waitBtn = el(doc, 'button', 'st-spop-btn is-wait', tr('studio.shelf.to_wait'));
         waitBtn.type = 'button';
         waitBtn.dataset.shelfState = 'waiting';
         waitBtn.dataset.taskId = String(t.id);
         waitBtn.addEventListener('click', e => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
           if (isDemo || t._demo) {
-            if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可切換任務狀態。');
+            if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_state'));
             return;
           }
           if (handlers.onTaskState) handlers.onTaskState(t, 'waiting', { btn: waitBtn });
         });
         acts.append(waitBtn);
       } else if (t.state === 'waiting' || t.state === 'draft') {
-        const readyBtn = el(doc, 'button', 'st-spop-btn is-ready', '放上貨架');
+        const readyBtn = el(doc, 'button', 'st-spop-btn is-ready', tr('studio.shelf.to_ready'));
         readyBtn.type = 'button';
         readyBtn.dataset.shelfState = 'ready';
         readyBtn.dataset.taskId = String(t.id);
         readyBtn.addEventListener('click', e => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
           if (isDemo || t._demo) {
-            if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可切換任務狀態。');
+            if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_state'));
             return;
           }
           if (handlers.onTaskState) {
@@ -4100,7 +4303,7 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
         backBtn.addEventListener('click', e => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
           if (isDemo || t._demo) {
-            if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可切換任務狀態。');
+            if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_state'));
             return;
           }
           if (handlers.onTaskState) {
@@ -4120,7 +4323,7 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
         shipBtn.addEventListener('click', e => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
           if (isDemo || t._demo) {
-            if (handlers.onNotice) handlers.onNotice(`目前為滿載展示預覽，返回真實實況即可${ta.label}。`);
+            if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_rework', { action: ta.label }));
             return;
           }
           if (handlers.onTaskState) {
@@ -4130,7 +4333,7 @@ function renderShelfPopover(doc, popoverEl, shelf, { isDark, nowSec, isDemo, uiS
         acts.append(shipBtn);
       }
 
-      const detBtn = el(doc, 'button', 'st-spop-btn is-detail', '詳情');
+      const detBtn = el(doc, 'button', 'st-spop-btn is-detail', tr('studio.card.detail'));
       detBtn.type = 'button';
       detBtn.dataset.shelfDetail = String(t.id);
       detBtn.addEventListener('click', e => {
@@ -4191,7 +4394,7 @@ function buildEmpTaskActions(doc, task, { isDemo, uiState, handlers, onClose, ge
     b.addEventListener('click', e => {
       if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
       if (isDemo || task._demo) {
-        if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可切換任務狀態。');
+        if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_state'));
         return;
       }
       if (handlers.onTaskState) {
@@ -4205,14 +4408,14 @@ function buildEmpTaskActions(doc, task, { isDemo, uiState, handlers, onClose, ge
   };
   const mkNudgeBtn = label => {
     const nudged = Boolean(uiState && uiState.nudgedIds && uiState.nudgedIds.has(task.id));
-    const b = el(doc, 'button', 'st-emp-btn is-wake' + (nudged ? ' is-done' : ''), nudged ? '已派工' : label);
+    const b = el(doc, 'button', 'st-emp-btn is-wake' + (nudged ? ' is-done' : ''), nudged ? tr('studio.emp_pop.dispatched') : label);
     b.type = 'button';
     b.disabled = nudged;
     b.dataset.empNudge = String(task.id);
     b.addEventListener('click', e => {
       if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
       if (isDemo || task._demo) {
-        if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可派工喚醒。');
+        if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_wake'));
         return;
       }
       if (handlers.onNudgeTask) handlers.onNudgeTask(task, b);
@@ -4220,7 +4423,7 @@ function buildEmpTaskActions(doc, task, { isDemo, uiState, handlers, onClose, ge
     return b;
   };
   const mkDetailBtn = () => {
-    const b = el(doc, 'button', 'st-emp-btn is-detail', '詳情');
+    const b = el(doc, 'button', 'st-emp-btn is-detail', tr('studio.card.detail'));
     b.type = 'button';
     b.dataset.empDetail = String(task.id);
     b.addEventListener('click', e => {
@@ -4239,21 +4442,21 @@ function buildEmpTaskActions(doc, task, { isDemo, uiState, handlers, onClose, ge
       const sa = stageActions.startAction;
       acts.append(
         mkStateBtn(sa.label, sa.state, 'is-next', sa.toastText, { stage: sa.stage, fromStage: sa.fromStage }),
-        mkStateBtn('改待命', 'waiting', 'is-wait'),
+        mkStateBtn(tr('studio.shelf.to_wait'), 'waiting', 'is-wait'),
         mkStateBtn(ta.compactLabel, ta.state, 'is-ship', ta.toastText, { stage: ta.stage, fromStage: ta.fromStage }),
         mkDetailBtn(),
       );
     } else {
       acts.append(
-        mkStateBtn('改待命', 'waiting', 'is-wait'),
-        mkNudgeBtn('派工'),
+        mkStateBtn(tr('studio.shelf.to_wait'), 'waiting', 'is-wait'),
+        mkNudgeBtn(tr('studio.emp_pop.dispatch')),
         mkStateBtn(ta.compactLabel, ta.state, 'is-ship', ta.toastText, { stage: ta.stage, fromStage: ta.fromStage }),
         mkDetailBtn(),
       );
     }
   } else if (st === 'waiting') {
     acts.append(
-      mkStateBtn('放上貨架', 'ready', 'is-ready', null, activeGeom.isGoldenSoftware ? {} : { stage: stageActions.currentStage?.key }),
+      mkStateBtn(tr('studio.shelf.to_ready'), 'ready', 'is-ready', null, activeGeom.isGoldenSoftware ? {} : { stage: stageActions.currentStage?.key }),
       mkStateBtn(ta.compactLabel, ta.state, 'is-ship', ta.toastText, { stage: ta.stage, fromStage: ta.fromStage }),
       mkDetailBtn(),
     );
@@ -4269,7 +4472,7 @@ function buildEmpTaskActions(doc, task, { isDemo, uiState, handlers, onClose, ge
     );
   } else if (st === 'draft') {
     acts.append(
-      mkStateBtn('放上貨架', 'ready', 'is-ready', null, activeGeom.isGoldenSoftware ? {} : { stage: stageActions.currentStage?.key }),
+      mkStateBtn(tr('studio.shelf.to_ready'), 'ready', 'is-ready', null, activeGeom.isGoldenSoftware ? {} : { stage: stageActions.currentStage?.key }),
       mkDetailBtn(),
     );
   } else {
@@ -4278,10 +4481,10 @@ function buildEmpTaskActions(doc, task, { isDemo, uiState, handlers, onClose, ge
       const na = stageActions.nextAction;
       acts.append(mkStateBtn(na.label, na.state, na.isReview ? 'is-review' : 'is-next', na.toastText, { stage: na.stage, fromStage: na.fromStage }));
     } else if (activeGeom.isGoldenSoftware) {
-      acts.append(mkStateBtn('送審查', 'review', 'is-review', null, { stage: 'review', fromStage: taskStage }));
+      acts.append(mkStateBtn(tr('studio.act.send_review'), 'review', 'is-review', null, { stage: 'review', fromStage: taskStage }));
     }
     acts.append(
-      mkStateBtn('改待命', 'waiting', 'is-wait'),
+      mkStateBtn(tr('studio.shelf.to_wait'), 'waiting', 'is-wait'),
       mkStateBtn(ta.compactLabel, ta.state, 'is-ship', ta.toastText, { stage: ta.stage, fromStage: ta.fromStage }),
       mkDetailBtn(),
     );
@@ -4333,7 +4536,7 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
   popoverEl.className = 'st-emp-popover';
   popoverEl.dataset.project = project;
   popoverEl.setAttribute('role', 'dialog');
-  popoverEl.setAttribute('aria-label', `${displayName} 員工檔案與指令卡`);
+  popoverEl.setAttribute('aria-label', tr('studio.emp_pop.aria', { name: displayName }));
 
   const cx = agent && Number.isFinite(Number(agent.cx)) ? Number(agent.cx) : 156;
   if (cx <= STAGE_W * 0.56) {
@@ -4361,7 +4564,7 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
 
   const closeBtn = el(doc, 'button', 'st-emp-close', '×');
   closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', '關閉員工指令卡');
+  closeBtn.setAttribute('aria-label', tr('studio.emp_pop.close_aria'));
   closeBtn.addEventListener('click', e => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
     onClose();
@@ -4371,15 +4574,24 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
   const children = [head];
 
   if (ownLiveEntries.length > 0) {
+    const genericLabels = new Set();
+    for (const w of rawWorkers) {
+      if (isGenericUntrackedWorker(w)) {
+        const lbl = workerNameOf(w);
+        if (lbl) genericLabels.add(lbl);
+      }
+    }
+    const labelForEntry = entry => (genericLabels.has(entry.label) ? tr('studio.stage_meta.in_progress') : entry.stageShort);
     const workersStrip = el(doc, 'div', 'st-emp-workers');
     let badgeCls = 'st-live-chip';
     let badgeText = 'LIVE';
     if (ownLiveEntries.length >= 2) {
       badgeCls += ' st-live-multi';
-      badgeText = `並行 ×${ownLiveEntries.length}`;
+      badgeText = tr('studio.emp_pop.parallel', { count: ownLiveEntries.length });
     } else {
       const only = ownLiveEntries[0];
-      badgeText = only.stageShort ? `LIVE · ${only.stageShort}` : 'LIVE';
+      const onlyShort = labelForEntry(only);
+      badgeText = onlyShort ? `LIVE · ${onlyShort}` : 'LIVE';
       if (only.stage && only.stage !== 'dev') {
         badgeCls += ' is-stage-' + only.stage;
       }
@@ -4391,8 +4603,9 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
     );
     workersStrip.append(badge);
     for (const entry of ownLiveEntries) {
+      const entryShort = labelForEntry(entry);
       const pillCls = 'st-worker-pill mono' + (entry.stage ? ' is-stage-' + entry.stage : '');
-      const pillText = entry.stageShort ? `${entry.stageShort} · ${entry.label}` : entry.label;
+      const pillText = entryShort ? `${entryShort} · ${entry.label}` : entry.label;
       workersStrip.append(el(doc, 'span', pillCls, pillText));
     }
     children.push(workersStrip);
@@ -4400,10 +4613,10 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
 
   const body = el(doc, 'div', 'st-emp-body');
   if (localTasks.length === 0 && awayTasks.length === 0) {
-    body.append(el(doc, 'p', 'st-emp-empty', '目前沒有未結任務，點擊下方即可派發新任務給他。'));
+    body.append(el(doc, 'p', 'st-emp-empty', tr('studio.emp_pop.empty')));
   } else {
     if (localTasks.length === 0) {
-      body.append(el(doc, 'p', 'st-emp-empty', '本工位目前空閒，專案任務已交棒至其他站點。'));
+      body.append(el(doc, 'p', 'st-emp-empty', tr('studio.emp_pop.away_only')));
     } else {
       const list = el(doc, 'div', 'st-emp-list');
       for (const t of localTasks) {
@@ -4414,7 +4627,7 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
         const isActiveCustom = !activeGeom.isGoldenSoftware && isStageActiveInGeom(tStage, activeGeom);
         const stateCapsuleText = isActiveCustom
           ? tMeta.label
-          : (isLockedReady ? '等前置' : (TASK_STATE_CAPSULE_ZH[t.state] || t.state));
+          : (isLockedReady ? tr('studio.emp.status_dep') : studioCapsuleLabel(t.state));
         const stateCapsuleCls = !isActiveCustom && isLockedReady
           ? 'st-emp-state is-waiting'
           : ('st-emp-state is-' + String(t.state || 'ready'));
@@ -4431,8 +4644,8 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
         const waitForText = typeof t.wait_for === 'string' ? t.wait_for.trim() : '';
         if (unmet.length > 0 || (t.state === 'waiting' && waitForText)) {
           lockNode = el(doc, 'div', 'st-emp-lock');
-          lockNode.title = '前置任務完成後將自動解鎖派工';
-          lockNode.append(buildLockTinySvg(doc), doc.createTextNode(' 等待前置：' + (unmet.length > 0 ? unmet.join('、') : waitForText)));
+          lockNode.title = tr('studio.emp_pop.dep_unlock_title');
+          lockNode.append(buildLockTinySvg(doc), doc.createTextNode(' ' + tr('studio.shelf.hint_dep', { list: unmet.length > 0 ? studioListJoin(unmet) : waitForText })));
         }
         const epicBadge = buildEpicProgressBadge(doc, t, splitEpicMap, true);
         const acts = buildEmpTaskActions(doc, t, { isDemo, uiState, handlers, onClose, geometry: activeGeom, projectWorkers: rawWorkers });
@@ -4447,7 +4660,7 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
 
     if (awayTasks.length > 0) {
       const handoff = el(doc, 'div', 'st-emp-handoff');
-      handoff.append(el(doc, 'div', 'st-emp-handoff-label', `已交棒他站（${awayTasks.length}）`));
+      handoff.append(el(doc, 'div', 'st-emp-handoff-label', tr('studio.emp_pop.handoff_label', { count: awayTasks.length })));
       const hList = el(doc, 'div', 'st-emp-handoff-list');
       for (const t of awayTasks) {
         const tStage = resolveStageForBlueprint(t, activeGeom.blueprint, { activeWorkers: sensingRoles ? rawWorkers : [] });
@@ -4468,7 +4681,7 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
           el(doc, 'span', 'st-emp-handoff-title', String(t.title || '')),
         );
         info.title = `${t.id} ${t.title || ''}`.trim();
-        const viewBtn = el(doc, 'button', 'st-emp-handoff-view', '查看');
+        const viewBtn = el(doc, 'button', 'st-emp-handoff-view', tr('studio.emp_pop.view_btn'));
         viewBtn.type = 'button';
         viewBtn.dataset.empHandoffView = String(t.id);
         viewBtn.addEventListener('click', e => {
@@ -4486,7 +4699,7 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
   children.push(body);
 
   const foot = el(doc, 'div', 'st-emp-foot');
-  const dispatchBtn = el(doc, 'button', 'st-btn primary st-emp-dispatch-btn', '＋ 派新任務給他');
+  const dispatchBtn = el(doc, 'button', 'st-btn primary st-emp-dispatch-btn', tr('studio.emp_pop.dispatch_btn'));
   dispatchBtn.type = 'button';
   dispatchBtn.dataset.empDispatch = project;
   dispatchBtn.addEventListener('click', e => {
@@ -4494,13 +4707,13 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
     onDispatchForProject(project);
   });
 
-  const archiveBtn = el(doc, 'button', 'st-btn st-emp-archive-btn', '下班隱藏');
+  const archiveBtn = el(doc, 'button', 'st-btn st-emp-archive-btn', tr('studio.emp_pop.archive_btn'));
   archiveBtn.type = 'button';
   archiveBtn.dataset.empArchive = project;
   archiveBtn.addEventListener('click', async e => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
     if (isDemo) {
-      if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可調整員工上下班。');
+      if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_archive'));
       return;
     }
     onClose();
@@ -4508,7 +4721,7 @@ function renderEmployeePopover(doc, popoverEl, ctx) {
       try {
         await handlers.onUpdateProject({ id: project, archived: true }, { action: 'archive', btn: archiveBtn });
       } catch (err) {
-        if (handlers.onNotice) handlers.onNotice((err && err.message) || '下班隱藏失敗，請稍後再試。');
+        if (handlers.onNotice) handlers.onNotice((err && err.message) || tr('studio.emp_pop.archive_err'));
       }
     }
   });
@@ -4563,11 +4776,14 @@ function buildRosterEntries(sourceTasks, projectMeta, archivedProjects) {
   return { active, archived };
 }
 
+let suppressRosterBlur = false;
+
 function renderRosterModal(doc, backdropEl, ctx) {
   if (!backdropEl) return;
   if (!ctx || !ctx.open) {
     backdropEl.hidden = true;
-    backdropEl.replaceChildren();
+    suppressRosterBlur = true;
+    try { backdropEl.replaceChildren(); } finally { suppressRosterBlur = false; }
     return;
   }
   const {
@@ -4579,6 +4795,8 @@ function renderRosterModal(doc, backdropEl, ctx) {
     projectBindings = {},
     defaultPipelineId = 'software-factory',
     initialQuery = '',
+    preservedState = null,
+    onStateChange = null,
     isDark,
     isDemo,
     handlers,
@@ -4593,12 +4811,32 @@ function renderRosterModal(doc, backdropEl, ctx) {
     ? availableBlueprints
     : getFallbackBlueprints();
   const validPipeIds = new Set(blueprintList.map(bp => bp.id));
-  let searchQuery = String(initialQuery || '');
+  let searchQuery = String(preservedState?.searchQuery ?? initialQuery ?? '');
+  const rosterDraft = {
+    addId: String(preservedState?.addId || ''),
+    addLabel: String(preservedState?.addLabel || ''),
+    searchQuery,
+    editingLabels: preservedState?.editingLabels ? { ...preservedState.editingLabels } : {},
+    errKey: String(preservedState?.errKey || ''),
+    errRaw: String(preservedState?.errRaw || ''),
+  };
+  const syncRosterDraft = () => {
+    if (onStateChange) {
+      onStateChange({
+        addId: rosterDraft.addId,
+        addLabel: rosterDraft.addLabel,
+        searchQuery,
+        editingLabels: { ...rosterDraft.editingLabels },
+        errKey: rosterDraft.errKey,
+        errRaw: rosterDraft.errRaw,
+      });
+    }
+  };
 
   const modal = el(doc, 'div', 'st-roster-modal');
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
-  modal.setAttribute('aria-label', '員工名冊管理');
+  modal.setAttribute('aria-label', tr('studio.roster.title'));
   modal.addEventListener('click', e => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
   });
@@ -4609,40 +4847,54 @@ function renderRosterModal(doc, backdropEl, ctx) {
   const head = el(doc, 'div', 'st-rmod-head');
   const titleBox = el(doc, 'div', 'st-rmod-title-wrap');
   titleBox.append(
-    el(doc, 'h3', 'st-rmod-title', '員工名冊管理'),
-    el(doc, 'span', 'st-rmod-summary', `執勤 ${active.length} 位 · 已封存 ${archived.length} 位`),
+    el(doc, 'h3', 'st-rmod-title', tr('studio.roster.title')),
+    el(doc, 'span', 'st-rmod-summary', tr('studio.roster.summary', { active: active.length, archived: archived.length })),
   );
   const closeBtn = el(doc, 'button', 'st-rmod-close', '×');
   closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', '關閉員工名冊');
+  closeBtn.setAttribute('aria-label', tr('studio.roster.close_aria'));
   closeBtn.addEventListener('click', () => onClose());
   head.append(titleBox, closeBtn);
 
   const errBox = el(doc, 'div', 'st-rmod-err');
   errBox.setAttribute('role', 'alert');
   errBox.hidden = true;
-  const showErr = msg => {
+  const showErr = (msg, errKey = '') => {
+    rosterDraft.errKey = errKey || '';
+    rosterDraft.errRaw = errKey ? '' : (msg || '');
     errBox.textContent = msg || '';
     errBox.hidden = !msg;
+    syncRosterDraft();
   };
+  if (rosterDraft.errKey) {
+    errBox.textContent = tr(rosterDraft.errKey);
+    errBox.hidden = false;
+  } else if (rosterDraft.errRaw) {
+    errBox.textContent = rosterDraft.errRaw;
+    errBox.hidden = false;
+  }
 
   const addForm = el(doc, 'form', 'st-rmod-add');
   addForm.noValidate = true;
   const idInput = el(doc, 'input', 'st-rmod-id-input');
   idInput.name = 'id';
   idInput.maxLength = 40;
-  idInput.placeholder = '專案代號 slug（如 alpha）';
-  idInput.setAttribute('aria-label', '新員工專案代號');
+  idInput.value = rosterDraft.addId;
+  idInput.placeholder = tr('studio.roster.id_ph');
+  idInput.setAttribute('aria-label', tr('studio.roster.id_aria'));
   idInput.autocomplete = 'off';
+  idInput.addEventListener('input', () => { rosterDraft.addId = idInput.value; syncRosterDraft(); });
 
   const lblInput = el(doc, 'input', 'st-rmod-new-label');
   lblInput.name = 'label';
   lblInput.maxLength = 40;
-  lblInput.placeholder = '顯示名稱（選填）';
-  lblInput.setAttribute('aria-label', '新員工顯示名稱');
+  lblInput.value = rosterDraft.addLabel;
+  lblInput.placeholder = tr('studio.roster.lbl_ph');
+  lblInput.setAttribute('aria-label', tr('studio.roster.lbl_aria'));
   lblInput.autocomplete = 'off';
+  lblInput.addEventListener('input', () => { rosterDraft.addLabel = lblInput.value; syncRosterDraft(); });
 
-  const addBtn = el(doc, 'button', 'st-btn primary st-rmod-add-btn', '＋ 新增員工');
+  const addBtn = el(doc, 'button', 'st-btn primary st-rmod-add-btn', tr('studio.roster.add_btn'));
   addBtn.type = 'submit';
 
   addForm.addEventListener('submit', async e => {
@@ -4651,36 +4903,39 @@ function renderRosterModal(doc, backdropEl, ctx) {
     const pid = String(idInput.value || '').trim();
     const label = String(lblInput.value || '').trim();
     if (!STUDIO_SLUG_RE.test(pid)) {
-      showErr('專案代號須為小寫英數字開頭，僅限小寫英文、數字、底線與連字號（最多 40 字）。');
+      showErr(tr('studio.roster.err_id_fmt'), 'studio.roster.err_id_fmt');
       if (typeof idInput.focus === 'function') idInput.focus();
       return;
     }
     if (STUDIO_RESERVED_SLUGS.has(pid)) {
-      showErr('這個代號是系統保留字，請換一個。');
+      showErr(tr('studio.roster.err_id_reserved'), 'studio.roster.err_id_reserved');
       if (typeof idInput.focus === 'function') idInput.focus();
       return;
     }
     if (label.length > 40) {
-      showErr('顯示名稱最多 40 字。');
+      showErr(tr('studio.roster.err_lbl_len'), 'studio.roster.err_lbl_len');
       return;
     }
     if (isDemo) {
-      if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可新增專案員工。');
+      if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_add_emp'));
       return;
     }
     if (!handlers.onUpdateProject) return;
     addBtn.disabled = true;
-    addBtn.textContent = '新增中…';
+    addBtn.textContent = tr('studio.roster.adding');
     try {
       await handlers.onUpdateProject({ id: pid, label, create: true }, { action: 'create' });
       idInput.value = '';
       lblInput.value = '';
+      rosterDraft.addId = '';
+      rosterDraft.addLabel = '';
+      syncRosterDraft();
     } catch (err) {
-      showErr((err && err.message) || '新增員工失敗，請稍後再試。');
+      showErr((err && err.message) || tr('studio.roster.err_add'), err && err.message ? '' : 'studio.roster.err_add');
     } finally {
       if (addBtn.isConnected) {
         addBtn.disabled = false;
-        addBtn.textContent = '＋ 新增員工';
+        addBtn.textContent = tr('studio.roster.add_btn');
       }
     }
   });
@@ -4691,13 +4946,13 @@ function renderRosterModal(doc, backdropEl, ctx) {
   const searchInput = el(doc, 'input', 'st-rmod-search-input');
   searchInput.type = 'search';
   searchInput.value = searchQuery;
-  searchInput.placeholder = '搜尋專案代號或顯示名稱…';
-  searchInput.setAttribute('aria-label', '搜尋專案代號或顯示名稱');
+  searchInput.placeholder = tr('studio.roster.search_ph');
+  searchInput.setAttribute('aria-label', tr('studio.roster.search_aria'));
   searchInput.autocomplete = 'off';
   searchInput.dataset.rosterSearch = '1';
 
   const searchMeta = el(doc, 'span', 'st-rmod-search-meta');
-  const clearSearchBtn = el(doc, 'button', 'st-rmod-search-clear', '清除');
+  const clearSearchBtn = el(doc, 'button', 'st-rmod-search-clear', tr('studio.roster.clear'));
   clearSearchBtn.type = 'button';
   clearSearchBtn.hidden = !searchQuery.trim();
   searchBar.append(searchInput, searchMeta, clearSearchBtn);
@@ -4706,11 +4961,11 @@ function renderRosterModal(doc, backdropEl, ctx) {
     const sec = el(doc, 'section', 'st-rmod-sec');
     sec.dataset.rosterSection = isArchivedSection ? 'archived' : 'active';
     const countText = trimmedQuery ? `${items.length}/${totalCount}` : `${items.length}`;
-    sec.append(el(doc, 'h4', 'st-rmod-sec-title', `${title}（${countText}）`));
+    sec.append(el(doc, 'h4', 'st-rmod-sec-title', getLang() === 'en' ? `${title} (${countText})` : `${title}（${countText}）`));
     if (items.length === 0) {
       const emptyMsg = trimmedQuery
-        ? (isArchivedSection ? `無符合「${trimmedQuery}」的已封存員工。` : `無符合「${trimmedQuery}」的執勤中員工。`)
-        : (isArchivedSection ? '目前沒有已封存／下班的員工。' : '目前沒有執勤中員工，請由上方表單新增。');
+        ? (isArchivedSection ? tr('studio.roster.empty_archived_q', { q: trimmedQuery }) : tr('studio.roster.empty_active_q', { q: trimmedQuery }))
+        : (isArchivedSection ? tr('studio.roster.empty_archived') : tr('studio.roster.empty_active'));
       sec.append(el(doc, 'p', 'st-rmod-empty', emptyMsg));
       return sec;
     }
@@ -4738,12 +4993,19 @@ function renderRosterModal(doc, backdropEl, ctx) {
       const nameInput = el(doc, 'input', 'st-rmod-label-input');
       nameInput.type = 'text';
       nameInput.maxLength = 40;
-      nameInput.value = initVal;
+      nameInput.value = Object.prototype.hasOwnProperty.call(rosterDraft.editingLabels, item.id)
+        ? rosterDraft.editingLabels[item.id]
+        : initVal;
       nameInput.placeholder = item.id;
-      nameInput.setAttribute('aria-label', `${item.id} 顯示名稱`);
+      nameInput.setAttribute('aria-label', tr('studio.roster.name_aria', { id: item.id }));
       nameInput.dataset.rosterLabelInput = item.id;
+      nameInput.addEventListener('input', () => {
+        if (nameInput.value === savedVal) delete rosterDraft.editingLabels[item.id];
+        else rosterDraft.editingLabels[item.id] = nameInput.value;
+        syncRosterDraft();
+      });
 
-      const saveBtn = el(doc, 'button', 'st-rmod-btn is-save', '儲存');
+      const saveBtn = el(doc, 'button', 'st-rmod-btn is-save', tr('studio.roster.save'));
       saveBtn.type = 'button';
       saveBtn.dataset.rosterSave = item.id;
 
@@ -4752,11 +5014,11 @@ function renderRosterModal(doc, backdropEl, ctx) {
         const nextVal = String(nameInput.value || '').trim();
         if (saving || nextVal === savedVal) return;
         if (nextVal.length > 40) {
-          showErr('顯示名稱最多 40 字。');
+          showErr(tr('studio.roster.err_lbl_len'), 'studio.roster.err_lbl_len');
           return;
         }
         if (isDemo) {
-          if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可儲存顯示名稱。');
+          if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_rename_emp'));
           return;
         }
         if (!handlers.onUpdateProject) return;
@@ -4765,8 +5027,10 @@ function renderRosterModal(doc, backdropEl, ctx) {
         try {
           await handlers.onUpdateProject({ id: item.id, label: nextVal }, { action: 'rename' });
           savedVal = nextVal;
+          delete rosterDraft.editingLabels[item.id];
+          syncRosterDraft();
         } catch (err) {
-          showErr((err && err.message) || '更新顯示名稱失敗。');
+          showErr((err && err.message) || tr('studio.roster.err_rename'), err && err.message ? '' : 'studio.roster.err_rename');
         } finally {
           saving = false;
           if (saveBtn.isConnected) saveBtn.disabled = false;
@@ -4783,7 +5047,11 @@ function renderRosterModal(doc, backdropEl, ctx) {
           doSave();
         }
       });
-      nameInput.addEventListener('blur', () => {
+      nameInput.addEventListener('blur', e => {
+        if (suppressRosterBlur || nameInput.isConnected === false) return;
+        if (doc?.documentElement?.dataset?.ttPaletteOpening === '1' || doc?.getElementById?.('palette')?.open) return;
+        const rel = e?.relatedTarget;
+        if (rel && typeof rel.closest === 'function' && rel.closest('#palette, #langToggle, [data-control="site-lang"]')) return;
         const cur = String(nameInput.value || '').trim();
         if (cur !== savedVal) doSave();
       });
@@ -4791,15 +5059,15 @@ function renderRosterModal(doc, backdropEl, ctx) {
       editWrap.append(nameInput, saveBtn);
 
       const metaWrap = el(doc, 'div', 'st-rmod-row-actions');
-      const cnt = el(doc, 'span', 'st-rmod-count' + (item.openCount > 0 ? ' has-open' : ''), item.openCount > 0 ? `未結 ${item.openCount}` : '閒置');
+      const cnt = el(doc, 'span', 'st-rmod-count' + (item.openCount > 0 ? ' has-open' : ''), item.openCount > 0 ? tr('studio.roster.open_cnt', { count: item.openCount }) : tr('studio.roster.idle'));
       metaWrap.append(cnt);
 
       if (!isArchivedSection) {
         if (blueprintList.length > 1) {
           const pipeSel = el(doc, 'select', 'st-rmod-pipe-sel');
           pipeSel.dataset.rosterPipeline = item.id;
-          pipeSel.setAttribute('aria-label', `${item.id} 所屬工作坊`);
-          pipeSel.title = '切換此專案歸屬的流水線工作坊';
+          pipeSel.setAttribute('aria-label', tr('studio.roster.pipe_aria', { id: item.id }));
+          pipeSel.title = tr('studio.roster.pipe_title');
           let boundId = resolveProjectPipelineId(item.id, projectBindings, defaultPipelineId, validPipeIds);
           for (const bp of blueprintList) {
             const opt = el(doc, 'option', null, bp.name);
@@ -4815,7 +5083,7 @@ function renderRosterModal(doc, backdropEl, ctx) {
             if (nextPid === boundId) return;
             if (isDemo) {
               pipeSel.value = boundId;
-              if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可切換專案工作坊綁定。');
+              if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_bind'));
               return;
             }
             if (!handlers.onMutatePipelines) return;
@@ -4824,12 +5092,12 @@ function renderRosterModal(doc, backdropEl, ctx) {
             try {
               await handlers.onMutatePipelines(
                 { action: 'bind_project', project: item.id, pipeline_id: nextPid },
-                `已將 ${item.id} 綁定至「${targetBp?.name || nextPid}」`,
+                tr('studio.roster.bound_notice', { id: item.id, name: targetBp?.name || nextPid }),
               );
               boundId = nextPid;
             } catch (err) {
               pipeSel.value = boundId;
-              showErr((err && err.message) || '更新工作坊綁定失敗。');
+              showErr((err && err.message) || tr('studio.roster.err_bind'));
             } finally {
               if (pipeSel.isConnected) pipeSel.disabled = false;
             }
@@ -4837,12 +5105,12 @@ function renderRosterModal(doc, backdropEl, ctx) {
           metaWrap.append(pipeSel);
         }
 
-        const locateBtn = el(doc, 'button', 'st-rmod-btn is-locate', '定位');
+        const locateBtn = el(doc, 'button', 'st-rmod-btn is-locate', tr('studio.roster.locate'));
         locateBtn.type = 'button';
         locateBtn.dataset.rosterLocate = item.id;
         locateBtn.title = floorNum != null
-          ? (totalDevFloors > 1 ? `前往 ${floorNum}F 工位並開啟員工指令卡` : '定位工位並開啟員工指令卡')
-          : `篩選 ${item.id} 專案任務`;
+          ? (totalDevFloors > 1 ? tr('studio.roster.locate_floor', { floor: floorNum }) : tr('studio.roster.locate_here'))
+          : tr('studio.roster.locate_filter', { id: item.id });
         locateBtn.addEventListener('click', e => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
           if (onLocate) onLocate(item.id);
@@ -4854,7 +5122,7 @@ function renderRosterModal(doc, backdropEl, ctx) {
         doc,
         'button',
         'st-rmod-btn ' + (isArchivedSection ? 'is-restore' : 'is-archive'),
-        isArchivedSection ? '恢復上班' : '下班隱藏',
+        isArchivedSection ? tr('studio.roster.restore') : tr('studio.emp_pop.archive_btn'),
       );
       toggleBtn.type = 'button';
       toggleBtn.dataset.rosterToggle = item.id;
@@ -4863,7 +5131,7 @@ function renderRosterModal(doc, backdropEl, ctx) {
         if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
         showErr('');
         if (isDemo) {
-          if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可切換員工狀態。');
+          if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_emp_state'));
           return;
         }
         if (!handlers.onUpdateProject) return;
@@ -4874,7 +5142,7 @@ function renderRosterModal(doc, backdropEl, ctx) {
             { action: isArchivedSection ? 'restore' : 'archive' },
           );
         } catch (err) {
-          showErr((err && err.message) || '切換封存狀態失敗。');
+          showErr((err && err.message) || tr('studio.roster.err_archive'));
           if (toggleBtn.isConnected) toggleBtn.disabled = false;
         }
       });
@@ -4893,12 +5161,12 @@ function renderRosterModal(doc, backdropEl, ctx) {
     const filteredArchived = filterRosterEntries(archived, trimmed);
     clearSearchBtn.hidden = !trimmed;
     searchMeta.textContent = trimmed
-      ? `符合 ${filteredActive.length + filteredArchived.length} / ${active.length + archived.length} 位`
+      ? tr('studio.roster.match_summary', { shown: filteredActive.length + filteredArchived.length, total: active.length + archived.length })
       : '';
     if (trimmed && filteredActive.length === 0 && filteredArchived.length === 0) {
       const emptyBox = el(doc, 'div', 'st-rmod-search-empty');
-      emptyBox.append(el(doc, 'p', 'st-rmod-empty', `找不到符合「${trimmed}」的專案員工，可清除搜尋或於上方新增。`));
-      const resetBtn = el(doc, 'button', 'st-btn', '清除搜尋');
+      emptyBox.append(el(doc, 'p', 'st-rmod-empty', tr('studio.roster.empty_both_q', { q: trimmed })));
+      const resetBtn = el(doc, 'button', 'st-btn', tr('studio.roster.clear_search'));
       resetBtn.type = 'button';
       resetBtn.addEventListener('click', () => {
         searchQuery = '';
@@ -4912,27 +5180,32 @@ function renderRosterModal(doc, backdropEl, ctx) {
       return;
     }
     body.replaceChildren(
-      buildSection('執勤中員工', filteredActive, active.length, false, trimmed),
-      buildSection('已封存／下班', filteredArchived, archived.length, true, trimmed),
+      buildSection(tr('studio.roster.sec_active'), filteredActive, active.length, false, trimmed),
+      buildSection(tr('studio.roster.sec_archived'), filteredArchived, archived.length, true, trimmed),
     );
   };
   renderSections();
 
   searchInput.addEventListener('input', () => {
     searchQuery = String(searchInput.value || '');
+    rosterDraft.searchQuery = searchQuery;
+    syncRosterDraft();
     if (onQueryChange) onQueryChange(searchQuery);
     renderSections();
   });
   clearSearchBtn.addEventListener('click', () => {
     searchQuery = '';
     searchInput.value = '';
+    rosterDraft.searchQuery = '';
+    syncRosterDraft();
     if (onQueryChange) onQueryChange('');
     renderSections();
     if (typeof searchInput.focus === 'function') searchInput.focus();
   });
 
   modal.append(tri, head, addForm, searchBar, errBox, body);
-  backdropEl.replaceChildren(modal);
+  suppressRosterBlur = true;
+  try { backdropEl.replaceChildren(modal); } finally { suppressRosterBlur = false; }
   backdropEl.hidden = false;
 }
 
@@ -4945,17 +5218,24 @@ function makeStarterBlueprintDraft(existingIds = new Set()) {
   }
   return {
     id,
-    name: '自訂四站工作坊',
+    name: tr('studio.pmod.starter_name'),
     description: '',
     theme: 'factory',
     sensing: { worktree_roles: false, pr_ci: false },
     fast_tracks: [],
-    stages: [
-      { key: 'brief', label: '需求簡報', short_label: '簡報', room: 'exec_suite', staffing: 'singleton', state_hint: 'running', shelf_label: '待簡報貨架', short_shelf_label: '待簡報', keywords: ['簡報', '規劃'] },
-      { key: 'build', label: '製作執行', short_label: '執行', room: 'multi_desk', staffing: 'per_project', state_hint: 'running', shelf_label: '待執行貨架', short_shelf_label: '待執行', keywords: ['製作', '執行'] },
-      { key: 'verify', label: '品質審核', short_label: '審核', room: 'review_gallery', staffing: 'singleton', state_hint: 'review', shelf_label: '待審核貨架', short_shelf_label: '待審核', keywords: ['審核', '驗收'] },
-      { key: 'release', label: '完成發布', short_label: '發布', room: 'publish_gate', staffing: 'terminal', state_hint: 'closed', shelf_label: '', short_shelf_label: '', keywords: [] },
-    ],
+    stages: getLang() === 'en'
+      ? [
+        { key: 'brief', label: 'Briefing', short_label: 'Brief', room: 'exec_suite', staffing: 'singleton', state_hint: 'running', shelf_label: 'Brief Shelf', short_shelf_label: 'Brief', keywords: ['簡報', '規劃', 'brief'] },
+        { key: 'build', label: 'Execution', short_label: 'Build', room: 'multi_desk', staffing: 'per_project', state_hint: 'running', shelf_label: 'Build Shelf', short_shelf_label: 'Build', keywords: ['製作', '執行', 'build'] },
+        { key: 'verify', label: 'QA Review', short_label: 'QA', room: 'review_gallery', staffing: 'singleton', state_hint: 'review', shelf_label: 'QA Shelf', short_shelf_label: 'QA', keywords: ['審核', '驗收', 'verify'] },
+        { key: 'release', label: 'Release', short_label: 'Pub', room: 'publish_gate', staffing: 'terminal', state_hint: 'closed', shelf_label: '', short_shelf_label: '', keywords: [] },
+      ]
+      : [
+        { key: 'brief', label: '需求簡報', short_label: '簡報', room: 'exec_suite', staffing: 'singleton', state_hint: 'running', shelf_label: '待簡報貨架', short_shelf_label: '待簡報', keywords: ['簡報', '規劃'] },
+        { key: 'build', label: '製作執行', short_label: '執行', room: 'multi_desk', staffing: 'per_project', state_hint: 'running', shelf_label: '待執行貨架', short_shelf_label: '待執行', keywords: ['製作', '執行'] },
+        { key: 'verify', label: '品質審核', short_label: '審核', room: 'review_gallery', staffing: 'singleton', state_hint: 'review', shelf_label: '待審核貨架', short_shelf_label: '待審核', keywords: ['審核', '驗收'] },
+        { key: 'release', label: '完成發布', short_label: '發布', room: 'publish_gate', staffing: 'terminal', state_hint: 'closed', shelf_label: '', short_shelf_label: '', keywords: [] },
+      ],
   };
 }
 
@@ -4967,10 +5247,10 @@ function cloneBlueprintAsCustomDraft(bp, existingIds = new Set()) {
     id = `${baseId}-custom-${seq}`;
     seq += 1;
   }
-  const baseName = String(bp?.name || '自訂工作坊').replace(/（自訂）$/, '');
+  const baseName = String(bp?.name || tr('studio.pmod.custom_default')).replace(/(?:（自訂）|\s*\(Custom\))$/, '');
   return {
     id: id.slice(0, 40),
-    name: `${baseName}（自訂）`.slice(0, 40),
+    name: tr('studio.pmod.custom_suffix', { base: baseName }).slice(0, 40),
     description: String(bp?.description || ''),
     theme: bp?.theme === 'office' ? 'office' : 'factory',
     sensing: {
@@ -5032,6 +5312,7 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
   }
   const {
     availableBlueprints = [],
+    rawBlueprints = [],
     activeBlueprint = DEFAULT_SOFTWARE_BLUEPRINT,
     isDemo = false,
     handlers = {},
@@ -5041,11 +5322,18 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
   const blueprints = Array.isArray(availableBlueprints) && availableBlueprints.length > 0
     ? availableBlueprints
     : getFallbackBlueprints();
+  const rawById = new Map(
+    (Array.isArray(rawBlueprints) && rawBlueprints.length > 0
+      ? rawBlueprints
+      : [BUILTIN_BLUEPRINTS['software-factory'], BUILTIN_BLUEPRINTS['content-studio'], BUILTIN_BLUEPRINTS['ops-desk']])
+      .filter(b => b && b.id)
+      .map(b => [b.id, b]),
+  );
   const existingIds = new Set(blueprints.map(b => b.id));
 
-  let activeTab = 'form';
-  let editingExistingId = !activeBlueprint?.builtin ? activeBlueprint.id : null;
-  let draft = !activeBlueprint?.builtin
+  let activeTab = ctx.preservedState?.activeTab || 'form';
+  let editingExistingId = ctx.preservedState ? ctx.preservedState.editingExistingId : (!activeBlueprint?.builtin ? activeBlueprint.id : null);
+  let draft = ctx.preservedState?.draft || (!activeBlueprint?.builtin
     ? {
       id: activeBlueprint.id,
       name: activeBlueprint.name,
@@ -5058,14 +5346,18 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       fast_tracks: Array.isArray(activeBlueprint.fast_tracks) ? [...activeBlueprint.fast_tracks] : [],
       stages: activeBlueprint.stages.map(s => ({ ...s, keywords: Array.isArray(s.keywords) ? [...s.keywords] : [] })),
     }
-    : makeStarterBlueprintDraft(existingIds);
-  let jsonText = blueprintToCleanJson(draft);
+    : makeStarterBlueprintDraft(existingIds));
+  let jsonText = ctx.preservedState?.jsonText ?? blueprintToCleanJson(draft);
+  let errState = ctx.preservedState?.errState || null;
   let saving = false;
+  const syncPreserved = () => {
+    if (ctx.onStateChange) ctx.onStateChange({ activeTab, editingExistingId, draft, jsonText, errState });
+  };
 
   const modal = el(doc, 'div', 'st-pipe-modal');
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
-  modal.setAttribute('aria-label', '流水線設定');
+  modal.setAttribute('aria-label', tr('studio.pmod.title'));
   modal.addEventListener('click', e => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
   });
@@ -5076,22 +5368,52 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
   const head = el(doc, 'div', 'st-pmod-head');
   const titleWrap = el(doc, 'div', 'st-pmod-title-wrap');
   titleWrap.append(
-    el(doc, 'h3', 'st-pmod-title', '流水線設定'),
-    el(doc, 'span', 'st-pmod-sub', '管理內建與自訂工作坊藍圖（支援 3–8 站，立即熱更新）'),
+    el(doc, 'h3', 'st-pmod-title', tr('studio.pmod.title')),
+    el(doc, 'span', 'st-pmod-sub', tr('studio.pmod.sub')),
   );
   const closeBtn = el(doc, 'button', 'st-pmod-close', '×');
   closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', '關閉流水線設定');
+  closeBtn.setAttribute('aria-label', tr('studio.pmod.close_aria'));
   closeBtn.addEventListener('click', () => onClose());
   head.append(titleWrap, closeBtn);
 
   const errBox = el(doc, 'div', 'st-pmod-err');
   errBox.setAttribute('role', 'alert');
   errBox.hidden = true;
-  const showErr = msg => {
+  const resolveErrText = st => {
+    if (!st) return '';
+    if (st.kind === 'form_validation') {
+      const built = buildBlueprintPayload(draft);
+      return !built.ok && built.errors.length ? built.errors.join(getLang() === 'en' ? '; ' : '；') : '';
+    }
+    if (st.kind === 'json_parse') return tr('studio.pmod.err_json_parse');
+    if (st.kind === 'json_stages') return tr('studio.pmod.err_json_stages');
+    if (st.kind === 'json_validation') {
+      try {
+        const built = buildBlueprintPayload(JSON.parse(jsonText));
+        return !built.ok && built.errors.length ? built.errors.join(getLang() === 'en' ? '; ' : '；') : '';
+      } catch {
+        return tr('studio.pmod.err_json_parse');
+      }
+    }
+    if (st.kind === 'key' && st.key) return tr(st.key);
+    return String(st.message || '');
+  };
+  const showErr = (msg, nextState = null) => {
+    errState = msg ? (nextState || { kind: 'raw', message: msg }) : null;
     errBox.textContent = msg || '';
     errBox.hidden = !msg;
+    syncPreserved();
   };
+  if (errState) {
+    const restoredMsg = resolveErrText(errState);
+    if (restoredMsg) {
+      errBox.textContent = restoredMsg;
+      errBox.hidden = false;
+    } else {
+      errState = null;
+    }
+  }
 
   const layout = el(doc, 'div', 'st-pmod-layout');
   const listCol = el(doc, 'aside', 'st-pmod-list-col');
@@ -5099,10 +5421,10 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
 
   const tabsBar = el(doc, 'div', 'st-pmod-tabs');
   tabsBar.setAttribute('role', 'tablist');
-  const formTabBtn = el(doc, 'button', 'st-pmod-tab', '表單編輯');
+  const formTabBtn = el(doc, 'button', 'st-pmod-tab', tr('studio.pmod.tab_form'));
   formTabBtn.type = 'button';
   formTabBtn.dataset.pipeTab = 'form';
-  const jsonTabBtn = el(doc, 'button', 'st-pmod-tab', 'JSON 匯入／匯出');
+  const jsonTabBtn = el(doc, 'button', 'st-pmod-tab', tr('studio.pmod.tab_json'));
   jsonTabBtn.type = 'button';
   jsonTabBtn.dataset.pipeTab = 'json';
   tabsBar.append(formTabBtn, jsonTabBtn);
@@ -5111,12 +5433,13 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
 
   function syncDraftToJson() {
     jsonText = blueprintToCleanJson(draft);
+    syncPreserved();
   }
 
   function renderSidebar() {
     const sbHead = el(doc, 'div', 'st-pmod-sb-head');
-    sbHead.append(el(doc, 'h4', 'st-pmod-sb-title', `可用藍圖（${blueprints.length}）`));
-    const newBtn = el(doc, 'button', 'st-btn primary st-pmod-new-btn', '＋ 新建藍圖');
+    sbHead.append(el(doc, 'h4', 'st-pmod-sb-title', tr('studio.pmod.sb_title', { count: blueprints.length })));
+    const newBtn = el(doc, 'button', 'st-btn primary st-pmod-new-btn', tr('studio.pmod.new_btn'));
     newBtn.type = 'button';
     newBtn.dataset.pipeNew = '1';
     newBtn.addEventListener('click', () => {
@@ -5138,15 +5461,15 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       const top = el(doc, 'div', 'st-pmod-bp-top');
       top.append(
         el(doc, 'span', 'st-pmod-bp-name', bp.name),
-        el(doc, 'span', 'st-pmod-bp-badge' + (bp.builtin ? ' is-builtin' : ' is-custom'), bp.builtin ? '內建' : '自訂'),
-        el(doc, 'span', 'st-pmod-bp-count', `${bp.stages.length} 站`),
+        el(doc, 'span', 'st-pmod-bp-badge' + (bp.builtin ? ' is-builtin' : ' is-custom'), bp.builtin ? tr('studio.pmod.badge_builtin') : tr('studio.pmod.badge_custom')),
+        el(doc, 'span', 'st-pmod-bp-count', tr('studio.pmod.stage_cnt', { count: bp.stages.length })),
       );
       const meta = el(doc, 'div', 'st-pmod-bp-id mono', bp.id);
       const flow = el(doc, 'div', 'st-pmod-bp-flow', bp.stages.map(s => s.short_label || s.label).join(' → '));
 
       const acts = el(doc, 'div', 'st-pmod-bp-acts');
       if (bp.builtin) {
-        const cloneBtn = el(doc, 'button', 'st-pmod-btn is-clone', '複製為自訂');
+        const cloneBtn = el(doc, 'button', 'st-pmod-btn is-clone', tr('studio.pmod.clone_custom'));
         cloneBtn.type = 'button';
         cloneBtn.dataset.pipeClone = bp.id;
         cloneBtn.addEventListener('click', () => {
@@ -5157,21 +5480,21 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
           activeTab = 'form';
           renderAll();
         });
-        const viewJsonBtn = el(doc, 'button', 'st-pmod-btn', '檢視 JSON');
+        const viewJsonBtn = el(doc, 'button', 'st-pmod-btn', tr('studio.pmod.view_json'));
         viewJsonBtn.type = 'button';
         viewJsonBtn.dataset.pipeInspectJson = bp.id;
         viewJsonBtn.addEventListener('click', () => {
           showErr('');
-          jsonText = blueprintToCleanJson(bp);
+          jsonText = blueprintToCleanJson(rawById.get(bp.id) || bp);
           activeTab = 'json';
           renderAll();
         });
         acts.append(cloneBtn, viewJsonBtn);
         if (bp.id === 'software-factory') {
-          acts.append(el(doc, 'span', 'st-pmod-lock-note', '黃金基線不可刪改'));
+          acts.append(el(doc, 'span', 'st-pmod-lock-note', tr('studio.pmod.lock_note')));
         }
       } else {
-        const editBtn = el(doc, 'button', 'st-pmod-btn is-edit', '編輯');
+        const editBtn = el(doc, 'button', 'st-pmod-btn is-edit', tr('studio.pmod.edit'));
         editBtn.type = 'button';
         editBtn.dataset.pipeEdit = bp.id;
         editBtn.addEventListener('click', () => {
@@ -5193,7 +5516,7 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
           activeTab = 'form';
           renderAll();
         });
-        const cloneBtn = el(doc, 'button', 'st-pmod-btn is-clone', '複製');
+        const cloneBtn = el(doc, 'button', 'st-pmod-btn is-clone', tr('studio.pmod.clone'));
         cloneBtn.type = 'button';
         cloneBtn.dataset.pipeClone = bp.id;
         cloneBtn.addEventListener('click', () => {
@@ -5204,13 +5527,13 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
           activeTab = 'form';
           renderAll();
         });
-        const delBtn = el(doc, 'button', 'st-pmod-btn is-delete', '刪除');
+        const delBtn = el(doc, 'button', 'st-pmod-btn is-delete', tr('studio.pmod.del'));
         delBtn.type = 'button';
         delBtn.dataset.pipeDelete = bp.id;
         delBtn.addEventListener('click', async () => {
           showErr('');
           if (isDemo) {
-            if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可刪除自訂藍圖。');
+            if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_del_bp'));
             return;
           }
           if (!handlers.onMutatePipelines || saving) return;
@@ -5219,11 +5542,11 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
           try {
             await handlers.onMutatePipelines(
               { action: 'delete_pipeline', id: bp.id },
-              `已刪除自訂藍圖「${bp.name}」`,
+              tr('studio.pmod.deleted_notice', { name: bp.name }),
             );
             onClose();
           } catch (err) {
-            showErr((err && err.message) || '刪除藍圖失敗，請稍後再試。');
+            showErr((err && err.message) || tr('studio.pmod.err_del'));
             if (delBtn.isConnected) delBtn.disabled = false;
           } finally {
             saving = false;
@@ -5245,42 +5568,42 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
     const metaGrid = el(doc, 'div', 'st-pmod-meta-grid');
 
     const idField = el(doc, 'label', 'st-pmod-field');
-    idField.append(el(doc, 'span', 'st-pmod-lbl', '藍圖代號 (id)'));
+    idField.append(el(doc, 'span', 'st-pmod-lbl', tr('studio.pmod.lbl_id')));
     const idIn = el(doc, 'input', 'st-pmod-input mono');
     idIn.name = 'pipeId';
     idIn.dataset.pipeField = 'id';
     idIn.maxLength = 40;
     idIn.value = draft.id || '';
-    idIn.placeholder = '例如 design-review';
+    idIn.placeholder = tr('studio.pmod.ph_id');
     idIn.autocomplete = 'off';
-    idIn.addEventListener('input', () => { draft.id = idIn.value; });
+    idIn.addEventListener('input', () => { draft.id = idIn.value; syncPreserved(); });
     idField.append(idIn);
 
     const nameField = el(doc, 'label', 'st-pmod-field');
-    nameField.append(el(doc, 'span', 'st-pmod-lbl', '工作坊名稱'));
+    nameField.append(el(doc, 'span', 'st-pmod-lbl', tr('studio.pmod.lbl_name')));
     const nameIn = el(doc, 'input', 'st-pmod-input');
     nameIn.name = 'pipeName';
     nameIn.dataset.pipeField = 'name';
     nameIn.maxLength = 40;
     nameIn.value = draft.name || '';
-    nameIn.placeholder = '例如 設計評圖工作坊';
+    nameIn.placeholder = tr('studio.pmod.ph_name');
     nameIn.autocomplete = 'off';
-    nameIn.addEventListener('input', () => { draft.name = nameIn.value; });
+    nameIn.addEventListener('input', () => { draft.name = nameIn.value; syncPreserved(); });
     nameField.append(nameIn);
 
     const themeField = el(doc, 'label', 'st-pmod-field');
-    themeField.append(el(doc, 'span', 'st-pmod-lbl', '場景主題'));
+    themeField.append(el(doc, 'span', 'st-pmod-lbl', tr('studio.pmod.lbl_theme')));
     const themeSel = el(doc, 'select', 'st-pmod-select');
     themeSel.name = 'pipeTheme';
     themeSel.dataset.pipeField = 'theme';
-    for (const [val, lbl] of [['factory', '工坊產線（factory）'], ['office', '辦公室預留（office）']]) {
+    for (const [val, lbl] of [['factory', tr('studio.pmod.theme_factory')], ['office', tr('studio.pmod.theme_office')]]) {
       const o = el(doc, 'option', null, lbl);
       o.value = val;
       if (val === (draft.theme || 'factory')) o.selected = true;
       themeSel.append(o);
     }
     themeSel.value = draft.theme || 'factory';
-    themeSel.addEventListener('change', () => { draft.theme = themeSel.value; });
+    themeSel.addEventListener('change', () => { draft.theme = themeSel.value; syncPreserved(); });
     themeField.append(themeSel);
 
     metaGrid.append(idField, nameField, themeField);
@@ -5294,29 +5617,31 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       cb.dataset.pipeField = key;
       cb.addEventListener('change', () => {
         draft.sensing = { ...(draft.sensing || {}), [key]: cb.checked };
+        syncPreserved();
       });
       wrap.append(cb, el(doc, 'span', null, label));
       return wrap;
     };
     const ftWrap = el(doc, 'label', 'st-pmod-ft-wrap');
-    ftWrap.append(el(doc, 'span', 'st-pmod-lbl', '快車道標記'));
+    ftWrap.append(el(doc, 'span', 'st-pmod-lbl', tr('studio.pmod.lbl_ft')));
     const ftIn = el(doc, 'input', 'st-pmod-input st-pmod-ft-in mono');
     ftIn.dataset.pipeField = 'fast_tracks';
-    ftIn.placeholder = '選填，如 C0, C1';
+    ftIn.placeholder = tr('studio.pmod.ph_ft');
     ftIn.value = Array.isArray(draft.fast_tracks) ? draft.fast_tracks.join(', ') : String(draft.fast_tracks || '');
     ftIn.addEventListener('input', () => {
       draft.fast_tracks = ftIn.value.split(/[,、，\s]+/).filter(Boolean);
+      syncPreserved();
     });
     ftWrap.append(ftIn);
     senseRow.append(
-      makeCheck('worktree_roles', '開啟 Worktree 角色感測'),
-      makeCheck('pr_ci', '開啟 PR CI 狀態感測'),
+      makeCheck('worktree_roles', tr('studio.pmod.chk_wt')),
+      makeCheck('pr_ci', tr('studio.pmod.chk_ci')),
       ftWrap,
     );
 
     const stagesHead = el(doc, 'div', 'st-pmod-stages-head');
-    stagesHead.append(el(doc, 'h4', 'st-pmod-stages-title', `站點設計（${draft.stages.length} / 8 站 · 末站固定為終點交付）`));
-    const addStageBtn = el(doc, 'button', 'st-pmod-btn is-add-stage', '＋ 新增站點');
+    stagesHead.append(el(doc, 'h4', 'st-pmod-stages-title', tr('studio.pmod.stages_title', { count: draft.stages.length })));
+    const addStageBtn = el(doc, 'button', 'st-pmod-btn is-add-stage', tr('studio.pmod.add_stage'));
     addStageBtn.type = 'button';
     addStageBtn.dataset.pipeAddStage = '1';
     addStageBtn.disabled = draft.stages.length >= 8;
@@ -5325,13 +5650,13 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       const num = draft.stages.length;
       const newStage = {
         key: `stage_${num}`,
-        label: `工作站 ${num}`,
-        short_label: `站點${num}`,
+        label: tr('studio.pmod.new_stage_lbl', { num }),
+        short_label: tr('studio.pmod.new_stage_short', { num }),
         room: 'studio_lab',
         staffing: 'singleton',
         state_hint: 'running',
-        shelf_label: `待站點${num}貨架`,
-        short_shelf_label: `待站點${num}`,
+        shelf_label: tr('studio.pmod.new_stage_shelf', { num }),
+        short_shelf_label: tr('studio.pmod.new_stage_short_shelf', { num }),
         keywords: [],
       };
       draft.stages.splice(draft.stages.length - 1, 0, newStage);
@@ -5343,6 +5668,7 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
     const lastIdx = draft.stages.length - 1;
     draft.stages.forEach((st, idx) => {
       const isTerm = idx === lastIdx;
+      const num = idx + 1;
       if (isTerm) {
         st.staffing = 'terminal';
         st.state_hint = 'closed';
@@ -5353,95 +5679,98 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       const row = el(doc, 'div', 'st-pmod-stage-row' + (isTerm ? ' is-terminal' : ''));
       row.dataset.stageIndex = String(idx);
 
-      const numBadge = el(doc, 'span', 'st-pmod-stage-num mono', String(idx + 1).padStart(2, '0'));
+      const numBadge = el(doc, 'span', 'st-pmod-stage-num mono', String(num).padStart(2, '0'));
 
       const keyIn = el(doc, 'input', 'st-pmod-st-key mono');
       keyIn.dataset.stageField = 'key';
       keyIn.placeholder = 'key';
       keyIn.maxLength = 25;
       keyIn.value = st.key || '';
-      keyIn.setAttribute('aria-label', `第 ${idx + 1} 站代號`);
-      keyIn.addEventListener('input', () => { st.key = keyIn.value; });
+      keyIn.setAttribute('aria-label', tr('studio.pmod.stage_key_aria', { num }));
+      keyIn.addEventListener('input', () => { st.key = keyIn.value; syncPreserved(); });
 
       const lblIn = el(doc, 'input', 'st-pmod-st-label');
       lblIn.dataset.stageField = 'label';
-      lblIn.placeholder = '站點名稱';
+      lblIn.placeholder = tr('studio.pmod.stage_lbl_ph');
       lblIn.maxLength = 16;
       lblIn.value = st.label || '';
-      lblIn.setAttribute('aria-label', `第 ${idx + 1} 站名稱`);
+      lblIn.setAttribute('aria-label', tr('studio.pmod.stage_lbl_aria', { num }));
       lblIn.addEventListener('input', () => {
         st.label = lblIn.value;
         if (!st._shortTouched) {
           st.short_label = lblIn.value.trim().slice(0, 4);
           shortIn.value = st.short_label;
         }
+        syncPreserved();
       });
 
       const shortIn = el(doc, 'input', 'st-pmod-st-short');
       shortIn.dataset.stageField = 'short_label';
-      shortIn.placeholder = '簡稱';
+      shortIn.placeholder = tr('studio.pmod.stage_short_ph');
       shortIn.maxLength = 6;
       shortIn.value = st.short_label || '';
-      shortIn.setAttribute('aria-label', `第 ${idx + 1} 站簡稱`);
+      shortIn.setAttribute('aria-label', tr('studio.pmod.stage_short_aria', { num }));
       shortIn.addEventListener('input', () => {
         st._shortTouched = true;
         st.short_label = shortIn.value;
+        syncPreserved();
       });
 
       const roomSel = el(doc, 'select', 'st-pmod-st-room');
       roomSel.dataset.stageField = 'room';
-      roomSel.setAttribute('aria-label', `第 ${idx + 1} 站房間積木`);
+      roomSel.setAttribute('aria-label', tr('studio.pmod.stage_room_aria', { num }));
       for (const rk of VALID_PIPE_ROOMS) {
-        const o = el(doc, 'option', null, ROOM_LABELS_ZH[rk] || rk);
+        const o = el(doc, 'option', null, roomLabel(rk));
         o.value = rk;
         if (rk === st.room) o.selected = true;
         roomSel.append(o);
       }
       roomSel.value = st.room || (isTerm ? 'publish_gate' : 'multi_desk');
-      roomSel.addEventListener('change', () => { st.room = roomSel.value; });
+      roomSel.addEventListener('change', () => { st.room = roomSel.value; syncPreserved(); });
 
       const staffSel = el(doc, 'select', 'st-pmod-st-staff');
       staffSel.dataset.stageField = 'staffing';
-      staffSel.setAttribute('aria-label', `第 ${idx + 1} 站人力類型`);
+      staffSel.setAttribute('aria-label', tr('studio.pmod.stage_staff_aria', { num }));
       const staffChoices = isTerm ? ['terminal'] : ['singleton', 'per_project'];
       for (const sk of staffChoices) {
-        const o = el(doc, 'option', null, STAFFING_LABELS_ZH[sk] || sk);
+        const o = el(doc, 'option', null, staffingLabel(sk));
         o.value = sk;
         if (sk === st.staffing) o.selected = true;
         staffSel.append(o);
       }
       staffSel.value = st.staffing;
       staffSel.disabled = isTerm;
-      staffSel.addEventListener('change', () => { st.staffing = staffSel.value; });
+      staffSel.addEventListener('change', () => { st.staffing = staffSel.value; syncPreserved(); });
 
       const hintSel = el(doc, 'select', 'st-pmod-st-hint');
       hintSel.dataset.stageField = 'state_hint';
-      hintSel.setAttribute('aria-label', `第 ${idx + 1} 站狀態`);
+      hintSel.setAttribute('aria-label', tr('studio.pmod.stage_hint_aria', { num }));
       const hintChoices = isTerm ? ['closed'] : ['running', 'review'];
       for (const hk of hintChoices) {
-        const o = el(doc, 'option', null, STATE_HINT_LABELS_ZH[hk] || hk);
+        const o = el(doc, 'option', null, stateHintLabel(hk));
         o.value = hk;
         if (hk === st.state_hint) o.selected = true;
         hintSel.append(o);
       }
       hintSel.value = st.state_hint;
       hintSel.disabled = isTerm;
-      hintSel.addEventListener('change', () => { st.state_hint = hintSel.value; });
+      hintSel.addEventListener('change', () => { st.state_hint = hintSel.value; syncPreserved(); });
 
       const shelfIn = el(doc, 'input', 'st-pmod-st-shelf');
       shelfIn.dataset.stageField = 'shelf_label';
       shelfIn.maxLength = 16;
-      shelfIn.placeholder = isTerm ? '終點無貨架' : '貨架名';
+      shelfIn.placeholder = isTerm ? tr('studio.pmod.stage_shelf_term') : tr('studio.pmod.stage_shelf_ph');
       shelfIn.value = isTerm ? '' : (st.shelf_label || '');
       shelfIn.disabled = isTerm;
-      shelfIn.setAttribute('aria-label', `第 ${idx + 1} 站貨架名稱`);
+      shelfIn.setAttribute('aria-label', tr('studio.pmod.stage_shelf_aria', { num }));
       shelfIn.addEventListener('input', () => {
         st.shelf_label = shelfIn.value;
         st.short_shelf_label = shelfIn.value.trim().replace(/貨架$/, '').slice(0, 6);
+        syncPreserved();
       });
 
       const ops = el(doc, 'div', 'st-pmod-st-ops');
-      const upBtn = el(doc, 'button', 'st-pmod-mini-btn', '上移');
+      const upBtn = el(doc, 'button', 'st-pmod-mini-btn', tr('studio.pmod.up'));
       upBtn.type = 'button';
       upBtn.dataset.stageMove = 'up';
       upBtn.disabled = isTerm || idx === 0;
@@ -5452,7 +5781,7 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
         renderAll();
       });
 
-      const downBtn = el(doc, 'button', 'st-pmod-mini-btn', '下移');
+      const downBtn = el(doc, 'button', 'st-pmod-mini-btn', tr('studio.pmod.down'));
       downBtn.type = 'button';
       downBtn.dataset.stageMove = 'down';
       downBtn.disabled = isTerm || idx >= lastIdx - 1;
@@ -5463,7 +5792,7 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
         renderAll();
       });
 
-      const rmBtn = el(doc, 'button', 'st-pmod-mini-btn is-del', '移除');
+      const rmBtn = el(doc, 'button', 'st-pmod-mini-btn is-del', tr('studio.pmod.remove'));
       rmBtn.type = 'button';
       rmBtn.dataset.stageRemove = '1';
       rmBtn.disabled = isTerm || draft.stages.length <= 3;
@@ -5479,10 +5808,10 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
     });
 
     const foot = el(doc, 'div', 'st-pmod-foot');
-    const saveBtn = el(doc, 'button', 'st-btn primary st-pmod-save-btn', editingExistingId ? '更新並套用藍圖' : '儲存並套用藍圖');
+    const saveBtn = el(doc, 'button', 'st-btn primary st-pmod-save-btn', editingExistingId ? tr('studio.pmod.save_update') : tr('studio.pmod.save_new'));
     saveBtn.type = 'submit';
     saveBtn.dataset.pipeSaveForm = '1';
-    const cancelBtn = el(doc, 'button', 'st-btn', '取消');
+    const cancelBtn = el(doc, 'button', 'st-btn', tr('studio.pmod.cancel'));
     cancelBtn.type = 'button';
     cancelBtn.addEventListener('click', () => onClose());
     foot.append(cancelBtn, saveBtn);
@@ -5492,28 +5821,28 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       showErr('');
       const built = buildBlueprintPayload(draft);
       if (!built.ok || !built.payload) {
-        showErr(built.errors.join('；'));
+        showErr(built.errors.join(getLang() === 'en' ? '; ' : '；'), { kind: 'form_validation' });
         return;
       }
       if (isDemo) {
-        if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可儲存自訂藍圖。');
+        if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_save_bp'));
         return;
       }
       if (!handlers.onMutatePipelines || saving) return;
       saving = true;
       saveBtn.disabled = true;
-      saveBtn.textContent = '儲存中…';
+      saveBtn.textContent = tr('studio.pmod.saving');
       try {
         await handlers.onMutatePipelines(
           { action: 'upsert_pipeline', pipeline: built.payload },
-          `已套用流水線藍圖「${built.payload.name}」`,
+          tr('studio.pmod.applied_notice', { name: built.payload.name }),
         );
         onClose();
       } catch (err) {
-        showErr((err && err.message) || '儲存藍圖失敗，請檢查設定內容。');
+        showErr((err && err.message) || tr('studio.pmod.err_save'));
         if (saveBtn.isConnected) {
           saveBtn.disabled = false;
-          saveBtn.textContent = editingExistingId ? '更新並套用藍圖' : '儲存並套用藍圖';
+          saveBtn.textContent = editingExistingId ? tr('studio.pmod.save_update') : tr('studio.pmod.save_new');
         }
       } finally {
         saving = false;
@@ -5526,24 +5855,20 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
 
   function renderJsonPane() {
     const pane = el(doc, 'div', 'st-pmod-json-pane');
-    const hint = el(
-      doc,
-      'p',
-      'st-pmod-json-hint',
-      '可複製目前藍圖 JSON 作為範本，或直接貼上 pipeline-builder 訪談 Skill 產出的藍圖 JSON 並按「驗證並套用」。',
-    );
+    const hint = el(doc, 'p', 'st-pmod-json-hint', tr('studio.pmod.json_hint'));
     const tools = el(doc, 'div', 'st-pmod-json-tools');
 
-    const loadActiveBtn = el(doc, 'button', 'st-pmod-btn', '載入目前工作坊 JSON');
+    const loadActiveBtn = el(doc, 'button', 'st-pmod-btn', tr('studio.pmod.load_active_json'));
     loadActiveBtn.type = 'button';
     loadActiveBtn.dataset.pipeJsonLoadActive = '1';
     loadActiveBtn.addEventListener('click', () => {
       showErr('');
-      jsonText = blueprintToCleanJson(activeBlueprint);
+      jsonText = blueprintToCleanJson(rawById.get(activeBlueprint?.id) || activeBlueprint);
       area.value = jsonText;
+      syncPreserved();
     });
 
-    const syncDraftBtn = el(doc, 'button', 'st-pmod-btn', '載入表單草案 JSON');
+    const syncDraftBtn = el(doc, 'button', 'st-pmod-btn', tr('studio.pmod.load_draft_json'));
     syncDraftBtn.type = 'button';
     syncDraftBtn.dataset.pipeJsonSyncDraft = '1';
     syncDraftBtn.addEventListener('click', () => {
@@ -5552,17 +5877,17 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       area.value = jsonText;
     });
 
-    const copyBtn = el(doc, 'button', 'st-pmod-btn', '複製 JSON');
+    const copyBtn = el(doc, 'button', 'st-pmod-btn', tr('studio.pmod.copy_json'));
     copyBtn.type = 'button';
     copyBtn.dataset.pipeJsonCopy = '1';
     copyBtn.addEventListener('click', async () => {
       try {
         if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
           await navigator.clipboard.writeText(area.value);
-          if (handlers.onNotice) handlers.onNotice('已複製藍圖 JSON 至剪貼簿');
+          if (handlers.onNotice) handlers.onNotice(tr('studio.pmod.copied_json'));
         }
       } catch {
-        if (handlers.onNotice) handlers.onNotice('無法自動複製，請手動全選文字框內容複製。');
+        if (handlers.onNotice) handlers.onNotice(tr('studio.pmod.copy_json_fail'));
       }
     });
     tools.append(loadActiveBtn, syncDraftBtn, copyBtn);
@@ -5572,11 +5897,11 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
     area.spellcheck = false;
     area.value = jsonText;
     area.dataset.pipeJsonInput = '1';
-    area.setAttribute('aria-label', '流水線藍圖 JSON');
-    area.addEventListener('input', () => { jsonText = area.value; });
+    area.setAttribute('aria-label', tr('studio.pmod.json_aria'));
+    area.addEventListener('input', () => { jsonText = area.value; syncPreserved(); });
 
     const foot = el(doc, 'div', 'st-pmod-foot');
-    const toFormBtn = el(doc, 'button', 'st-btn', '載入至表單編輯');
+    const toFormBtn = el(doc, 'button', 'st-btn', tr('studio.pmod.to_form'));
     toFormBtn.type = 'button';
     toFormBtn.dataset.pipeJsonToForm = '1';
     toFormBtn.addEventListener('click', () => {
@@ -5585,11 +5910,11 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       try {
         parsed = JSON.parse(area.value);
       } catch {
-        showErr('JSON 格式錯誤，請檢查括號、引號與逗號。');
+        showErr(tr('studio.pmod.err_json_parse'), { kind: 'json_parse' });
         return;
       }
       if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.stages)) {
-        showErr('JSON 必須包含 stages 站點陣列。');
+        showErr(tr('studio.pmod.err_json_stages'), { kind: 'json_stages' });
         return;
       }
       draft = {
@@ -5608,7 +5933,7 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       renderAll();
     });
 
-    const applyBtn = el(doc, 'button', 'st-btn primary', '驗證並套用');
+    const applyBtn = el(doc, 'button', 'st-btn primary', tr('studio.pmod.apply_json'));
     applyBtn.type = 'button';
     applyBtn.dataset.pipeApplyJson = '1';
     applyBtn.addEventListener('click', async () => {
@@ -5617,33 +5942,33 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
       try {
         parsed = JSON.parse(area.value);
       } catch {
-        showErr('JSON 格式錯誤，請檢查括號、引號與逗號。');
+        showErr(tr('studio.pmod.err_json_parse'), { kind: 'json_parse' });
         return;
       }
       const built = buildBlueprintPayload(parsed);
       if (!built.ok || !built.payload) {
-        showErr(built.errors.join('；'));
+        showErr(built.errors.join(getLang() === 'en' ? '; ' : '；'), { kind: 'json_validation' });
         return;
       }
       if (isDemo) {
-        if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可匯入套用藍圖。');
+        if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_import_bp'));
         return;
       }
       if (!handlers.onMutatePipelines || saving) return;
       saving = true;
       applyBtn.disabled = true;
-      applyBtn.textContent = '套用中…';
+      applyBtn.textContent = tr('studio.pmod.applying');
       try {
         await handlers.onMutatePipelines(
           { action: 'upsert_pipeline', pipeline: built.payload },
-          `已匯入並切換至「${built.payload.name}」`,
+          tr('studio.pmod.imported_notice', { name: built.payload.name }),
         );
         onClose();
       } catch (err) {
-        showErr((err && err.message) || '套用藍圖失敗，請檢查 JSON 內容。');
+        showErr((err && err.message) || tr('studio.pmod.err_apply'));
         if (applyBtn.isConnected) {
           applyBtn.disabled = false;
-          applyBtn.textContent = '驗證並套用';
+          applyBtn.textContent = tr('studio.pmod.apply_json');
         }
       } finally {
         saving = false;
@@ -5658,6 +5983,7 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
   function renderAll() {
     formTabBtn.setAttribute('aria-pressed', String(activeTab === 'form'));
     jsonTabBtn.setAttribute('aria-pressed', String(activeTab === 'json'));
+    syncPreserved();
     renderSidebar();
     if (activeTab === 'json') renderJsonPane();
     else renderFormPane();
@@ -5687,7 +6013,7 @@ function renderPipeEditorModal(doc, backdropEl, ctx) {
 function buildTickerStrip(doc, { isDemo, demoStep, studioEvents, senseData, tasks, nowSec, handlers, blueprint = DEFAULT_SOFTWARE_BLUEPRINT }) {
   const ticker = el(doc, 'div', 'st-ticker');
   ticker.setAttribute('role', 'region');
-  ticker.setAttribute('aria-label', '即時產線事件軌跡');
+  ticker.setAttribute('aria-label', tr('studio.ticker.aria'));
 
   const liveBadge = el(doc, 'span', 'st-ticker-live');
   liveBadge.append(el(doc, 'span', 'st-blink-sq'), el(doc, 'span', null, 'LIVE'));
@@ -5703,9 +6029,9 @@ function buildTickerStrip(doc, { isDemo, demoStep, studioEvents, senseData, task
     const demoLogs = isSoftware
       ? [
         { ts: base - 15, taskId: 'demo-dev-1', text: caption },
-        { ts: base - 85, taskId: 'demo-rev-1', text: 'tt 審查台核對安全紅線中' },
-        { ts: base - 210, taskId: 'demo-test-1', text: 'gamma 跨瀏覽器回歸實測中' },
-        { ts: base - 360, taskId: null, text: '感測：6 活躍 / 1 待決' },
+        { ts: base - 85, taskId: 'demo-rev-1', text: tr('studio.ticker.demo_1') },
+        { ts: base - 210, taskId: 'demo-test-1', text: tr('studio.ticker.demo_2') },
+        { ts: base - 360, taskId: null, text: tr('studio.ticker.demo_3') },
       ]
       : [
         { ts: base - 15, taskId: tasks?.[0]?.id || null, text: caption },
@@ -5714,13 +6040,13 @@ function buildTickerStrip(doc, { isDemo, demoStep, studioEvents, senseData, task
           taskId: t.id,
           text: `${t.project} ${t.next_action || t.title}`,
         })) : []),
-        { ts: base - 320, taskId: null, text: `${blueprint.name} · 共 ${blueprint.stages.length} 站動態流水線` },
+        { ts: base - 320, taskId: null, text: tr('studio.ticker.demo_custom', { name: blueprint.name, count: blueprint.stages.length }) },
       ];
     for (const item of demoLogs) entries.push({ ...item, demo: true });
   } else {
     const list = Array.isArray(studioEvents) ? studioEvents : [];
     for (const ev of list.slice(0, 4)) {
-      const kindLbl = EVENT_KIND_ZH[ev.kind] || ev.summary || ev.kind || '狀態更新';
+      const kindLbl = studioEventKindLabel(ev.kind) || ev.summary || ev.kind || tr('studio.ev.default');
       const head = ev.task_id ? `${ev.task_id} ${kindLbl}` : kindLbl;
       entries.push({
         ts: ev.happened_at,
@@ -5735,14 +6061,14 @@ function buildTickerStrip(doc, { isDemo, demoStep, studioEvents, senseData, task
       entries.push({
         ts: senseData.last_sense_at,
         taskId: null,
-        text: `感測：${active} 活躍 / ${stuck} 卡住`,
-        title: '即時感測快照',
+        text: tr('studio.ticker.sense', { active, stuck }),
+        title: tr('studio.ticker.sense_title'),
       });
     }
   }
 
   if (entries.length === 0) {
-    track.append(el(doc, 'span', 'st-ticker-empty', '尚無近期產線事件，建立或派單後將即時呈現於此'));
+    track.append(el(doc, 'span', 'st-ticker-empty', tr('studio.ticker.empty')));
   } else {
     const taskById = new Map((Array.isArray(tasks) ? tasks : []).map(t => [String(t.id), t]));
     entries.slice(0, 4).forEach((entry, idx) => {
@@ -5753,7 +6079,7 @@ function buildTickerStrip(doc, { isDemo, demoStep, studioEvents, senseData, task
         btn.dataset.tickerTask = String(entry.taskId);
         btn.addEventListener('click', () => {
           if (entry.demo) {
-            if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可開啟任務詳情。');
+            if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_detail'));
             return;
           }
           const t = taskById.get(String(entry.taskId)) || { id: entry.taskId };
@@ -5794,14 +6120,14 @@ function renderTransitOverlay(doc, transitLayer, beltPill, crates, beltDir, term
   if (beltPill) {
     if (list.length === 0) {
       beltPill.className = 'st-pill st-belt-pill';
-      beltPill.textContent = '輸送帶 待命';
+      beltPill.textContent = tr('studio.belt.standby');
     } else if (beltDir < 0 || list.some(c => c.rework)) {
       const rw = list.find(c => c.rework) || list[0];
       beltPill.className = 'st-pill st-belt-pill is-rework';
-      beltPill.textContent = `退回重做 · ${rw.label}`;
+      beltPill.textContent = tr('studio.belt.rework', { label: rw.label });
     } else {
       beltPill.className = 'st-pill st-belt-pill is-moving';
-      beltPill.textContent = `交接中 · ${list[0].label}`;
+      beltPill.textContent = tr('studio.belt.handoff', { label: list[0].label });
     }
   }
 }
@@ -5841,7 +6167,11 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   const realTasks = Array.isArray(tasks) ? tasks : [];
   const isDemo = Boolean(uiState.demo);
 
-  // Resolve available blueprints, active blueprint, geometry, and project bindings
+  // Resolve raw + localized blueprints, active blueprint, geometry, and project bindings
+  const rawBlueprints = (Array.isArray(uiState?.pipelines) && uiState.pipelines.length > 0
+    ? uiState.pipelines
+    : [BUILTIN_BLUEPRINTS['software-factory'], BUILTIN_BLUEPRINTS['content-studio'], BUILTIN_BLUEPRINTS['ops-desk']])
+    .filter(bp => bp && bp.id && Array.isArray(bp.stages) && bp.stages.length >= 3);
   const availableBlueprints = getAvailableBlueprints(uiState);
   const activeBlueprint = resolveActiveBlueprint(uiState);
   const geom = computePipelineGeometry(activeBlueprint);
@@ -5942,9 +6272,11 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   const contextKey = `${activeBlueprint.id}:${isDemo ? 'demo' : 'real'}:${activeProject || '*'}:f${devPagination.floor}`;
 
   let prevState = null;
+  let prevDrafts = null;
   if (prevCtrl) {
     if (prevCtrl.contextKey === contextKey && !uiState._resetHistory) {
       prevState = prevCtrl.getState();
+      prevDrafts = prevCtrl.getDrafts ? prevCtrl.getDrafts() : null;
     } else {
       prevCtrl.resetHistory();
     }
@@ -5996,16 +6328,16 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     : allProjectedItems;
 
   const summaryStages = geom.isGoldenSoftware7
-    ? SUMMARY_STAGES_7
+    ? studioSummaryStages(true)
     : geom.isGoldenSoftware
-      ? SUMMARY_STAGES
+      ? studioSummaryStages(false)
       : [
         ...workStages.map(st => ({
           id: st.key,
           label: getStageVisualMeta(st.key, geom).label,
           accentIndex: st.accentIndex,
         })),
-        { id: 'alert', label: '警示／受阻', accentIndex: -1 },
+        { id: 'alert', label: tr('studio.stage_meta.alert_filter'), accentIndex: -1 },
       ];
   const counts = {};
   for (const st of summaryStages) counts[st.id] = 0;
@@ -6028,6 +6360,8 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   }
   for (const item of viewProjectedItems) {
     activeItems.push(item);
+    // Generic unlinked sessions ('進行中') are not counted inside the '開發中' stage filter bucket.
+    if (item.task?._untrackedLive && item.task?._hasExplicitStage === false) continue;
     const meta = getStageVisualMeta(item.stage, geom);
     if (meta.filter in counts) counts[meta.filter] += 1;
   }
@@ -6039,7 +6373,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   const shippedCount = isDemo ? (Math.max(geom.isGoldenSoftware ? 128 : 24, realDoneCount) + demoExtraDone) : doneCount;
 
   const visibleActive = activeStageFilter
-    ? activeItems.filter(it => getStageVisualMeta(it.stage, geom).filter === activeStageFilter)
+    ? activeItems.filter(it => {
+      if (it.task?._untrackedLive && it.task?._hasExplicitStage === false) return false;
+      return getStageVisualMeta(it.stage, geom).filter === activeStageFilter;
+    })
     : activeItems;
 
   const recentPulse = [...classified]
@@ -6076,7 +6413,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
 
   const rawDispName = String(uiState.dispatcherName || uiState.senseData?.dispatcher_name || '').trim();
   const rawDispLabel = String(uiState.dispatcherLabel || uiState.senseData?.dispatcher_label || '').trim();
-  const dispatcherLabel = rawDispLabel || (rawDispName ? (rawDispName.endsWith('總指揮') ? rawDispName : `${rawDispName} 總指揮`) : '總指揮');
+  const cleanDispLabel = (rawDispLabel && !(getLang() === 'en' && rawDispLabel === '總指揮')) ? rawDispLabel : '';
+  const dispatcherLabel = cleanDispLabel || (rawDispName
+    ? (rawDispName.endsWith('總指揮') || /dispatch/i.test(rawDispName) ? rawDispName : tr('studio.dispatcher_named', { name: rawDispName }))
+    : tr('studio.dispatcher_default'));
   const hasActiveDispatchTask = stageActiveItems.some(it => normalizeWorkStage(it.stage) === 'dispatch');
   const freshSenseData = uiState.senseData && uiState.senseData.stale_sensor !== true ? uiState.senseData : null;
   const dispatcherActive = isDemo
@@ -6152,10 +6492,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   // Top Multi-Workspace Switcher Strip (.st-ws-bar)
   const wsBar = el(doc, 'div', 'st-ws-bar');
   wsBar.setAttribute('role', 'region');
-  wsBar.setAttribute('aria-label', '工作坊流水線切換');
+  wsBar.setAttribute('aria-label', tr('studio.top.ws_aria'));
   const wsTabs = el(doc, 'div', 'st-ws-tabs');
   wsTabs.setAttribute('role', 'group');
-  wsTabs.setAttribute('aria-label', '切換工作坊藍圖');
+  wsTabs.setAttribute('aria-label', tr('studio.top.tabs_aria'));
   for (const bp of availableBlueprints) {
     const isSel = bp.id === activeBlueprint.id;
     const cnt = wsCounts.get(bp.id) || { open: 0, active: 0 };
@@ -6168,7 +6508,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     pill.type = 'button';
     pill.dataset.pipelineId = bp.id;
     pill.setAttribute('aria-pressed', String(isSel));
-    pill.title = `${bp.name}（${bp.stages.length} 站 · 進行中 ${cnt.active} / 未結 ${cnt.open}）`;
+    pill.title = tr('studio.top.tab_title', { name: bp.name, stages: bp.stages.length, active: cnt.active, open: cnt.open });
     pill.append(
       el(doc, 'span', 'st-ws-dot'),
       el(doc, 'span', 'st-ws-name', bp.name),
@@ -6194,7 +6534,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     });
     wsTabs.append(pill);
   }
-  const pipeEditorToggle = el(doc, 'button', 'st-btn st-pipe-cfg-btn' + (pipeEditorOpen ? ' is-on' : ''), '流水線設定');
+  const pipeEditorToggle = el(doc, 'button', 'st-btn st-pipe-cfg-btn' + (pipeEditorOpen ? ' is-on' : ''), tr('studio.pmod.title'));
   pipeEditorToggle.type = 'button';
   pipeEditorToggle.id = 'studioPipeEditorToggle';
   pipeEditorToggle.dataset.pipeEditorToggle = '1';
@@ -6209,19 +6549,19 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   const hasLiveFloorActivity = activeItems.length > 0 || stageLayout.bays.some(b => (b?.liveOnlyCount || 0) > 0);
   brand.append(buildBeaconSvg(doc, hasLiveFloorActivity));
   const titleWrap = el(doc, 'div', 'st-chrome-titles');
-  titleWrap.append(el(doc, 'h2', 'st-hero-title', geom.isGoldenSoftware ? '工坊流水線實況' : activeBlueprint.name));
+  titleWrap.append(el(doc, 'h2', 'st-hero-title', geom.isGoldenSoftware ? tr('studio.top.hero_sw') : activeBlueprint.name));
   const summaryPill = el(doc, 'div', 'st-summary-pills');
-  const beltPill = el(doc, 'span', 'st-pill st-belt-pill', '輸送帶 待命');
+  const beltPill = el(doc, 'span', 'st-pill st-belt-pill', tr('studio.belt.standby'));
   const botCountVal = isMultiFloor ? fullStageProjectPool.length : stageLayout.projects.length;
-  const botPill = el(doc, 'span', 'st-pill', `專案機器人 ${botCountVal}`);
+  const botPill = el(doc, 'span', 'st-pill', tr('studio.top.bots_pill', { count: botCountVal }));
   if (isMultiFloor) {
-    botPill.title = `共 ${botCountVal} 位專案機器人，分佈於 ${devPagination.totalFloors} 樓層（目前 ${devPagination.floor + 1}F）`;
+    botPill.title = tr('studio.top.bots_title', { count: botCountVal, floors: devPagination.totalFloors, cur: devPagination.floor + 1 });
   }
   summaryPill.append(
-    el(doc, 'span', 'st-pill is-live', `運作中 ${activeItems.length}`),
+    el(doc, 'span', 'st-pill is-live', tr('studio.top.active_pill', { count: activeItems.length })),
     botPill,
-    el(doc, 'span', 'st-pill', `待命 ${queueItems.length}`),
-    el(doc, 'span', 'st-pill is-done', `累計${terminalStage.short_label || '交付'} ${shippedCount}`),
+    el(doc, 'span', 'st-pill', tr('studio.top.queue_pill', { count: queueItems.length })),
+    el(doc, 'span', 'st-pill is-done', tr('studio.top.done_pill', { short: terminalStage.short_label || tr('stage.done'), count: shippedCount })),
     beltPill,
   );
   titleWrap.append(summaryPill);
@@ -6229,21 +6569,21 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
 
   const actions = el(doc, 'div', 'st-hero-actions');
 
-  const dispatchToggle = el(doc, 'button', 'st-btn st-dispatch-toggle' + (dispatchOpen ? ' is-on' : ''), '＋ 快速派單');
+  const dispatchToggle = el(doc, 'button', 'st-btn st-dispatch-toggle' + (dispatchOpen ? ' is-on' : ''), tr('studio.top.quick_dispatch'));
   dispatchToggle.type = 'button';
   dispatchToggle.id = 'studioDispatchToggle';
   dispatchToggle.setAttribute('aria-expanded', String(dispatchOpen));
   dispatchToggle.setAttribute('aria-pressed', String(dispatchOpen));
   actions.append(dispatchToggle);
 
-  const rosterToggle = el(doc, 'button', 'st-btn st-roster-toggle' + (rosterOpen ? ' is-on' : ''), '員工名冊');
+  const rosterToggle = el(doc, 'button', 'st-btn st-roster-toggle' + (rosterOpen ? ' is-on' : ''), tr('studio.top.roster'));
   rosterToggle.type = 'button';
   rosterToggle.id = 'studioRosterToggle';
   rosterToggle.setAttribute('aria-expanded', String(rosterOpen));
   rosterToggle.setAttribute('aria-pressed', String(rosterOpen));
   actions.append(rosterToggle);
 
-  const demoBtn = el(doc, 'button', 'st-btn st-demo-btn' + (isDemo ? ' is-on' : ''), isDemo ? '返回真實實況' : '預覽滿載產線');
+  const demoBtn = el(doc, 'button', 'st-btn st-demo-btn' + (isDemo ? ' is-on' : ''), isDemo ? tr('studio.demo.back_btn') : tr('studio.demo.preview_btn'));
   demoBtn.type = 'button';
   demoBtn.dataset.demoToggle = '1';
   demoBtn.setAttribute('aria-pressed', String(isDemo));
@@ -6253,7 +6593,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   });
   actions.append(demoBtn);
 
-  const theaterBtn = el(doc, 'button', 'st-btn st-theater-btn' + (isTheater ? ' is-on' : ''), isTheater ? '退出專注' : '專注模式');
+  const theaterBtn = el(doc, 'button', 'st-btn st-theater-btn' + (isTheater ? ' is-on' : ''), isTheater ? tr('studio.top.theater_exit') : tr('studio.top.theater_enter'));
   theaterBtn.type = 'button';
   theaterBtn.id = 'studioTheaterToggle';
   theaterBtn.setAttribute('aria-pressed', String(isTheater));
@@ -6268,8 +6608,8 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   sfxBtn.type = 'button';
   sfxBtn.id = 'studioSfxToggle';
   sfxBtn.setAttribute('aria-pressed', String(sfxEnabled));
-  sfxBtn.setAttribute('aria-label', sfxEnabled ? '關閉 8-bit 音效' : '開啟 8-bit 音效');
-  sfxBtn.append(buildSpeakerSvg(doc, sfxEnabled), el(doc, 'span', null, sfxEnabled ? '音效：開' : '音效：關'));
+  sfxBtn.setAttribute('aria-label', sfxEnabled ? tr('studio.top.sfx_off_aria') : tr('studio.top.sfx_on_aria'));
+  sfxBtn.append(buildSpeakerSvg(doc, sfxEnabled), el(doc, 'span', null, sfxEnabled ? tr('studio.top.sfx_on') : tr('studio.top.sfx_off')));
   sfxBtn.addEventListener('click', () => {
     const next = !sfxEnabled;
     saveSfxPref(next, win?.localStorage);
@@ -6280,12 +6620,12 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   actions.append(sfxBtn);
 
   if (activeStageFilter || activeProject) {
-    const clearBtn = el(doc, 'button', 'st-btn', '清除篩選');
+    const clearBtn = el(doc, 'button', 'st-btn', tr('tools.clear_filters'));
     clearBtn.type = 'button';
     clearBtn.addEventListener('click', () => handlers.onClearFilters && handlers.onClearFilters());
     actions.append(clearBtn);
   }
-  const refBtn = el(doc, 'button', 'st-btn', '重新整理');
+  const refBtn = el(doc, 'button', 'st-btn', tr('tools.refresh'));
   refBtn.type = 'button';
   refBtn.addEventListener('click', () => handlers.onRefresh && handlers.onRefresh());
   actions.append(refBtn);
@@ -6320,22 +6660,22 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   projTrigger.type = 'button';
   projTrigger.setAttribute('aria-haspopup', 'listbox');
   projTrigger.setAttribute('aria-expanded', 'false');
-  projTrigger.setAttribute('aria-label', '派單專案代號');
+  projTrigger.setAttribute('aria-label', tr('studio.dispatch.proj_aria'));
   const projTriggerSwatch = el(doc, 'span', 'st-proj-swatch');
   const projTriggerLbl = el(doc, 'span', 'st-proj-trigger-lbl');
   projTrigger.append(projTriggerSwatch, projTriggerLbl, buildCaretDownSvg(doc));
 
   const projMenu = el(doc, 'div', 'st-proj-menu');
   projMenu.setAttribute('role', 'listbox');
-  projMenu.setAttribute('aria-label', '選擇派單專案');
+  projMenu.setAttribute('aria-label', tr('studio.dispatch.menu_aria'));
   projMenu.hidden = true;
 
   const projCustomInput = el(doc, 'input', 'st-df-proj-custom');
   projCustomInput.name = 'customProject';
   projCustomInput.maxLength = 64;
   projCustomInput.pattern = '[A-Za-z0-9_\\-]{1,64}';
-  projCustomInput.placeholder = '輸入專案代號';
-  projCustomInput.setAttribute('aria-label', '自訂專案代號');
+  projCustomInput.placeholder = tr('studio.dispatch.custom_ph');
+  projCustomInput.setAttribute('aria-label', tr('studio.dispatch.custom_aria'));
   projCustomInput.autocomplete = 'off';
 
   let projMenuOpen = false;
@@ -6356,7 +6696,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     projCustomInput.required = isCustom;
     if (isCustom) {
       projTriggerSwatch.style.backgroundColor = 'var(--border-soft)';
-      projTriggerLbl.textContent = '自訂專案';
+      projTriggerLbl.textContent = tr('studio.dispatch.custom_lbl');
       projHidden.value = String(projCustomInput.value || '').trim();
     } else {
       const pid = selectedProjMode;
@@ -6397,7 +6737,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       items.push(opt);
     }
     const isCustomSel = selectedProjMode === CUSTOM_PROJ_SENTINEL;
-    const customOpt = el(doc, 'button', 'st-proj-opt is-custom-opt' + (isCustomSel ? ' is-selected' : ''), '＋ 自訂專案代號…');
+    const customOpt = el(doc, 'button', 'st-proj-opt is-custom-opt' + (isCustomSel ? ' is-selected' : ''), tr('studio.dispatch.custom_opt'));
     customOpt.type = 'button';
     customOpt.setAttribute('role', 'option');
     customOpt.setAttribute('aria-selected', String(isCustomSel));
@@ -6449,47 +6789,59 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
 
   const initialDispatchProj = dispatchProject || activeProject || dispatchProjectOptions[0] || '';
   selectDispatchProject(initialDispatchProj);
+  if (prevDrafts?.dispatch) {
+    if (prevDrafts.dispatch.selectedProjMode === CUSTOM_PROJ_SENTINEL) {
+      selectedProjMode = CUSTOM_PROJ_SENTINEL;
+      projCustomInput.value = prevDrafts.dispatch.customProj || '';
+      updateProjTriggerVisual();
+      renderProjMenuOptions();
+    }
+  }
 
   const titleInput = el(doc, 'input', 'st-df-title');
   titleInput.name = 'title';
   titleInput.maxLength = 120;
   titleInput.required = true;
   titleInput.placeholder = geom.isGoldenSoftware
-    ? '輸入新任務標題（送出即上架並自動喚醒對應 Bot）'
-    : `輸入新項目標題（送出即上架至「${activeBlueprint.name}」貨架）`;
-  titleInput.setAttribute('aria-label', '新任務標題');
+    ? tr('studio.dispatch.title_ph_sw')
+    : tr('studio.dispatch.title_ph_custom', { name: activeBlueprint.name });
+  titleInput.setAttribute('aria-label', tr('studio.dispatch.title_aria'));
+  if (prevDrafts?.dispatch?.title) titleInput.value = prevDrafts.dispatch.title;
 
   const prioSelect = el(doc, 'select', 'st-df-prio');
   prioSelect.name = 'priority';
-  prioSelect.setAttribute('aria-label', '任務優先度');
-  for (const [val, lbl] of [['0', 'P0 緊急'], ['1', 'P1 優先'], ['2', 'P2 一般'], ['3', 'P3 低']]) {
-    const o = el(doc, 'option', null, lbl);
+  prioSelect.setAttribute('aria-label', tr('studio.dispatch.prio_aria'));
+  for (const val of ['0', '1', '2', '3']) {
+    const o = el(doc, 'option', null, priorityLabel(Number(val)));
     o.value = val;
     if (val === '2') o.selected = true;
     prioSelect.append(o);
   }
-  prioSelect.value = '2';
+  prioSelect.value = prevDrafts?.dispatch?.priority || '2';
 
   const stageSelect = el(doc, 'select', 'st-df-stage');
   stageSelect.name = 'stage';
-  stageSelect.setAttribute('aria-label', '起始階段');
+  stageSelect.setAttribute('aria-label', tr('studio.dispatch.stage_aria'));
   for (const ws of workStages) {
     const o = el(doc, 'option', null, ws.label);
     o.value = ws.key;
     if (ws.key === dispatchStage) o.selected = true;
     stageSelect.append(o);
   }
-  stageSelect.value = dispatchStage;
+  stageSelect.value = (prevDrafts?.dispatch?.stage && workStageKeys.has(prevDrafts.dispatch.stage))
+    ? prevDrafts.dispatch.stage
+    : dispatchStage;
 
-  const submitBtn = el(doc, 'button', 'st-btn primary st-df-submit', '派上產線');
+  const submitBtn = el(doc, 'button', 'st-btn primary st-df-submit', tr('studio.dispatch.submit'));
   submitBtn.type = 'submit';
 
   const closeDispatchBtn = el(doc, 'button', 'st-df-close', '×');
   closeDispatchBtn.type = 'button';
-  closeDispatchBtn.setAttribute('aria-label', '收合快速派單');
+  closeDispatchBtn.setAttribute('aria-label', tr('studio.dispatch.close_aria'));
 
   function setDispatchOpen(nextOpen, nextStage = null, focusTitle = false, nextProject = null) {
     dispatchOpen = Boolean(nextOpen);
+    if (dispatchOpen && registerTrack) closeRegisterTrack();
     if (!dispatchOpen && projMenuOpen) setProjMenuOpen(false);
     if (nextStage && workStageKeys.has(String(nextStage))) {
       dispatchStage = String(nextStage);
@@ -6522,23 +6874,23 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     const stage = workStageKeys.has(stageSelect.value) ? stageSelect.value : defaultDispatchStage;
     if (!project || !title) return;
     if (isDemo) {
-      if (handlers.onNotice) handlers.onNotice('目前為滿載展示預覽，返回真實實況即可正式派單上架。');
+      if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_dispatch'));
       return;
     }
     if (!handlers.onQuickDispatch) return;
     submitBtn.disabled = true;
-    submitBtn.textContent = '派單中…';
+    submitBtn.textContent = tr('studio.dispatch.submitting');
     try {
       await handlers.onQuickDispatch({ project, title, priority, stage });
       titleInput.value = '';
     } finally {
       submitBtn.disabled = false;
-      submitBtn.textContent = '派上產線';
+      submitBtn.textContent = tr('studio.dispatch.submit');
     }
   });
 
   dispatchForm.append(
-    el(doc, 'span', 'st-df-tag', '快速派單'),
+    el(doc, 'span', 'st-df-tag', tr('studio.dispatch.tag')),
     projPicker,
     projCustomInput,
     titleInput,
@@ -6549,6 +6901,246 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   );
   dispatchBar.append(dispatchForm);
   shell.append(dispatchBar);
+
+  // Dedicated Register-Only Track Bar (NEVER calls /api/studio/dispatch or wakes new workers!)
+  let registerTrack = (uiState.registerTrack && typeof uiState.registerTrack === 'object')
+    ? { ...uiState.registerTrack }
+    : null;
+  const registerBar = el(doc, 'div', 'st-dispatch-bar st-register-bar');
+  registerBar.id = 'studioRegisterBar';
+  registerBar.dataset.mode = 'register-track';
+  registerBar.hidden = !registerTrack;
+
+  const regHint = el(doc, 'p', 'st-rf-hint', tr('studio.reg.note_bound'));
+  const regForm = el(doc, 'form', 'st-dispatch-form st-register-form');
+  const regTag = el(doc, 'span', 'st-df-tag is-register', tr('studio.reg.tag'));
+  const regSessionBadge = el(doc, 'span', 'st-rf-session mono');
+  regSessionBadge.hidden = true;
+
+  const regProjInput = el(doc, 'input', 'st-rf-proj');
+  regProjInput.name = 'project';
+  regProjInput.maxLength = 64;
+  regProjInput.required = true;
+  regProjInput.pattern = '[A-Za-z0-9_\\-]{1,64}';
+  regProjInput.placeholder = tr('studio.reg.proj_ph');
+  regProjInput.setAttribute('aria-label', tr('studio.reg.proj_aria'));
+  regProjInput.autocomplete = 'off';
+
+  const regTitleInput = el(doc, 'input', 'st-df-title st-rf-title');
+  regTitleInput.name = 'title';
+  regTitleInput.maxLength = 120;
+  regTitleInput.required = true;
+  regTitleInput.placeholder = tr('studio.reg.title_ph');
+  regTitleInput.setAttribute('aria-label', tr('studio.reg.title_aria'));
+
+  const regPrioSelect = el(doc, 'select', 'st-df-prio st-rf-prio');
+  regPrioSelect.name = 'priority';
+  regPrioSelect.setAttribute('aria-label', tr('studio.reg.prio_aria'));
+  for (const val of ['0', '1', '2', '3']) {
+    const o = el(doc, 'option', null, priorityLabel(Number(val)));
+    o.value = val;
+    if (val === '2') o.selected = true;
+    regPrioSelect.append(o);
+  }
+  regPrioSelect.value = '2';
+
+  const regStageSelect = el(doc, 'select', 'st-df-stage st-rf-stage');
+  regStageSelect.name = 'stage';
+  regStageSelect.setAttribute('aria-label', tr('studio.reg.stage_aria'));
+  const autoStageOpt = el(doc, 'option', null, tr('studio.reg.stage_auto'));
+  autoStageOpt.value = '';
+  regStageSelect.append(autoStageOpt);
+  for (const ws of workStages) {
+    const o = el(doc, 'option', null, ws.label);
+    o.value = ws.key;
+    regStageSelect.append(o);
+  }
+  regStageSelect.value = '';
+
+  const regSubmitBtn = el(doc, 'button', 'st-btn primary st-df-submit st-rf-submit', tr('studio.reg.submit_bind'));
+  regSubmitBtn.type = 'submit';
+
+  const closeRegBtn = el(doc, 'button', 'st-df-close st-rf-close', '×');
+  closeRegBtn.type = 'button';
+  closeRegBtn.setAttribute('aria-label', tr('studio.reg.close_aria'));
+
+  let registerReturnFocusEl = null;
+  function registerTargetKey(reg) {
+    if (!reg || typeof reg !== 'object') return '';
+    return `${String(reg.session_key || '').trim()}::${String(reg.project || '').trim()}::${String(reg.worktree || '').trim()}`;
+  }
+
+  function syncRegisterFormFields() {
+    if (!registerTrack) {
+      registerBar.hidden = true;
+      return;
+    }
+    registerBar.hidden = false;
+    const projVal = String(registerTrack.project || activeProject || dispatchProjectOptions[0] || '').trim();
+    regProjInput.value = projVal;
+    const lockedProj = Boolean(registerTrack.session_key && registerTrack.project);
+    regProjInput.readOnly = lockedProj;
+    if (regProjInput.classList) regProjInput.classList.toggle('is-locked', lockedProj);
+
+    const wtLabel = String(registerTrack.worktree || '').trim();
+    if (wtLabel) {
+      regSessionBadge.textContent = registerTrack.session_key
+        ? tr('studio.reg.badge_bound', { wt: wtLabel })
+        : tr('studio.reg.badge_runner', { wt: wtLabel });
+      regSessionBadge.hidden = false;
+    } else {
+      regSessionBadge.hidden = true;
+    }
+    if (typeof registerTrack.draftTitle === 'string') {
+      regTitleInput.value = registerTrack.draftTitle;
+    }
+    if (registerTrack.draftPriority != null) {
+      regPrioSelect.value = String(registerTrack.draftPriority);
+    }
+    const wantStage = String(registerTrack.draftStage !== undefined ? registerTrack.draftStage : (registerTrack.stage || '')).trim();
+    regStageSelect.value = (wantStage && workStageKeys.has(wantStage)) ? wantStage : '';
+    const hasSession = Boolean(registerTrack.session_key);
+    regSubmitBtn.textContent = hasSession ? tr('studio.reg.submit_bind') : tr('studio.reg.submit_plain');
+    regHint.textContent = hasSession ? tr('studio.reg.note_bound') : tr('studio.reg.note_plain');
+  }
+
+  function findRegisterTrigger(node, reg) {
+    if (!node || !reg) return null;
+    if (
+      node.dataset
+      && String(node.dataset.untrackedCreate || '') === String(reg.worktree || '')
+      && (!reg.project || String(node.dataset.project || '') === String(reg.project))
+      && (!reg.session_key || String(node.dataset.sessionKey || '') === String(reg.session_key))
+    ) {
+      return node;
+    }
+    for (const child of (node.children || [])) {
+      const found = findRegisterTrigger(child, reg);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function closeRegisterTrack(restoreFocus = false) {
+    const prevReg = registerTrack;
+    const returnEl = restoreFocus ? registerReturnFocusEl : null;
+    registerReturnFocusEl = null;
+    registerTrack = null;
+    registerBar.hidden = true;
+    if (handlers.onToggleRegisterTrack) handlers.onToggleRegisterTrack(null);
+    if (restoreFocus) {
+      const targetEl = (returnEl && returnEl.isConnected !== false)
+        ? returnEl
+        : findRegisterTrigger(container, prevReg);
+      if (targetEl && typeof targetEl.focus === 'function') {
+        targetEl.focus();
+      }
+    }
+  }
+
+  function openRegisterTrack(liveTask, liveStage = '', focusTitle = true, triggerEl = null) {
+    if (dispatchOpen) setDispatchOpen(false);
+    registerReturnFocusEl = triggerEl || doc?.activeElement || null;
+    const hasExplicit = Boolean(liveTask && liveTask._hasExplicitStage);
+    const normSt = hasExplicit && liveStage && workStageKeys.has(String(liveStage)) ? String(liveStage) : '';
+    registerTrack = {
+      project: String(liveTask?.project || '').trim(),
+      stage: normSt,
+      session_key: String(liveTask?.session_key || '').trim(),
+      worktree: String(liveTask?.live_worker || liveTask?.title || '').trim(),
+      agent: String(liveTask?.agent || '').trim(),
+      draftTitle: '',
+      draftPriority: '2',
+      draftStage: normSt,
+    };
+    regTitleInput.value = '';
+    regPrioSelect.value = '2';
+    syncRegisterFormFields();
+    if (handlers.onToggleRegisterTrack) handlers.onToggleRegisterTrack({ ...registerTrack });
+    if (focusTitle && typeof regTitleInput.focus === 'function') {
+      regTitleInput.focus();
+    }
+    if (typeof registerBar.scrollIntoView === 'function') {
+      registerBar.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+    }
+  }
+
+  const persistRegisterDraft = () => {
+    if (!registerTrack) return;
+    registerTrack = {
+      ...registerTrack,
+      project: regProjInput.readOnly ? registerTrack.project : String(regProjInput.value || '').trim(),
+      draftTitle: String(regTitleInput.value || ''),
+      draftPriority: String(regPrioSelect.value || '2'),
+      draftStage: String(regStageSelect.value || ''),
+    };
+    if (handlers.onToggleRegisterTrack) handlers.onToggleRegisterTrack({ ...registerTrack });
+  };
+  regProjInput.addEventListener('input', persistRegisterDraft);
+  regTitleInput.addEventListener('input', persistRegisterDraft);
+  regPrioSelect.addEventListener('change', persistRegisterDraft);
+  regStageSelect.addEventListener('change', persistRegisterDraft);
+
+  syncRegisterFormFields();
+  closeRegBtn.addEventListener('click', () => closeRegisterTrack(true));
+
+  regForm.addEventListener('submit', async e => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    const project = String(regProjInput.value || '').trim();
+    const title = String(regTitleInput.value || '').trim();
+    const priority = Number(regPrioSelect.value);
+    const stage = workStageKeys.has(regStageSelect.value) ? regStageSelect.value : '';
+    if (!project || !title) return;
+    if (isDemo) {
+      if (handlers.onNotice) handlers.onNotice(tr('studio.demo.notice_register'));
+      return;
+    }
+    if (!handlers.onRegisterTrack) return;
+    const submittedKey = registerTargetKey(registerTrack);
+    const submitSessionKey = String(registerTrack?.session_key || '').trim();
+    const submitWorktree = String(registerTrack?.worktree || '').trim();
+    const submitAgent = String(registerTrack?.agent || '').trim();
+    const prevLabel = regSubmitBtn.textContent;
+    regSubmitBtn.disabled = true;
+    regSubmitBtn.textContent = tr('studio.reg.submitting');
+    try {
+      await handlers.onRegisterTrack({
+        project,
+        title,
+        priority,
+        stage,
+        session_key: submitSessionKey,
+        worktree: submitWorktree,
+        agent: submitAgent,
+      });
+      if (registerTrack && registerTargetKey(registerTrack) === submittedKey) {
+        regTitleInput.value = '';
+        closeRegisterTrack(false);
+      }
+    } catch (err) {
+      if (handlers.onNotice && err && err.message) handlers.onNotice(err.message);
+    } finally {
+      regSubmitBtn.disabled = false;
+      if (registerTrack) {
+        regSubmitBtn.textContent = registerTrack.session_key ? tr('studio.reg.submit_bind') : tr('studio.reg.submit_plain');
+      } else {
+        regSubmitBtn.textContent = prevLabel;
+      }
+    }
+  });
+
+  regForm.append(
+    regTag,
+    regSessionBadge,
+    regProjInput,
+    regTitleInput,
+    regPrioSelect,
+    regStageSelect,
+    regSubmitBtn,
+    closeRegBtn,
+  );
+  registerBar.append(regForm, regHint);
+  shell.append(registerBar);
 
   function advanceDemoStep() {
     const nextStep = (demoStep + 1) % DEMO_STEP_COUNT;
@@ -6567,12 +7159,12 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     const ribbon = el(doc, 'div', 'st-demo-ribbon');
     ribbon.setAttribute('role', 'status');
     const stepCaption = getDemoCaptionForBlueprint(activeBlueprint, demoStep);
-    const msg = el(doc, 'span', 'st-demo-msg', `滿載產線展示（步驟 ${demoStep + 1}/${DEMO_STEP_COUNT}）：${stepCaption}`);
-    const nextBtn = el(doc, 'button', 'st-demo-step', '下一步交接');
+    const msg = el(doc, 'span', 'st-demo-msg', tr('studio.demo.banner', { step: demoStep + 1, total: DEMO_STEP_COUNT, caption: stepCaption }));
+    const nextBtn = el(doc, 'button', 'st-demo-step', tr('studio.demo.next_btn'));
     nextBtn.type = 'button';
     nextBtn.dataset.demoStepBtn = '1';
     nextBtn.addEventListener('click', () => advanceDemoStep());
-    const backBtn = el(doc, 'button', 'st-demo-back', '返回真實實況');
+    const backBtn = el(doc, 'button', 'st-demo-back', tr('studio.demo.back_btn'));
     backBtn.type = 'button';
     backBtn.addEventListener('click', () => {
       if (handlers.onToggleDemo) handlers.onToggleDemo(false);
@@ -6587,18 +7179,20 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   bayBar.setAttribute('role', 'group');
   bayBar.setAttribute(
     'aria-label',
-    geom.isGoldenSoftware7 ? '工坊七區產線分區' : (geom.isGoldenSoftware ? '工坊六區產線分區' : `${activeBlueprint.name} ${geom.stageCount} 區產線分區`),
+    geom.isGoldenSoftware7
+      ? tr('studio.bays.aria_7')
+      : (geom.isGoldenSoftware ? tr('studio.bays.aria_6') : tr('studio.bays.aria_custom', { name: activeBlueprint.name, count: geom.stageCount })),
   );
   bayBar.style.gridTemplateColumns = geom.bayRects.map(r => `${r.w}fr`).join(' ');
   const testBayIdx = geom.isGoldenSoftware && geom.stageIndexByKey.has('test') ? geom.stageIndexByKey.get('test') : -1;
   const floorTooltip = devPagination.floorMeta
     .map(fm => {
       const bits = [];
-      if (fm.liveCount > 0) bits.push(`${fm.liveCount} 活躍`);
-      if (fm.alertCount > 0) bits.push(`${fm.alertCount} 警示`);
-      return `${fm.label}：${fm.count} 位（${bits.length ? bits.join(' · ') : '待命'}）`;
+      if (fm.liveCount > 0) bits.push(tr('studio.floor.tip_live', { count: fm.liveCount }));
+      if (fm.alertCount > 0) bits.push(tr('studio.floor.tip_alert', { count: fm.alertCount }));
+      return tr('studio.floor.tip_line', { label: fm.label, count: fm.count, status: bits.length ? bits.join(' · ') : tr('studio.emp.status_standby') });
     })
-    .join('｜');
+    .join(getLang() === 'en' ? ' | ' : '｜');
 
   const isLentWorker = findLentWorkers(allActiveItems, workersByProject);
   const projectedPerProjSet = new Set(
@@ -6643,7 +7237,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       const titleBtn = el(doc, 'button', 'st-bay-title st-bay-title-btn');
       titleBtn.type = 'button';
       titleBtn.setAttribute('aria-pressed', String(pressed));
-      titleBtn.append(el(doc, 'span', 'st-bay-code', b.code), el(doc, 'span', 'st-bay-name', b.label));
+      const bayNameEl = el(doc, 'span', 'st-bay-name', b.label);
+      bayNameEl.title = b.label;
+      titleBtn.title = b.label;
+      titleBtn.append(el(doc, 'span', 'st-bay-code', b.code), bayNameEl);
       titleBtn.addEventListener('click', () => {
         if (handlers.onFilterStage) handlers.onFilterStage(pressed ? null : b.filter);
       });
@@ -6653,14 +7250,14 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
 
       const switcher = el(doc, 'span', 'st-floor-switcher');
       switcher.setAttribute('role', 'group');
-      switcher.setAttribute('aria-label', `${b.label}樓層切換`);
+      switcher.setAttribute('aria-label', tr('studio.floor.switch_aria', { label: b.label }));
       switcher.dataset.floorSwitcher = '1';
 
       const prevBtn = el(doc, 'button', 'st-floor-btn is-prev');
       prevBtn.type = 'button';
       prevBtn.dataset.floorAction = 'prev';
-      prevBtn.setAttribute('aria-label', '上一樓層');
-      prevBtn.title = '上一樓層';
+      prevBtn.setAttribute('aria-label', tr('studio.floor.prev'));
+      prevBtn.title = tr('studio.floor.prev');
       prevBtn.disabled = devPagination.floor <= 0;
       prevBtn.append(buildFloorArrowSvg(doc, 'prev'));
       prevBtn.addEventListener('click', e => {
@@ -6673,7 +7270,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       lblBtn.dataset.floorAction = 'cycle';
       lblBtn.dataset.floorIndex = String(devPagination.floor);
       lblBtn.dataset.totalFloors = String(devPagination.totalFloors);
-      lblBtn.title = `${floorTooltip}（點擊切換樓層）`;
+      lblBtn.title = tr('studio.floor.lbl_title', { tip: floorTooltip });
       lblBtn.addEventListener('click', e => {
         if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
         switchDevFloor((devPagination.floor + 1) % devPagination.totalFloors);
@@ -6682,8 +7279,8 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       const nextBtn = el(doc, 'button', 'st-floor-btn is-next');
       nextBtn.type = 'button';
       nextBtn.dataset.floorAction = 'next';
-      nextBtn.setAttribute('aria-label', '下一樓層');
-      nextBtn.title = '下一樓層';
+      nextBtn.setAttribute('aria-label', tr('studio.floor.next'));
+      nextBtn.title = tr('studio.floor.next');
       nextBtn.disabled = devPagination.floor >= devPagination.totalFloors - 1;
       nextBtn.append(buildFloorArrowSvg(doc, 'next'));
       nextBtn.addEventListener('click', e => {
@@ -6705,10 +7302,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
         );
         otherBtn.type = 'button';
         otherBtn.dataset.floorJumpActive = String(jumpTarget ? jumpTarget.index : 0);
-        otherBtn.title = `${floorTooltip}${jumpTarget ? ` · 點擊前往 ${jumpTarget.label}` : ''}`;
+        otherBtn.title = `${floorTooltip}${jumpTarget ? tr('studio.floor.other_jump', { label: jumpTarget.label }) : ''}`;
         otherBtn.append(
           el(doc, 'span', 'st-floor-other-dot'),
-          el(doc, 'span', 'st-floor-other-txt', `他層 ${otherCount} 活躍`),
+          el(doc, 'span', 'st-floor-other-txt', tr('studio.floor.other_txt', { count: otherCount })),
         );
         otherBtn.addEventListener('click', e => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
@@ -6726,8 +7323,14 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     const isDispatchBay = b.key === 'dispatch';
     const isDispatchWorking = isDispatchBay && dispatcherActive;
     const isQuietBay = !isTerminal && countVal === 0 && !isDispatchWorking;
-    const bayDisplayName = isDispatchBay
-      ? (dispatcherLabel === '總指揮' ? b.label : (dispatcherLabel.includes('派工') ? dispatcherLabel : `${dispatcherLabel}派工`))
+    const isBuiltinDispatchBay = isDispatchBay
+      && activeBlueprint?.id === 'software-factory'
+      && activeBlueprint?.builtin === true
+      && (b.label === '總指揮派工' || b.label === 'Dispatch');
+    const bayDisplayName = isBuiltinDispatchBay
+      ? (dispatcherLabel === tr('studio.dispatcher_default') || dispatcherLabel === '總指揮'
+        ? b.label
+        : (dispatcherLabel.includes('派工') || /dispatch/i.test(dispatcherLabel) ? dispatcherLabel : (getLang() === 'en' ? `${dispatcherLabel} Dispatch` : `${dispatcherLabel}派工`)))
       : b.label;
     const btn = el(
       doc,
@@ -6740,25 +7343,29 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     btn.type = 'button';
     btn.dataset.bayKey = b.key;
     btn.dataset.widthPct = widthPct;
-    if (isDispatchBay) {
+    if (isBuiltinDispatchBay) {
       btn.dataset.dispatcherLabel = dispatcherLabel;
       btn.dataset.dispatcherActive = String(Boolean(isDispatchWorking));
-      btn.title = `${dispatcherLabel} · ${isDispatchWorking ? '即時派工運作中' : '待命中'}`;
+      btn.title = tr('studio.bays.disp_title', { label: dispatcherLabel, state: isDispatchWorking ? tr('studio.bays.disp_working') : tr('studio.bays.disp_idle') });
+    } else {
+      btn.title = bayDisplayName;
     }
     btn.setAttribute('aria-pressed', String(pressed));
     const left = el(doc, 'span', 'st-bay-title');
-    left.append(el(doc, 'span', 'st-bay-code', b.code), el(doc, 'span', 'st-bay-name', bayDisplayName));
+    const bayNameEl = el(doc, 'span', 'st-bay-name', bayDisplayName);
+    bayNameEl.title = bayDisplayName;
+    left.append(el(doc, 'span', 'st-bay-code', b.code), bayNameEl);
     const right = el(doc, 'span', 'st-bay-meta');
     if (info?.hasAlert) right.append(el(doc, 'span', 'st-bay-alert-dot', '!'));
     if (isDispatchWorking && countVal === 0) {
       const liveDot = el(doc, 'span', 'st-bay-live-dot');
-      liveDot.title = `${dispatcherLabel} 即時運作中`;
+      liveDot.title = tr('studio.bays.disp_live_dot', { label: dispatcherLabel });
       right.append(liveDot);
     }
     if (geom.isGoldenSoftware && idx === testBayIdx && info?.overflow > 0) {
       const ov = el(doc, 'span', 'st-bay-overflow', `+${info.overflow}`);
       ov.dataset.bayOverflow = 'test';
-      ov.title = `測試台另有 ${info.overflow} 筆進行中任務`;
+      ov.title = tr('studio.bays.test_overflow', { count: info.overflow });
       right.append(ov);
     }
     right.append(el(doc, 'span', 'st-bay-num', String(countVal)));
@@ -6781,7 +7388,14 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   canvas.width = STAGE_W;
   canvas.height = STAGE_H;
   canvas.setAttribute('role', 'img');
-  canvas.setAttribute('aria-label', `${activeBlueprint.name}即時像素舞台，運作中 ${activeItems.length} 項，專案機器人 ${stageLayout.projects.length} 位，待命 ${queueItems.length} 項，累計${terminalStage.short_label || '交付'} ${shippedCount} 項`);
+  canvas.setAttribute('aria-label', tr('studio.canvas.aria', {
+    name: activeBlueprint.name,
+    active: activeItems.length,
+    bots: stageLayout.projects.length,
+    queue: queueItems.length,
+    short: terminalStage.short_label || tr('stage.done'),
+    shipped: shippedCount,
+  }));
 
   const pinsLayer = el(doc, 'div', 'st-pins');
   const transitLayer = el(doc, 'div', 'st-transit-pins');
@@ -6929,17 +7543,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     }
   }
 
-  function openRosterModal(nextOpen) {
-    rosterOpen = Boolean(nextOpen);
-    if (rosterOpen) {
-      if (pipeEditorOpen) openPipeEditor(false);
-      if (selectedShelfIndex != null) openShelfPopover(null);
-      if (selectedEmpProject != null) openEmpPopover(null);
-    }
-    if (rosterToggle.classList) rosterToggle.classList.toggle('is-on', rosterOpen);
-    rosterToggle.setAttribute('aria-expanded', String(rosterOpen));
-    rosterToggle.setAttribute('aria-pressed', String(rosterOpen));
-    if (handlers.onToggleRoster) handlers.onToggleRoster(rosterOpen);
+  let rosterState = prevDrafts?.roster || null;
+  let pipeEditorState = prevDrafts?.pipeEditor || null;
+
+  function syncRosterModal() {
     renderRosterModal(doc, rosterBackdrop, rosterOpen ? {
       open: true,
       sourceTasks: isDemo ? sourceTasks : realTasks,
@@ -6950,6 +7557,8 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       projectBindings,
       defaultPipelineId,
       initialQuery: uiState.rosterQuery || '',
+      preservedState: rosterState,
+      onStateChange: st => { rosterState = st; },
       isDark,
       isDemo,
       handlers,
@@ -6961,8 +7570,38 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     } : null);
   }
 
+  function openRosterModal(nextOpen) {
+    rosterOpen = Boolean(nextOpen);
+    if (!rosterOpen) rosterState = null;
+    if (rosterOpen) {
+      if (pipeEditorOpen) openPipeEditor(false);
+      if (selectedShelfIndex != null) openShelfPopover(null);
+      if (selectedEmpProject != null) openEmpPopover(null);
+    }
+    if (rosterToggle.classList) rosterToggle.classList.toggle('is-on', rosterOpen);
+    rosterToggle.setAttribute('aria-expanded', String(rosterOpen));
+    rosterToggle.setAttribute('aria-pressed', String(rosterOpen));
+    if (handlers.onToggleRoster) handlers.onToggleRoster(rosterOpen);
+    syncRosterModal();
+  }
+
+  function syncPipeEditorModal() {
+    renderPipeEditorModal(doc, pipeBackdrop, pipeEditorOpen ? {
+      open: true,
+      availableBlueprints,
+      rawBlueprints,
+      activeBlueprint,
+      isDemo,
+      handlers,
+      preservedState: pipeEditorState,
+      onStateChange: st => { pipeEditorState = st; },
+      onClose: () => openPipeEditor(false),
+    } : null);
+  }
+
   function openPipeEditor(nextOpen) {
     pipeEditorOpen = Boolean(nextOpen);
+    if (!pipeEditorOpen) pipeEditorState = null;
     if (pipeEditorOpen) {
       if (rosterOpen) openRosterModal(false);
       if (selectedShelfIndex != null) openShelfPopover(null);
@@ -6972,14 +7611,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     pipeEditorToggle.setAttribute('aria-expanded', String(pipeEditorOpen));
     pipeEditorToggle.setAttribute('aria-pressed', String(pipeEditorOpen));
     if (handlers.onTogglePipeEditor) handlers.onTogglePipeEditor(pipeEditorOpen);
-    renderPipeEditorModal(doc, pipeBackdrop, pipeEditorOpen ? {
-      open: true,
-      availableBlueprints,
-      activeBlueprint,
-      isDemo,
-      handlers,
-      onClose: () => openPipeEditor(false),
-    } : null);
+    syncPipeEditorModal();
   }
 
   rosterToggle.addEventListener('click', () => openRosterModal(!rosterOpen));
@@ -6998,7 +7630,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     if (selectedShelfIndex != null) openShelfPopover(null);
     if (agent.task) {
       if (agent.task._untrackedLive) {
-        setDispatchOpen(true, agent.task.stage || defaultDispatchStage, true, agent.task.project || null);
+        openRegisterTrack(agent.task, agent.task.stage || '', true);
         return;
       }
       openTaskSafe(agent.task, handlers);
@@ -7107,37 +7739,8 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       },
     });
   }
-  if (rosterOpen) {
-    renderRosterModal(doc, rosterBackdrop, {
-      open: true,
-      sourceTasks: isDemo ? sourceTasks : realTasks,
-      projectMeta: isDemo ? null : fullProjectMeta,
-      archivedProjects: isDemo ? [] : (uiState.archivedProjects || []),
-      devLineProjects,
-      availableBlueprints,
-      projectBindings,
-      defaultPipelineId,
-      initialQuery: uiState.rosterQuery || '',
-      isDark,
-      isDemo,
-      handlers,
-      onClose: () => openRosterModal(false),
-      onLocate: locateFromRoster,
-      onQueryChange: q => {
-        if (handlers.onRosterQuery) handlers.onRosterQuery(q);
-      },
-    });
-  }
-  if (pipeEditorOpen) {
-    renderPipeEditorModal(doc, pipeBackdrop, {
-      open: true,
-      availableBlueprints,
-      activeBlueprint,
-      isDemo,
-      handlers,
-      onClose: () => openPipeEditor(false),
-    });
-  }
+  if (rosterOpen) syncRosterModal();
+  if (pipeEditorOpen) syncPipeEditorModal();
 
   // Live 8-Bit Event Ticker Strip directly below the conveyor apron!
   const allTaskProjById = new Map(realTasks.map(t => [String(t.id), t.project]));
@@ -7165,7 +7768,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
 
   const stageFilters = el(doc, 'div', 'st-stage-pills');
   stageFilters.setAttribute('role', 'group');
-  stageFilters.setAttribute('aria-label', '階段篩選');
+  stageFilters.setAttribute('aria-label', tr('studio.filter.stage_aria'));
   for (const st of summaryStages) {
     const n = counts[st.id] || 0;
     const pressed = activeStageFilter === st.id;
@@ -7185,11 +7788,11 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
 
   const projBar = el(doc, 'div', 'st-proj-bar');
   projBar.setAttribute('role', 'group');
-  projBar.setAttribute('aria-label', '依專案篩選');
-  projBar.append(el(doc, 'span', 'st-bar-label', '專案'));
+  projBar.setAttribute('aria-label', tr('studio.filter.proj_aria'));
+  projBar.append(el(doc, 'span', 'st-bar-label', tr('filter.project')));
   const countableOpenTasks = sourceTasks.filter(t => t.state !== 'closed' && !isSplitEpicContainer(t, splitEpicMap));
   const totalOpenWithLive = countableOpenTasks.length + allProjectedItems.length;
-  const allChip = el(doc, 'button', 'st-chip', '全部（' + totalOpenWithLive + '）');
+  const allChip = el(doc, 'button', 'st-chip', tr('studio.filter.all_proj', { count: totalOpenWithLive }));
   allChip.type = 'button';
   allChip.setAttribute('aria-pressed', String(!activeProject));
   allChip.addEventListener('click', () => handlers.onFilterProject && handlers.onFilterProject(null));
@@ -7197,7 +7800,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   for (const p of filterProjects) {
     const pOpen = countableOpenTasks.filter(t => t.project === p).length
       + allProjectedItems.filter(it => it.task.project === p).length;
-    const chip = el(doc, 'button', 'st-chip', `${projectDisplayName(p, projectMeta)}（${pOpen}）`);
+    const chipLabel = getLang() === 'en'
+      ? `${projectDisplayName(p, projectMeta)} (${pOpen})`
+      : `${projectDisplayName(p, projectMeta)}（${pOpen}）`;
+    const chip = el(doc, 'button', 'st-chip', chipLabel);
     chip.type = 'button';
     chip.dataset.projectFilter = p;
     chip.setAttribute('aria-pressed', String(activeProject === p));
@@ -7223,11 +7829,11 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   const floorHead = el(doc, 'div', 'st-sec-head');
   const activeStageMeta = summaryStages.find(s => s.id === activeStageFilter);
   const floorTitle = activeStageMeta
-    ? `運作產線工位 · ${activeStageMeta.label}（${visibleActive.length}）`
-    : `運作產線工位（${visibleActive.length}）`;
+    ? tr('studio.sec.active_filtered', { label: activeStageMeta.label, count: visibleActive.length })
+    : tr('studio.sec.active', { count: visibleActive.length });
   floorHead.append(
     el(doc, 'h3', 'st-sec-title', floorTitle),
-    el(doc, 'span', 'st-sec-hint', '點擊階段緩衝貨架可檢視排隊並插隊升 P0，點擊工位機器人可雙向定位'),
+    el(doc, 'span', 'st-sec-hint', tr('studio.sec.active_hint')),
   );
   floorSec.append(floorHead);
 
@@ -7244,11 +7850,8 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
           task,
           stage,
           syncHover,
-          (liveTask, liveStage) => {
-            setDispatchOpen(true, liveStage || defaultDispatchStage, true, liveTask.project || null);
-            if (typeof dispatchBar.scrollIntoView === 'function') {
-              dispatchBar.scrollIntoView({ behavior: 'auto', block: 'nearest' });
-            }
+          (liveTask, liveStage, triggerEl) => {
+            openRegisterTrack(liveTask, liveStage || '', true, triggerEl);
           },
           geom,
           projectMeta,
@@ -7295,7 +7898,7 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
   const queuePanel = el(doc, 'div', 'st-deck-panel');
   queuePanel.id = 'studioQueueDeck';
   const qHead = el(doc, 'div', 'st-deck-head');
-  qHead.append(el(doc, 'h3', 'st-sec-title', '待命佇列'), el(doc, 'span', 'st-deck-count', String(queueItems.length)));
+  qHead.append(el(doc, 'h3', 'st-sec-title', tr('studio.sec.queue')), el(doc, 'span', 'st-deck-count', String(queueItems.length)));
   queuePanel.append(qHead);
   if (queueItems.length > 0) {
     const qList = el(doc, 'div', 'st-deck-list');
@@ -7303,17 +7906,17 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       qList.append(renderQueueRow(doc, task, stage, handlers, uiState, splitEpicMap));
     }
     if (queueItems.length > 14) {
-      qList.append(el(doc, 'p', 'st-deck-more', `另有 ${queueItems.length - 14} 筆待命任務，可至列表頁檢視完整清單。`));
+      qList.append(el(doc, 'p', 'st-deck-more', tr('studio.sec.queue_more', { count: queueItems.length - 14 })));
     }
     queuePanel.append(qList);
   } else {
-    queuePanel.append(el(doc, 'p', 'st-deck-empty', '目前無待命任務。'));
+    queuePanel.append(el(doc, 'p', 'st-deck-empty', tr('studio.sec.queue_empty')));
   }
 
   const pulsePanel = el(doc, 'div', 'st-deck-panel');
   pulsePanel.id = 'studioPulseDeck';
   const pHead = el(doc, 'div', 'st-deck-head');
-  pHead.append(el(doc, 'h3', 'st-sec-title', '近期交付與動態'), el(doc, 'span', 'st-deck-count', String(recentPulse.length)));
+  pHead.append(el(doc, 'h3', 'st-sec-title', tr('studio.sec.pulse')), el(doc, 'span', 'st-deck-count', String(recentPulse.length)));
   pulsePanel.append(pHead);
   if (recentPulse.length > 0) {
     const pList = el(doc, 'div', 'st-deck-list');
@@ -7322,13 +7925,14 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     }
     pulsePanel.append(pList);
   } else {
-    pulsePanel.append(el(doc, 'p', 'st-deck-empty', '尚無近期動態。'));
+    pulsePanel.append(el(doc, 'p', 'st-deck-empty', tr('studio.sec.pulse_empty')));
   }
 
   lower.append(queuePanel, pulsePanel);
   root.append(lower, rosterBackdrop, pipeBackdrop);
 
-  container.replaceChildren(root);
+  suppressRosterBlur = true;
+  try { container.replaceChildren(root); } finally { suppressRosterBlur = false; }
 
   // Hold the looping miniatures of every card that is off screen (rebuilt with the DOM on each render)
   const animGate = createStudioAnimGate(root, { doc, win });
@@ -7384,6 +7988,10 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
       if (typeof doc.querySelector === 'function' && doc.querySelector('dialog[open]')) return;
       if (projMenuOpen) {
         setProjMenuOpen(false);
+        return;
+      }
+      if (registerTrack) {
+        closeRegisterTrack(true);
         return;
       }
       if (pipeEditorOpen) {
@@ -7465,11 +8073,44 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     }
   }
 
+  const renderedLang = getLang();
+  const offLangChange = onLangChange((nextLang) => {
+    const cur = stageControllers.get(container);
+    if (!cur || cur.lastRenderedLang === nextLang) return;
+    if (container && container.isConnected === false) return;
+    renderStudio(
+      container,
+      realTasks,
+      {
+        ...uiState,
+        demo: isDemo,
+        demoStep,
+        dispatchOpen,
+        dispatchStage,
+        dispatchProject,
+        registerTrack: registerTrack ? {
+          ...registerTrack,
+          draftTitle: String(regTitleInput.value || ''),
+          draftPriority: String(regPrioSelect.value || '2'),
+          draftStage: String(regStageSelect.value || ''),
+        } : null,
+        openShelf: selectedShelfIndex,
+        openEmpProject: selectedEmpProject,
+        rosterOpen,
+        pipeEditorOpen,
+      },
+      handlers,
+      Date.now() / 1000,
+    );
+  });
+
   stageControllers.set(container, {
     isDemo,
     demoStep,
     contextKey,
+    lastRenderedLang: renderedLang,
     destroy() {
+      offLangChange();
       cancelHoverClear();
       stopDemoTimer();
       animGate.destroy();
@@ -7489,6 +8130,17 @@ export function renderStudio(container, tasks = [], uiState = {}, handlers = {},
     },
     resetHistory: () => stageCtrl.resetHistory(),
     getState: () => stageCtrl.getState(),
+    getDrafts: () => ({
+      dispatch: {
+        title: String(titleInput.value || ''),
+        customProj: String(projCustomInput.value || ''),
+        selectedProjMode,
+        priority: String(prioSelect.value || '2'),
+        stage: String(stageSelect.value || dispatchStage),
+      },
+      pipeEditor: pipeEditorOpen ? pipeEditorState : null,
+      roster: rosterOpen ? rosterState : null,
+    }),
   });
 
   return root;

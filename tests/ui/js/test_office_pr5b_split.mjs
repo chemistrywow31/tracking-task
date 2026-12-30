@@ -86,12 +86,10 @@ test('PR-5b family: every office module is either an engine module or a listed m
 });
 
 test('PR-5b hygiene: every file of the family has zero innerHTML, zero Unicode So emoji, zero native <select>, and no URL beyond the ones the single file already had', () => {
-  // Only the two files that inherited the lounge TV code spell out a URL at all; the divergence meter adds one, the
-  // href of its "open the site" link, which only a user click ever follows
+  // Only the two files that inherited the lounge TV code spell out a URL at all
   const ALLOWED_URLS = {
     [DEFS]: [
       'http://www.w3.org/2000/svg', 'https://www.youtube.com/watch?v=', 'https://www.youtube-nocookie.com/embed/',
-      'https://chemistry-wow.com/worldline-detector/',
     ],
     'office-popovers.js': ['https://youtu.be/jfKfPfyJRdk'],
   };

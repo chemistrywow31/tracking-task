@@ -36,6 +36,7 @@ import {
   resolveBossHudToggle,
   resolveOfficeEAction,
 } from '../../../src/tt/ui/static/office/office-view.js';
+import { setLocalSkins } from '../../../src/tt/ui/static/office/office-avatar.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const OFFICE_DIR = resolve(__dirname, '../../../src/tt/ui/static/office');
@@ -182,24 +183,37 @@ test('office-sim: Boss direct glass-door exit, WASD wall-slide collision, Open-P
   assert.ok(sim.state.boss.x > xBeforeSlide + 24, 'Boss should wall-slide smoothly East along frameless glass track');
   sim.setBossKeys({});
 
-  // Special Characters for Boss & Employees survive syncWorldData rebuilds!
-  sim.setBossAvatar({ character_id: 'cloud' });
-  assert.equal(sim.state.boss.avatar.characterId, 'cloud');
-  const firstAgent = sim.state.agents[0];
-  const secondAgent = sim.state.agents.find((a) => a.id !== firstAgent.id);
-  assert.ok(firstAgent && secondAgent);
-  sim.setAgentCharacter(firstAgent.id, 'heisenberg');
-  assert.equal(firstAgent.avatar.characterId, 'heisenberg');
-  sim.setAgentCharacters({ [firstAgent.id]: 'tifa', [secondAgent.id]: 'saul' });
-  sim.syncWorldData({ blueprint: bp, projects: ['alpha', 'beta', 'gamma', 'delta'], tasks: [], senseData: null });
-  const rebuiltFirst = sim.state.agents.find((a) => a.id === firstAgent.id);
-  const rebuiltSecond = sim.state.agents.find((a) => a.id === secondAgent.id);
-  assert.equal(rebuiltFirst?.avatar.characterId, 'tifa', 'agent special character must persist across syncWorldData');
-  assert.equal(rebuiltSecond?.avatar.characterId, 'saul');
-  assert.equal(sim.state.boss.avatar.characterId, 'cloud', 'Boss special character must persist across syncWorldData');
-  sim.setAgentCharacter(firstAgent.id, '');
-  assert.equal(sim.state.agents.find((a) => a.id === firstAgent.id)?.avatar.characterId, '');
-  sim.setBossAvatar({ character_id: '' });
+  // Optional local skins for Boss & Employees survive syncWorldData rebuilds; stale IDs fall back to '' when uninstalled!
+  try {
+    setLocalSkins([
+      { id: 'guest_a', label: 'A', series: 'Custom', preview: '/assets/local-skins/custom/special/guest_a_down_idle.png', sprites_base: '/assets/local-skins/custom/special', chair_actions_base: '/assets/local-skins/custom/chair_actions' },
+      { id: 'guest_b', label: 'B', series: 'Custom', preview: '/assets/local-skins/custom/special/guest_b_down_idle.png', sprites_base: '/assets/local-skins/custom/special', chair_actions_base: '/assets/local-skins/custom/chair_actions' },
+      { id: 'guest_c', label: 'C', series: 'Custom', preview: '/assets/local-skins/custom/special/guest_c_down_idle.png', sprites_base: '/assets/local-skins/custom/special', chair_actions_base: '/assets/local-skins/custom/chair_actions' },
+      { id: 'guest_d', label: 'D', series: 'Custom', preview: '/assets/local-skins/custom/special/guest_d_down_idle.png', sprites_base: '/assets/local-skins/custom/special', chair_actions_base: '/assets/local-skins/custom/chair_actions' },
+    ]);
+    sim.setBossAvatar({ character_id: 'guest_a' });
+    assert.equal(sim.state.boss.avatar.characterId, 'guest_a');
+    const firstAgent = sim.state.agents[0];
+    const secondAgent = sim.state.agents.find((a) => a.id !== firstAgent.id);
+    assert.ok(firstAgent && secondAgent);
+    sim.setAgentCharacter(firstAgent.id, 'guest_b');
+    assert.equal(firstAgent.avatar.characterId, 'guest_b');
+    sim.setAgentCharacters({ [firstAgent.id]: 'guest_c', [secondAgent.id]: 'guest_d' });
+    sim.syncWorldData({ blueprint: bp, projects: ['alpha', 'beta', 'gamma', 'delta'], tasks: [], senseData: null });
+    const rebuiltFirst = sim.state.agents.find((a) => a.id === firstAgent.id);
+    const rebuiltSecond = sim.state.agents.find((a) => a.id === secondAgent.id);
+    assert.equal(rebuiltFirst?.avatar.characterId, 'guest_c', 'agent local skin must persist across syncWorldData');
+    assert.equal(rebuiltSecond?.avatar.characterId, 'guest_d');
+    assert.equal(sim.state.boss.avatar.characterId, 'guest_a', 'Boss local skin must persist across syncWorldData');
+    sim.setAgentCharacter(firstAgent.id, '');
+    assert.equal(sim.state.agents.find((a) => a.id === firstAgent.id)?.avatar.characterId, '');
+    sim.setBossAvatar({ character_id: '' });
+    assert.equal(sim.state.boss.avatar.characterId, '');
+  } finally {
+    setLocalSkins([]);
+  }
+  // When no local skins exist, unknown/stale character IDs gracefully fall back to original character ('')
+  sim.setBossAvatar({ character_id: 'stale_removed_skin' });
   assert.equal(sim.state.boss.avatar.characterId, '');
 
   // 3. commandBossToRoom from Boss Suite -> Open-Plan Project Pod ('project:dev:alpha')
@@ -1694,11 +1708,20 @@ test('office-sim PR-D2: Chief Dispatcher real-signal active/idle/stale, recent_d
   assert.equal(cmd.pose, 'sit_type');
   assert.equal(cmd.taskId, 'T-SPEC-1');
 
-  // 6. Customization via agent_characters['dispatcher'] & agent_characters['dept:dispatch']
-  sim.setAgentCharacters({ dispatcher: 'saul' });
-  assert.equal(getDisp().avatar.characterId, 'saul');
-  sim.setAgentCharacters({ 'dept:dispatch': 'cloud' });
-  assert.equal(getDisp().avatar.characterId, 'cloud');
+  // 6. Customization via agent_characters['dispatcher'] & agent_characters['dept:dispatch'] with optional local skins
+  try {
+    setLocalSkins([
+      { id: 'guest_a', label: 'A', series: 'Custom', preview: '/assets/local-skins/custom/special/guest_a_down_idle.png', sprites_base: '/assets/local-skins/custom/special', chair_actions_base: '/assets/local-skins/custom/chair_actions' },
+      { id: 'guest_b', label: 'B', series: 'Custom', preview: '/assets/local-skins/custom/special/guest_b_down_idle.png', sprites_base: '/assets/local-skins/custom/special', chair_actions_base: '/assets/local-skins/custom/chair_actions' },
+    ]);
+    sim.setAgentCharacters({ dispatcher: 'guest_a' });
+    assert.equal(getDisp().avatar.characterId, 'guest_a');
+    sim.setAgentCharacters({ 'dept:dispatch': 'guest_b' });
+    assert.equal(getDisp().avatar.characterId, 'guest_b');
+    sim.setAgentCharacters({});
+  } finally {
+    setLocalSkins([]);
+  }
 
   // 7. Distinct Boss walk-up proximity while both seated: west interactPt selects dispatcher, east interactPt selects spec (commander)
   const warSeats = sim.state.floorplan.roomsById['dept:spec'].seats;

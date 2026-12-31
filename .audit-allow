@@ -15,6 +15,8 @@ email	tests/ui/test_store.py	63161efe97d0eee0	reserved .test address in PII reje
 binary	src/tt/ui/static/fonts/Cubic_11.woff2	e3b0c44298fc1c14	self-hosted SIL OFL 1.1 pixel font (Cubic 11 WOFF2)
 private-term-1	README.md	b6dc933311bc2357	public GitHub repository URL
 private-term-9	README.md	de0152f952776f09	public GitHub repository URL
+private-term-1	README.en.md	b6dc933311bc2357	public GitHub repository URL
+private-term-9	README.en.md	de0152f952776f09	public GitHub repository URL
 private-term-1	docs/PAIRING-WITH-F-TEAM.md	b6dc933311bc2357	public GitHub repository URL
 private-term-9	docs/PAIRING-WITH-F-TEAM.md	de0152f952776f09	public GitHub repository URL
 binary	src/tt/ui/static/assets/office/diorama/hq_openplan_day.png	e3b0c44298fc1c14	Office World 2D pixel art asset (PNG)

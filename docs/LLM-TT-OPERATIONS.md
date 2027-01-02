@@ -24,6 +24,8 @@
 
 ## 1. Task Lifecycle Command Sequence
 
+> **Restate ambiguous requirements**: Never block immediate anti-drop logging (`tt sync add` / `tt sync split`), `AUTO_DECIDE` execution, or `spec`/`dev` handoff; only when a requirement is genuinely ambiguous (skip clear single-step fixes and work already covered by an `AUTO_DECIDE` policy), briefly restate the understood goal and root problem in 1–2 plain sentences before scoping or editing code (or record it in the task note/contract when no interactive channel exists).
+
 | Stage | Command | Purpose |
 |---|---|---|
 | **0. Intake check** | `tt sync board [project]` | Inspect all open/queued tasks before dispatching (anti-drop). |
@@ -154,6 +156,10 @@ Success exits 0. Machine-readable refusals carry `error.code` on stdout. Exit 5 
    tt mem supersede <old_id> --decision "<updated rule>"
    tt mem stale --days 90 --json
    ```
+   - **High-SNR admission gate** (store in `tt mem` only if at least one holds; otherwise drop as noise):
+     high information value (without it an agent would likely get it wrong), high recurrence frequency, or high impact (getting it wrong causes severe damage or heavy rework).
+   - **Explicit corrections outrank inference**: never save uncertain model guesses as permanent facts; when a human corrects an existing rule, replace it directly with `tt mem supersede`.
+   - **Verify stored facts against live sources**: before acting on an older memory hit, check stored implementation or config facts (paths, symbols, current settings) against the live repo and config, while preserving confirmed policies and `must_ask` safety red lines so current code or config never silently overrides policy.
 
 ---
 

@@ -245,6 +245,7 @@ Then start the board exactly as in §1 Step A6. The acceptance smoke test for th
 ## 3. `WARN` / `FAIL` Triage
 
 **Procedure for every finding:** read the `fix:` line -> apply the row below -> re-run `tt doctor --strict` (in standalone Scenario A, run `cd "$HOME" && tt doctor --strict` from a non-project directory) -> repeat until it exits `0` (§1 Step A6; when every harness is installed, finish with `tt doctor --harness all --strict`). Before changing any file the human owns, **back it up** (`cp -p <file> <file>.bak-<date>`); when the repair is not mechanical, or the file is a shell profile, a harness config or a rules file, **output the smallest possible diff and ask the human to confirm** instead of rewriting it.
+If 2 fix attempts under the same premise still stall on the same `tt doctor` check, stop retrying blindly, question the premise or observation path (such as `PATH`, `--prefix`, or the target database), and report the actual command output.
 
 ### Reported by `tt doctor`
 

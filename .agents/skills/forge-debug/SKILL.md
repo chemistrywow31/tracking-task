@@ -17,6 +17,8 @@ description: >-
 3. **Test <=3 ranked hypotheses**:
    - Write down at most **3 distinct, falsifiable hypotheses** ranked by likelihood.
    - Probe one hypothesis at a time; revert any disproven diagnostic edits immediately.
+   - **2-failure premise check**: if 2 consecutive fix attempts under the same premise fail the same check, stop tweaking in that direction.
+     Question the premise and your observation method first (inspect actual command output instead of trusting bare exit codes), then switch to a different root-cause hypothesis (still `<=3` total).
 4. **Minimal fix + regression test**:
    - Apply the smallest root-cause fix without unrelated refactors.
    - Add a focused regression test in `tests/core/` or `tests/ui/` covering the failure mode and run the scoped verification command.
